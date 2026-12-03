@@ -6,8 +6,9 @@ import atexit
 from collections import deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -23,8 +24,21 @@ import uuid
 
 from codex_mcp.__version__ import __version__
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
-from codex_mcp.git_audit import compute_git_delta, get_git_status_map
+from codex_mcp.git_audit import (
+    _git_root,
+    collect_review_context,
+    compute_git_delta,
+    get_git_status_map,
+    normalize_rel_path,
+    paths_overlap,
+)
+from codex_mcp.prefs import DEFAULT_PRIMARY_MODEL, read_prefs, write_prefs
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+
+
+DEFAULT_HIGH_COST_MODEL_TOKENS = ("astra",)
+DEFAULT_QUOTA_WARN_PERCENT = 80
+_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 
 
 _ITEM_LABELS = {
@@ -77,6 +91,7 @@ class CodexAppServerClient:
         self._threads: dict[str, dict[str, Any]] = {}
         self._thread_locks: dict[str, threading.Lock] = {}
         self._thread_lock_users: dict[str, int] = {}
+        self._active_write_scopes: dict[str, tuple[str, list[str] | None]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -85,6 +100,7 @@ class CodexAppServerClient:
         self._ask_cwd: str | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
+        self._reset_credit_lock = threading.RLock()
         self.telemetry = TelemetryStore()
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._load_quota_disk_cache()
@@ -104,6 +120,203 @@ class CodexAppServerClient:
 
     def _allow_api_key(self) -> bool:
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
+
+    @property
+    def _prefs_path(self) -> Path:
+        return self.telemetry.path.parent / "codex-mcp-dev-prefs.json"
+
+    def _with_effective_prefs(self, prefs: dict[str, Any]) -> dict[str, Any]:
+        fallback = os.environ.get("CODEX_PRIMARY_MODEL", "").strip() or DEFAULT_PRIMARY_MODEL
+        primary = prefs["auto_primary_model"].strip() or fallback
+        if prefs["mode"] == "manual":
+            primary = prefs["manual_model"].strip() or primary
+        return {**prefs, "primary_model": primary, "effective_mode": prefs["mode"]}
+
+    def get_prefs(self) -> dict[str, Any]:
+        return self._with_effective_prefs(read_prefs(self._prefs_path))
+
+    def set_prefs(self, updates: dict[str, Any]) -> dict[str, Any]:
+        return self._with_effective_prefs(write_prefs(self._prefs_path, updates))
+
+    def _high_cost_tokens(self) -> tuple[str, ...]:
+        raw = os.environ.get("CODEX_HIGH_COST_MODELS", "").strip()
+        if not raw:
+            return DEFAULT_HIGH_COST_MODEL_TOKENS
+        return tuple(tok.strip().lower() for tok in raw.split(",") if tok.strip())
+
+    def _quota_warn_threshold(self) -> int:
+        raw = os.environ.get("CODEX_QUOTA_WARN_PERCENT", "").strip()
+        if raw:
+            try:
+                val = int(raw)
+                if 1 <= val <= 100:
+                    return val
+            except ValueError:
+                pass
+        return DEFAULT_QUOTA_WARN_PERCENT
+
+    def _resolve_execution_options(
+        self,
+        model: str | None,
+        reasoning_effort: str | None,
+        *,
+        allow_high_cost_model: bool = False,
+        tier: str | None = None,
+        is_review: bool = False,
+    ) -> tuple[str, str | None]:
+        prefs = self.get_prefs()
+        primary = prefs["primary_model"]
+        if prefs["mode"] == "manual":
+            return primary, prefs["manual_reasoning_effort"] or None
+
+        review_model = prefs["auto_review_model"].strip()
+        default_model = (review_model or primary) if is_review else primary
+        chosen = (model or "").strip() or default_model
+        user_models = {prefs["auto_primary_model"].strip(), review_model}
+        if (
+            prefs["block_high_cost_models"]
+            and chosen not in user_models
+            and not allow_high_cost_model
+            and any(token in chosen.lower() for token in self._high_cost_tokens())
+        ):
+            raise ValueError(
+                f"Model '{chosen}' is blocked by Plus 5h quota guard (high-cost model). "
+                f"Use '{primary}' and tune 'reasoning_effort' (low/medium/high/xhigh) by task difficulty, "
+                "or pass allow_high_cost_model=true to explicitly override."
+            )
+        if reasoning_effort is None and tier is not None:
+            reasoning_effort = prefs["auto_effort_by_tier"][tier]
+        return chosen, reasoning_effort
+
+    def _build_quota_warning(self) -> dict[str, Any] | None:
+        cached = self.get_cached_rate_limits()
+        if not isinstance(cached, dict) or not cached.get("available"):
+            return None
+        primary = cached.get("primary")
+        if not isinstance(primary, dict):
+            return None
+        used = int(primary.get("used_percent") or 0)
+        rem = int(primary.get("remaining_percent") if primary.get("remaining_percent") is not None else max(0, 100 - used))
+        threshold = self._quota_warn_threshold()
+        if used < threshold:
+            return None
+        return {
+            "window": "5h",
+            "used_percent": used,
+            "remaining_percent": rem,
+            "resets_at": primary.get("resets_at"),
+            "threshold_percent": threshold,
+            "message": (
+                f"Codex 5h quota used {used}% (remaining {rem}%). "
+                "Keep simple tasks on Gemini 4 Neon and reserve Codex for medium reviews or complex tasks; "
+                "select reasoning_effort according to task complexity."
+            ),
+        }
+
+    @staticmethod
+    def _workspace_write_scope(cwd: str, allowed_paths: list[str] | None) -> tuple[str, list[str] | None]:
+        root = os.path.normcase(os.path.realpath(_git_root(cwd) or cwd))
+        norm_allowed = [normalize_rel_path(p) for p in (allowed_paths or []) if normalize_rel_path(p)] or None
+        return root, norm_allowed
+
+    def _check_write_scope_locked(self, root: str, allowed_paths: list[str] | None) -> None:
+        for active_root, active_paths in self._active_write_scopes.values():
+            if active_root == root and paths_overlap(active_paths, allowed_paths):
+                raise RuntimeError(
+                    f"Workspace write conflict in '{root}': an active write task owns scope "
+                    f"{active_paths or ['<entire repo>']}, which overlaps with requested scope "
+                    f"{allowed_paths or ['<entire repo>']}. Wait for completion or pass disjoint allowed_paths."
+                )
+
+    @contextmanager
+    def _write_scope_guard(
+        self,
+        cwd: str,
+        sandbox: str,
+        allowed_paths: list[str] | None,
+    ) -> Iterator[None]:
+        if sandbox != "workspace-write":
+            yield
+            return
+        root, norm_allowed = self._workspace_write_scope(cwd, allowed_paths)
+        token = uuid.uuid4().hex
+        with self._state_lock:
+            self._check_write_scope_locked(root, norm_allowed)
+            self._active_write_scopes[token] = (root, norm_allowed)
+        try:
+            yield
+        finally:
+            with self._state_lock:
+                self._active_write_scopes.pop(token, None)
+
+    @staticmethod
+    def _augment_scoped_prompt(
+        prompt: str,
+        allowed_paths: list[str] | None,
+        forbidden_paths: list[str] | None,
+    ) -> str:
+        lines: list[str] = []
+        if allowed_paths:
+            lines.append(f"- Allowed write scope (do NOT modify files outside these paths): {', '.join(allowed_paths)}")
+        if forbidden_paths:
+            lines.append(f"- Forbidden paths (NEVER modify): {', '.join(forbidden_paths)}")
+        if not lines:
+            return prompt
+        return prompt.rstrip() + "\n\n[Workspace Scope Guard]\n" + "\n".join(lines)
+
+    @staticmethod
+    def _parse_review_response(text: str) -> dict[str, Any]:
+        stripped = (text or "").strip()
+        candidates = [stripped]
+        fence_start = stripped.find("```json")
+        if fence_start != -1:
+            body_start = fence_start + len("```json")
+            fence_end = stripped.find("```", body_start)
+            if fence_end != -1:
+                candidates.append(stripped[body_start:fence_end].strip())
+        elif not stripped.startswith(("{", "[")):
+            first_brace = stripped.find("{")
+            last_brace = stripped.rfind("}")
+            if first_brace != -1 and last_brace > first_brace:
+                candidates.append(stripped[first_brace : last_brace + 1])
+
+        def reject_json_constant(value: str) -> Any:
+            raise ValueError(f"Invalid JSON constant: {value}")
+
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate, parse_constant=reject_json_constant)
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(parsed, dict):
+                break
+            verdict = parsed.get("verdict")
+            blockers = parsed.get("blockers")
+            suggestions = parsed.get("suggestions")
+            summary = parsed.get("summary")
+            if (
+                verdict not in ("pass", "fail")
+                or not isinstance(blockers, list)
+                or not isinstance(suggestions, list)
+                or not isinstance(summary, str)
+                or not summary.strip()
+            ):
+                break
+            return {
+                "verdict": "fail" if blockers else verdict,
+                "blockers": blockers,
+                "suggestions": suggestions,
+                "summary": summary.strip(),
+                "structured": True,
+            }
+
+        return {
+            "verdict": "fail",
+            "blockers": [],
+            "suggestions": [],
+            "summary": stripped[:600],
+            "structured": False,
+        }
 
     def _build_env(self) -> dict[str, str]:
         if self._allow_api_key():
@@ -356,6 +569,7 @@ class CodexAppServerClient:
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "models": models,
+            "user_prefs": self.get_prefs(),
         }
 
     def run_doctor(self) -> dict[str, Any]:
@@ -702,14 +916,18 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         thread_id: str | None = None,
         cwd: str | None = None,
+        allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
+        guarded_model, reasoning_effort = self._resolve_execution_options(
+            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier="medium_review"
+        )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
-            model=model or defaults.get("default_model"),
+            model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox="read-only",
             cwd=target_cwd,
@@ -727,13 +945,16 @@ class CodexAppServerClient:
                     prompt=prompt,
                     cwd=target_cwd,
                     sandbox="read-only",
-                    model=model,
+                    model=guarded_model,
                     reasoning_effort=reasoning_effort,
                     thread_id=thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
                     milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
                 )
+            quota_warning = self._build_quota_warning()
+            if quota_warning:
+                res["quota_warning"] = quota_warning
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -765,20 +986,31 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
+        allowed_paths: list[str] | None = None,
+        forbidden_paths: list[str] | None = None,
+        task_tier: str = "complex",
+        allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
+        _execution_options: tuple[str, str | None] | None = None,
     ) -> dict[str, Any]:
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        if task_tier not in {"simple", "medium", "complex"}:
+            raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
+        guarded_model, reasoning_effort = _execution_options or self._resolve_execution_options(
+            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier=f"{task_tier}_task"
+        )
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
+        effective_prompt = self._augment_scoped_prompt(prompt, allowed_paths, forbidden_paths)
 
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool=_telemetry_tool,
-            model=model or defaults.get("default_model"),
+            model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox=sandbox,
             cwd=cwd,
@@ -799,20 +1031,30 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         try:
-            with self._thread_turn_lock(thread_id):
+            with self._write_scope_guard(cwd, sandbox, allowed_paths), self._thread_turn_lock(thread_id):
                 before_map = get_git_status_map(cwd)
                 result = self._execute_turn(
-                    prompt=prompt,
+                    prompt=effective_prompt,
                     cwd=cwd,
                     sandbox=sandbox,
-                    model=model,
+                    model=guarded_model,
                     reasoning_effort=reasoning_effort,
                     thread_id=thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_combined_progress,
                     milestone_cb=_combined_milestone,
                 )
-                result.update(compute_git_delta(cwd, before_map))
+                result.update(
+                    compute_git_delta(
+                        cwd,
+                        before_map,
+                        allowed_paths=allowed_paths,
+                        forbidden_paths=forbidden_paths,
+                    )
+                )
+            quota_warning = self._build_quota_warning()
+            if quota_warning:
+                result["quota_warning"] = quota_warning
             self.telemetry.finish_call(
                 call_id,
                 status="completed",
@@ -846,16 +1088,29 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         sandbox: str = "workspace-write",
         thread_id: str | None = None,
+        allowed_paths: list[str] | None = None,
+        forbidden_paths: list[str] | None = None,
+        task_tier: str = "complex",
+        allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        if task_tier not in {"simple", "medium", "complex"}:
+            raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
+        guarded_model, reasoning_effort = self._resolve_execution_options(
+            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier=f"{task_tier}_task"
+        )
+        if sandbox == "workspace-write":
+            root, norm_allowed = self._workspace_write_scope(cwd, allowed_paths)
+            with self._state_lock:
+                self._check_write_scope_locked(root, norm_allowed)
         effective_timeout = _resolve_timeout(timeout_sec, 1800.0)
 
         defaults = read_codex_defaults()
-        expected_model = model or defaults.get("default_model")
+        expected_model = guarded_model
         expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
         job_id = uuid.uuid4().hex[:10]
 
@@ -868,6 +1123,8 @@ class CodexAppServerClient:
             "reasoning_effort": expected_effort,
             "thread_id": thread_id,
             "turn_id": None,
+            "allowed_paths": list(allowed_paths or []),
+            "forbidden_paths": list(forbidden_paths or []),
             "started_at": time.monotonic(),
             "progress_note": "starting",
             "steps": [],
@@ -908,15 +1165,16 @@ class CodexAppServerClient:
                 res = self.run_task(
                     prompt=prompt,
                     cwd=cwd,
-                    model=model,
-                    reasoning_effort=reasoning_effort,
                     sandbox=sandbox,
                     thread_id=thread_id,
+                    allowed_paths=allowed_paths,
+                    forbidden_paths=forbidden_paths,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
                     milestone_cb=_on_milestone,
                     _telemetry_tool="codex_start_task",
                     _job_id=job_id,
+                    _execution_options=(guarded_model, reasoning_effort),
                 )
                 with self._state_lock:
                     j = self._jobs.get(job_id)
@@ -935,7 +1193,7 @@ class CodexAppServerClient:
                         j["error"] = str(exc)
 
         threading.Thread(target=_worker, daemon=True).start()
-        return {
+        response: dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
             "model": expected_model,
@@ -943,9 +1201,261 @@ class CodexAppServerClient:
             "sandbox": sandbox,
             "thread_id": thread_id,
             "cwd": cwd,
+            "allowed_paths": list(allowed_paths or []),
+            "forbidden_paths": list(forbidden_paths or []),
             "progress_note": "starting",
             "steps": [],
         }
+        quota_warning = self._build_quota_warning()
+        if quota_warning:
+            response["quota_warning"] = quota_warning
+        return response
+
+    def review(
+        self,
+        *,
+        cwd: str,
+        acceptance_criteria: str,
+        paths: list[str] | None = None,
+        base_ref: str | None = None,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        allow_high_cost_model: bool = False,
+        review_round: int = 1,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Run an isolated read-only final review in a brand-new thread against acceptance criteria."""
+        if not os.path.isdir(cwd):
+            raise ValueError(f"Working directory does not exist: {cwd}")
+        if review_round < 1 or review_round > 2:
+            raise ValueError("review_round must be 1 or 2 (max 2 review rounds; escalate to user/Planner if still failing).")
+        guarded_model, reasoning_effort = self._resolve_execution_options(
+            model,
+            reasoning_effort,
+            allow_high_cost_model=allow_high_cost_model,
+            tier="medium_review" if paths else "complex_review",
+            is_review=True,
+        )
+        effective_timeout = _resolve_timeout(timeout_sec, 600.0)
+
+        context = collect_review_context(cwd, base_ref=base_ref, paths=paths)
+        status_block = "\n".join(context["status_lines"]) or "(working tree clean or non-git directory)"
+        untracked_sections: list[str] = []
+        for item in context["untracked_files"]:
+            untracked_sections.append(f"### Untracked: {item['path']}\n```\n{item['preview']}\n```")
+        untracked_block = "\n\n".join(untracked_sections) if untracked_sections else "(none)"
+
+        review_prompt = (
+            "你是独立只读终审专家（只看不改，严禁修改任何文件）。\n"
+            f"当前为第 {review_round}/2 轮终审。请对照下方验收标准，逐条审查本次全部改动（包括 git diff 与未跟踪的新文件），"
+            "必要时可在只读模式下检查相关源码文件以确认事实。\n\n"
+            "问题严格分为两级：\n"
+            "1. blockers（【挡上线】）：会导致算错钱、丢数据、越权、破坏约定接口、发错消息、功能明显未满足验收标准或引发发布事故，且必须讲清触发条件与具体文件位置。\n"
+            "2. suggestions（【建议】）：代码风格、可维护性或锦上添花的优化项，不挡上线。\n\n"
+            "请务必输出一个合法 JSON 代码块（```json ... ```），结构严格如下：\n"
+            "{\n"
+            '  "verdict": "pass" | "fail",\n'
+            '  "summary": "一句话中文结论",\n'
+            '  "blockers": [{"title": "...", "file": "...", "trigger": "...", "detail": "..."}],\n'
+            '  "suggestions": [{"title": "...", "file": "...", "detail": "..."}]\n'
+            "}\n"
+            "规则：只要 blockers 非空，verdict 必须为 \"fail\"；若无 blockers，verdict 必须为 \"pass\"。\n\n"
+            f"## 验收标准\n{acceptance_criteria.strip()}\n\n"
+            f"## 审查范围（paths）\n{', '.join(paths) if paths else '全量工作区改动'}\n\n"
+            f"## Git Status\n{status_block}\n\n"
+            f"## Git Diff Stat\n{context['diff_stat'] or '(empty)'}\n\n"
+            f"## Git Diff\n```diff\n{context['diff_text'] or '(empty)'}\n```\n\n"
+            f"## 未跟踪新文件预览\n{untracked_block}\n"
+        )
+
+        defaults = read_codex_defaults()
+        call_id = self.telemetry.start_call(
+            tool="codex_review",
+            model=guarded_model,
+            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+            sandbox="read-only",
+            cwd=cwd,
+            prompt=f"[Review round {review_round}/2] {acceptance_criteria}",
+            thread_id=None,
+        )
+        t0 = time.monotonic()
+
+        def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+            self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
+
+        try:
+            res = self._execute_turn(
+                prompt=review_prompt,
+                cwd=cwd,
+                sandbox="read-only",
+                model=guarded_model,
+                reasoning_effort=reasoning_effort,
+                thread_id=None,
+                timeout_sec=effective_timeout,
+                progress_cb=_on_progress,
+                milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+            )
+            parsed = self._parse_review_response(res.get("text", ""))
+            res.update(
+                {
+                    "verdict": parsed["verdict"],
+                    "blockers": parsed["blockers"],
+                    "suggestions": parsed["suggestions"],
+                    "review_summary": parsed["summary"],
+                    "structured_review": parsed["structured"],
+                    "review_round": review_round,
+                    "max_rounds": 2,
+                    "is_git_repo": context["is_git_repo"],
+                    "reviewed_status_count": len(context["status_lines"]),
+                    "untracked_files_count": len(context["untracked_files"]),
+                    "context_truncated": context["truncated"],
+                }
+            )
+            quota_warning = self._build_quota_warning()
+            if quota_warning:
+                res["quota_warning"] = quota_warning
+            self.telemetry.finish_call(
+                call_id,
+                status="completed",
+                model=res.get("model"),
+                reasoning_effort=res.get("reasoning_effort"),
+                sandbox="read-only",
+                cwd=res.get("cwd"),
+                thread_id=res.get("thread_id"),
+                duration_ms=res.get("duration_ms", 0),
+                token_usage=res.get("token_usage"),
+                summary_preview=f"[{parsed['verdict'].upper()}] {parsed['summary'] or res.get('text', '')}",
+            )
+            return res
+        except Exception as exc:
+            self.telemetry.finish_call(
+                call_id,
+                status="failed",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                error=str(exc),
+            )
+            raise
+
+    def generate_image(
+        self,
+        *,
+        prompt: str,
+        cwd: str,
+        output_dir: str = "images",
+        variants: int = 2,
+        purpose: str = "illustration",
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        allow_high_cost_model: bool = False,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """Optional Codex image generation wrapper for Step 3 (reference) and Step 7 (illustration)."""
+        if not os.path.isdir(cwd):
+            raise ValueError(f"Working directory does not exist: {cwd}")
+        if variants < 1 or variants > 4:
+            raise ValueError("variants must be between 1 and 4.")
+        if purpose not in {"reference", "illustration"}:
+            raise ValueError("purpose must be 'reference' or 'illustration'.")
+
+        norm_out = normalize_rel_path(output_dir) or "images"
+        if norm_out.startswith("..") or "/../" in f"/{norm_out}/":
+            raise ValueError("output_dir must stay inside cwd.")
+        base_real = Path(cwd).resolve()
+        target_dir = (base_real / norm_out).resolve()
+        try:
+            target_dir.relative_to(base_real)
+        except ValueError as exc:
+            raise ValueError("output_dir must stay inside cwd.") from exc
+        target_dir.mkdir(parents=True, exist_ok=True)
+
+        guarded_model, reasoning_effort = self._resolve_execution_options(
+            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model
+        )
+        effective_timeout = _resolve_timeout(timeout_sec, 600.0)
+
+        def _snapshot_images() -> dict[str, tuple[int, int]]:
+            snap: dict[str, tuple[int, int]] = {}
+            if not target_dir.is_dir():
+                return snap
+            for item in target_dir.rglob("*"):
+                if item.is_file() and item.suffix.lower() in _IMAGE_EXTENSIONS:
+                    st = item.stat()
+                    snap[str(item.relative_to(base_real)).replace("\\", "/")] = (st.st_mtime_ns, st.st_size)
+            return snap
+
+        before_imgs = _snapshot_images()
+        purpose_label = "参考图（用于确认风格与方向）" if purpose == "reference" else "正式配图（用于页面/交付物）"
+        img_prompt = (
+            f"请使用你的图片生成能力生成 {variants} 版{purpose_label}，保存到相对目录 `./{norm_out}/`，"
+            "文件名使用简洁的英文（如 `hero_v1.png`）。\n"
+            "若当前运行环境或账号不具备本地图片生成能力，请直接明确说明不可用，严禁伪造空文件或占位图。\n"
+            f"完成后用中文逐张列出生成图片的相对路径与一句说明。\n\n画面要求：\n{prompt.strip()}"
+        )
+
+        defaults = read_codex_defaults()
+        call_id = self.telemetry.start_call(
+            tool="codex_generate_image",
+            model=guarded_model,
+            reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+            sandbox="workspace-write",
+            cwd=cwd,
+            prompt=f"[{purpose}] {prompt}",
+            thread_id=None,
+        )
+        t0 = time.monotonic()
+
+        def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+            self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
+
+        try:
+            with self._write_scope_guard(cwd, "workspace-write", [norm_out]):
+                res = self._execute_turn(
+                    prompt=img_prompt,
+                    cwd=cwd,
+                    sandbox="workspace-write",
+                    model=guarded_model,
+                    reasoning_effort=reasoning_effort,
+                    thread_id=None,
+                    timeout_sec=effective_timeout,
+                    progress_cb=_on_progress,
+                    milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+                )
+            after_imgs = _snapshot_images()
+            generated_files = sorted(
+                path for path, sig in after_imgs.items() if before_imgs.get(path) != sig
+            )
+            res["purpose"] = purpose
+            res["output_dir"] = norm_out
+            res["generated_files"] = generated_files
+            if not generated_files:
+                res["fallback_hint"] = (
+                    "No new image files were written by Codex. You can switch to Antigravity's built-in "
+                    "image-generator subagent (zero Codex 5h quota cost)."
+                )
+            quota_warning = self._build_quota_warning()
+            if quota_warning:
+                res["quota_warning"] = quota_warning
+            self.telemetry.finish_call(
+                call_id,
+                status="completed",
+                model=res.get("model"),
+                reasoning_effort=res.get("reasoning_effort"),
+                sandbox="workspace-write",
+                cwd=res.get("cwd"),
+                thread_id=res.get("thread_id"),
+                duration_ms=res.get("duration_ms", 0),
+                token_usage=res.get("token_usage"),
+                summary_preview=res.get("text", ""),
+            )
+            return res
+        except Exception as exc:
+            self.telemetry.finish_call(
+                call_id,
+                status="failed",
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                error=str(exc),
+            )
+            raise
 
     def task_status(self, job_id: str) -> dict[str, Any]:
         with self._state_lock:
@@ -1063,17 +1573,18 @@ class CodexAppServerClient:
             self.ensure_started()
             raw = self._request("account/rateLimits/read", {}, timeout_sec=15.0)
             rl = raw.get("rateLimits") or {}
-            primary = rl.get("primary") or None
-            secondary = rl.get("secondary") or None
+            primary = rl.get("primary")
+            secondary = rl.get("secondary")
             reset_credits = raw.get("rateLimitResetCredits") or {}
 
             def _fmt_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
                 if not isinstance(win, dict):
                     return None
-                used = int(win.get("usedPercent") or 0)
+                raw_used = win.get("usedPercent")
+                used = max(0, min(100, int(raw_used))) if raw_used is not None else None
                 return {
-                    "used_percent": max(0, min(100, used)),
-                    "remaining_percent": max(0, min(100, 100 - used)),
+                    "used_percent": used,
+                    "remaining_percent": 100 - used if used is not None else None,
                     "window_minutes": int(win.get("windowDurationMins") or 0),
                     "resets_at": win.get("resetsAt"),
                 }
@@ -1135,3 +1646,82 @@ class CodexAppServerClient:
             return dict(cached[1])
 
         return self._fetch_rate_limits_live()
+
+    def consume_reset_credit(
+        self, *, credit_id: str | None = None, idempotency_key: str | None = None
+    ) -> dict[str, Any]:
+        """Redeem a credit using the official Codex app-server RPC."""
+        key = str(uuid.uuid4()) if idempotency_key is None else idempotency_key
+        params = {"idempotencyKey": key}
+        if credit_id is not None:
+            params["creditId"] = credit_id
+        with self._reset_credit_lock:
+            self.ensure_started()
+            result = self._request("account/rateLimitResetCredit/consume", params, timeout_sec=15.0)
+            outcome = result["outcome"]
+            quota = self.get_rate_limits(force=True)
+        return {
+            "ok": outcome in ("reset", "alreadyRedeemed"),
+            "outcome": outcome,
+            "idempotency_key": key,
+            "quota": quota,
+        }
+
+    def use_reset_credit(self, *, dry_run: bool = False, reason: str | None = None) -> dict[str, Any]:
+        """Check the user's policy against live quota before model-initiated redemption."""
+        if type(dry_run) is not bool:
+            raise ValueError("dry_run must be a boolean.")
+        if reason is not None and not isinstance(reason, str):
+            raise ValueError("reason must be a string.")
+
+        with self._reset_credit_lock:
+            policy = self.get_prefs()["reset_credit_policy"]
+            quota = self.get_rate_limits(force=True)
+            failed_checks = []
+            if not policy["allow_model_auto_use"]:
+                failed_checks.append("allow_model_auto_use")
+            if quota.get("available") is not True:
+                failed_checks.append("quota.available")
+            credits = quota.get("reset_credits_available")
+            if type(credits) is not int or credits <= policy["min_reset_credits_reserve"]:
+                failed_checks.append("reset_credits_available")
+
+            primary = quota.get("primary")
+            secondary = quota.get("secondary")
+            for name, window, limit in (
+                ("primary", primary, policy["min_5h_remaining_percent"]),
+                ("secondary", secondary, policy["min_weekly_remaining_percent"]),
+            ):
+                remaining = (window or {}).get("remaining_percent")
+                if type(remaining) not in (int, float) or not 0 <= remaining <= limit:
+                    failed_checks.append(f"{name}.remaining_percent")
+
+            max_hours = policy["max_hours_to_weekly_reset"]
+            resets_at = (secondary or {}).get("resets_at")
+            if max_hours > 0:
+                if isinstance(resets_at, str):
+                    try:
+                        reset_time = datetime.fromisoformat(resets_at)
+                        if reset_time.tzinfo is None:
+                            reset_time = reset_time.replace(tzinfo=timezone.utc)
+                        resets_at = reset_time.timestamp()
+                    except (ValueError, OSError, OverflowError):
+                        resets_at = None
+                if (
+                    type(resets_at) not in (int, float)
+                    or (type(resets_at) is float and not math.isfinite(resets_at))
+                    or max(0, (resets_at - time.time()) / 3600) > max_hours
+                ):
+                    failed_checks.append("max_hours_to_weekly_reset")
+
+            eligible = not failed_checks
+            if eligible and not dry_run:
+                return {**self.consume_reset_credit(), "eligible": True, "policy": policy}
+            return {
+                "ok": False,
+                "eligible": eligible,
+                "dry_run": dry_run,
+                "failed_checks": failed_checks,
+                "policy": policy,
+                "quota": quota,
+            }

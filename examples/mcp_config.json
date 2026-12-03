@@ -5,53 +5,33 @@
       "args": [
         "C:/path/to/antigravity-codex-mcp/run_server.py"
       ],
+      "env": {
+        "CODEX_PRIMARY_MODEL": "gpt-6.2-sol",
+        "CODEX_QUOTA_WARN_PERCENT": "80"
+      },
       "enabled": true,
       "tools": {
-        "codex_list_models": {
-          "approval_mode": "approve"
-        },
-        "codex_ask": {
-          "approval_mode": "approve"
-        },
-        "codex_run_task": {
-          "approval_mode": "approve"
-        },
-        "codex_start_task": {
-          "approval_mode": "approve"
-        },
-        "codex_task_status": {
-          "approval_mode": "approve"
-        },
-        "codex_cancel_task": {
-          "approval_mode": "approve"
-        },
-        "codex_manage_threads": {
-          "approval_mode": "approve"
-        },
-        "codex_open_monitor": {
-          "approval_mode": "approve"
-        },
-        "codex_open_status": {
-          "approval_mode": "approve"
-        },
-        "codex_get_telemetry": {
-          "approval_mode": "approve"
-        },
-        "codex_clear_telemetry": {
-          "approval_mode": "approve"
-        },
-        "codex_app_health": {
-          "approval_mode": "approve"
-        },
-        "codex_app_quota": {
-          "approval_mode": "approve"
-        },
-        "codex_app_models": {
-          "approval_mode": "approve"
-        },
-        "codex_app_threads": {
-          "approval_mode": "approve"
-        }
+        "codex_list_models": { "approval_mode": "approve" },
+        "codex_ask": { "approval_mode": "approve" },
+        "codex_run_task": { "approval_mode": "approve" },
+        "codex_start_task": { "approval_mode": "approve" },
+        "codex_review": { "approval_mode": "approve" },
+        "codex_generate_image": { "approval_mode": "approve" },
+        "codex_task_status": { "approval_mode": "approve" },
+        "codex_cancel_task": { "approval_mode": "approve" },
+        "codex_manage_threads": { "approval_mode": "approve" },
+        "codex_open_monitor": { "approval_mode": "approve" },
+        "codex_open_status": { "approval_mode": "approve" },
+        "codex_use_reset_credit": { "approval_mode": "approve" },
+        "codex_get_telemetry": { "approval_mode": "approve" },
+        "codex_clear_telemetry": { "approval_mode": "approve" },
+        "codex_app_health": { "approval_mode": "approve" },
+        "codex_app_quota": { "approval_mode": "approve" },
+        "codex_app_models": { "approval_mode": "approve" },
+        "codex_app_threads": { "approval_mode": "approve" },
+        "codex_app_get_prefs": { "approval_mode": "approve" },
+        "codex_app_set_prefs": { "approval_mode": "approve" },
+        "codex_app_consume_reset_credit": { "approval_mode": "approve" }
       }
     }
   }

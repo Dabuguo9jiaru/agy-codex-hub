@@ -26,6 +26,16 @@ import codex_mcp.client as codex_mcp_client
 import run_server
 
 
+def _set_fixture_git_head(root: Path) -> None:
+    def git_output(*args: str) -> str:
+        result = subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True, text=True)
+        return result.stdout.strip()
+
+    tree = git_output("write-tree")
+    revision = git_output("commit-tree", tree, "-m", "Initial fixture")
+    git_output("update-ref", "HEAD", revision)
+
+
 class TestCodexDiscoveryAndConfig(unittest.TestCase):
     def test_find_codex_exe_prefers_explicit_and_env(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -144,7 +154,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             for path in (touched, untouched):
                 path.write_bytes(b"clean\n")
             git("add", ".")
-            git("commit", "-m", "Initial commit")
+            _set_fixture_git_head(root)
 
             touched.write_bytes(b"dirty\n")
             untouched.write_bytes(b"user edits\n")
@@ -515,6 +525,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_ask",
                 "codex_run_task",
                 "codex_start_task",
+                "codex_review",
+                "codex_generate_image",
                 "codex_task_status",
                 "codex_cancel_task",
                 "codex_manage_threads",
@@ -524,6 +536,10 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_clear_telemetry",
                 "codex_app_health",
                 "codex_app_quota",
+                "codex_use_reset_credit",
+                "codex_app_consume_reset_credit",
+                "codex_app_get_prefs",
+                "codex_app_set_prefs",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -545,6 +561,18 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertNotIn("_meta", by_name["codex_use_reset_credit"])
+        for name in ("codex_app_consume_reset_credit", "codex_app_get_prefs", "codex_app_set_prefs"):
+            self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
+            self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
+        self.assertEqual(
+            set(by_name["codex_app_set_prefs"]["inputSchema"]["properties"]),
+            {
+                "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
+                "auto_review_model", "auto_effort_by_tier", "block_high_cost_models",
+                "orchestration_note", "reset_credit_policy",
+            },
+        )
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -583,6 +611,61 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
+
+    def test_preference_and_reset_credit_tools_dispatch(self) -> None:
+        client = mock.Mock()
+        for name, args, call in (
+            ("codex_app_get_prefs", {}, mock.call.get_prefs()),
+            ("codex_app_set_prefs", {"mode": "manual"}, mock.call.set_prefs({"mode": "manual"})),
+            (
+                "codex_use_reset_credit",
+                {"dry_run": True, "reason": "Check first"},
+                mock.call.use_reset_credit(dry_run=True, reason="Check first"),
+            ),
+            (
+                "codex_app_consume_reset_credit",
+                {"credit_id": "credit-1", "idempotency_key": "request-1"},
+                mock.call.consume_reset_credit(credit_id="credit-1", idempotency_key="request-1"),
+            ),
+        ):
+            with self.subTest(name=name):
+                client.reset_mock()
+                payload = {"ok": True, "mode": "manual", "outcome": "reset"}
+                getattr(client, call[0]).return_value = payload
+                result = run_server.handle_message(client, {
+                    "method": "tools/call", "params": {"name": name, "arguments": args},
+                })
+                self.assertEqual(result["structuredContent"], payload)
+                self.assertEqual(client.mock_calls, [call])
+
+    def test_tool_boolean_options_reject_non_booleans_before_dispatch(self) -> None:
+        cases = (
+            ("codex_ask", "ask", "allow_high_cost_model", {"prompt": "Check", "model": "gpt-6.2-astra"}),
+            ("codex_run_task", "run_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex_start_task", "start_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex_review", "review", "allow_high_cost_model", {"cwd": ".", "acceptance_criteria": "Check"}),
+            ("codex_generate_image", "generate_image", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex_use_reset_credit", "use_reset_credit", "dry_run", {}),
+            ("codex_app_quota", "get_rate_limits", "force", {}),
+        )
+        for tool, method, key, arguments in cases:
+            for value in ("false", 0, None, False, True):
+                with self.subTest(tool=tool, value=value):
+                    client = mock.Mock()
+                    operation = getattr(client, method)
+                    operation.return_value = {}
+                    result = run_server.handle_message(client, {
+                        "method": "tools/call",
+                        "params": {"name": tool, "arguments": {**arguments, key: value}},
+                    })
+                    if isinstance(value, bool):
+                        self.assertNotIn("isError", result)
+                        operation.assert_called_once()
+                        self.assertIs(operation.call_args.kwargs[key], value)
+                    else:
+                        self.assertTrue(result["isError"])
+                        self.assertIn(f"Parameter '{key}' must be a boolean", result["content"][0]["text"])
+                        self.assertEqual(client.mock_calls, [])
 
     def test_doctor_cli_prints_json_and_returns_health_status(self) -> None:
         for ok in (True, False):
@@ -623,6 +706,453 @@ class TestMcpFramingAndApps(unittest.TestCase):
         )
         self.assertEqual(card_read["contents"][0]["mimeType"], run_server.MIME_MCP_APP)
         self.assertIn("<!doctype html>", card_read["contents"][0]["text"].lower())
+
+
+class TestGovernanceExtensions(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.client = codex_client.CodexAppServerClient(sys.executable)
+        self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
+        self.addCleanup(self.client.shutdown)
+
+    def _init_git_repo(self, root: Path) -> None:
+        def git(*args: str) -> None:
+            subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+        git("init")
+        git("config", "core.autocrlf", "false")
+        git("config", "commit.gpgsign", "false")
+        git("config", "user.email", "test@example.com")
+        git("config", "user.name", "CodexMCP Test")
+        (root / "backend").mkdir()
+        (root / "frontend").mkdir()
+        (root / "backend" / "api.py").write_text("v = 1\n", encoding="utf-8")
+        (root / "frontend" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+        git("add", ".")
+        _set_fixture_git_head(root)
+
+    def test_scoped_git_delta_filters_parallel_edits_and_flags_forbidden(self) -> None:
+        from codex_mcp.git_audit import collect_review_context, compute_git_delta, get_git_status_map, paths_overlap
+
+        root = Path(self.tmp) / "repo"
+        root.mkdir()
+        self._init_git_repo(root)
+
+        self.assertFalse(paths_overlap(["backend/"], ["frontend/"]))
+        self.assertTrue(paths_overlap(["backend/"], ["backend/api.py"]))
+        self.assertTrue(paths_overlap(None, ["frontend/"]))
+
+        before = get_git_status_map(str(root))
+        (root / "backend" / "api.py").write_text("v = 2\n", encoding="utf-8")
+        (root / "frontend" / "app.ts").write_text("export const x = 2;\n", encoding="utf-8")
+        (root / "backend" / "new_helper.py").write_text("def ok(): return True\n", encoding="utf-8")
+
+        delta = compute_git_delta(
+            str(root),
+            before,
+            allowed_paths=["backend/"],
+            forbidden_paths=["frontend/"],
+        )
+        changed_paths = [c["path"] for c in delta["changed_files"]]
+        self.assertIn("backend/api.py", changed_paths)
+        self.assertIn("backend/new_helper.py", changed_paths)
+        self.assertEqual([v["path"] for v in delta["scope_violations"]], ["frontend/app.ts"])
+
+        # Parallel case: frontend edited outside allowed_paths without being in forbidden_paths
+        delta_parallel = compute_git_delta(str(root), before, allowed_paths=["backend/"])
+        self.assertEqual([c["path"] for c in delta_parallel["changed_files"]], ["backend/api.py", "backend/new_helper.py"])
+        self.assertEqual([c["path"] for c in delta_parallel["out_of_scope_changes"]], ["frontend/app.ts"])
+        self.assertEqual(delta_parallel["scope_violations"], [])
+
+        # collect_review_context includes untracked file preview
+        ctx = collect_review_context(str(root), paths=["backend/"])
+        self.assertTrue(ctx["is_git_repo"])
+        self.assertIn("backend/api.py", ctx["diff_text"])
+        self.assertEqual([u["path"] for u in ctx["untracked_files"]], ["backend/new_helper.py"])
+        self.assertIn("def ok()", ctx["untracked_files"][0]["preview"])
+
+    def test_review_context_collects_staged_and_unstaged_diff_with_or_without_head(self) -> None:
+        from codex_mcp.git_audit import collect_review_context
+
+        for has_head in (True, False):
+            with self.subTest(has_head=has_head):
+                root = Path(self.tmp) / ("with-head" if has_head else "unborn")
+                root.mkdir()
+
+                def git(*args: str) -> None:
+                    subprocess.run(["git", "-C", str(root), *args], check=True, capture_output=True)
+
+                if has_head:
+                    self._init_git_repo(root)
+                else:
+                    git("init")
+                    (root / "backend").mkdir()
+                    (root / "frontend").mkdir()
+                    (root / "backend" / "api.py").write_text("v = 1\n", encoding="utf-8")
+                    (root / "frontend" / "app.ts").write_text("export const x = 1;\n", encoding="utf-8")
+                    git("add", ".")
+                (root / "backend" / "api.py").write_text("v = 2\n", encoding="utf-8")
+                git("add", "backend/api.py")
+                (root / "frontend" / "app.ts").write_text("export const x = 3;\n", encoding="utf-8")
+
+                context = collect_review_context(str(root))
+                self.assertIn("+v = 2", context["diff_text"])
+                self.assertIn("+export const x = 3;", context["diff_text"])
+                self.assertIn("# Staged Diff", context["diff_text"])
+                self.assertIn("# Unstaged Diff", context["diff_text"])
+                self.assertIn("backend/api.py", context["diff_stat"])
+                self.assertIn("frontend/app.ts", context["diff_stat"])
+                scoped = collect_review_context(str(root / "backend"), paths=["backend/"])
+                self.assertIn("+v = 2", scoped["diff_text"])
+                self.assertNotIn("frontend/app.ts", scoped["diff_text"])
+                if has_head:
+                    (root / "backend" / "api.py").write_text("v = 1\n", encoding="utf-8")
+                    combined = collect_review_context(str(root), paths=["backend/"])
+                    self.assertIn("MM backend/api.py", combined["status_lines"])
+                    staged, unstaged = combined["diff_text"].split("# Unstaged Diff\n")
+                    self.assertIn("# Staged Diff\n", staged)
+                    self.assertIn("-v = 1\n+v = 2", staged)
+                    self.assertIn("-v = 2\n+v = 1", unstaged)
+                    explicit = collect_review_context(str(root), base_ref="HEAD", paths=["backend/"])
+                    self.assertEqual(explicit["diff_text"], "")
+
+    def test_review_context_rejects_invalid_explicit_base_ref(self) -> None:
+        from codex_mcp.git_audit import collect_review_context
+
+        root = Path(self.tmp) / "repo"
+        root.mkdir()
+        self._init_git_repo(root)
+        invalid_ref = "missing-review-base"
+        with self.assertRaisesRegex(ValueError, f"base_ref '{invalid_ref}'"):
+            collect_review_context(str(root), base_ref=invalid_ref)
+
+    def test_scope_comparisons_fold_case_on_windows(self) -> None:
+        from codex_mcp import git_audit
+
+        for system, expected in (("nt", True), ("posix", False)):
+            with self.subTest(system=system), mock.patch.object(git_audit, "os") as platform:
+                platform.name = system
+                self.assertEqual(git_audit.paths_overlap(["backend/"], ["BACKEND/"]), expected)
+                self.assertEqual(git_audit.paths_overlap(["backend/*.py"], ["BACKEND\\api.py"]), expected)
+                self.assertEqual(git_audit.match_path_rule("BACKEND/api.py", "backend/"), expected)
+                self.assertEqual(git_audit.match_path_rule("BACKEND/API.PY", "backend/*.py"), expected)
+                self.assertFalse(git_audit.paths_overlap(["backend/"], ["frontend/"]))
+
+    def test_review_context_does_not_open_symlinks_or_paths_resolved_outside_repo(self) -> None:
+        from codex_mcp.git_audit import collect_review_context
+
+        root = Path(self.tmp).resolve() / "repo"
+        root.mkdir()
+        self._init_git_repo(root)
+        outside = root.with_name("outside.txt")
+        direct_link = root / "direct-link.txt"
+        escaped_child = root / "backend" / "escaped.txt"
+        ordinary = root / "ordinary.txt"
+        for path in (outside, direct_link, escaped_child, ordinary):
+            path.write_text("fixture contents", encoding="utf-8")
+        path_open = Path.open
+        path_resolve = Path.resolve
+        path_is_symlink = Path.is_symlink
+
+        def open_checked(path, *args, **kwargs):
+            if path in (direct_link, escaped_child, outside):
+                self.fail(f"Review attempted to open a skipped path: {path}")
+            return path_open(path, *args, **kwargs)
+
+        def resolve_fixture(path, *args, **kwargs):
+            return outside if path == escaped_child else path_resolve(path, *args, **kwargs)
+
+        def is_symlink_fixture(path):
+            return path == direct_link or path_is_symlink(path)
+
+        with (
+            mock.patch.object(Path, "open", open_checked),
+            mock.patch.object(Path, "resolve", resolve_fixture),
+            mock.patch.object(Path, "is_symlink", is_symlink_fixture),
+        ):
+            context = collect_review_context(str(root))
+
+        previews = {item["path"]: item["preview"] for item in context["untracked_files"]}
+        self.assertEqual(previews, {
+            "backend/escaped.txt": "[symlink skipped]",
+            "direct-link.txt": "[symlink skipped]",
+            "ordinary.txt": "fixture contents",
+        })
+
+    def test_model_guard_locks_primary_and_warns_quota_without_downgrading_effort(self) -> None:
+        self.client._quota_cache = (
+            time.monotonic(),
+            {
+                "available": True,
+                "mode": "chatgpt_official",
+                "primary": {"used_percent": 85, "remaining_percent": 15, "resets_at": "2026-12-03T15:00:00Z"},
+                "secondary": {"used_percent": 40, "remaining_percent": 60},
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "Plus 5h quota guard"):
+            self.client.ask(prompt="Check", model="gpt-6.2-astra", cwd=self.tmp)
+
+        captured: dict[str, object] = {}
+
+        def fake_turn(**kwargs):
+            captured.update(kwargs)
+            return {
+                "status": "completed",
+                "thread_id": "th-sol",
+                "model": kwargs["model"],
+                "reasoning_effort": kwargs["reasoning_effort"],
+                "sandbox": kwargs["sandbox"],
+                "cwd": kwargs["cwd"],
+                "text": "ok",
+                "duration_ms": 50,
+            }
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn):
+            res = self.client.ask(prompt="Hard check", reasoning_effort="high", cwd=self.tmp)
+            self.assertEqual(captured["model"], "gpt-6.2-sol")
+            self.assertEqual(captured["reasoning_effort"], "high")
+            self.assertEqual(res["quota_warning"]["used_percent"], 85)
+
+            # Explicit override unlocks high-cost model
+            res_override = self.client.ask(
+                prompt="Explicit override",
+                model="gpt-6.2-astra",
+                reasoning_effort="xhigh",
+                allow_high_cost_model=True,
+                cwd=self.tmp,
+            )
+            self.assertEqual(res_override["model"], "gpt-6.2-astra")
+            self.assertEqual(res_override["reasoning_effort"], "xhigh")
+
+    def test_disjoint_allowed_paths_parallel_writes_and_overlap_rejection(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def slow_turn(**kwargs):
+            started.set()
+            release.wait(timeout=5.0)
+            return {
+                "status": "completed",
+                "thread_id": "th-bg",
+                "model": kwargs["model"],
+                "reasoning_effort": "medium",
+                "sandbox": "workspace-write",
+                "cwd": kwargs["cwd"],
+                "text": "done",
+                "duration_ms": 10,
+            }
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=slow_turn):
+            t1 = threading.Thread(
+                target=lambda: self.client.run_task(
+                    prompt="Backend task",
+                    cwd=self.tmp,
+                    allowed_paths=["backend/"],
+                )
+            )
+            t1.start()
+            self.assertTrue(started.wait(timeout=3.0))
+
+            # Overlapping scope must fail fast
+            with self.assertRaisesRegex(RuntimeError, "Workspace write conflict"):
+                self.client.run_task(
+                    prompt="Conflicting backend task",
+                    cwd=self.tmp,
+                    allowed_paths=["backend/api.py"],
+                )
+
+            # Disjoint scope succeeds concurrently
+            with mock.patch.object(
+                self.client,
+                "_execute_turn",
+                return_value={
+                    "status": "completed",
+                    "thread_id": "th-fe",
+                    "model": "gpt-6.2-sol",
+                    "reasoning_effort": "low",
+                    "sandbox": "workspace-write",
+                    "cwd": self.tmp,
+                    "text": "fe done",
+                    "duration_ms": 5,
+                },
+            ):
+                res_fe = self.client.run_task(
+                    prompt="Frontend task",
+                    cwd=self.tmp,
+                    allowed_paths=["frontend/"],
+                )
+                self.assertEqual(res_fe["text"], "fe done")
+
+            release.set()
+            t1.join(timeout=3.0)
+
+    def test_write_lock_is_shared_by_git_root_and_subdirectory(self) -> None:
+        root = Path(self.tmp) / "shared-repo"
+        root.mkdir()
+        self._init_git_repo(root)
+        started = threading.Event()
+        release = threading.Event()
+
+        def fake_turn(**kwargs):
+            if kwargs["prompt"].startswith("Root write"):
+                started.set()
+                release.wait(timeout=10)
+            return {"text": "done"}
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn) as turn:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                active = pool.submit(
+                    self.client.run_task, prompt="Root write", cwd=str(root), allowed_paths=["backend/"],
+                )
+                try:
+                    self.assertTrue(started.wait(timeout=5))
+                    for invoke in (self.client.run_task, self.client.start_task):
+                        with self.subTest(tool=invoke.__name__):
+                            with self.assertRaisesRegex(RuntimeError, "Workspace write conflict"):
+                                invoke(
+                                    prompt="Conflicting subdirectory write",
+                                    cwd=str(root / "backend"),
+                                    allowed_paths=["backend/api.py"],
+                                )
+                    turn.assert_called_once()
+                    disjoint = self.client.run_task(
+                        prompt="Disjoint write", cwd=str(root / "frontend"), allowed_paths=["frontend/"],
+                    )
+                    self.assertEqual(disjoint["text"], "done")
+                finally:
+                    release.set()
+                self.assertEqual(active.result(timeout=5)["text"], "done")
+            after_release = self.client.run_task(
+                prompt="Write after release", cwd=str(root / "backend"), allowed_paths=["backend/api.py"],
+            )
+            self.assertEqual(after_release["text"], "done")
+
+    def test_review_parser_fails_closed_without_all_required_fields(self) -> None:
+        valid = {"verdict": "pass", "blockers": [], "suggestions": [], "summary": "Checks passed"}
+        for text in (
+            "",
+            "Everything looks good.",
+            '{"verdict":"pass","blockers":[',
+            json.dumps(valid) + ",",
+            "```json\n" + json.dumps(valid) + ",\n```",
+            json.dumps({**valid, "summary": float("nan")}),
+            json.dumps([valid]),
+            *(json.dumps({key: value for key, value in valid.items() if key != missing}) for missing in valid),
+            *(json.dumps({**valid, key: value}) for key, value in (
+                ("verdict", "maybe"), ("verdict", "PASS"), ("verdict", []),
+                ("blockers", None), ("blockers", "none"), ("blockers", {}),
+                ("suggestions", None), ("suggestions", "none"), ("suggestions", {}),
+                ("summary", None), ("summary", 42), ("summary", ""), ("summary", "  "),
+            )),
+        ):
+            with self.subTest(text=text):
+                parsed = self.client._parse_review_response(text)
+                self.assertEqual(parsed["verdict"], "fail")
+                self.assertFalse(parsed["structured"])
+
+        for text, expected in (
+            ("```json\n" + json.dumps(valid) + "\n```", "pass"),
+            (json.dumps({**valid, "verdict": "fail"}), "fail"),
+            (json.dumps({**valid, "blockers": [{"title": "Regression"}]}), "fail"),
+        ):
+            with self.subTest(text=text):
+                parsed = self.client._parse_review_response(text)
+                self.assertEqual(parsed["verdict"], expected)
+                self.assertTrue(parsed["structured"])
+
+    def test_codex_review_forces_isolated_thread_and_parses_blockers(self) -> None:
+        root = Path(self.tmp) / "rev_repo"
+        root.mkdir()
+        self._init_git_repo(root)
+        (root / "backend" / "api.py").write_text("v = 999\n", encoding="utf-8")
+
+        review_json = (
+            '```json\n'
+            '{"verdict": "fail", "summary": "发现 1 个挡上线问题", '
+            '"blockers": [{"title": "价格计算溢出", "file": "backend/api.py", "trigger": "v=999", "detail": "未校验上限"}], '
+            '"suggestions": [{"title": "补充注释", "file": "backend/api.py", "detail": "可读性优化"}]}\n'
+            '```'
+        )
+        captured: dict[str, object] = {}
+
+        def fake_turn(**kwargs):
+            captured.update(kwargs)
+            return {
+                "status": "completed",
+                "thread_id": "th-review-fresh",
+                "model": kwargs["model"],
+                "reasoning_effort": kwargs["reasoning_effort"] or "medium",
+                "sandbox": kwargs["sandbox"],
+                "cwd": kwargs["cwd"],
+                "text": review_json,
+                "duration_ms": 80,
+            }
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn):
+            res = self.client.review(
+                cwd=str(root),
+                acceptance_criteria="v 必须小于 100",
+                reasoning_effort="medium",
+                review_round=1,
+            )
+
+        self.assertIsNone(captured["thread_id"])
+        self.assertEqual(captured["sandbox"], "read-only")
+        self.assertEqual(res["verdict"], "fail")
+        self.assertEqual(len(res["blockers"]), 1)
+        self.assertEqual(len(res["suggestions"]), 1)
+        self.assertEqual(res["review_round"], 1)
+
+        with self.assertRaisesRegex(ValueError, "review_round must be 1 or 2"):
+            self.client.review(cwd=str(root), acceptance_criteria="check", review_round=3)
+
+        header = run_server._format_tool_output("codex_review", res).splitlines()[0]
+        self.assertIn("[Codex Review: FAIL | Round: 1/2 | Blockers: 1 | Suggestions: 1", header)
+
+    def test_codex_generate_image_detects_outputs_and_fallback_hint(self) -> None:
+        root = Path(self.tmp) / "img_repo"
+        root.mkdir()
+
+        def fake_turn_no_file(**kwargs):
+            return {
+                "status": "completed",
+                "thread_id": "th-img-1",
+                "model": kwargs["model"],
+                "reasoning_effort": "low",
+                "sandbox": "workspace-write",
+                "cwd": kwargs["cwd"],
+                "text": "当前环境不支持出图",
+                "duration_ms": 20,
+            }
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn_no_file):
+            res = self.client.generate_image(prompt="Minimalist banner", cwd=str(root), purpose="reference")
+        self.assertEqual(res["generated_files"], [])
+        self.assertIn("image-generator", res["fallback_hint"])
+
+        def fake_turn_with_file(**kwargs):
+            (root / "images" / "hero_v1.png").write_bytes(b"\x89PNG\r\n")
+            return {
+                "status": "completed",
+                "thread_id": "th-img-2",
+                "model": kwargs["model"],
+                "reasoning_effort": "low",
+                "sandbox": "workspace-write",
+                "cwd": kwargs["cwd"],
+                "text": "已生成 images/hero_v1.png",
+                "duration_ms": 30,
+            }
+
+        with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn_with_file):
+            res2 = self.client.generate_image(prompt="Hero banner", cwd=str(root), purpose="illustration")
+        self.assertEqual(res2["generated_files"], ["images/hero_v1.png"])
+        self.assertNotIn("fallback_hint", res2)
+
+    def test_mcp_tools_list_exposes_review_and_image_tools(self) -> None:
+        tools_res = run_server.handle_message(self.client, {"method": "tools/list"})
+        names = {t["name"] for t in tools_res["tools"]}
+        self.assertIn("codex_review", names)
+        self.assertIn("codex_generate_image", names)
 
 
 if __name__ == "__main__":

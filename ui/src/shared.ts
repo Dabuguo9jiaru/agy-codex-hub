@@ -168,6 +168,42 @@ export interface QuotaPayload {
   reason?: string;
 }
 
+export interface ResetCreditPolicy {
+  allow_model_auto_use: boolean;
+  min_5h_remaining_percent: number;
+  min_weekly_remaining_percent: number;
+  max_hours_to_weekly_reset: number;
+  min_reset_credits_reserve: number;
+}
+
+export interface UserPrefsPayload {
+  delegation_strategy: "balanced" | "codex_first";
+  mode: "auto" | "manual";
+  manual_model: string | null;
+  manual_reasoning_effort: string | null;
+  auto_primary_model: string;
+  auto_review_model: string;
+  auto_effort_by_tier: {
+    simple_task: string;
+    medium_task: string;
+    complex_task: string;
+    medium_review: string;
+    complex_review: string;
+  };
+  block_high_cost_models: boolean;
+  orchestration_note: string;
+  reset_credit_policy: ResetCreditPolicy;
+  primary_model?: string;
+  effective_mode?: string;
+}
+
+export interface ConsumeResetCreditPayload {
+  ok: boolean;
+  outcome: "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed" | string;
+  idempotency_key?: string;
+  quota?: QuotaPayload | null;
+}
+
 export interface HealthPayload {
   ok: boolean;
   server_version?: string;

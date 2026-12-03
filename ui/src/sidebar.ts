@@ -17,16 +17,56 @@ import {
   renderLangButton,
   shortCwd,
   showToast,
+  triggerButtonSpin,
+  type ConsumeResetCreditPayload,
+  type ModelListPayload,
+  type QuotaPayload,
+  type QuotaWindow,
   type TelemetryRecord,
   type TelemetrySnapshot,
+  type UserPrefsPayload,
 } from "./shared.js";
+
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+
+const DEFAULT_PREFS: UserPrefsPayload = {
+  delegation_strategy: "balanced",
+  mode: "auto",
+  manual_model: "gpt-6.2-sol",
+  manual_reasoning_effort: "medium",
+  auto_primary_model: "gpt-6.2-sol",
+  auto_review_model: "",
+  auto_effort_by_tier: {
+    simple_task: "low",
+    medium_task: "medium",
+    complex_task: "medium",
+    medium_review: "low",
+    complex_review: "medium",
+  },
+  block_high_cost_models: true,
+  orchestration_note: "",
+  reset_credit_policy: {
+    allow_model_auto_use: false,
+    min_5h_remaining_percent: 10,
+    min_weekly_remaining_percent: 20,
+    max_hours_to_weekly_reset: 24,
+    min_reset_credits_reserve: 0,
+  },
+};
 
 const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
-body { padding: 10px; }
-.sb-card { display: grid; gap: 11px; padding: 13px 14px; }
-.sb-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.sb-head-left { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+html, body { width: 100%; max-width: 100%; overflow-x: hidden; }
+body { padding: 10px; box-sizing: border-box; }
+.sb-card {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; padding: 13px 14px;
+  width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden;
+}
+.sb-card > * { min-width: 0; }
+.sb-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; }
+.sb-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.sb-head-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.sb-head .controls { flex: none; margin-left: auto; display: flex; align-items: center; gap: 5px; }
 .sb-head-title { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
 .sb-badge {
   display: inline-flex; align-items: center; justify-content: center;
@@ -38,15 +78,115 @@ body { padding: 10px; }
   padding: 2px 8px; border-radius: 999px;
   font-size: 11px; font-weight: 600;
 }
-.sb-hero { display: flex; align-items: center; gap: 11px; }
-.sb-orb { width: 38px; height: 38px; flex: none; display: grid; place-items: center; }
-.sb-info { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
-.sb-meta { font-size: 11.5px; color: var(--fg-muted); flex: none; }
-.sb-prompt { font-size: 12px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
+.ctx-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  height: 24px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-text); font-size: 11px; font-weight: 550; cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  white-space: nowrap;
+}
+.ctx-pill:hover { border-color: var(--fg-border-strong); background: var(--fg-surface-2); }
+.ctx-pill.is-open {
+  border-color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 12%, var(--fg-surface));
+  color: var(--fg-text);
+}
+.ctx-pill .mini-ring { width: 13px; height: 13px; flex: none; }
+.ctx-pill-sub { font-size: 10px; color: var(--fg-subtle); font-weight: 500; }
+.ctx-pill.is-warn { border-color: color-mix(in srgb, var(--fg-warn) 50%, var(--fg-border)); }
+.ctx-pill.is-err { border-color: color-mix(in srgb, var(--fg-err) 55%, var(--fg-border)); color: var(--fg-err); }
+
+.sb-drawer {
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
+  padding: 11px 12px; border-radius: 10px;
+  border: 1px solid var(--fg-border-strong);
+  background: color-mix(in srgb, var(--fg-surface-2) 65%, var(--fg-surface));
+}
+.sb-drawer-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sb-drawer-title { font-size: 12px; font-weight: 650; color: var(--fg-text); display: inline-flex; align-items: center; gap: 6px; }
+.sb-drawer-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+.sb-q-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+.sb-q-box {
+  display: grid; gap: 5px; padding: 8px 9px; border-radius: 8px;
+  background: var(--fg-surface); border: 1px solid var(--fg-border); min-width: 0;
+}
+.sb-q-top { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; font-size: 11.5px; }
+.sb-q-name { color: var(--fg-muted); font-weight: 600; }
+.sb-q-rem { color: var(--fg-text); font-weight: 700; }
+.sb-q-bar { height: 5px; border-radius: 999px; overflow: hidden; background: var(--fg-surface-2); }
+.sb-q-fill { height: 100%; border-radius: inherit; transition: width 260ms ease; }
+.sb-q-fill.q-ok { background: var(--fg-ok); }
+.sb-q-fill.q-warn { background: var(--fg-warn); }
+.sb-q-fill.q-err { background: var(--fg-err); }
+.sb-q-foot { display: flex; justify-content: space-between; gap: 6px; font-size: 10.5px; color: var(--fg-subtle); flex-wrap: wrap; }
+
+.sb-credit-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding: 8px 9px; border-radius: 8px; background: var(--fg-surface); border: 1px solid var(--fg-border);
+}
+.sb-confirm-bar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding: 8px 9px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
+  font-size: 11.5px; color: var(--fg-text);
+}
+
+.sb-seg {
+  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px;
+  border-radius: 9px; background: var(--fg-surface); border: 1px solid var(--fg-border);
+}
+.sb-seg-btn {
+  border: 0; border-radius: 7px; padding: 5px 10px; font-size: 11.5px; font-weight: 600;
+  background: transparent; color: var(--fg-muted); cursor: pointer; transition: background 140ms ease, color 140ms ease;
+}
+.sb-seg-btn.is-active { background: var(--fg-surface-2); color: var(--fg-text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+.sb-desc { font-size: 11px; color: var(--fg-subtle); line-height: 1.45; }
+
+.sb-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.sb-form-grid-3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(105px, 1fr)); gap: 7px; }
+.sb-field { display: grid; gap: 4px; min-width: 0; }
+.sb-field label { font-size: 11px; color: var(--fg-muted); font-weight: 550; }
+.sb-input, .sb-select {
+  width: 100%; min-width: 0; box-sizing: border-box;
+  height: 28px; padding: 0 8px; border-radius: 7px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-text);
+  font-size: 11.5px; font-family: inherit;
+}
+.sb-input:focus, .sb-select:focus { outline: none; border-color: var(--fg-accent); }
+.sb-check {
+  display: flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--fg-text);
+  cursor: pointer; user-select: none;
+}
+.sb-check input { accent-color: var(--fg-accent); margin: 0; }
+.sb-divider { height: 1px; background: var(--fg-border); }
+.sb-form-foot { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
+.btn.btn-primary {
+  background: var(--fg-accent, #2563eb);
+  color: var(--fg-accent-ink, #ffffff);
+  border-color: transparent;
+}
+.btn.btn-primary:hover {
+  background: color-mix(in srgb, var(--fg-accent, #2563eb) 90%, #000);
+  color: var(--fg-accent-ink, #ffffff);
+  border-color: transparent;
+}
+
+.sb-hero { display: flex; align-items: flex-start; gap: 11px; min-width: 0; }
+.sb-orb { width: 38px; height: 38px; flex: none; display: grid; place-items: center; margin-top: 1px; }
+.sb-info { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; min-width: 0; }
+.sb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
+.sb-meta { font-size: 11.5px; color: var(--fg-muted); flex: none; white-space: nowrap; }
+.sb-prompt {
+  font-size: 12px; line-height: 1.48; color: var(--fg-muted);
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+}
+
+.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; min-width: 0; }
 .dot-pill {
   height: 6px; border-radius: 999px; background: var(--fg-text); opacity: 0.78;
   transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
@@ -56,18 +196,22 @@ body { padding: 10px; }
 .dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
 .dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
 
-.step-list { display: grid; gap: 3px; }
+.step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .step-item {
-  display: flex; align-items: center; gap: 8px;
-  padding: 5px 8px; border-radius: 8px;
-  font-size: 12px; color: var(--fg-muted);
+  display: flex; align-items: flex-start; gap: 8px; min-width: 0;
+  padding: 6px 8px; border-radius: 8px;
+  font-size: 12px; line-height: 1.45; color: var(--fg-muted);
   transition: background 160ms ease, color 160ms ease;
 }
 .step-item.is-active { background: var(--fg-surface-2); color: var(--fg-text); font-weight: 550; }
-.step-icon { width: 15px; height: 15px; flex: none; display: grid; place-items: center; }
+.step-icon { width: 15px; height: 15px; flex: none; display: grid; place-items: center; margin-top: 2px; }
 .step-icon.is-pulse { animation: sb-pulse 1.5s ease-in-out infinite; }
 @keyframes sb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
-.step-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.step-label {
+  flex: 1; min-width: 0;
+  white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
+}
+.step-time { flex: none; white-space: nowrap; font-size: 10.5px; margin-top: 2px; }
 
 .sb-files { display: grid; gap: 6px; padding-top: 2px; }
 .sb-files-title { font-size: 11px; font-weight: 600; color: var(--fg-subtle); }
@@ -77,10 +221,17 @@ body { padding: 10px; }
   color: var(--fg-err); font-size: 11.5px; overflow-wrap: anywhere;
 }
 .sb-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
   padding-top: 9px; border-top: 1px solid var(--fg-border);
-  font-size: 11.5px; color: var(--fg-subtle);
+  font-size: 11.5px; color: var(--fg-subtle); min-width: 0;
 }
+.sb-foot-cwd { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+.sb-scope-select {
+  max-width: 145px; height: 24px; padding: 0 6px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-muted); font-size: 11px; font-weight: 550; cursor: pointer;
+}
+.sb-scope-select:focus { outline: none; border-color: var(--fg-accent); }
 `;
 
 const style = document.createElement("style");
@@ -88,9 +239,70 @@ style.textContent = SIDEBAR_CSS;
 document.head.append(style);
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = new App({ name: "Codex Status", version: "2.2.0" }, {});
+const app = new App({ name: "Codex Status", version: "2.3.0" }, {});
 
 let snapshot: TelemetrySnapshot | null = null;
+let quotaData: QuotaPayload | null = null;
+let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
+let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
+let modelList: ModelListPayload["models"] = [];
+const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
+const SCOPE_STORAGE_KEY = "codex_mcp_sb_project_scope";
+
+function loadProjectScope(): string {
+  try {
+    const saved = window.sessionStorage.getItem(SCOPE_STORAGE_KEY);
+    if (!saved || saved === "__session__") return "__all__";
+    return saved;
+  } catch {
+    return "__all__";
+  }
+}
+
+function saveProjectScope(scope: string): void {
+  projectScope = scope;
+  try {
+    window.sessionStorage.setItem(SCOPE_STORAGE_KEY, scope);
+  } catch {
+    // Ignore storage errors in sandboxed frames.
+  }
+}
+
+function normCwdKey(cwd?: string | null): string {
+  return (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+}
+
+function projectDisplayName(cwd?: string | null): string {
+  const cleaned = (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!cleaned) return "";
+  const parts = cleaned.split("/").filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function loadPendingRedeemKey(): string | null {
+  try {
+    const val = window.localStorage.getItem(REDEEM_KEY_STORAGE);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingRedeemKey(key: string | null): void {
+  pendingRedeemKey = key;
+  try {
+    if (key) window.localStorage.setItem(REDEEM_KEY_STORAGE, key);
+    else window.localStorage.removeItem(REDEEM_KEY_STORAGE);
+  } catch {
+    // Ignore storage errors in sandboxed frames.
+  }
+}
+
+let activeDrawer: "quota" | "model" | null = null;
+let confirmResetOpen = false;
+let redeemingCredit = false;
+let pendingRedeemKey: string | null = loadPendingRedeemKey();
+let projectScope: string = loadProjectScope();
 let orb: ParticleOrb | null = null;
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
@@ -98,6 +310,39 @@ let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
 let lastRenderSig = "";
+
+function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
+  const src = raw || {};
+  return {
+    delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
+    mode: src.mode === "manual" ? "manual" : "auto",
+    manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
+    manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
+    auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
+    auto_review_model: src.auto_review_model ?? "",
+    auto_effort_by_tier: {
+      simple_task: src.auto_effort_by_tier?.simple_task || DEFAULT_PREFS.auto_effort_by_tier.simple_task,
+      medium_task: src.auto_effort_by_tier?.medium_task || DEFAULT_PREFS.auto_effort_by_tier.medium_task,
+      complex_task: src.auto_effort_by_tier?.complex_task || DEFAULT_PREFS.auto_effort_by_tier.complex_task,
+      medium_review: src.auto_effort_by_tier?.medium_review || DEFAULT_PREFS.auto_effort_by_tier.medium_review,
+      complex_review: src.auto_effort_by_tier?.complex_review || DEFAULT_PREFS.auto_effort_by_tier.complex_review,
+    },
+    block_high_cost_models: src.block_high_cost_models ?? true,
+    orchestration_note: src.orchestration_note ?? "",
+    reset_credit_policy: {
+      allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
+      min_5h_remaining_percent: Number(src.reset_credit_policy?.min_5h_remaining_percent ?? 10),
+      min_weekly_remaining_percent: Number(src.reset_credit_policy?.min_weekly_remaining_percent ?? 20),
+      max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
+      min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
+    },
+  };
+}
+
+function shortModelName(modelId?: string | null): string {
+  const raw = (modelId || "gpt-6.2-sol").trim();
+  return raw.replace(/^gpt-/i, "");
+}
 
 function phaseColor(phase: OrbState): string {
   switch (phase) {
@@ -155,6 +400,372 @@ function phaseTitle(phase: OrbState, elapsed: string): string {
   }
 }
 
+function miniRingSvg(remPct: number, tone: string): string {
+  const r = 5.2;
+  const c = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, remPct));
+  const dash = (clamped / 100) * c;
+  return `<svg class="mini-ring" viewBox="0 0 14 14" aria-hidden="true">
+    <circle cx="7" cy="7" r="${r}" fill="none" stroke="var(--fg-border-strong)" stroke-width="1.8" />
+    <circle cx="7" cy="7" r="${r}" fill="none" stroke="${tone}" stroke-width="1.8"
+      stroke-dasharray="${dash.toFixed(2)} ${c.toFixed(2)}" stroke-linecap="round" transform="rotate(-90 7 7)" />
+  </svg>`;
+}
+
+function quotaTone(usedPct: number): { color: string; cls: string; pillCls: string } {
+  if (usedPct >= 90) return { color: "var(--fg-err)", cls: "q-err", pillCls: "is-err" };
+  if (usedPct >= 75) return { color: "var(--fg-warn)", cls: "q-warn", pillCls: "is-warn" };
+  return { color: "var(--fg-ok)", cls: "q-ok", pillCls: "" };
+}
+
+function formatResetTime(resetsAt?: number | null, isShortWindow = false): string {
+  if (!resetsAt) return "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const diff = Math.max(0, resetsAt - nowSec);
+  if (isShortWindow || diff < 48 * 3600) {
+    const h = Math.floor(diff / 3600);
+    const m = Math.floor((diff % 3600) / 60);
+    const span = h > 0 ? `${h}h ${m}m` : `${m}m`;
+    return t("quotaResetIn", { time: span });
+  }
+  const d = new Date(resetsAt * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return t("quotaResetAt", { time: `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}` });
+}
+
+function getModelOptions(): { id: string; label: string; efforts: string[] }[] {
+  const seen = new Set<string>();
+  const opts: { id: string; label: string; efforts: string[] }[] = [];
+  for (const m of modelList) {
+    seen.add(m.id);
+    const highCost = m.id.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
+    opts.push({
+      id: m.id,
+      label: `${m.id}${highCost}`,
+      efforts: m.supported_reasoning_efforts?.length ? m.supported_reasoning_efforts : DEFAULT_EFFORTS,
+    });
+  }
+  for (const fallback of [
+    prefsData.auto_primary_model,
+    prefsData.auto_review_model,
+    prefsData.manual_model,
+    "gpt-6.2-sol",
+    "gpt-6.2-astra",
+  ]) {
+    if (fallback && !seen.has(fallback)) {
+      seen.add(fallback);
+      const highCost = fallback.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
+      opts.push({ id: fallback, label: `${fallback}${highCost}`, efforts: DEFAULT_EFFORTS });
+    }
+  }
+  return opts;
+}
+
+function getSupportedEfforts(modelId?: string | null): string[] {
+  const found = modelList.find((m) => m.id === modelId);
+  return found?.supported_reasoning_efforts?.length ? found.supported_reasoning_efforts : DEFAULT_EFFORTS;
+}
+
+function renderHeaderPills(): void {
+  const el = document.getElementById("sb-head-pills");
+  if (!el) return;
+  const parts: string[] = [];
+
+  if (quotaData?.available) {
+    if (quotaData.primary) {
+      const used = quotaData.primary.used_percent;
+      const rem = quotaData.primary.remaining_percent;
+      const tone = quotaTone(used);
+      parts.push(
+        `<button type="button" class="ctx-pill mono tabular ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quota5h"))}">
+          ${miniRingSvg(rem, tone.color)}<span>${rem}%</span><span class="ctx-pill-sub">5h</span>
+        </button>`,
+      );
+    }
+    if (quotaData.secondary) {
+      const used = quotaData.secondary.used_percent;
+      const rem = quotaData.secondary.remaining_percent;
+      const tone = quotaTone(used);
+      parts.push(
+        `<button type="button" class="ctx-pill mono tabular ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quotaWeekly"))}">
+          ${miniRingSvg(rem, tone.color)}<span>${rem}%</span><span class="ctx-pill-sub">7d</span>
+        </button>`,
+      );
+    }
+    const credits = quotaData.reset_credits_available ?? 0;
+    parts.push(
+      `<button type="button" class="ctx-pill mono tabular ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
+        <span>${escapeHtml(t("sbPillCredits", { n: credits }))}</span>
+      </button>`,
+    );
+  } else {
+    parts.push(
+      `<button type="button" class="ctx-pill ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota">
+        ${ICONS.gauge}<span>${escapeHtml(t("quotaTitle"))}</span>
+      </button>`,
+    );
+  }
+
+  const baseModeLabel =
+    prefsData.mode === "manual"
+      ? t("sbPillManual", {
+          model: shortModelName(prefsData.manual_model),
+          effort: prefsData.manual_reasoning_effort || "medium",
+        })
+      : t("sbPillAuto", { model: shortModelName(prefsData.auto_primary_model) });
+  const modeLabel =
+    prefsData.delegation_strategy === "codex_first"
+      ? `${t("sbPillCodexFirstTag")} · ${baseModeLabel}`
+      : baseModeLabel;
+  parts.push(
+    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+      <span>${escapeHtml(modeLabel)}</span>
+    </button>`,
+  );
+
+  el.innerHTML = parts.join("");
+}
+
+function renderScopeSelect(): void {
+  const sel = document.getElementById("sb-scope-select") as HTMLSelectElement | null;
+  if (!sel) return;
+  const projects = new Map<string, string>();
+  for (const list of [snapshot?.active_calls || [], snapshot?.history || []]) {
+    for (const rec of list) {
+      const key = normCwdKey(rec.cwd);
+      if (key && !projects.has(key)) {
+        projects.set(key, projectDisplayName(rec.cwd));
+      }
+    }
+  }
+  if (projectScope !== "__all__" && !projects.has(projectScope)) {
+    projects.set(projectScope, projectDisplayName(projectScope));
+  }
+  const options: string[] = [
+    `<option value="__all__" ${projectScope === "__all__" ? "selected" : ""}>${escapeHtml(t("sbScopeAll"))}</option>`,
+  ];
+  for (const [key, label] of projects.entries()) {
+    options.push(
+      `<option value="${escapeHtml(key)}" ${projectScope === key ? "selected" : ""}>${escapeHtml(label)}</option>`,
+    );
+  }
+  sel.innerHTML = options.join("");
+}
+
+function renderQuotaWindowBox(label: string, win: QuotaWindow, isShort: boolean): string {
+  const tone = quotaTone(win.used_percent);
+  return `<div class="sb-q-box">
+    <div class="sb-q-top">
+      <span class="sb-q-name">${escapeHtml(label)}</span>
+      <span class="sb-q-rem mono tabular">${escapeHtml(t("quotaRemaining", { pct: win.remaining_percent }))}</span>
+    </div>
+    <div class="sb-q-bar"><div class="sb-q-fill ${tone.cls}" style="width:${win.used_percent}%"></div></div>
+    <div class="sb-q-foot mono tabular">
+      <span>${escapeHtml(t("quotaUsed", { pct: win.used_percent }))}</span>
+      <span>${escapeHtml(formatResetTime(win.resets_at, isShort))}</span>
+    </div>
+  </div>`;
+}
+
+function renderDrawer(): void {
+  const host = document.getElementById("sb-drawer-host");
+  if (!host) return;
+  if (!activeDrawer) {
+    host.innerHTML = "";
+    return;
+  }
+
+  if (activeDrawer === "quota") {
+    const q = quotaData;
+    const credits = q?.reset_credits_available ?? 0;
+    const pol = draftPrefs.reset_credit_policy;
+    let bodyHtml = "";
+
+    if (q?.mode === "api_key") {
+      bodyHtml = `<div class="sb-desc">${escapeHtml(t("quotaApiKey"))}</div>`;
+    } else if (!q?.available) {
+      bodyHtml = `<div class="sb-desc">${escapeHtml(t("quotaUnavailable"))}</div>`;
+    } else {
+      const boxes: string[] = [];
+      if (q.primary) boxes.push(renderQuotaWindowBox(t("quota5h"), q.primary, true));
+      if (q.secondary) boxes.push(renderQuotaWindowBox(t("quotaWeekly"), q.secondary, false));
+      const planBadge = q.plan_type ? `<span class="sb-badge">${escapeHtml(String(q.plan_type).toUpperCase())}</span>` : "";
+      bodyHtml = `
+        <div class="sb-q-grid">${boxes.join("")}</div>
+        <div class="sb-credit-row">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${planBadge}
+            <span class="mono tabular" style="font-size:12px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+          </div>
+          <button type="button" class="btn btn-subtle" id="sb-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
+            <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
+          </button>
+        </div>
+        ${
+          confirmResetOpen
+            ? `<div class="sb-confirm-bar">
+                <span>${escapeHtml(t("sbUseResetConfirm"))}</span>
+                <div class="sb-drawer-actions">
+                  <button type="button" class="btn btn-danger" id="sb-confirm-redeem" ${redeemingCredit ? "disabled" : ""}>${escapeHtml(t("sbConfirmYes"))}</button>
+                  <button type="button" class="btn btn-subtle" id="sb-cancel-redeem">${escapeHtml(t("sbConfirmNo"))}</button>
+                </div>
+              </div>`
+            : ""
+        }
+        <div class="sb-divider"></div>
+        <div class="sb-drawer-title">${escapeHtml(t("sbAutoCreditTitle"))}</div>
+        <label class="sb-check">
+          <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
+          <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
+        </label>
+        <div class="sb-form-grid">
+          <div class="sb-field">
+            <label for="sb-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
+            <input id="sb-cond-5h" class="sb-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_5h_remaining_percent}" />
+          </div>
+          <div class="sb-field">
+            <label for="sb-cond-7d">${escapeHtml(t("sbCondWeeklyRem"))}</label>
+            <input id="sb-cond-7d" class="sb-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_weekly_remaining_percent}" />
+          </div>
+          <div class="sb-field">
+            <label for="sb-cond-hours">${escapeHtml(t("sbCondWeeklyHours"))}</label>
+            <input id="sb-cond-hours" class="sb-input mono tabular" type="number" min="0" max="168" step="0.5" value="${pol.max_hours_to_weekly_reset}" />
+          </div>
+          <div class="sb-field">
+            <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+            <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+          </div>
+        </div>
+        <div class="sb-form-foot">
+          <button type="button" class="btn btn-primary" id="sb-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
+        </div>
+      `;
+    }
+
+    host.innerHTML = `<div class="sb-drawer">
+      <div class="sb-drawer-head">
+        <span class="sb-drawer-title">${ICONS.gauge}<span>${escapeHtml(t("sbQuotaDrawerTitle"))}</span></span>
+        <div class="sb-drawer-actions">
+          <button type="button" class="btn btn-subtle" id="sb-refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("refresh"))}</span></button>
+          <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
+        </div>
+      </div>
+      ${bodyHtml}
+    </div>`;
+    return;
+  }
+
+  // Model & orchestration drawer
+  const opts = getModelOptions();
+  const renderModelSelectOptions = (selected: string, includeFollowPrimary = false): string => {
+    const items: string[] = [];
+    if (includeFollowPrimary) {
+      items.push(`<option value="" ${!selected ? "selected" : ""}>${escapeHtml(t("sbFollowPrimary"))}</option>`);
+    }
+    for (const o of opts) {
+      items.push(`<option value="${escapeHtml(o.id)}" ${o.id === selected ? "selected" : ""}>${escapeHtml(o.label)}</option>`);
+    }
+    return items.join("");
+  };
+  const renderEffortOptions = (efforts: string[], selected: string): string =>
+    efforts
+      .map((e) => `<option value="${escapeHtml(e)}" ${e === selected ? "selected" : ""}>${escapeHtml(e)}</option>`)
+      .join("");
+
+  const isManual = draftPrefs.mode === "manual";
+  const manualEfforts = getSupportedEfforts(draftPrefs.manual_model);
+  const autoEfforts = getSupportedEfforts(draftPrefs.auto_primary_model);
+  const reviewEfforts = getSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
+
+  const modeFieldsHtml = isManual
+    ? `
+      <div class="sb-desc">${escapeHtml(t("sbModeManualDesc"))}</div>
+      <div class="sb-form-grid">
+        <div class="sb-field">
+          <label for="sb-manual-model">${escapeHtml(t("sbFieldManualModel"))}</label>
+          <select id="sb-manual-model" class="sb-select mono">${renderModelSelectOptions(draftPrefs.manual_model || "gpt-6.2-sol")}</select>
+        </div>
+        <div class="sb-field">
+          <label for="sb-manual-effort">${escapeHtml(t("sbFieldManualEffort"))}</label>
+          <select id="sb-manual-effort" class="sb-select mono">${renderEffortOptions(manualEfforts, draftPrefs.manual_reasoning_effort || "medium")}</select>
+        </div>
+      </div>
+    `
+    : `
+      <div class="sb-desc">${escapeHtml(t("sbModeAutoDesc"))}</div>
+      <div class="sb-form-grid">
+        <div class="sb-field">
+          <label for="sb-auto-primary">${escapeHtml(t("sbFieldAutoPrimary"))}</label>
+          <select id="sb-auto-primary" class="sb-select mono">${renderModelSelectOptions(draftPrefs.auto_primary_model)}</select>
+        </div>
+        <div class="sb-field">
+          <label for="sb-auto-review">${escapeHtml(t("sbFieldAutoReview"))}</label>
+          <select id="sb-auto-review" class="sb-select mono">${renderModelSelectOptions(draftPrefs.auto_review_model, true)}</select>
+        </div>
+      </div>
+      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionTaskTiers"))}</div>
+      <div class="sb-form-grid-3">
+        <div class="sb-field">
+          <label for="sb-tier-simple-task">${escapeHtml(t("sbFieldTierSimpleTask"))}</label>
+          <select id="sb-tier-simple-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.simple_task)}</select>
+        </div>
+        <div class="sb-field">
+          <label for="sb-tier-med-task">${escapeHtml(t("sbFieldTierMedTask"))}</label>
+          <select id="sb-tier-med-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.medium_task)}</select>
+        </div>
+        <div class="sb-field">
+          <label for="sb-tier-cplx-task">${escapeHtml(t("sbFieldTierComplexTask"))}</label>
+          <select id="sb-tier-cplx-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.complex_task)}</select>
+        </div>
+      </div>
+      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionReviewTiers"))}</div>
+      <div class="sb-form-grid">
+        <div class="sb-field">
+          <label for="sb-tier-med-rev">${escapeHtml(t("sbFieldTierMedRev"))}</label>
+          <select id="sb-tier-med-rev" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_tier.medium_review)}</select>
+        </div>
+        <div class="sb-field">
+          <label for="sb-tier-cplx-rev">${escapeHtml(t("sbFieldTierComplexRev"))}</label>
+          <select id="sb-tier-cplx-rev" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_tier.complex_review)}</select>
+        </div>
+      </div>
+      <label class="sb-check">
+        <input type="checkbox" id="sb-block-high-cost" ${draftPrefs.block_high_cost_models ? "checked" : ""} />
+        <span>${escapeHtml(t("sbFieldBlockHighCost"))}</span>
+      </label>
+      <div class="sb-field">
+        <label for="sb-orch-note">${escapeHtml(t("sbFieldOrchNote"))}</label>
+        <input id="sb-orch-note" class="sb-input" type="text" maxlength="200" placeholder="${escapeHtml(t("sbFieldOrchNotePh"))}" value="${escapeHtml(draftPrefs.orchestration_note)}" />
+      </div>
+    `;
+
+  const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  host.innerHTML = `<div class="sb-drawer">
+    <div class="sb-drawer-head">
+      <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
+      <div class="sb-drawer-actions">
+        <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
+      </div>
+    </div>
+    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
+    <div class="sb-seg">
+      <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
+      <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+    </div>
+    <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</div>
+    <div class="sb-divider"></div>
+    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
+    <div class="sb-seg">
+      <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
+      <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
+    </div>
+    ${modeFieldsHtml}
+    <div class="sb-form-foot">
+      <button type="button" class="btn btn-primary" id="sb-save-model-prefs">${escapeHtml(t("sbSavePolicy"))}</button>
+    </div>
+  </div>`;
+}
+
 function mountShell(): void {
   orb?.destroy();
   orb = null;
@@ -167,11 +778,14 @@ function mountShell(): void {
           <span class="sb-badge mono tabular" id="sb-count">0</span>
           <span class="phase-pill" id="sb-phase"></span>
         </div>
+        <div class="sb-head-pills" id="sb-head-pills"></div>
         <div class="controls">
+          <select id="sb-scope-select" class="sb-scope-select" title="Project scope"></select>
           <button type="button" class="btn btn-subtle" id="sb-copy-thread" hidden>${ICONS.copy}<span>Thread</span></button>
           ${renderLangButton()}
         </div>
       </div>
+      <div id="sb-drawer-host"></div>
       <div class="sb-hero">
         <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
         <div class="sb-info">
@@ -197,6 +811,9 @@ function mountShell(): void {
       orb = null;
     }
   }
+  renderHeaderPills();
+  renderScopeSelect();
+  renderDrawer();
   renderState(true);
 }
 
@@ -253,7 +870,12 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     }
     if (titleEl) titleEl.textContent = t("orbIdle");
     if (metaEl) metaEl.textContent = "";
-    if (promptEl) promptEl.textContent = t("orbIdleSub");
+    if (promptEl) {
+      promptEl.textContent =
+        projectScope !== "__all__"
+          ? t("sbScopeProjectIdleSub", { project: projectDisplayName(projectScope) })
+          : t("orbIdleSub");
+    }
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
     if (filesEl) filesEl.innerHTML = "";
@@ -331,7 +953,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
             return `<div class="step-item ${active ? "is-active" : ""}">
               <span class="step-icon ${active ? "is-pulse" : ""}" style="color:${iconColor};">${iconHtml}</span>
               <span class="step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
-              <span class="mono subtle" style="font-size:10.5px;">${escapeHtml(formatClockTime(step.ts))}</span>
+              <span class="mono subtle step-time">${escapeHtml(formatClockTime(step.ts))}</span>
             </div>`;
           })
           .join("")}</div>`
@@ -356,25 +978,45 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     const right =
       isRunning && rec.job_id
         ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
-        : `<span>${escapeHtml(shortCwd(rec.cwd))}</span>`;
+        : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
     footEl.innerHTML = `<span>${escapeHtml(left || rec.tool)}</span>${right}`;
   }
 }
 
 function renderState(force = false): void {
   if (!snapshot) return;
-  const active = snapshot.active_calls[0];
-  if (active) {
-    renderRecord(active, true, force);
+  if (snapshot.quota && !quotaData) {
+    quotaData = snapshot.quota;
+    renderHeaderPills();
+  }
+  const activeCalls = snapshot.active_calls || [];
+  const historyCalls = snapshot.history || [];
+
+  renderScopeSelect();
+
+  if (projectScope === "__all__") {
+    const active = activeCalls[0];
+    if (active) {
+      renderRecord(active, true, force);
+      return;
+    }
+    renderRecord(historyCalls[0] || null, false, force);
     return;
   }
-  const latest = snapshot.history[0] || null;
-  renderRecord(latest, false, force);
+
+  // Project-scoped view: only show active/latest record belonging to this project's cwd.
+  const scopedActive = activeCalls.find((r) => normCwdKey(r.cwd) === projectScope);
+  if (scopedActive) {
+    renderRecord(scopedActive, true, force);
+    return;
+  }
+  const scopedLatest = historyCalls.find((r) => normCwdKey(r.cwd) === projectScope) || null;
+  renderRecord(scopedLatest, false, force);
 }
 
 async function fetchTelemetry(): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 5 } });
+    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 30 } });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
@@ -385,11 +1027,361 @@ async function fetchTelemetry(): Promise<void> {
   }
 }
 
+function syncDraftFromDom(): void {
+  if (activeDrawer === "quota") {
+    const chk = document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null;
+    if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
+    const v5 = (document.getElementById("sb-cond-5h") as HTMLInputElement | null)?.value;
+    if (v5 !== undefined && v5 !== "" && Number.isFinite(Number(v5))) {
+      draftPrefs.reset_credit_policy.min_5h_remaining_percent = Number(v5);
+    }
+    const v7 = (document.getElementById("sb-cond-7d") as HTMLInputElement | null)?.value;
+    if (v7 !== undefined && v7 !== "" && Number.isFinite(Number(v7))) {
+      draftPrefs.reset_credit_policy.min_weekly_remaining_percent = Number(v7);
+    }
+    const vh = (document.getElementById("sb-cond-hours") as HTMLInputElement | null)?.value;
+    if (vh !== undefined && vh !== "" && Number.isFinite(Number(vh))) {
+      draftPrefs.reset_credit_policy.max_hours_to_weekly_reset = Number(vh);
+    }
+    const vr = (document.getElementById("sb-cond-reserve") as HTMLInputElement | null)?.value;
+    if (vr !== undefined && vr !== "" && Number.isFinite(Number(vr))) {
+      draftPrefs.reset_credit_policy.min_reset_credits_reserve = Number(vr);
+    }
+  } else if (activeDrawer === "model") {
+    if (draftPrefs.mode === "manual") {
+      const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value;
+      const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value;
+      if (m) draftPrefs.manual_model = m;
+      if (e) draftPrefs.manual_reasoning_effort = e;
+    } else {
+      const p = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value;
+      const r = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value;
+      const st = (document.getElementById("sb-tier-simple-task") as HTMLSelectElement | null)?.value;
+      const mt = (document.getElementById("sb-tier-med-task") as HTMLSelectElement | null)?.value;
+      const ct = (document.getElementById("sb-tier-cplx-task") as HTMLSelectElement | null)?.value;
+      const mr = (document.getElementById("sb-tier-med-rev") as HTMLSelectElement | null)?.value;
+      const cr = (document.getElementById("sb-tier-cplx-rev") as HTMLSelectElement | null)?.value;
+      const bh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked;
+      const nt = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value;
+      if (p) draftPrefs.auto_primary_model = p;
+      if (r !== undefined) draftPrefs.auto_review_model = r;
+      if (st) draftPrefs.auto_effort_by_tier.simple_task = st;
+      if (mt) draftPrefs.auto_effort_by_tier.medium_task = mt;
+      if (ct) draftPrefs.auto_effort_by_tier.complex_task = ct;
+      if (mr) draftPrefs.auto_effort_by_tier.medium_review = mr;
+      if (cr) draftPrefs.auto_effort_by_tier.complex_review = cr;
+      if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
+      if (nt !== undefined) draftPrefs.orchestration_note = nt;
+    }
+  }
+}
+
+function isEditingDrawer(): boolean {
+  const host = document.getElementById("sb-drawer-host");
+  const active = document.activeElement;
+  if (!host || !active || !host.contains(active)) return false;
+  const tag = active.tagName.toUpperCase();
+  return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
+}
+
+async function fetchQuota(force = false): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_quota", arguments: { force } });
+    const data = extractStructuredPayload<QuotaPayload>(res);
+    if (data) {
+      quotaData = data;
+      renderHeaderPills();
+      if (activeDrawer === "quota" && (force || !isEditingDrawer())) {
+        syncDraftFromDom();
+        renderDrawer();
+      }
+    }
+  } catch {
+    // Ignore transient quota read failures.
+  }
+}
+
+async function fetchPrefs(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_get_prefs", arguments: {} });
+    const data = extractStructuredPayload<UserPrefsPayload>(res);
+    if (data) {
+      prefsData = normalizePrefs(data);
+      if (!activeDrawer) {
+        draftPrefs = structuredClone(prefsData);
+      }
+      renderHeaderPills();
+      if (activeDrawer) {
+        syncDraftFromDom();
+        renderDrawer();
+      }
+    }
+  } catch {
+    // Ignore if older server lacks prefs tool.
+  }
+}
+
+async function fetchModels(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_models", arguments: {} });
+    const data = extractStructuredPayload<ModelListPayload>(res);
+    if (data?.models?.length) {
+      modelList = data.models;
+      if (activeDrawer === "model") {
+        syncDraftFromDom();
+        renderDrawer();
+      }
+    }
+  } catch {
+    // Ignore transient model list errors.
+  }
+}
+
+async function savePrefs(payload: Record<string, unknown>): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
+    const data = extractStructuredPayload<UserPrefsPayload>(res);
+    if (data && !res?.isError) {
+      prefsData = normalizePrefs(data);
+      draftPrefs = structuredClone(prefsData);
+      renderHeaderPills();
+      renderDrawer();
+      showToast(t("sbSavedToast"));
+    } else {
+      const errText = Array.isArray(res?.content)
+        ? String((res.content[0] as { text?: string } | undefined)?.text || "")
+        : "";
+      showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
+      ? `${t("sbSaveFailed")} (请先刷新/重启 MCP Servers)`
+      : msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed");
+    showToast(hint);
+  }
+}
+
+function makeIdempotencyKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `reset-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+}
+
+async function redeemResetCredit(): Promise<void> {
+  if (redeemingCredit) return;
+  if (!pendingRedeemKey) {
+    savePendingRedeemKey(makeIdempotencyKey());
+  }
+  redeemingCredit = true;
+  renderDrawer();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_consume_reset_credit",
+      arguments: { idempotency_key: pendingRedeemKey },
+    });
+    const data = extractStructuredPayload<ConsumeResetCreditPayload>(res);
+    if (data?.quota) {
+      quotaData = data.quota;
+    } else {
+      await fetchQuota(true);
+    }
+    const outcome = data?.outcome || "";
+    if (outcome === "reset") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeReset"));
+    } else if (outcome === "nothingToReset") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeNothing"));
+    } else if (outcome === "noCredit") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeNone"));
+    } else if (outcome === "alreadyRedeemed") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeAlready"));
+    } else {
+      showToast(t("refreshFailed"));
+    }
+  } catch {
+    showToast(t("refreshFailed"));
+  } finally {
+    redeemingCredit = false;
+    confirmResetOpen = false;
+    renderHeaderPills();
+    renderDrawer();
+  }
+}
+
+root.addEventListener("input", () => {
+  if (activeDrawer) syncDraftFromDom();
+});
+
+root.addEventListener("change", (event) => {
+  const target = event.target as HTMLInputElement | HTMLSelectElement | null;
+  if (!target) return;
+  if (target.id === "sb-scope-select") {
+    saveProjectScope(target.value);
+    renderState(true);
+    return;
+  }
+  syncDraftFromDom();
+  if (target.id === "sb-manual-model") {
+    const supported = getSupportedEfforts(target.value);
+    if (draftPrefs.manual_reasoning_effort && !supported.includes(draftPrefs.manual_reasoning_effort)) {
+      draftPrefs.manual_reasoning_effort = supported[0] || "medium";
+    }
+    renderDrawer();
+  } else if (target.id === "sb-auto-primary" || target.id === "sb-auto-review") {
+    const primaryEfforts = getSupportedEfforts(draftPrefs.auto_primary_model);
+    const revEfforts = getSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
+    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.simple_task)) {
+      draftPrefs.auto_effort_by_tier.simple_task = primaryEfforts[0] || "low";
+    }
+    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.medium_task)) {
+      draftPrefs.auto_effort_by_tier.medium_task = primaryEfforts[0] || "medium";
+    }
+    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.complex_task)) {
+      draftPrefs.auto_effort_by_tier.complex_task = primaryEfforts[0] || "medium";
+    }
+    if (!revEfforts.includes(draftPrefs.auto_effort_by_tier.medium_review)) {
+      draftPrefs.auto_effort_by_tier.medium_review = revEfforts[0] || "low";
+    }
+    if (!revEfforts.includes(draftPrefs.auto_effort_by_tier.complex_review)) {
+      draftPrefs.auto_effort_by_tier.complex_review = revEfforts[0] || "medium";
+    }
+    renderDrawer();
+  }
+});
+
 root.addEventListener("click", async (event) => {
   const button = (event.target as HTMLElement).closest("button");
   if (!button) return;
+
   if (button.hasAttribute("data-toggle-lang")) {
     toggleLang();
+    return;
+  }
+  if (button.dataset.drawer) {
+    const next = button.dataset.drawer as "quota" | "model";
+    activeDrawer = activeDrawer === next ? null : next;
+    confirmResetOpen = false;
+    draftPrefs = structuredClone(prefsData);
+    renderHeaderPills();
+    renderDrawer();
+    if (activeDrawer === "quota") void fetchQuota(false);
+    if (activeDrawer === "model" && !modelList.length) void fetchModels();
+    return;
+  }
+  if (button.hasAttribute("data-close-drawer")) {
+    activeDrawer = null;
+    confirmResetOpen = false;
+    renderHeaderPills();
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setStrategy) {
+    syncDraftFromDom();
+    draftPrefs.delegation_strategy = button.dataset.setStrategy === "codex_first" ? "codex_first" : "balanced";
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setMode) {
+    syncDraftFromDom();
+    draftPrefs.mode = button.dataset.setMode === "manual" ? "manual" : "auto";
+    renderDrawer();
+    return;
+  }
+  if (button.id === "sb-refresh-quota") {
+    triggerButtonSpin(button);
+    await fetchQuota(true);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.id === "sb-open-redeem") {
+    confirmResetOpen = true;
+    renderDrawer();
+    return;
+  }
+  if (button.id === "sb-cancel-redeem") {
+    confirmResetOpen = false;
+    renderDrawer();
+    return;
+  }
+  if (button.id === "sb-confirm-redeem") {
+    await redeemResetCredit();
+    return;
+  }
+  if (button.id === "sb-save-credit-policy") {
+    const allow = (document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null)?.checked ?? false;
+    const raw5h = (document.getElementById("sb-cond-5h") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const raw7d = (document.getElementById("sb-cond-7d") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const rawHours = (document.getElementById("sb-cond-hours") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const rawReserve = (document.getElementById("sb-cond-reserve") as HTMLInputElement | null)?.value?.trim() ?? "";
+    if (!raw5h || !raw7d || !rawHours || !rawReserve) {
+      showToast(t("sbSaveFailed"));
+      return;
+    }
+    const min5h = Number(raw5h);
+    const min7d = Number(raw7d);
+    const maxHours = Number(rawHours);
+    const reserve = Number(rawReserve);
+    if (
+      !Number.isFinite(min5h) || min5h < 0 || min5h > 100 ||
+      !Number.isFinite(min7d) || min7d < 0 || min7d > 100 ||
+      !Number.isFinite(maxHours) || maxHours < 0 || maxHours > 168 ||
+      !Number.isFinite(reserve) || reserve < 0 || reserve > 20
+    ) {
+      showToast(t("sbSaveFailed"));
+      return;
+    }
+    await savePrefs({
+      reset_credit_policy: {
+        allow_model_auto_use: allow,
+        min_5h_remaining_percent: Math.round(min5h),
+        min_weekly_remaining_percent: Math.round(min7d),
+        max_hours_to_weekly_reset: maxHours,
+        min_reset_credits_reserve: Math.round(reserve),
+      },
+    });
+    return;
+  }
+  if (button.id === "sb-save-model-prefs") {
+    if (draftPrefs.mode === "manual") {
+      const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
+      const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value || "medium";
+      await savePrefs({
+        delegation_strategy: draftPrefs.delegation_strategy,
+        mode: "manual",
+        manual_model: m,
+        manual_reasoning_effort: e,
+      });
+    } else {
+      const primary = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
+      const review = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value ?? "";
+      const simpleTask = (document.getElementById("sb-tier-simple-task") as HTMLSelectElement | null)?.value || "low";
+      const medTask = (document.getElementById("sb-tier-med-task") as HTMLSelectElement | null)?.value || "medium";
+      const cplxTask = (document.getElementById("sb-tier-cplx-task") as HTMLSelectElement | null)?.value || "medium";
+      const medRev = (document.getElementById("sb-tier-med-rev") as HTMLSelectElement | null)?.value || "low";
+      const cplxRev = (document.getElementById("sb-tier-cplx-rev") as HTMLSelectElement | null)?.value || "medium";
+      const blockHigh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
+      const note = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
+      await savePrefs({
+        delegation_strategy: draftPrefs.delegation_strategy,
+        mode: "auto",
+        auto_primary_model: primary,
+        auto_review_model: review,
+        auto_effort_by_tier: {
+          simple_task: simpleTask,
+          medium_task: medTask,
+          complex_task: cplxTask,
+          medium_review: medRev,
+          complex_review: cplxRev,
+        },
+        block_high_cost_models: blockHigh,
+        orchestration_note: note,
+      });
+    }
     return;
   }
   if (button.id === "sb-copy-thread" && currentThreadId) {
@@ -424,8 +1416,15 @@ window.setInterval(() => {
   if (!document.hidden) void fetchTelemetry();
 }, 2500);
 
+window.setInterval(() => {
+  if (!document.hidden) void fetchQuota(false);
+}, 60000);
+
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) void fetchTelemetry();
+  if (!document.hidden) {
+    void fetchTelemetry();
+    void fetchQuota(false);
+  }
 });
 
 app.ontoolresult = (result) => {
@@ -446,3 +1445,6 @@ await app.connect();
 applyThemeFromContext(app.getHostContext());
 orb?.redraw();
 void fetchTelemetry();
+void fetchQuota(false);
+void fetchPrefs();
+void fetchModels();

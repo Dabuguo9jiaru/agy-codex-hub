@@ -6,7 +6,7 @@
 
 **简体中文** · [English](./README.en.md)
 
-[![CI](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml)
+[![CI](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
 [![MCP Apps](https://img.shields.io/badge/MCP-Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
@@ -103,6 +103,20 @@ flowchart LR
 
 ---
 
+## 新增核心能力（协作治理与编排增强版）
+
+本项目基于 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT License）二次开发，深度融合 Antigravity × 本地 Codex 9 步协作工作流与 Plus 5h 额度精细治理：
+
+- **两层正交编排控制（侧栏 + 全局大盘双入口）**：
+  - **任务调度策略**：支持 **均衡省额**（保护 5h 额度，简单任务留 Antigravity，中等按需审查，复杂 9 步分工）与 **Codex 优先**（Antigravity 转译需求并确认方案后，全权交由 Codex 执行以充分利用闲置额度）。
+  - **模型与推理配置**：支持 **自动编排**（可分别自定义编码主力模型、终审模型、5 档任务/审查默认推理强度 `simple_task` / `medium_task` / `complex_task` / `medium_review` / `complex_review`、高耗模型护栏与自定义透传说明）与 **手动锁定**（强制指定模型与思考强度）。
+- **独立隔离代码终审（`codex_review`）**：每次自动创建全新只读线程，采集暂存区 + 工作区完整 diff 与未追踪文件预览，返回结构化 `verdict` / `blockers` / `suggestions`（fail-closed 解析，默认最多 2 轮）。
+- **目录白名单并行写隔离**：支持 `allowed_paths` / `forbidden_paths` 写锁与 Git 审计边界校验，支持 Antigravity 与 Codex 在互不相交目录安全并行开发。
+- **官方免费重置券治理**：通过 OpenAI 官方原生 `account/rateLimitResetCredit/consume` RPC 支持侧边栏/大盘二次确认手动用卡（带幂等键保护）及可配置 4 条件 fail-closed 自动用卡通道（`codex_use_reset_credit`）。
+- **右侧 Codex Status 面板增强**：支持窄栏完整换行、顶栏额度/重置卡/策略胶囊、内联展开配置抽屉与按项目目录（`cwd`）筛选视图。
+
+---
+
 ## 快速开始
 
 ### 1. 前置条件
@@ -112,7 +126,7 @@ flowchart LR
 ### 2. 克隆仓库并注册 MCP
 
 ```powershell
-git clone https://github.com/poliucode/antigravity-codex-mcp.git
+git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
 ```
 
 打开 Antigravity 全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`，参考 [examples/mcp_config.json](./examples/mcp_config.json) 添加 `"codex"` 服务（将路径替换为实际克隆路径）：
@@ -169,8 +183,11 @@ python run_server.py --doctor
 | :--- | :--- | :--- | :--- |
 | `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级与默认配置 |
 | `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰） |
-| `codex_run_task` | 同步任务 | Model | 在指定 `cwd` 串行执行编码任务，返回精简 JSON、`changed_files` 与 `diff_stat` |
-| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id` |
+| `codex_run_task` | 同步任务 | Model | 在指定 `cwd` 执行编码任务（支持 `task_tier` 与 `allowed_paths`/`forbidden_paths` 写隔离），返回精简 JSON、`changed_files` 与 `diff_stat` |
+| `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id`（支持 `task_tier` 与目录白名单隔离） |
+| `codex_review` | 隔离终审 | Model | 在全新只读线程对指定目录/变更执行结构化代码终审，返回 `verdict`、`blockers`、`suggestions`（最多 2 轮） |
+| `codex_generate_image` | 图像生成 | Model | 按需调用 Codex 生成参考图或插图（配额紧张时可优先使用 Antigravity 内置生图） |
+| `codex_use_reset_credit` | 重置券策略 | Model | 满足 4 项 fail-closed 策略条件时调用官方 `account/rateLimitResetCredit/consume` 消耗重置券（支持 `dry_run`） |
 | `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
 | `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
@@ -182,6 +199,9 @@ python run_server.py --doctor
 | `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
 | `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
 | `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
+| `codex_app_get_prefs` | 偏好读取 | App-only | 读取持久化的任务调度策略、5 档推理配置与自动用卡策略 |
+| `codex_app_set_prefs` | 偏好保存 | App-only | 保存侧边栏或大盘修改的编排与重置券策略 |
+| `codex_app_consume_reset_credit` | 手动用卡 | App-only | 经界面二次确认后调用官方 RPC 消耗免费重置券（携带幂等键） |
 
 ---
 
@@ -207,3 +227,8 @@ cd ui && npm install && npm run build
 ```
 
 版本变更记录请参见 [CHANGELOG.md](./CHANGELOG.md)。
+
+## 致谢与协议
+
+- 上游项目：[poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)
+- 开源协议：[MIT License](./LICENSE)

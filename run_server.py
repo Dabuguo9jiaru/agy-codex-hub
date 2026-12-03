@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
+from codex_mcp.prefs import PREFS_UPDATE_SCHEMA
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
@@ -43,7 +44,7 @@ TOOLS: list[dict[str, Any]] = [
         "name": "codex_list_models",
         "description": (
             "List locally available OpenAI Codex models, supported reasoning efforts, "
-            "configured default model/effort, and detected codex.exe path."
+            "configured default model/effort, user orchestration preferences, and detected codex.exe path."
         ),
         "inputSchema": {
             "type": "object",
@@ -75,6 +76,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for multi-turn follow-up."},
                 "cwd": {"type": "string", "description": "Optional working directory for read-only inspection."},
+                "allow_high_cost_model": {"type": "boolean", "default": False, "description": "Allow a high-cost model for this call if the user preference guard would block it."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
             },
             "required": ["prompt"],
@@ -110,6 +112,23 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
+                "allowed_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repo-relative directory/glob whitelist enabling disjoint parallel writes and scoped git_audit filtering.",
+                },
+                "forbidden_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repo-relative paths/globs that must never be modified (flagged as scope_violations).",
+                },
+                "task_tier": {
+                    "type": "string",
+                    "enum": ["simple", "medium", "complex"],
+                    "default": "complex",
+                    "description": "Task complexity tier used to resolve default reasoning effort in auto orchestration mode.",
+                },
+                "allow_high_cost_model": {"type": "boolean", "default": False, "description": "Allow a high-cost model for this call if the user preference guard would block it."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 900, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
             },
             "required": ["prompt", "cwd"],
@@ -143,7 +162,92 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string"},
+                "allowed_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repo-relative directory/glob whitelist enabling disjoint parallel writes and scoped git_audit filtering.",
+                },
+                "forbidden_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repo-relative paths/globs that must never be modified.",
+                },
+                "task_tier": {
+                    "type": "string",
+                    "enum": ["simple", "medium", "complex"],
+                    "default": "complex",
+                    "description": "Task complexity tier used to resolve default reasoning effort in auto orchestration mode.",
+                },
+                "allow_high_cost_model": {"type": "boolean", "default": False},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
+            },
+            "required": ["prompt", "cwd"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "codex_review",
+        "description": (
+            "Run an isolated read-only final review in a brand-new thread against explicit acceptance criteria. "
+            "Automatically collects git status, git diff, and untracked file previews, and returns structured "
+            "verdict (pass/fail), blockers (【挡上线】), and suggestions (【建议】). Max 2 rounds."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
+                "acceptance_criteria": {"type": "string", "minLength": 1, "description": "Explicit checklist of acceptance criteria to verify."},
+                "paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional repo-relative paths/globs to narrow review scope (omit to review all workspace changes).",
+                },
+                "base_ref": {"type": "string", "description": "Optional git base ref for diff (e.g. HEAD~1 or main)."},
+                "model": {"type": "string", "description": "Optional Codex model id. Defaults to the user's review model or primary model."},
+                "reasoning_effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "description": "Reasoning effort tuned to task difficulty (e.g. low/medium for medium tasks, medium/high for complex tasks).",
+                },
+                "review_round": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "Review round number (1 or 2; max 2 rounds)."},
+                "allow_high_cost_model": {"type": "boolean", "default": False},
+                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600},
+            },
+            "required": ["cwd", "acceptance_criteria"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "openWorldHint": True,
+        },
+    },
+    {
+        "name": "codex_generate_image",
+        "description": (
+            "Optional Codex image generation wrapper for workflow Step 3 (reference image) or Step 7 (illustration). "
+            "Writes generated variants into <cwd>/<output_dir> and reports created files or fallback hint to Antigravity image-generator."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "prompt": {"type": "string", "minLength": 1, "description": "Visual requirements for the image."},
+                "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
+                "output_dir": {"type": "string", "default": "images", "description": "Relative output directory inside cwd."},
+                "variants": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+                "purpose": {"type": "string", "enum": ["reference", "illustration"], "default": "illustration"},
+                "model": {"type": "string"},
+                "reasoning_effort": {
+                    "type": "string",
+                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                },
+                "allow_high_cost_model": {"type": "boolean", "default": False},
+                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600},
             },
             "required": ["prompt", "cwd"],
             "additionalProperties": False,
@@ -316,6 +420,49 @@ TOOLS: list[dict[str, Any]] = [
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "codex_use_reset_credit",
+        "description": (
+            "Use an official Codex reset credit if the user's automatic-use policy allows it. "
+            "Set dry_run to check eligibility without spending a credit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {"type": "boolean", "default": False},
+                "reason": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"destructiveHint": True, "idempotentHint": False},
+    },
+    {
+        "name": "codex_app_consume_reset_credit",
+        "description": "Redeem an official Codex reset credit on the user's request.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "credit_id": {"type": "string"},
+                "idempotency_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"destructiveHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_get_prefs",
+        "description": "Read the user's Codex model, orchestration and reset-credit preferences.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_set_prefs",
+        "description": "Update the user's Codex model, orchestration and reset-credit preferences.",
+        "inputSchema": PREFS_UPDATE_SCHEMA,
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
@@ -371,12 +518,43 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         p = (data.get("primary") or {}).get("remaining_percent")
         s = (data.get("secondary") or {}).get("remaining_percent")
         header = f"[Codex Quota | 5h Remaining: {p}% | Weekly Remaining: {s}%]"
+    elif tool_name in {"codex_use_reset_credit", "codex_app_consume_reset_credit"}:
+        status = data.get("outcome") or ("eligible" if data.get("eligible") else "ineligible")
+        header = f"[Codex Reset Credit: {status}]"
+    elif tool_name in {"codex_app_get_prefs", "codex_app_set_prefs"}:
+        header = f"[Codex Preferences | Mode: {data.get('effective_mode')} | Model: {data.get('primary_model')}]"
+    elif tool_name == "codex_review":
+        verdict = str(data.get("verdict") or "unknown").upper()
+        rnd = data.get("review_round", 1)
+        max_rnd = data.get("max_rounds", 2)
+        blockers = len(data.get("blockers") or [])
+        suggestions = len(data.get("suggestions") or [])
+        model = data.get("model") or "unknown"
+        effort = data.get("reasoning_effort") or "unknown"
+        thread_id = data.get("thread_id") or "pending"
+        header = (
+            f"[Codex Review: {verdict} | Round: {rnd}/{max_rnd} | Blockers: {blockers} | "
+            f"Suggestions: {suggestions} | Model: {model} | Reasoning: {effort} | Thread: {thread_id}]"
+        )
     else:
         model = data.get("model") or "unknown"
         effort = data.get("reasoning_effort") or "unknown"
         sandbox = data.get("sandbox") or "unknown"
         thread_id = data.get("thread_id") or "pending"
-        header = f"[Codex Model: {model} | Reasoning: {effort} | Sandbox: {sandbox} | Thread: {thread_id}]"
+        extras: list[str] = []
+        violations = data.get("scope_violations") or []
+        if violations:
+            extras.append(f"Scope Violations: {len(violations)}")
+        qw = data.get("quota_warning")
+        if isinstance(qw, dict) and qw.get("used_percent") is not None:
+            extras.append(f"5h Quota Warning: {qw['used_percent']}% used")
+        suffix = f" | {' | '.join(extras)}" if extras else ""
+        header = f"[Codex Model: {model} | Reasoning: {effort} | Sandbox: {sandbox} | Thread: {thread_id}{suffix}]"
+
+    if tool_name == "codex_review":
+        qw = data.get("quota_warning")
+        if isinstance(qw, dict) and qw.get("used_percent") is not None:
+            header = header[:-1] + f" | 5h Quota Warning: {qw['used_percent']}% used]"
 
     compact = {k: v for k, v in data.items() if k != "steps"}
     return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
@@ -405,6 +583,13 @@ def _require_str(args: dict[str, Any], key: str) -> str:
     return val
 
 
+def _optional_bool(args: dict[str, Any], key: str, default: bool = False) -> bool:
+    value = args.get(key, default)
+    if not isinstance(value, bool):
+        raise ValueError(f"Parameter '{key}' must be a boolean.")
+    return value
+
+
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     raw = args.get("timeout_sec")
     if raw is None:
@@ -414,6 +599,15 @@ def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     if raw < 10 or raw > maximum:
         raise ValueError(f"Parameter 'timeout_sec' must be between 10 and {int(maximum)}.")
     return float(raw)
+
+
+def _optional_str_list(args: dict[str, Any], key: str) -> list[str] | None:
+    raw = args.get(key)
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+        raise ValueError(f"Parameter '{key}' must be an array of non-empty strings.")
+    return [x.strip() for x in raw]
 
 
 def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -426,6 +620,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
             cwd=args.get("cwd"),
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 3600),
         )
     if name == "codex_run_task":
@@ -436,6 +631,10 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
+            allowed_paths=_optional_str_list(args, "allowed_paths"),
+            forbidden_paths=_optional_str_list(args, "forbidden_paths"),
+            task_tier=args.get("task_tier") or "complex",
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 3600),
         )
     if name == "codex_start_task":
@@ -446,7 +645,41 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
             thread_id=args.get("thread_id"),
+            allowed_paths=_optional_str_list(args, "allowed_paths"),
+            forbidden_paths=_optional_str_list(args, "forbidden_paths"),
+            task_tier=args.get("task_tier") or "complex",
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 7200),
+        )
+    if name == "codex_review":
+        raw_round = args.get("review_round", 1)
+        if isinstance(raw_round, bool) or not isinstance(raw_round, int):
+            raise ValueError("Parameter 'review_round' must be an integer (1 or 2).")
+        return client.review(
+            cwd=_require_str(args, "cwd"),
+            acceptance_criteria=_require_str(args, "acceptance_criteria"),
+            paths=_optional_str_list(args, "paths"),
+            base_ref=args.get("base_ref"),
+            model=args.get("model"),
+            reasoning_effort=args.get("reasoning_effort"),
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
+            review_round=raw_round,
+            timeout_sec=_optional_timeout(args, 3600),
+        )
+    if name == "codex_generate_image":
+        raw_variants = args.get("variants", 2)
+        if isinstance(raw_variants, bool) or not isinstance(raw_variants, int):
+            raise ValueError("Parameter 'variants' must be an integer between 1 and 4.")
+        return client.generate_image(
+            prompt=_require_str(args, "prompt"),
+            cwd=_require_str(args, "cwd"),
+            output_dir=args.get("output_dir") or "images",
+            variants=raw_variants,
+            purpose=args.get("purpose") or "illustration",
+            model=args.get("model"),
+            reasoning_effort=args.get("reasoning_effort"),
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
+            timeout_sec=_optional_timeout(args, 3600),
         )
     if name == "codex_task_status":
         return client.task_status(job_id=_require_str(args, "job_id"))
@@ -471,7 +704,17 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
     if name == "codex_app_health":
         return client.run_doctor()
     if name == "codex_app_quota":
-        return client.get_rate_limits(force=bool(args.get("force", False)))
+        return client.get_rate_limits(force=_optional_bool(args, "force"))
+    if name == "codex_use_reset_credit":
+        return client.use_reset_credit(dry_run=_optional_bool(args, "dry_run"), reason=args.get("reason"))
+    if name == "codex_app_consume_reset_credit":
+        return client.consume_reset_credit(
+            credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
+        )
+    if name == "codex_app_get_prefs":
+        return client.get_prefs()
+    if name == "codex_app_set_prefs":
+        return client.set_prefs(args)
     raise LookupError(f"Unknown tool: {name}")
 
 

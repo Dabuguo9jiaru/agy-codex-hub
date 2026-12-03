@@ -9,9 +9,15 @@ __pycache__/
 venv/
 .pytest_cache/
 
-# Local telemetry & runtime logs
+# Local telemetry, prefs, cache & runtime logs
 *.jsonl
 *.log
+codex-mcp-*-prefs.json
+codex-mcp-quota-cache.json
+
+# Local dev backups & acceptance sandboxes
+.backup-global-config/
+.sandbox-acceptance/
 
 # OS files
 .DS_Store

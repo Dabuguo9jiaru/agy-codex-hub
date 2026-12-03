@@ -28,6 +28,7 @@ import {
   shortCwd,
   showToast,
   triggerButtonSpin,
+  type ConsumeResetCreditPayload,
   type HealthPayload,
   type ModelListPayload,
   type QuotaPayload,
@@ -36,6 +37,7 @@ import {
   type TelemetryRecord,
   type TelemetrySnapshot,
   type ThreadListPayload,
+  type UserPrefsPayload,
 } from "./shared.js";
 
 const DASHBOARD_CSS = `
@@ -227,11 +229,126 @@ body { padding: clamp(10px, 2vw, 20px); }
   .topbar-inner { padding: 10px 12px; }
   .section { padding: 12px; }
 }
+.orch-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
+@container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } }
+.orch-seg {
+  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px;
+  border-radius: 9px; background: var(--fg-surface-2); border: 1px solid var(--fg-border); width: fit-content;
+}
+.orch-seg-btn {
+  border: 0; border-radius: 7px; padding: 5px 14px; font-size: 12px; font-weight: 600;
+  background: transparent; color: var(--fg-muted); cursor: pointer;
+}
+.orch-seg-btn.is-active { background: var(--fg-surface); color: var(--fg-text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+.orch-desc { font-size: 12px; color: var(--fg-subtle); line-height: 1.5; }
+.orch-subhead { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); margin-top: 2px; }
+.orch-form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.orch-form-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+@container (max-width: 520px) { .orch-form-2, .orch-form-3 { grid-template-columns: 1fr; } }
+.orch-field { display: grid; gap: 5px; min-width: 0; }
+.orch-field label { font-size: 11.5px; color: var(--fg-muted); font-weight: 550; }
+.orch-input, .orch-select {
+  width: 100%; min-width: 0; box-sizing: border-box;
+  height: 32px; padding: 0 10px; border-radius: 8px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-text);
+  font-size: 12px; font-family: inherit;
+}
+.orch-input:focus, .orch-select:focus { outline: none; border-color: var(--fg-accent); }
+.orch-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-text); cursor: pointer; user-select: none; }
+.orch-check input { accent-color: var(--fg-accent); margin: 0; }
+.orch-credit-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+  padding: 10px 12px; border-radius: 10px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+}
+.orch-confirm {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding: 10px 12px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
+  font-size: 12px; color: var(--fg-text);
+}
+.orch-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 4px; }
+.btn.btn-primary { background: var(--fg-accent, #2563eb); color: var(--fg-accent-ink, #ffffff); border-color: transparent; }
+.btn.btn-primary:hover { background: color-mix(in srgb, var(--fg-accent, #2563eb) 90%, #000); color: var(--fg-accent-ink, #ffffff); border-color: transparent; }
 `;
 
-type Tab = "overview" | "timeline" | "system";
+type Tab = "overview" | "orchestration" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
 type ChartMetric = "calls" | "tokens";
+
+const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
+const DEFAULT_PREFS: UserPrefsPayload = {
+  delegation_strategy: "balanced",
+  mode: "auto",
+  manual_model: "gpt-6.2-sol",
+  manual_reasoning_effort: "medium",
+  auto_primary_model: "gpt-6.2-sol",
+  auto_review_model: "",
+  auto_effort_by_tier: {
+    simple_task: "low",
+    medium_task: "medium",
+    complex_task: "medium",
+    medium_review: "low",
+    complex_review: "medium",
+  },
+  block_high_cost_models: true,
+  orchestration_note: "",
+  reset_credit_policy: {
+    allow_model_auto_use: false,
+    min_5h_remaining_percent: 10,
+    min_weekly_remaining_percent: 20,
+    max_hours_to_weekly_reset: 24,
+    min_reset_credits_reserve: 0,
+  },
+};
+
+function loadPendingRedeemKey(): string | null {
+  try {
+    const val = window.localStorage.getItem(REDEEM_KEY_STORAGE);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function savePendingRedeemKey(key: string | null): void {
+  pendingRedeemKey = key;
+  try {
+    if (key) window.localStorage.setItem(REDEEM_KEY_STORAGE, key);
+    else window.localStorage.removeItem(REDEEM_KEY_STORAGE);
+  } catch {
+    // Ignore storage errors in sandboxed frames.
+  }
+}
+
+function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
+  const src = raw || {};
+  return {
+    delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
+    mode: src.mode === "manual" ? "manual" : "auto",
+    manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
+    manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
+    auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
+    auto_review_model: src.auto_review_model ?? "",
+    auto_effort_by_tier: {
+      simple_task: src.auto_effort_by_tier?.simple_task || DEFAULT_PREFS.auto_effort_by_tier.simple_task,
+      medium_task: src.auto_effort_by_tier?.medium_task || DEFAULT_PREFS.auto_effort_by_tier.medium_task,
+      complex_task: src.auto_effort_by_tier?.complex_task || DEFAULT_PREFS.auto_effort_by_tier.complex_task,
+      medium_review: src.auto_effort_by_tier?.medium_review || DEFAULT_PREFS.auto_effort_by_tier.medium_review,
+      complex_review: src.auto_effort_by_tier?.complex_review || DEFAULT_PREFS.auto_effort_by_tier.complex_review,
+    },
+    block_high_cost_models: src.block_high_cost_models ?? true,
+    orchestration_note: src.orchestration_note ?? "",
+    reset_credit_policy: {
+      allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
+      min_5h_remaining_percent: Number(src.reset_credit_policy?.min_5h_remaining_percent ?? 10),
+      min_weekly_remaining_percent: Number(src.reset_credit_policy?.min_weekly_remaining_percent ?? 20),
+      max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
+      min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
+    },
+  };
+}
 
 let activeTab: Tab = "overview";
 let chartMetric: ChartMetric = "calls";
@@ -246,6 +363,11 @@ let quotaData: QuotaPayload | null = null;
 let modelsData: ModelListPayload | null = null;
 let threadsData: ThreadListPayload | null = null;
 let systemLoaded = false;
+let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
+let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
+let confirmResetOpen = false;
+let redeemingCredit = false;
+let pendingRedeemKey: string | null = loadPendingRedeemKey();
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
@@ -379,6 +501,7 @@ function renderShell(): void {
   domSig.clear();
   const tabs: [Tab, string, string][] = [
     ["overview", t("tabOverview"), ICONS.overview],
+    ["orchestration", t("tabOrchestration"), ICONS.layers],
     ["timeline", t("tabTimeline"), ICONS.history],
     ["system", t("tabSystem"), ICONS.sliders],
   ];
@@ -457,6 +580,8 @@ function renderShell(): void {
             </div>
           </div>
         </div>
+
+        <div class="dashboard-tab" id="tab-orchestration" ${activeTab !== "orchestration" ? "hidden" : ""}></div>
 
         <section class="dashboard-tab fg-shell section" id="tab-timeline" ${activeTab !== "timeline" ? "hidden" : ""}>
           <div class="section-head">
@@ -594,8 +719,231 @@ function renderQuotaCard(): string {
         ${renderQuotaWindow(t("quota5h"), q.primary, false)}
         ${renderQuotaWindow(t("quotaWeekly"), q.secondary, true)}
       </div>
-      ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span></div>` : ""}
+      ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span><button type="button" class="btn btn-subtle" data-tab="orchestration">${escapeHtml(t("tabOrchestration"))} →</button></div>` : ""}
     </section>`;
+}
+
+function getOrchModelOptions(): { id: string; label: string }[] {
+  const seen = new Set<string>();
+  const opts: { id: string; label: string }[] = [];
+  for (const m of modelsData?.models || []) {
+    seen.add(m.id);
+    const tag = m.id.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
+    opts.push({ id: m.id, label: `${m.id}${tag}` });
+  }
+  for (const fb of [prefsData.auto_primary_model, prefsData.auto_review_model, prefsData.manual_model, "gpt-6.2-sol", "gpt-6.2-astra"]) {
+    if (fb && !seen.has(fb)) {
+      seen.add(fb);
+      const tag = fb.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
+      opts.push({ id: fb, label: `${fb}${tag}` });
+    }
+  }
+  return opts;
+}
+
+function getOrchSupportedEfforts(modelId?: string | null): string[] {
+  const found = modelsData?.models?.find((m) => m.id === modelId);
+  return found?.supported_reasoning_efforts?.length ? found.supported_reasoning_efforts : DEFAULT_EFFORTS;
+}
+
+function syncOrchDraftFromDom(): void {
+  const host = document.getElementById("tab-orchestration");
+  if (!host || host.hidden) return;
+  if (draftPrefs.mode === "manual") {
+    const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value;
+    const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value;
+    if (m) draftPrefs.manual_model = m;
+    if (e) draftPrefs.manual_reasoning_effort = e;
+  } else {
+    const p = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value;
+    const r = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value;
+    const st = (document.getElementById("d-tier-simple-task") as HTMLSelectElement | null)?.value;
+    const mt = (document.getElementById("d-tier-med-task") as HTMLSelectElement | null)?.value;
+    const ct = (document.getElementById("d-tier-cplx-task") as HTMLSelectElement | null)?.value;
+    const mr = (document.getElementById("d-tier-med-rev") as HTMLSelectElement | null)?.value;
+    const cr = (document.getElementById("d-tier-cplx-rev") as HTMLSelectElement | null)?.value;
+    const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked;
+    const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value;
+    if (p) draftPrefs.auto_primary_model = p;
+    if (r !== undefined) draftPrefs.auto_review_model = r;
+    if (st) draftPrefs.auto_effort_by_tier.simple_task = st;
+    if (mt) draftPrefs.auto_effort_by_tier.medium_task = mt;
+    if (ct) draftPrefs.auto_effort_by_tier.complex_task = ct;
+    if (mr) draftPrefs.auto_effort_by_tier.medium_review = mr;
+    if (cr) draftPrefs.auto_effort_by_tier.complex_review = cr;
+    if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
+    if (nt !== undefined) draftPrefs.orchestration_note = nt;
+  }
+  const chk = document.getElementById("d-auto-credit-chk") as HTMLInputElement | null;
+  if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
+  const v5 = (document.getElementById("d-cond-5h") as HTMLInputElement | null)?.value;
+  if (v5 !== undefined && v5 !== "" && Number.isFinite(Number(v5))) draftPrefs.reset_credit_policy.min_5h_remaining_percent = Number(v5);
+  const v7 = (document.getElementById("d-cond-7d") as HTMLInputElement | null)?.value;
+  if (v7 !== undefined && v7 !== "" && Number.isFinite(Number(v7))) draftPrefs.reset_credit_policy.min_weekly_remaining_percent = Number(v7);
+  const vh = (document.getElementById("d-cond-hours") as HTMLInputElement | null)?.value;
+  if (vh !== undefined && vh !== "" && Number.isFinite(Number(vh))) draftPrefs.reset_credit_policy.max_hours_to_weekly_reset = Number(vh);
+  const vr = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value;
+  if (vr !== undefined && vr !== "" && Number.isFinite(Number(vr))) draftPrefs.reset_credit_policy.min_reset_credits_reserve = Number(vr);
+}
+
+function renderOrchestration(): void {
+  const host = document.getElementById("tab-orchestration");
+  if (!host) return;
+  const opts = getOrchModelOptions();
+  const renderModelOpts = (selected: string, allowFollow = false): string => {
+    const out: string[] = [];
+    if (allowFollow) out.push(`<option value="" ${!selected ? "selected" : ""}>${escapeHtml(t("sbFollowPrimary"))}</option>`);
+    for (const o of opts) out.push(`<option value="${escapeHtml(o.id)}" ${o.id === selected ? "selected" : ""}>${escapeHtml(o.label)}</option>`);
+    return out.join("");
+  };
+  const renderEffortOpts = (efforts: string[], selected: string): string =>
+    efforts.map((e) => `<option value="${escapeHtml(e)}" ${e === selected ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
+
+  const isManual = draftPrefs.mode === "manual";
+  const manualEfforts = getOrchSupportedEfforts(draftPrefs.manual_model);
+  const autoEfforts = getOrchSupportedEfforts(draftPrefs.auto_primary_model);
+  const reviewEfforts = getOrchSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
+  const credits = quotaData?.reset_credits_available ?? 0;
+  const pol = draftPrefs.reset_credit_policy;
+
+  const modelFields = isManual
+    ? `
+      <p class="orch-desc">${escapeHtml(t("sbModeManualDesc"))}</p>
+      <div class="orch-form-2">
+        <div class="orch-field">
+          <label for="d-manual-model">${escapeHtml(t("sbFieldManualModel"))}</label>
+          <select id="d-manual-model" class="orch-select mono">${renderModelOpts(draftPrefs.manual_model || "gpt-6.2-sol")}</select>
+        </div>
+        <div class="orch-field">
+          <label for="d-manual-effort">${escapeHtml(t("sbFieldManualEffort"))}</label>
+          <select id="d-manual-effort" class="orch-select mono">${renderEffortOpts(manualEfforts, draftPrefs.manual_reasoning_effort || "medium")}</select>
+        </div>
+      </div>`
+    : `
+      <p class="orch-desc">${escapeHtml(t("sbModeAutoDesc"))}</p>
+      <div class="orch-form-2">
+        <div class="orch-field">
+          <label for="d-auto-primary">${escapeHtml(t("sbFieldAutoPrimary"))}</label>
+          <select id="d-auto-primary" class="orch-select mono">${renderModelOpts(draftPrefs.auto_primary_model)}</select>
+        </div>
+        <div class="orch-field">
+          <label for="d-auto-review">${escapeHtml(t("sbFieldAutoReview"))}</label>
+          <select id="d-auto-review" class="orch-select mono">${renderModelOpts(draftPrefs.auto_review_model, true)}</select>
+        </div>
+      </div>
+      <div class="orch-subhead">${escapeHtml(t("sbSectionTaskTiers"))}</div>
+      <div class="orch-form-3">
+        <div class="orch-field">
+          <label for="d-tier-simple-task">${escapeHtml(t("sbFieldTierSimpleTask"))}</label>
+          <select id="d-tier-simple-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.simple_task)}</select>
+        </div>
+        <div class="orch-field">
+          <label for="d-tier-med-task">${escapeHtml(t("sbFieldTierMedTask"))}</label>
+          <select id="d-tier-med-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.medium_task)}</select>
+        </div>
+        <div class="orch-field">
+          <label for="d-tier-cplx-task">${escapeHtml(t("sbFieldTierComplexTask"))}</label>
+          <select id="d-tier-cplx-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.complex_task)}</select>
+        </div>
+      </div>
+      <div class="orch-subhead">${escapeHtml(t("sbSectionReviewTiers"))}</div>
+      <div class="orch-form-2">
+        <div class="orch-field">
+          <label for="d-tier-med-rev">${escapeHtml(t("sbFieldTierMedRev"))}</label>
+          <select id="d-tier-med-rev" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_tier.medium_review)}</select>
+        </div>
+        <div class="orch-field">
+          <label for="d-tier-cplx-rev">${escapeHtml(t("sbFieldTierComplexRev"))}</label>
+          <select id="d-tier-cplx-rev" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_tier.complex_review)}</select>
+        </div>
+      </div>
+      <label class="orch-check">
+        <input type="checkbox" id="d-block-high-cost" ${draftPrefs.block_high_cost_models ? "checked" : ""} />
+        <span>${escapeHtml(t("sbFieldBlockHighCost"))}</span>
+      </label>
+      <div class="orch-field">
+        <label for="d-orch-note">${escapeHtml(t("sbFieldOrchNote"))}</label>
+        <input id="d-orch-note" class="orch-input" type="text" maxlength="200" placeholder="${escapeHtml(t("sbFieldOrchNotePh"))}" value="${escapeHtml(draftPrefs.orchestration_note)}" />
+      </div>`;
+
+  const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  host.innerHTML = `<div class="orch-grid">
+    <section class="fg-shell section">
+      <div class="section-head">
+        <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbModelDrawerTitle"))}</h2></span>
+      </div>
+      <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
+        <button type="button" class="orch-seg-btn ${isCodexFirst ? "is-active" : ""}" data-orch-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+      </div>
+      <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</p>
+      <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
+        <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
+      </div>
+      ${modelFields}
+      <div class="orch-foot">
+        <button type="button" class="btn btn-primary" id="d-save-model-prefs">${escapeHtml(t("sbSavePolicy"))}</button>
+      </div>
+    </section>
+
+    <section class="fg-shell section">
+      <div class="section-head">
+        <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("sbQuotaDrawerTitle"))}</h2></span>
+        <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+      </div>
+      ${
+        quotaData?.available
+          ? `<div class="quota-grid">${renderQuotaWindow(t("quota5h"), quotaData.primary, false)}${renderQuotaWindow(t("quotaWeekly"), quotaData.secondary, true)}</div>`
+          : `<p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>`
+      }
+      <div class="orch-credit-row">
+        <span class="mono tabular" style="font-size:12.5px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+        <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
+          <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
+        </button>
+      </div>
+      ${
+        confirmResetOpen
+          ? `<div class="orch-confirm">
+              <span>${escapeHtml(t("sbUseResetConfirm"))}</span>
+              <div class="controls">
+                <button type="button" class="btn btn-danger" id="d-confirm-redeem" ${redeemingCredit ? "disabled" : ""}>${escapeHtml(t("sbConfirmYes"))}</button>
+                <button type="button" class="btn btn-subtle" id="d-cancel-redeem">${escapeHtml(t("sbConfirmNo"))}</button>
+              </div>
+            </div>`
+          : ""
+      }
+      <div class="orch-subhead">${escapeHtml(t("sbAutoCreditTitle"))}</div>
+      <label class="orch-check">
+        <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
+        <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
+      </label>
+      <div class="orch-form-2">
+        <div class="orch-field">
+          <label for="d-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
+          <input id="d-cond-5h" class="orch-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_5h_remaining_percent}" />
+        </div>
+        <div class="orch-field">
+          <label for="d-cond-7d">${escapeHtml(t("sbCondWeeklyRem"))}</label>
+          <input id="d-cond-7d" class="orch-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_weekly_remaining_percent}" />
+        </div>
+        <div class="orch-field">
+          <label for="d-cond-hours">${escapeHtml(t("sbCondWeeklyHours"))}</label>
+          <input id="d-cond-hours" class="orch-input mono tabular" type="number" min="0" max="168" step="0.5" value="${pol.max_hours_to_weekly_reset}" />
+        </div>
+        <div class="orch-field">
+          <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+          <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+        </div>
+      </div>
+      <div class="orch-foot">
+        <button type="button" class="btn btn-primary" id="d-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
+      </div>
+    </section>
+  </div>`;
 }
 
 function renderHealthCard(compact: boolean): string {
@@ -1086,6 +1434,7 @@ function renderSystem(): void {
 
 function renderAllData(): void {
   renderOverview();
+  if (activeTab === "orchestration") renderOrchestration();
   renderTimeline();
   renderSystem();
 }
@@ -1261,6 +1610,112 @@ root.addEventListener("click", async (event) => {
     activeTab = button.dataset.tab as Tab;
     renderShell();
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
+    if (activeTab === "orchestration") {
+      draftPrefs = structuredClone(prefsData);
+      renderOrchestration();
+      if (!modelsData) void fetchSystem().then(() => renderOrchestration());
+      void fetchPrefs();
+    }
+    return;
+  }
+  if (button.dataset.orchStrategy) {
+    syncOrchDraftFromDom();
+    draftPrefs.delegation_strategy = button.dataset.orchStrategy === "codex_first" ? "codex_first" : "balanced";
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.orchMode) {
+    syncOrchDraftFromDom();
+    draftPrefs.mode = button.dataset.orchMode === "manual" ? "manual" : "auto";
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-open-redeem") {
+    syncOrchDraftFromDom();
+    confirmResetOpen = true;
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-cancel-redeem") {
+    syncOrchDraftFromDom();
+    confirmResetOpen = false;
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-confirm-redeem") {
+    await redeemDashboardResetCredit();
+    return;
+  }
+  if (button.id === "d-save-credit-policy") {
+    const allow = (document.getElementById("d-auto-credit-chk") as HTMLInputElement | null)?.checked ?? false;
+    const raw5h = (document.getElementById("d-cond-5h") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const raw7d = (document.getElementById("d-cond-7d") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const rawHours = (document.getElementById("d-cond-hours") as HTMLInputElement | null)?.value?.trim() ?? "";
+    const rawReserve = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value?.trim() ?? "";
+    if (!raw5h || !raw7d || !rawHours || !rawReserve) {
+      showToast(t("sbSaveFailed"));
+      return;
+    }
+    const min5h = Number(raw5h);
+    const min7d = Number(raw7d);
+    const maxHours = Number(rawHours);
+    const reserve = Number(rawReserve);
+    if (
+      !Number.isFinite(min5h) || min5h < 0 || min5h > 100 ||
+      !Number.isFinite(min7d) || min7d < 0 || min7d > 100 ||
+      !Number.isFinite(maxHours) || maxHours < 0 || maxHours > 168 ||
+      !Number.isFinite(reserve) || reserve < 0 || reserve > 20
+    ) {
+      showToast(t("sbSaveFailed"));
+      return;
+    }
+    await saveDashboardPrefs({
+      reset_credit_policy: {
+        allow_model_auto_use: allow,
+        min_5h_remaining_percent: Math.round(min5h),
+        min_weekly_remaining_percent: Math.round(min7d),
+        max_hours_to_weekly_reset: maxHours,
+        min_reset_credits_reserve: Math.round(reserve),
+      },
+    });
+    return;
+  }
+  if (button.id === "d-save-model-prefs") {
+    if (draftPrefs.mode === "manual") {
+      const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
+      const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
+      await saveDashboardPrefs({
+        delegation_strategy: draftPrefs.delegation_strategy,
+        mode: "manual",
+        manual_model: m,
+        manual_reasoning_effort: e,
+      });
+    } else {
+      const primary = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
+      const review = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value ?? "";
+      const st = (document.getElementById("d-tier-simple-task") as HTMLSelectElement | null)?.value || "low";
+      const mt = (document.getElementById("d-tier-med-task") as HTMLSelectElement | null)?.value || "medium";
+      const ct = (document.getElementById("d-tier-cplx-task") as HTMLSelectElement | null)?.value || "medium";
+      const mr = (document.getElementById("d-tier-med-rev") as HTMLSelectElement | null)?.value || "low";
+      const cr = (document.getElementById("d-tier-cplx-rev") as HTMLSelectElement | null)?.value || "medium";
+      const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
+      const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
+      await saveDashboardPrefs({
+        delegation_strategy: draftPrefs.delegation_strategy,
+        mode: "auto",
+        auto_primary_model: primary,
+        auto_review_model: review,
+        auto_effort_by_tier: {
+          simple_task: st,
+          medium_task: mt,
+          complex_task: ct,
+          medium_review: mr,
+          complex_review: cr,
+        },
+        block_high_cost_models: bh,
+        orchestration_note: nt,
+      });
+    }
     return;
   }
   if (button.dataset.metric) {
@@ -1415,3 +1870,106 @@ orbInstance?.redraw();
 void fetchTelemetry();
 void fetchHealth();
 void fetchQuota(false);
+void fetchPrefs();
+
+async function fetchPrefs(): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_get_prefs", arguments: {} });
+    const data = extractStructuredPayload<UserPrefsPayload>(res);
+    if (data) {
+      prefsData = normalizePrefs(data);
+      draftPrefs = structuredClone(prefsData);
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  } catch {
+    // Ignore if older server lacks prefs tool.
+  }
+}
+
+async function saveDashboardPrefs(payload: Record<string, unknown>): Promise<void> {
+  try {
+    const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
+    const data = extractStructuredPayload<UserPrefsPayload>(res);
+    if (data && !res?.isError) {
+      prefsData = normalizePrefs(data);
+      draftPrefs = structuredClone(prefsData);
+      renderOrchestration();
+      showToast(t("sbSavedToast"));
+    } else {
+      const errText = Array.isArray(res?.content) ? String((res.content[0] as { text?: string } | undefined)?.text || "") : "";
+      showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err || "");
+    showToast(msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed"));
+  }
+}
+
+async function redeemDashboardResetCredit(): Promise<void> {
+  if (redeemingCredit) return;
+  if (!pendingRedeemKey) {
+    const key = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `reset-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
+    savePendingRedeemKey(key);
+  }
+  redeemingCredit = true;
+  renderOrchestration();
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_consume_reset_credit",
+      arguments: { idempotency_key: pendingRedeemKey },
+    });
+    const data = extractStructuredPayload<ConsumeResetCreditPayload>(res);
+    if (data?.quota) {
+      quotaData = data.quota;
+    } else {
+      await fetchQuota(true);
+    }
+    const outcome = data?.outcome || "";
+    if (outcome === "reset") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeReset"));
+    } else if (outcome === "nothingToReset") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeNothing"));
+    } else if (outcome === "noCredit") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeNone"));
+    } else if (outcome === "alreadyRedeemed") {
+      savePendingRedeemKey(null);
+      showToast(t("sbCreditOutcomeAlready"));
+    } else {
+      showToast(t("refreshFailed"));
+    }
+  } catch {
+    showToast(t("refreshFailed"));
+  } finally {
+    redeemingCredit = false;
+    confirmResetOpen = false;
+    renderOrchestration();
+  }
+}
+
+root.addEventListener("change", (event) => {
+  if (activeTab !== "orchestration") return;
+  const target = event.target as HTMLSelectElement | HTMLInputElement | null;
+  if (!target) return;
+  syncOrchDraftFromDom();
+  if (target.id === "d-manual-model") {
+    const sup = getOrchSupportedEfforts(target.value);
+    if (draftPrefs.manual_reasoning_effort && !sup.includes(draftPrefs.manual_reasoning_effort)) {
+      draftPrefs.manual_reasoning_effort = sup[0] || "medium";
+    }
+    renderOrchestration();
+  } else if (target.id === "d-auto-primary" || target.id === "d-auto-review") {
+    const pEff = getOrchSupportedEfforts(draftPrefs.auto_primary_model);
+    const rEff = getOrchSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
+    if (!pEff.includes(draftPrefs.auto_effort_by_tier.simple_task)) draftPrefs.auto_effort_by_tier.simple_task = pEff[0] || "low";
+    if (!pEff.includes(draftPrefs.auto_effort_by_tier.medium_task)) draftPrefs.auto_effort_by_tier.medium_task = pEff[0] || "medium";
+    if (!pEff.includes(draftPrefs.auto_effort_by_tier.complex_task)) draftPrefs.auto_effort_by_tier.complex_task = pEff[0] || "medium";
+    if (!rEff.includes(draftPrefs.auto_effort_by_tier.medium_review)) draftPrefs.auto_effort_by_tier.medium_review = rEff[0] || "low";
+    if (!rEff.includes(draftPrefs.auto_effort_by_tier.complex_review)) draftPrefs.auto_effort_by_tier.complex_review = rEff[0] || "medium";
+    renderOrchestration();
+  }
+});
