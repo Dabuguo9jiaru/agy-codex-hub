@@ -69,7 +69,11 @@ Decouples **task routing** from **model & reasoning configuration**, persisted l
 
 ---
 
-## Architecture
+## Architecture & 9-Step Collaboration Workflow
+
+Building on the upstream fork, this repository optimizes the end-to-end **Human × Antigravity (Gemini 4 Neon) × Codex (GPT)** model scheduling and delivery loop: the user defines goals, approves the plan, and verifies delivery; Antigravity handles requirement translation, architecture framing, and frontend/copy work; Codex focuses on backend logic and isolated read-only final review (capped at 2 rounds), governed dynamically by the 2-layer Task Routing Strategy & Model/Reasoning Configuration:
+
+![Antigravity x Codex 9-Step Workflow](./docs/images/antigravity-codex-workflow.jpg)
 
 ```mermaid
 flowchart LR

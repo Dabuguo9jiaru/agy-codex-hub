@@ -72,6 +72,10 @@
 
 ## 架构与协作工作流
 
+在 Fork 原项目的基础上，本分支重点优化了 **人 × Antigravity (Gemini 4 Neon) × Codex (GPT)** 的 9 步分工调度与模型管理闭环：人负责提需求、拍板与验收，Antigravity 负责沟通转译、架构与前端交付，Codex 负责后端逻辑实现与独立隔离终审（最多 2 轮），并结合上方「任务调度策略 × 模型与推理配置」动态控制调用时机与推理强度：
+
+![Antigravity x Codex 9-Step Workflow](./docs/images/antigravity-codex-workflow.jpg)
+
 ```mermaid
 flowchart LR
     subgraph AGY["Google Antigravity"]
