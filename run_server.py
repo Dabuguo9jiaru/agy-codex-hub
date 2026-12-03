@@ -50,7 +50,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {"cwd": {"type": "string"}},
             "additionalProperties": False,
         },
         "annotations": {
@@ -128,7 +128,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["simple", "medium", "complex"],
                     "default": "complex",
-                    "description": "Task complexity tier used to resolve default reasoning effort in auto orchestration mode.",
+                    "description": "Legacy task complexity tier. All values use the execute stage preferences.",
                 },
                 "allow_high_cost_model": {"type": "boolean", "default": False, "description": "Allow a high-cost model for this call if the user preference guard would block it."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 900, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
@@ -178,7 +178,7 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "enum": ["simple", "medium", "complex"],
                     "default": "complex",
-                    "description": "Task complexity tier used to resolve default reasoning effort in auto orchestration mode.",
+                    "description": "Legacy task complexity tier. All values use the execute stage preferences.",
                 },
                 "allow_high_cost_model": {"type": "boolean", "default": False},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
@@ -455,14 +455,25 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "codex_app_get_prefs",
         "description": "Read the user's Codex model, orchestration and reset-credit preferences.",
-        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "inputSchema": {
+            "type": "object",
+            "properties": {"cwd": {"type": "string"}},
+            "additionalProperties": False,
+        },
         "annotations": {"readOnlyHint": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
         "name": "codex_app_set_prefs",
         "description": "Update the user's Codex model, orchestration and reset-credit preferences.",
-        "inputSchema": PREFS_UPDATE_SCHEMA,
+        "inputSchema": {
+            **PREFS_UPDATE_SCHEMA,
+            "properties": {
+                **PREFS_UPDATE_SCHEMA["properties"],
+                "scope_cwd": {"type": "string"},
+                "reset_project_override": {"type": "boolean"},
+            },
+        },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
     {
@@ -612,6 +623,10 @@ def _optional_bool(args: dict[str, Any], key: str, default: bool = False) -> boo
     return value
 
 
+def _optional_str(args: dict[str, Any], key: str) -> str | None:
+    return _require_str(args, key) if key in args else None
+
+
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     raw = args.get("timeout_sec")
     if raw is None:
@@ -634,14 +649,14 @@ def _optional_str_list(args: dict[str, Any], key: str) -> list[str] | None:
 
 def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name in {"codex_list_models", "codex_app_models"}:
-        return client.list_models()
+        return client.list_models(cwd=_optional_str(args, "cwd"))
     if name == "codex_ask":
         return client.ask(
             prompt=_require_str(args, "prompt"),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
-            cwd=args.get("cwd"),
+            cwd=_optional_str(args, "cwd"),
             allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 3600),
         )
@@ -734,9 +749,14 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
         )
     if name == "codex_app_get_prefs":
-        return client.get_prefs()
+        return client.get_prefs(cwd=_optional_str(args, "cwd"))
     if name == "codex_app_set_prefs":
-        return client.set_prefs(args)
+        scope_cwd = _optional_str(args, "scope_cwd")
+        reset_project_override = _optional_bool(args, "reset_project_override")
+        updates = {key: value for key, value in args.items() if key not in {"scope_cwd", "reset_project_override"}}
+        if reset_project_override and (scope_cwd is None or updates):
+            raise ValueError("reset_project_override requires scope_cwd and no preference updates.")
+        return client.set_prefs(updates, scope_cwd=scope_cwd, reset_project_override=reset_project_override)
     if name == "codex_app_check_update":
         fetch_flag = _optional_bool(args, "fetch")
         return check_for_updates(REPO_ROOT, fetch=True if fetch_flag is None else fetch_flag)

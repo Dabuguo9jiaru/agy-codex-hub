@@ -36,12 +36,10 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   manual_reasoning_effort: "medium",
   auto_primary_model: "gpt-6.2-sol",
   auto_review_model: "",
-  auto_effort_by_tier: {
-    simple_task: "low",
-    medium_task: "medium",
-    complex_task: "medium",
-    medium_review: "low",
-    complex_review: "medium",
+  auto_effort_by_stage: {
+    plan: "medium",
+    execute: "high",
+    review: "medium",
   },
   block_high_cost_models: true,
   orchestration_note: "",
@@ -280,7 +278,9 @@ function saveProjectScope(scope: string): void {
 }
 
 function normCwdKey(cwd?: string | null): string {
-  return (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  const cleaned = (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!cleaned) return "";
+  return /^[a-zA-Z]:|^\/\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
 }
 
 function projectDisplayName(cwd?: string | null): string {
@@ -327,9 +327,19 @@ let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
 let lastRenderSig = "";
+let prefsReqSeq = 0;
+let prefsLoading = false;
+let prefsLoadFailed = false;
+const scopeRawCwdByKey = new Map<string, string>();
+
+function activeScopeCwd(): string | null {
+  if (projectScope === "__session__" || projectScope === "__all__") return null;
+  return scopeRawCwdByKey.get(projectScope) || projectScope;
+}
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
   const src = raw || {};
+  const stg = src.auto_effort_by_stage;
   return {
     delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
     mode: src.mode === "manual" ? "manual" : "auto",
@@ -337,12 +347,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
     auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
     auto_review_model: src.auto_review_model ?? "",
-    auto_effort_by_tier: {
-      simple_task: src.auto_effort_by_tier?.simple_task || DEFAULT_PREFS.auto_effort_by_tier.simple_task,
-      medium_task: src.auto_effort_by_tier?.medium_task || DEFAULT_PREFS.auto_effort_by_tier.medium_task,
-      complex_task: src.auto_effort_by_tier?.complex_task || DEFAULT_PREFS.auto_effort_by_tier.complex_task,
-      medium_review: src.auto_effort_by_tier?.medium_review || DEFAULT_PREFS.auto_effort_by_tier.medium_review,
-      complex_review: src.auto_effort_by_tier?.complex_review || DEFAULT_PREFS.auto_effort_by_tier.complex_review,
+    auto_effort_by_stage: {
+      plan: stg?.plan || DEFAULT_PREFS.auto_effort_by_stage.plan,
+      execute: stg?.execute || DEFAULT_PREFS.auto_effort_by_stage.execute,
+      review: stg?.review || DEFAULT_PREFS.auto_effort_by_stage.review,
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
     orchestration_note: src.orchestration_note ?? "",
@@ -353,6 +361,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
+    prefs_scope: src.prefs_scope === "project" ? "project" : "global",
+    scope_cwd: src.scope_cwd ?? null,
+    has_project_override: Boolean(src.has_project_override),
+    project_overrides_keys: Array.isArray(src.project_overrides_keys) ? src.project_overrides_keys : [],
   };
 }
 
@@ -523,6 +535,8 @@ function renderHeaderPills(): void {
     );
   }
 
+  const strategyTag =
+    prefsData.delegation_strategy === "codex_first" ? t("sbPillCodexFirstTag") : t("sbPillBalancedTag");
   const baseModeLabel =
     prefsData.mode === "manual"
       ? t("sbPillManual", {
@@ -530,12 +544,9 @@ function renderHeaderPills(): void {
           effort: prefsData.manual_reasoning_effort || "medium",
         })
       : t("sbPillAuto", { model: shortModelName(prefsData.auto_primary_model) });
-  const modeLabel =
-    prefsData.delegation_strategy === "codex_first"
-      ? `${t("sbPillCodexFirstTag")} · ${baseModeLabel}`
-      : baseModeLabel;
+  const modeLabel = `${strategyTag} · ${baseModeLabel}`;
   parts.push(
-    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" style="height:auto;min-height:24px;padding-block:3px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;line-height:1.3;" title="${escapeHtml(t("sbModelDrawerTitle"))}">
       <span>${escapeHtml(modeLabel)}</span>
     </button>`,
   );
@@ -547,12 +558,23 @@ function renderScopeSelect(): void {
   const sel = document.getElementById("sb-scope-select") as HTMLSelectElement | null;
   if (!sel) return;
   const projects = new Map<string, string>();
+  const customSet = new Set((prefsData.project_overrides_keys || []).map((k) => normCwdKey(k)));
   for (const list of [snapshot?.active_calls || [], snapshot?.history || []]) {
     for (const rec of list) {
       const key = normCwdKey(rec.cwd);
-      if (key && !projects.has(key)) {
-        projects.set(key, projectDisplayName(rec.cwd));
+      if (key) {
+        if (rec.cwd && !scopeRawCwdByKey.has(key)) scopeRawCwdByKey.set(key, rec.cwd);
+        if (!projects.has(key)) {
+          projects.set(key, projectDisplayName(rec.cwd));
+        }
       }
+    }
+  }
+  for (const rawKey of prefsData.project_overrides_keys || []) {
+    const key = normCwdKey(rawKey);
+    if (key) {
+      if (!scopeRawCwdByKey.has(key)) scopeRawCwdByKey.set(key, rawKey);
+      if (!projects.has(key)) projects.set(key, projectDisplayName(rawKey));
     }
   }
   if (projectScope !== "__session__" && projectScope !== "__all__" && !projects.has(projectScope)) {
@@ -563,8 +585,9 @@ function renderScopeSelect(): void {
     `<option value="__all__" ${projectScope === "__all__" ? "selected" : ""}>${escapeHtml(t("sbScopeAll"))}</option>`,
   ];
   for (const [key, label] of projects.entries()) {
+    const suffix = customSet.has(key) ? t("sbScopeCustomSuffix") : "";
     options.push(
-      `<option value="${escapeHtml(key)}" ${projectScope === key ? "selected" : ""}>${escapeHtml(label)}</option>`,
+      `<option value="${escapeHtml(key)}" ${projectScope === key ? "selected" : ""}>${escapeHtml(label + suffix)}</option>`,
     );
   }
   sel.innerHTML = options.join("");
@@ -721,30 +744,19 @@ function renderDrawer(): void {
           <select id="sb-auto-review" class="sb-select mono">${renderModelSelectOptions(draftPrefs.auto_review_model, true)}</select>
         </div>
       </div>
-      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionTaskTiers"))}</div>
+      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionStageEfforts"))}</div>
       <div class="sb-form-grid-3">
         <div class="sb-field">
-          <label for="sb-tier-simple-task">${escapeHtml(t("sbFieldTierSimpleTask"))}</label>
-          <select id="sb-tier-simple-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.simple_task)}</select>
+          <label for="sb-stage-plan">${escapeHtml(t("sbFieldStagePlan"))}</label>
+          <select id="sb-stage-plan" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_stage.plan)}</select>
         </div>
         <div class="sb-field">
-          <label for="sb-tier-med-task">${escapeHtml(t("sbFieldTierMedTask"))}</label>
-          <select id="sb-tier-med-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.medium_task)}</select>
+          <label for="sb-stage-execute">${escapeHtml(t("sbFieldStageExecute"))}</label>
+          <select id="sb-stage-execute" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_stage.execute)}</select>
         </div>
         <div class="sb-field">
-          <label for="sb-tier-cplx-task">${escapeHtml(t("sbFieldTierComplexTask"))}</label>
-          <select id="sb-tier-cplx-task" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_tier.complex_task)}</select>
-        </div>
-      </div>
-      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionReviewTiers"))}</div>
-      <div class="sb-form-grid">
-        <div class="sb-field">
-          <label for="sb-tier-med-rev">${escapeHtml(t("sbFieldTierMedRev"))}</label>
-          <select id="sb-tier-med-rev" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_tier.medium_review)}</select>
-        </div>
-        <div class="sb-field">
-          <label for="sb-tier-cplx-rev">${escapeHtml(t("sbFieldTierComplexRev"))}</label>
-          <select id="sb-tier-cplx-rev" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_tier.complex_review)}</select>
+          <label for="sb-stage-review">${escapeHtml(t("sbFieldStageReview"))}</label>
+          <select id="sb-stage-review" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_stage.review)}</select>
         </div>
       </div>
       <label class="sb-check">
@@ -758,9 +770,16 @@ function renderDrawer(): void {
     `;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const scopeCwd = activeScopeCwd();
+  const scopeBadge = scopeCwd
+    ? t("sbScopeBadgeProject", { project: projectDisplayName(scopeCwd) })
+    : t("sbScopeBadgeGlobal");
   host.innerHTML = `<div class="sb-drawer">
     <div class="sb-drawer-head">
-      <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+        <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
+        <span class="pill ${prefsData.has_project_override ? "pill-accent" : ""}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
+      </div>
       <div class="sb-drawer-actions">
         <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
       </div>
@@ -778,8 +797,9 @@ function renderDrawer(): void {
       <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
     </div>
     ${modeFieldsHtml}
-    <div class="sb-form-foot">
-      <button type="button" class="btn btn-primary" id="sb-save-model-prefs">${escapeHtml(t("sbSavePolicy"))}</button>
+    <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
+      ${scopeCwd && prefsData.has_project_override ? `<button type="button" class="btn btn-subtle" id="sb-reset-project-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetProjectPrefs"))}</button>` : ""}
+      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
     </div>
   </div>`;
 }
@@ -1021,8 +1041,10 @@ function renderState(force = false): void {
     if (live) {
       const key = normCwdKey(live.cwd);
       if (key) {
+        if (live.cwd) scopeRawCwdByKey.set(key, live.cwd);
         saveProjectScope(key);
         renderScopeSelect();
+        void fetchPrefs(true);
       }
       renderRecord(live, true, force);
       return;
@@ -1031,8 +1053,10 @@ function renderState(force = false): void {
     if (recentInSession) {
       const key = normCwdKey(recentInSession.cwd);
       if (key) {
+        if (recentInSession.cwd) scopeRawCwdByKey.set(key, recentInSession.cwd);
         saveProjectScope(key);
         renderScopeSelect();
+        void fetchPrefs(true);
       }
       renderRecord(recentInSession, false, force);
       return;
@@ -1103,20 +1127,16 @@ function syncDraftFromDom(): void {
     } else {
       const p = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value;
       const r = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value;
-      const st = (document.getElementById("sb-tier-simple-task") as HTMLSelectElement | null)?.value;
-      const mt = (document.getElementById("sb-tier-med-task") as HTMLSelectElement | null)?.value;
-      const ct = (document.getElementById("sb-tier-cplx-task") as HTMLSelectElement | null)?.value;
-      const mr = (document.getElementById("sb-tier-med-rev") as HTMLSelectElement | null)?.value;
-      const cr = (document.getElementById("sb-tier-cplx-rev") as HTMLSelectElement | null)?.value;
+      const pl = (document.getElementById("sb-stage-plan") as HTMLSelectElement | null)?.value;
+      const ex = (document.getElementById("sb-stage-execute") as HTMLSelectElement | null)?.value;
+      const rv = (document.getElementById("sb-stage-review") as HTMLSelectElement | null)?.value;
       const bh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked;
       const nt = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value;
       if (p) draftPrefs.auto_primary_model = p;
       if (r !== undefined) draftPrefs.auto_review_model = r;
-      if (st) draftPrefs.auto_effort_by_tier.simple_task = st;
-      if (mt) draftPrefs.auto_effort_by_tier.medium_task = mt;
-      if (ct) draftPrefs.auto_effort_by_tier.complex_task = ct;
-      if (mr) draftPrefs.auto_effort_by_tier.medium_review = mr;
-      if (cr) draftPrefs.auto_effort_by_tier.complex_review = cr;
+      if (pl) draftPrefs.auto_effort_by_stage.plan = pl;
+      if (ex) draftPrefs.auto_effort_by_stage.execute = ex;
+      if (rv) draftPrefs.auto_effort_by_stage.review = rv;
       if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
       if (nt !== undefined) draftPrefs.orchestration_note = nt;
     }
@@ -1148,23 +1168,44 @@ async function fetchQuota(force = false): Promise<void> {
   }
 }
 
-async function fetchPrefs(): Promise<void> {
+async function fetchPrefs(resetDraft = false): Promise<void> {
+  const seq = ++prefsReqSeq;
+  const cwd = activeScopeCwd();
+  if (resetDraft) {
+    prefsLoading = true;
+    prefsLoadFailed = false;
+    if (activeDrawer === "model") renderDrawer();
+  }
   try {
-    const res = await app.callServerTool({ name: "codex_app_get_prefs", arguments: {} });
+    const res = await app.callServerTool({
+      name: "codex_app_get_prefs",
+      arguments: cwd ? { cwd } : {},
+    });
+    if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
-    if (data) {
+    if (data && !res?.isError) {
+      prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
-      if (!activeDrawer) {
+      if (resetDraft || !activeDrawer) {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();
+      renderScopeSelect();
+    } else if (resetDraft) {
+      prefsLoadFailed = true;
+    }
+  } catch {
+    if (seq === prefsReqSeq && resetDraft) {
+      prefsLoadFailed = true;
+    }
+  } finally {
+    if (seq === prefsReqSeq) {
+      prefsLoading = false;
       if (activeDrawer) {
-        syncDraftFromDom();
+        if (!resetDraft && !prefsLoadFailed) syncDraftFromDom();
         renderDrawer();
       }
     }
-  } catch {
-    // Ignore if older server lacks prefs tool.
   }
 }
 
@@ -1184,28 +1225,46 @@ async function fetchModels(): Promise<void> {
   }
 }
 
-async function savePrefs(payload: Record<string, unknown>): Promise<void> {
+async function savePrefs(
+  payload: Record<string, unknown>,
+  options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
+): Promise<boolean> {
+  const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
+  const startScope = projectScope;
   try {
     const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
+    if (!options.accountOnly && (seq !== prefsReqSeq || startScope !== projectScope)) return false;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
-      prefsData = normalizePrefs(data);
-      draftPrefs = structuredClone(prefsData);
+      const normalized = normalizePrefs(data);
+      if (options.accountOnly) {
+        prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+        draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+      } else {
+        prefsLoadFailed = false;
+        prefsData = normalized;
+        draftPrefs = structuredClone(prefsData);
+      }
       renderHeaderPills();
+      renderScopeSelect();
       renderDrawer();
-      showToast(t("sbSavedToast"));
+      showToast(options.toastOnSuccess || t("sbSavedToast"));
+      return true;
     } else {
       const errText = Array.isArray(res?.content)
         ? String((res.content[0] as { text?: string } | undefined)?.text || "")
         : "";
       showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+      return false;
     }
   } catch (err) {
+    if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
       ? `${t("sbSaveFailed")} (请先刷新/重启 MCP Servers)`
       : msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed");
     showToast(hint);
+    return false;
   }
 }
 
@@ -1270,6 +1329,7 @@ root.addEventListener("change", (event) => {
   if (target.id === "sb-scope-select") {
     saveProjectScope(target.value);
     renderState(true);
+    void fetchPrefs(true);
     return;
   }
   syncDraftFromDom();
@@ -1282,20 +1342,14 @@ root.addEventListener("change", (event) => {
   } else if (target.id === "sb-auto-primary" || target.id === "sb-auto-review") {
     const primaryEfforts = getSupportedEfforts(draftPrefs.auto_primary_model);
     const revEfforts = getSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
-    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.simple_task)) {
-      draftPrefs.auto_effort_by_tier.simple_task = primaryEfforts[0] || "low";
+    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_stage.plan)) {
+      draftPrefs.auto_effort_by_stage.plan = primaryEfforts[0] || "medium";
     }
-    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.medium_task)) {
-      draftPrefs.auto_effort_by_tier.medium_task = primaryEfforts[0] || "medium";
+    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_stage.execute)) {
+      draftPrefs.auto_effort_by_stage.execute = primaryEfforts[0] || "high";
     }
-    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_tier.complex_task)) {
-      draftPrefs.auto_effort_by_tier.complex_task = primaryEfforts[0] || "medium";
-    }
-    if (!revEfforts.includes(draftPrefs.auto_effort_by_tier.medium_review)) {
-      draftPrefs.auto_effort_by_tier.medium_review = revEfforts[0] || "low";
-    }
-    if (!revEfforts.includes(draftPrefs.auto_effort_by_tier.complex_review)) {
-      draftPrefs.auto_effort_by_tier.complex_review = revEfforts[0] || "medium";
+    if (!revEfforts.includes(draftPrefs.auto_effort_by_stage.review)) {
+      draftPrefs.auto_effort_by_stage.review = revEfforts[0] || "medium";
     }
     renderDrawer();
   }
@@ -1382,22 +1436,39 @@ root.addEventListener("click", async (event) => {
       showToast(t("sbSaveFailed"));
       return;
     }
-    await savePrefs({
-      reset_credit_policy: {
-        allow_model_auto_use: allow,
-        min_5h_remaining_percent: Math.round(min5h),
-        min_weekly_remaining_percent: Math.round(min7d),
-        max_hours_to_weekly_reset: maxHours,
-        min_reset_credits_reserve: Math.round(reserve),
+    await savePrefs(
+      {
+        reset_credit_policy: {
+          allow_model_auto_use: allow,
+          min_5h_remaining_percent: Math.round(min5h),
+          min_weekly_remaining_percent: Math.round(min7d),
+          max_hours_to_weekly_reset: maxHours,
+          min_reset_credits_reserve: Math.round(reserve),
+        },
       },
-    });
+      { accountOnly: true },
+    );
+    return;
+  }
+  if (button.id === "sb-reset-project-prefs") {
+    if (prefsLoading || prefsLoadFailed) return;
+    const scopeCwd = activeScopeCwd();
+    if (!scopeCwd) return;
+    await savePrefs(
+      { scope_cwd: scopeCwd, reset_project_override: true },
+      { toastOnSuccess: t("sbResetProjectDone") },
+    );
     return;
   }
   if (button.id === "sb-save-model-prefs") {
+    if (prefsLoading || prefsLoadFailed) return;
+    const scopeCwd = activeScopeCwd();
+    const scopePatch = scopeCwd ? { scope_cwd: scopeCwd } : {};
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await savePrefs({
+        ...scopePatch,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "manual",
         manual_model: m,
@@ -1406,24 +1477,21 @@ root.addEventListener("click", async (event) => {
     } else {
       const primary = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const review = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value ?? "";
-      const simpleTask = (document.getElementById("sb-tier-simple-task") as HTMLSelectElement | null)?.value || "low";
-      const medTask = (document.getElementById("sb-tier-med-task") as HTMLSelectElement | null)?.value || "medium";
-      const cplxTask = (document.getElementById("sb-tier-cplx-task") as HTMLSelectElement | null)?.value || "medium";
-      const medRev = (document.getElementById("sb-tier-med-rev") as HTMLSelectElement | null)?.value || "low";
-      const cplxRev = (document.getElementById("sb-tier-cplx-rev") as HTMLSelectElement | null)?.value || "medium";
+      const plan = (document.getElementById("sb-stage-plan") as HTMLSelectElement | null)?.value || "medium";
+      const execute = (document.getElementById("sb-stage-execute") as HTMLSelectElement | null)?.value || "high";
+      const reviewEffort = (document.getElementById("sb-stage-review") as HTMLSelectElement | null)?.value || "medium";
       const blockHigh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
       const note = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await savePrefs({
+        ...scopePatch,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
-        auto_effort_by_tier: {
-          simple_task: simpleTask,
-          medium_task: medTask,
-          complex_task: cplxTask,
-          medium_review: medRev,
-          complex_review: cplxRev,
+        auto_effort_by_stage: {
+          plan,
+          execute,
+          review: reviewEffort,
         },
         block_high_cost_models: blockHigh,
         orchestration_note: note,

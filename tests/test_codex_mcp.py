@@ -338,7 +338,7 @@ class TestAppServerClient(unittest.TestCase):
             mock.patch.object(self.client.telemetry, "start_call", side_effect=track_call),
             ThreadPoolExecutor(max_workers=2) as pool,
         ):
-            self.client._threads["th-1"] = {"thread_id": "th-1"}
+            self.client._threads["th-1"] = {"thread_id": "th-1", "cwd": self.tmp, "sandbox": "read-only"}
             first = pool.submit(self.client.ask, prompt="first", cwd=self.tmp, thread_id="th-1")
             try:
                 self.assertTrue(entered.wait(5))
@@ -357,6 +357,21 @@ class TestAppServerClient(unittest.TestCase):
             pass
         self.assertEqual(self.client.manage_threads("reset")["cleared_threads"], 1)
         self.assertEqual(self.client._thread_locks, {})
+
+    def test_read_only_turn_rechecks_sandbox_after_reconnecting(self) -> None:
+        self.client._threads["saved"] = {"cwd": self.tmp, "sandbox": "readOnly"}
+        def reconnect():
+            self.client._threads.clear()
+
+        with (
+            mock.patch.object(self.client, "ensure_started", side_effect=reconnect),
+            mock.patch.object(self.client, "_request", return_value={
+                "cwd": self.tmp, "sandbox": {"type": "workspaceWrite"},
+            }) as rpc,
+        ):
+            with self.assertRaisesRegex(ValueError, "read-only sandbox"):
+                self.client.ask(prompt="Resume after reconnect", thread_id="saved")
+        rpc.assert_called_once_with("thread/resume", {"threadId": "saved"}, timeout_sec=15.0)
 
     def test_failed_start_reports_last_60_stderr_lines_and_clears_stale_threads(self) -> None:
         popen = subprocess.Popen
@@ -577,10 +592,17 @@ class TestMcpFramingAndApps(unittest.TestCase):
             set(by_name["codex_app_set_prefs"]["inputSchema"]["properties"]),
             {
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
-                "auto_review_model", "auto_effort_by_tier", "block_high_cost_models",
+                "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "orchestration_note", "reset_credit_policy",
+                "scope_cwd", "reset_project_override",
             },
         )
+        set_prefs_schema = by_name["codex_app_set_prefs"]["inputSchema"]["properties"]
+        self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
+        self.assertEqual(set_prefs_schema["scope_cwd"], {"type": "string"})
+        self.assertEqual(set_prefs_schema["reset_project_override"], {"type": "boolean"})
+        for name in ("codex_list_models", "codex_app_models", "codex_app_get_prefs"):
+            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"cwd": {"type": "string"}})
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -615,16 +637,32 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 })
                 self.assertEqual(result["structuredContent"], data)
                 self.assertTrue(result["content"][0]["text"].startswith(header))
-        client.list_models.assert_called_once_with()
+        client.list_models.assert_called_once_with(cwd=None)
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
 
     def test_preference_and_reset_credit_tools_dispatch(self) -> None:
         client = mock.Mock()
+        cwd = str(Path.cwd())
+        patch = {"auto_effort_by_stage": {"plan": "high"}}
         for name, args, call in (
-            ("codex_app_get_prefs", {}, mock.call.get_prefs()),
-            ("codex_app_set_prefs", {"mode": "manual"}, mock.call.set_prefs({"mode": "manual"})),
+            ("codex_list_models", {"cwd": cwd}, mock.call.list_models(cwd=cwd)),
+            ("codex_app_models", {"cwd": cwd}, mock.call.list_models(cwd=cwd)),
+            ("codex_app_get_prefs", {}, mock.call.get_prefs(cwd=None)),
+            ("codex_app_get_prefs", {"cwd": cwd}, mock.call.get_prefs(cwd=cwd)),
+            (
+                "codex_app_set_prefs", {"mode": "manual"},
+                mock.call.set_prefs({"mode": "manual"}, scope_cwd=None, reset_project_override=False),
+            ),
+            (
+                "codex_app_set_prefs", {**patch, "scope_cwd": cwd, "reset_project_override": False},
+                mock.call.set_prefs(patch, scope_cwd=cwd, reset_project_override=False),
+            ),
+            (
+                "codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": True},
+                mock.call.set_prefs({}, scope_cwd=cwd, reset_project_override=True),
+            ),
             (
                 "codex_use_reset_credit",
                 {"dry_run": True, "reason": "Check first"},
@@ -645,6 +683,35 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 })
                 self.assertEqual(result["structuredContent"], payload)
                 self.assertEqual(client.mock_calls, [call])
+
+    def test_preference_tools_reject_invalid_scope_and_reset_arguments(self) -> None:
+        client = mock.Mock()
+        cwd = str(Path.cwd())
+        cases = [
+            (tool, {"cwd": value}, "cwd")
+            for tool in ("codex_list_models", "codex_app_models", "codex_app_get_prefs")
+            for value in (None, False, 1, [], "")
+        ] + [
+            ("codex_app_set_prefs", {"scope_cwd": value}, "scope_cwd")
+            for value in (None, False, 1, [], "")
+        ] + [
+            ("codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": value}, "must be a boolean")
+            for value in (None, 1, "true", [])
+        ] + [
+            ("codex_app_set_prefs", {"reset_project_override": True}, "requires scope_cwd"),
+            (
+                "codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": True, "block_high_cost_models": False},
+                "no preference updates",
+            ),
+        ]
+        for name, arguments, error in cases:
+            with self.subTest(name=name, arguments=arguments):
+                result = run_server.handle_message(client, {
+                    "method": "tools/call", "params": {"name": name, "arguments": arguments},
+                })
+                self.assertTrue(result["isError"])
+                self.assertIn(error, result["content"][0]["text"])
+        self.assertEqual(client.mock_calls, [])
 
     def test_tool_boolean_options_reject_non_booleans_before_dispatch(self) -> None:
         cases = (

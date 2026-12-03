@@ -286,12 +286,10 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   manual_reasoning_effort: "medium",
   auto_primary_model: "gpt-6.2-sol",
   auto_review_model: "",
-  auto_effort_by_tier: {
-    simple_task: "low",
-    medium_task: "medium",
-    complex_task: "medium",
-    medium_review: "low",
-    complex_review: "medium",
+  auto_effort_by_stage: {
+    plan: "medium",
+    execute: "high",
+    review: "medium",
   },
   block_high_cost_models: true,
   auto_check_update: false,
@@ -326,6 +324,7 @@ function savePendingRedeemKey(key: string | null): void {
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
   const src = raw || {};
+  const stg = src.auto_effort_by_stage;
   return {
     delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
     mode: src.mode === "manual" ? "manual" : "auto",
@@ -333,12 +332,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
     auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
     auto_review_model: src.auto_review_model ?? "",
-    auto_effort_by_tier: {
-      simple_task: src.auto_effort_by_tier?.simple_task || DEFAULT_PREFS.auto_effort_by_tier.simple_task,
-      medium_task: src.auto_effort_by_tier?.medium_task || DEFAULT_PREFS.auto_effort_by_tier.medium_task,
-      complex_task: src.auto_effort_by_tier?.complex_task || DEFAULT_PREFS.auto_effort_by_tier.complex_task,
-      medium_review: src.auto_effort_by_tier?.medium_review || DEFAULT_PREFS.auto_effort_by_tier.medium_review,
-      complex_review: src.auto_effort_by_tier?.complex_review || DEFAULT_PREFS.auto_effort_by_tier.complex_review,
+    auto_effort_by_stage: {
+      plan: stg?.plan || DEFAULT_PREFS.auto_effort_by_stage.plan,
+      execute: stg?.execute || DEFAULT_PREFS.auto_effort_by_stage.execute,
+      review: stg?.review || DEFAULT_PREFS.auto_effort_by_stage.review,
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
     auto_check_update: Boolean(src.auto_check_update),
@@ -350,6 +347,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
+    prefs_scope: src.prefs_scope === "project" ? "project" : "global",
+    scope_cwd: src.scope_cwd ?? null,
+    has_project_override: Boolean(src.has_project_override),
+    project_overrides_keys: Array.isArray(src.project_overrides_keys) ? src.project_overrides_keys : [],
   };
 }
 
@@ -376,6 +377,51 @@ let checkingUpdate = false;
 let applyingUpdate = false;
 let confirmUpdateOpen = false;
 let autoUpdateCheckedOnce = false;
+let orchScopeCwd = "";
+let prefsReqSeq = 0;
+let prefsLoading = false;
+let prefsLoadFailed = false;
+
+function normDashPath(cwd: string): string {
+  const cleaned = cwd.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!cleaned) return "";
+  return /^[a-zA-Z]:|^\/\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
+}
+
+function orchProjectName(cwd: string): string {
+  const cleaned = cwd.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  const parts = cleaned.split("/").filter(Boolean);
+  return parts[parts.length - 1] || cleaned;
+}
+
+function collectKnownProjectCwds(): Array<{ cwd: string; label: string; hasOverride: boolean }> {
+  const byNorm = new Map<string, string>();
+  const customSet = new Set<string>();
+  for (const key of prefsData.project_overrides_keys || []) {
+    const k = normDashPath(key);
+    if (k) {
+      customSet.add(k);
+      if (!byNorm.has(k)) byNorm.set(k, key);
+    }
+  }
+  for (const list of [snapshot?.active_calls || [], snapshot?.history || []]) {
+    for (const rec of list) {
+      if (rec.cwd) {
+        const k = normDashPath(rec.cwd);
+        if (k && !byNorm.has(k)) byNorm.set(k, rec.cwd);
+      }
+    }
+  }
+  if (orchScopeCwd) {
+    const k = normDashPath(orchScopeCwd);
+    if (k && !byNorm.has(k)) byNorm.set(k, orchScopeCwd);
+  }
+  return Array.from(byNorm.entries()).map(([k, cwd]) => ({
+    cwd,
+    label: orchProjectName(cwd),
+    hasOverride: customSet.has(k),
+  }));
+}
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
@@ -774,20 +820,16 @@ function syncOrchDraftFromDom(): void {
   } else {
     const p = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value;
     const r = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value;
-    const st = (document.getElementById("d-tier-simple-task") as HTMLSelectElement | null)?.value;
-    const mt = (document.getElementById("d-tier-med-task") as HTMLSelectElement | null)?.value;
-    const ct = (document.getElementById("d-tier-cplx-task") as HTMLSelectElement | null)?.value;
-    const mr = (document.getElementById("d-tier-med-rev") as HTMLSelectElement | null)?.value;
-    const cr = (document.getElementById("d-tier-cplx-rev") as HTMLSelectElement | null)?.value;
+    const pl = (document.getElementById("d-stage-plan") as HTMLSelectElement | null)?.value;
+    const ex = (document.getElementById("d-stage-execute") as HTMLSelectElement | null)?.value;
+    const rv = (document.getElementById("d-stage-review") as HTMLSelectElement | null)?.value;
     const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked;
     const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value;
     if (p) draftPrefs.auto_primary_model = p;
     if (r !== undefined) draftPrefs.auto_review_model = r;
-    if (st) draftPrefs.auto_effort_by_tier.simple_task = st;
-    if (mt) draftPrefs.auto_effort_by_tier.medium_task = mt;
-    if (ct) draftPrefs.auto_effort_by_tier.complex_task = ct;
-    if (mr) draftPrefs.auto_effort_by_tier.medium_review = mr;
-    if (cr) draftPrefs.auto_effort_by_tier.complex_review = cr;
+    if (pl) draftPrefs.auto_effort_by_stage.plan = pl;
+    if (ex) draftPrefs.auto_effort_by_stage.execute = ex;
+    if (rv) draftPrefs.auto_effort_by_stage.review = rv;
     if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
     if (nt !== undefined) draftPrefs.orchestration_note = nt;
   }
@@ -848,30 +890,19 @@ function renderOrchestration(): void {
           <select id="d-auto-review" class="orch-select mono">${renderModelOpts(draftPrefs.auto_review_model, true)}</select>
         </div>
       </div>
-      <div class="orch-subhead">${escapeHtml(t("sbSectionTaskTiers"))}</div>
+      <div class="orch-subhead">${escapeHtml(t("sbSectionStageEfforts"))}</div>
       <div class="orch-form-3">
         <div class="orch-field">
-          <label for="d-tier-simple-task">${escapeHtml(t("sbFieldTierSimpleTask"))}</label>
-          <select id="d-tier-simple-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.simple_task)}</select>
+          <label for="d-stage-plan">${escapeHtml(t("sbFieldStagePlan"))}</label>
+          <select id="d-stage-plan" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_stage.plan)}</select>
         </div>
         <div class="orch-field">
-          <label for="d-tier-med-task">${escapeHtml(t("sbFieldTierMedTask"))}</label>
-          <select id="d-tier-med-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.medium_task)}</select>
+          <label for="d-stage-execute">${escapeHtml(t("sbFieldStageExecute"))}</label>
+          <select id="d-stage-execute" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_stage.execute)}</select>
         </div>
         <div class="orch-field">
-          <label for="d-tier-cplx-task">${escapeHtml(t("sbFieldTierComplexTask"))}</label>
-          <select id="d-tier-cplx-task" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_tier.complex_task)}</select>
-        </div>
-      </div>
-      <div class="orch-subhead">${escapeHtml(t("sbSectionReviewTiers"))}</div>
-      <div class="orch-form-2">
-        <div class="orch-field">
-          <label for="d-tier-med-rev">${escapeHtml(t("sbFieldTierMedRev"))}</label>
-          <select id="d-tier-med-rev" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_tier.medium_review)}</select>
-        </div>
-        <div class="orch-field">
-          <label for="d-tier-cplx-rev">${escapeHtml(t("sbFieldTierComplexRev"))}</label>
-          <select id="d-tier-cplx-rev" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_tier.complex_review)}</select>
+          <label for="d-stage-review">${escapeHtml(t("sbFieldStageReview"))}</label>
+          <select id="d-stage-review" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_stage.review)}</select>
         </div>
       </div>
       <label class="orch-check">
@@ -884,10 +915,23 @@ function renderOrchestration(): void {
       </div>`;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const knownProjects = collectKnownProjectCwds();
+  const activeScopeNorm = orchScopeCwd ? normDashPath(orchScopeCwd) : "";
+  const scopeOptionsHtml = [
+    `<option value="" ${!activeScopeNorm ? "selected" : ""}>${escapeHtml(t("sbScopeBadgeGlobal"))}</option>`,
+    ...knownProjects.map(
+      (p) =>
+        `<option value="${escapeHtml(p.cwd)}" ${activeScopeNorm && normDashPath(p.cwd) === activeScopeNorm ? "selected" : ""}>${escapeHtml(p.label + (p.hasOverride ? t("sbScopeCustomSuffix") : ""))}</option>`,
+    ),
+  ].join("");
   host.innerHTML = `<div class="orch-grid">
     <section class="fg-shell section">
-      <div class="section-head">
+      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbModelDrawerTitle"))}</h2></span>
+        <div class="controls" style="gap:6px;">
+          <label for="d-orch-scope" class="muted" style="font-size:12px;">${escapeHtml(t("sbScopeSelectLabel"))}</label>
+          <select id="d-orch-scope" class="orch-select mono" style="width:auto;min-width:140px;">${scopeOptionsHtml}</select>
+        </div>
       </div>
       <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
       <div class="orch-seg">
@@ -901,8 +945,9 @@ function renderOrchestration(): void {
         <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
       </div>
       ${modelFields}
-      <div class="orch-foot">
-        <button type="button" class="btn btn-primary" id="d-save-model-prefs">${escapeHtml(t("sbSavePolicy"))}</button>
+      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;">
+        ${orchScopeCwd && prefsData.has_project_override ? `<button type="button" class="btn btn-subtle" id="d-reset-project-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetProjectPrefs"))}</button>` : ""}
+        <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
       </div>
     </section>
 
@@ -1780,22 +1825,36 @@ root.addEventListener("click", async (event) => {
       showToast(t("sbSaveFailed"));
       return;
     }
-    await saveDashboardPrefs({
-      reset_credit_policy: {
-        allow_model_auto_use: allow,
-        min_5h_remaining_percent: Math.round(min5h),
-        min_weekly_remaining_percent: Math.round(min7d),
-        max_hours_to_weekly_reset: maxHours,
-        min_reset_credits_reserve: Math.round(reserve),
+    await saveDashboardPrefs(
+      {
+        reset_credit_policy: {
+          allow_model_auto_use: allow,
+          min_5h_remaining_percent: Math.round(min5h),
+          min_weekly_remaining_percent: Math.round(min7d),
+          max_hours_to_weekly_reset: maxHours,
+          min_reset_credits_reserve: Math.round(reserve),
+        },
       },
-    });
+      { accountOnly: true },
+    );
+    return;
+  }
+  if (button.id === "d-reset-project-prefs") {
+    if (prefsLoading || prefsLoadFailed || !orchScopeCwd) return;
+    await saveDashboardPrefs(
+      { scope_cwd: orchScopeCwd, reset_project_override: true },
+      { toastOnSuccess: t("sbResetProjectDone") },
+    );
     return;
   }
   if (button.id === "d-save-model-prefs") {
+    if (prefsLoading || prefsLoadFailed) return;
+    const scopePatch = orchScopeCwd ? { scope_cwd: orchScopeCwd } : {};
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await saveDashboardPrefs({
+        ...scopePatch,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "manual",
         manual_model: m,
@@ -1804,24 +1863,21 @@ root.addEventListener("click", async (event) => {
     } else {
       const primary = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const review = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value ?? "";
-      const st = (document.getElementById("d-tier-simple-task") as HTMLSelectElement | null)?.value || "low";
-      const mt = (document.getElementById("d-tier-med-task") as HTMLSelectElement | null)?.value || "medium";
-      const ct = (document.getElementById("d-tier-cplx-task") as HTMLSelectElement | null)?.value || "medium";
-      const mr = (document.getElementById("d-tier-med-rev") as HTMLSelectElement | null)?.value || "low";
-      const cr = (document.getElementById("d-tier-cplx-rev") as HTMLSelectElement | null)?.value || "medium";
+      const plan = (document.getElementById("d-stage-plan") as HTMLSelectElement | null)?.value || "medium";
+      const execute = (document.getElementById("d-stage-execute") as HTMLSelectElement | null)?.value || "high";
+      const reviewEffort = (document.getElementById("d-stage-review") as HTMLSelectElement | null)?.value || "medium";
       const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
       const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await saveDashboardPrefs({
+        ...scopePatch,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
-        auto_effort_by_tier: {
-          simple_task: st,
-          medium_task: mt,
-          complex_task: ct,
-          medium_review: mr,
-          complex_review: cr,
+        auto_effort_by_stage: {
+          plan,
+          execute,
+          review: reviewEffort,
         },
         block_high_cost_models: bh,
         orchestration_note: nt,
@@ -2056,40 +2112,82 @@ async function applyPluginUpdate(): Promise<void> {
 }
 
 async function fetchPrefs(): Promise<void> {
+  const seq = ++prefsReqSeq;
+  const targetScope = orchScopeCwd;
+  prefsLoading = true;
+  prefsLoadFailed = false;
+  if (activeTab === "orchestration") renderOrchestration();
   try {
-    const res = await app.callServerTool({ name: "codex_app_get_prefs", arguments: {} });
+    const res = await app.callServerTool({
+      name: "codex_app_get_prefs",
+      arguments: targetScope ? { cwd: targetScope } : {},
+    });
+    if (seq !== prefsReqSeq || targetScope !== orchScopeCwd) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
-    if (data) {
+    if (data && !res?.isError) {
+      prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
+      if (targetScope && prefsData.scope_cwd) {
+        orchScopeCwd = prefsData.scope_cwd;
+      }
       draftPrefs = structuredClone(prefsData);
-      if (activeTab === "orchestration") renderOrchestration();
-      renderSystem();
       if (prefsData.auto_check_update && !autoUpdateCheckedOnce) {
         autoUpdateCheckedOnce = true;
         void checkPluginUpdate(true);
       }
+    } else {
+      prefsLoadFailed = true;
     }
   } catch {
-    // Ignore if older server lacks prefs tool.
+    if (seq === prefsReqSeq) prefsLoadFailed = true;
+  } finally {
+    if (seq === prefsReqSeq) {
+      prefsLoading = false;
+      if (activeTab === "orchestration") renderOrchestration();
+      renderSystem();
+    }
   }
 }
 
-async function saveDashboardPrefs(payload: Record<string, unknown>): Promise<void> {
+async function saveDashboardPrefs(
+  payload: Record<string, unknown>,
+  options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
+): Promise<boolean> {
+  const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
+  const startScope = orchScopeCwd;
   try {
     const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
+    if (!options.accountOnly && (seq !== prefsReqSeq || startScope !== orchScopeCwd)) return false;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
-      prefsData = normalizePrefs(data);
-      draftPrefs = structuredClone(prefsData);
-      renderOrchestration();
-      showToast(t("sbSavedToast"));
+      const normalized = normalizePrefs(data);
+      if (options.accountOnly) {
+        prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+        prefsData.auto_check_update = normalized.auto_check_update;
+        draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+        draftPrefs.auto_check_update = normalized.auto_check_update;
+      } else {
+        prefsLoadFailed = false;
+        prefsData = normalized;
+        if (startScope && prefsData.scope_cwd) {
+          orchScopeCwd = prefsData.scope_cwd;
+        }
+        draftPrefs = structuredClone(prefsData);
+      }
+      if (activeTab === "orchestration") renderOrchestration();
+      renderSystem();
+      showToast(options.toastOnSuccess || t("sbSavedToast"));
+      return true;
     } else {
       const errText = Array.isArray(res?.content) ? String((res.content[0] as { text?: string } | undefined)?.text || "") : "";
       showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+      return false;
     }
   } catch (err) {
+    if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     showToast(msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed"));
+    return false;
   }
 }
 
@@ -2143,10 +2241,15 @@ root.addEventListener("change", (event) => {
   const target = event.target as HTMLSelectElement | HTMLInputElement | null;
   if (!target) return;
   if (target.id === "d-auto-check-update") {
-    void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked });
+    void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;
   }
   if (activeTab !== "orchestration") return;
+  if (target.id === "d-orch-scope") {
+    orchScopeCwd = target.value;
+    void fetchPrefs();
+    return;
+  }
   syncOrchDraftFromDom();
   if (target.id === "d-manual-model") {
     const sup = getOrchSupportedEfforts(target.value);
@@ -2157,11 +2260,9 @@ root.addEventListener("change", (event) => {
   } else if (target.id === "d-auto-primary" || target.id === "d-auto-review") {
     const pEff = getOrchSupportedEfforts(draftPrefs.auto_primary_model);
     const rEff = getOrchSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
-    if (!pEff.includes(draftPrefs.auto_effort_by_tier.simple_task)) draftPrefs.auto_effort_by_tier.simple_task = pEff[0] || "low";
-    if (!pEff.includes(draftPrefs.auto_effort_by_tier.medium_task)) draftPrefs.auto_effort_by_tier.medium_task = pEff[0] || "medium";
-    if (!pEff.includes(draftPrefs.auto_effort_by_tier.complex_task)) draftPrefs.auto_effort_by_tier.complex_task = pEff[0] || "medium";
-    if (!rEff.includes(draftPrefs.auto_effort_by_tier.medium_review)) draftPrefs.auto_effort_by_tier.medium_review = rEff[0] || "low";
-    if (!rEff.includes(draftPrefs.auto_effort_by_tier.complex_review)) draftPrefs.auto_effort_by_tier.complex_review = rEff[0] || "medium";
+    if (!pEff.includes(draftPrefs.auto_effort_by_stage.plan)) draftPrefs.auto_effort_by_stage.plan = pEff[0] || "medium";
+    if (!pEff.includes(draftPrefs.auto_effort_by_stage.execute)) draftPrefs.auto_effort_by_stage.execute = pEff[0] || "high";
+    if (!rEff.includes(draftPrefs.auto_effort_by_stage.review)) draftPrefs.auto_effort_by_stage.review = rEff[0] || "medium";
     renderOrchestration();
   }
 });

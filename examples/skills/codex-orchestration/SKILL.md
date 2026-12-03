@@ -1,48 +1,39 @@
 ---
 name: codex-orchestration
-description: Playbook for Antigravity (Gemini 4 Neon) x local Codex (gpt-6.2-sol) 9-step workflow: 3-tier Plus-quota routing, directory-whitelist parallelism, 5-part Task Brief, isolated read-only codex_review (max 2 rounds), and on-demand image generation.
+description: Playbook for Antigravity x local Codex stage-based & per-project workflow: mandatory codex_list_models(cwd) preflight, dual-plan synthesis, Efficiency-First vs Codex-First execution, 3-stage effort orchestration (plan/execute/review), directory-whitelist parallelism, and isolated read-only codex_review (max 2 rounds).
 ---
 
-# codex-orchestration: Antigravity × Codex 9 步分工与额度保护执行规范
+# codex-orchestration: Antigravity × Codex 分阶段与按项目协作执行规范
 
-本规范用于将「需求澄清 → 框架拍板 → 分工实现 → 独立终审 → 人话交付」9 步流程落地到 `antigravity-codex-mcp` 底座，在保护 **Codex Plus 5 小时额度** 的前提下实现高质量协同。
-
----
-
-## 1. 两层正交编排与五档思考强度矩阵
-
-先通过 `codex_list_models` 读取 `user_prefs`，严格遵守用户的两层配置：
-1. **父级 · 派工策略（`delegation_strategy`）**：
-   - **`balanced`（均衡省额，默认）**：简单任务纯 Gemini，中等任务 Gemini 实现 + 按需 `codex_review`，复杂任务走 9 步分工 + 独立终审。
-   - **`codex_first`（Codex 优先，清闲置额度）**：反重力专注把口语需求转译成结构化方案、与用户确认后，**无论简单/中等/复杂代码任务全部交给 Codex 执行**（传 `task_tier="simple"|"medium"|"complex"` 走五档编排；预计 <2.5 分钟优先用 `codex_run_task` 同步 1 轮拿回以省反重力额度，超长任务才用 `codex_start_task` 并 60–90 秒低频轮询）。
-2. **子级 · 模型与思考强度控制（`mode`）**：
-   - **`auto`（自动编排）**：遵循用户自定义的 `auto_primary_model`、`auto_review_model`、五档 `auto_effort_by_tier`（`simple_task` / `medium_task` / `complex_task` / `medium_review` / `complex_review`）、`block_high_cost_models` 与 `orchestration_note`。
-   - **`manual`（手动锁定）**：由服务端自动强制使用用户锁定的 `manual_model` 与 `manual_reasoning_effort`。
-
-| 任务级别 | 判定标准 | 主导执行方 | Codex 介入方式 | 模型与 `reasoning_effort` |
-| :--- | :--- | :--- | :--- | :--- |
-| **简单任务** | 1–2 文件小改、文案/配置调整、依赖浏览器/IDE 调试 | **Gemini 4 Neon** | **不调用 Codex**（0 额度消耗） | — |
-| **中等任务** | 单模块功能、中等复杂度前端/脚本、局部重构 | **Gemini 4 Neon** | 完成后按需调用 `codex_review`（传 `paths` 聚焦改动模块） | `gpt-6.2-sol` + `low` / `medium` |
-| **复杂任务** | 跨前后端、复杂业务/算法/并发、多文件重构、完整单测套件 | **9 步完整分工** | `codex_run_task` / `codex_start_task` 实现后端/核心 + `codex_review` 全量独立终审 | `gpt-6.2-sol` + 按难度选 `medium` / `high` / `xhigh` |
+本规范用于将 **「双模型方案对撞 → 逐条合成拍板 → 转译派活执行 → 读改动跑测试验收 → 独立隔离终审」** 闭环落地到 `antigravity-codex-mcp` 底座，支持每个项目窗口独立配置策略与推理强度。
 
 ---
 
-## 2. 复杂任务 9 步闭环（对照流程图）
+## 1. 强制前置检查（MUST）
 
-1. **步骤 1–2（提需求 → 理需求）**：把用户大白话整理为「必做项 / 以后做 / 待确认」。
-2. **步骤 3（按需出参考图，虚线支路）**：需要视觉参考时，优先用 Antigravity 内置 `image-generator`（不占 Codex 5h 额度），或按需调 `codex_generate_image(purpose="reference")`。
-3. **步骤 4–5（搭框架·定验收标准 → 拍板后开工）**：明确模块边界、锁定接口契约（输入/输出/错误码）、写清可逐条核验的验收标准，**等用户拍板后再开工**。
-4. **步骤 6（分工实现 + 目录白名单隔离并行）**：
-   - Gemini 4 Neon 负责文案、前端与集成；Codex 负责后端逻辑、数据、算法与测试。
-   - **有限并行条件**：使用 `codex_start_task` 在后台跑后端时，**必须**显式传入互不重叠的 `allowed_paths`（如 `["backend/"]`）与 `forbidden_paths`（如 `["frontend/"]`），此时 Gemini 可同步修改 `frontend/`；`git_audit` 会按白名单精准统计 Codex 改动并拦截越界。
-   - 若无法划清独立目录，则使用 `codex_run_task` 串行执行。
-   - **本地验收与同线程返工（最多 2 轮）**：Codex 完成后检查 `changed_files` / `scope_violations` / `diff_stat` 并跑本地测试；失败时用**同一个 `thread_id`** 传回报错修复，最多 2 轮。
-5. **步骤 7（独立终审·最多两轮 + 按需配图）**：
-   - 本地测试通过后，调用 **`codex_review`**（强制新会话 + `read-only` + 自动收集 diff 与未跟踪文件），将步骤 4 锁定的验收标准传入 `acceptance_criteria`。
-   - 复杂任务不传 `paths` 统一终审前后端全量改动；中等任务可传 `paths` 仅审对应模块。
-   - **只修 `blockers`（【挡上线】）**，`suggestions`（【建议】）单列不扩范围；最多 **2 轮**（`review_round=1, 2`），仍不通过则停止自动重试，交回用户决策。
-   - 如需正式配图，按需走 Antigravity `image-generator` 或 `codex_generate_image(purpose="illustration")`。
-6. **步骤 8–9（交付·用人话汇报 → 人工验收）**：用通俗中文汇报可见变化、实跑测试结果、终审结论（含模型/思考强度）、剩余风险与建议项，交由人工最终验收。
+每次进入代码修改、功能开发、重构或 Bug 修复任务前，**必须先调用一次**：
+`codex_list_models(cwd="<当前项目根目录>")`
+读取该项目的生效 `user_prefs`（含 `prefs_scope`、`delegation_strategy`、`mode`、`auto_effort_by_stage`、`orchestration_note`）。切换不同项目时必须重新读取，严禁沿用上一个项目的策略。
+
+---
+
+## 2. 两层正交编排与 3 阶段强度矩阵
+
+1. **任务调度策略（`delegation_strategy` · 按项目独立）**：
+   - **`balanced`（效率优先）**：
+     - **阶段 1 · 方案共创与对撞（`plan`）**：反重力理解需求、查代码/查数据/查线上并独立出一份方案；同时调 `codex_ask(cwd=...)` 让 Codex 独立出一份方案；反重力逐条对比合成一份（标清采纳了谁的、没采纳的为什么）交用户拍板。（极简 1–2 行文案/样式微调可跳过双方案对撞。）
+     - **阶段 2 · 定接口与分工执行（`execute`）**：用户拍板后，反重力定接口与验收标准——**前端/交互/文案由反重力写，后端/核心逻辑/算法/单测转译派活给 Codex**（可用 `allowed_paths`/`forbidden_paths` 安全并行）。
+     - **阶段 3 · 验收与隔离审查（`review`）**：反重力读改动、自己跑测试验收，随后**必须**调用 `codex_review` 做独立隔离终审（最多 2 轮），通过则交付。
+   - **`codex_first`（Codex 优先）**：
+     - **阶段 1 · 方案共创与对撞（`plan`）**：反重力查代码/查数据/查线上出方案 + 调 `codex_ask(cwd=...)` 让 Codex 出方案 → 逐条对比合成一份交用户拍板。
+     - **阶段 2 · 全量执行交 Codex（`execute`）**：拍板后反重力**严禁直接修改业务代码**，将全部开发/重构/测试执行派给 Codex（预计 <2.5 分钟优先用 `codex_run_task` 同步 1 轮拿回，长任务用 `codex_start_task`）。
+     - **阶段 3 · 反重力严格验收与返工**：Codex 完成后，反重力读改动、跑测试验收；不通过则明确列问题让 Codex 同线程返工，通过（按需 `codex_review`）则交付。
+2. **模型与推理配置（`mode` · 按项目独立）**：
+   - **`auto`（分级编排）**：常规调用省略 `reasoning_effort`，由服务端自动按 3 个工作阶段应用项目配置：
+     - `plan`（方案设计）→ `codex_ask`（默认 `medium`）
+     - `execute`（代码执行）→ `codex_run_task` / `codex_start_task`（默认 `high`）
+     - `review`（独立终审）→ `codex_review`（默认 `medium`，优先使用 `auto_review_model`）
+   - **`manual`（固定模型）**：由服务端自动强制使用用户指定的 `manual_model` 与 `manual_reasoning_effort`。
 
 ---
 
@@ -60,6 +51,7 @@ description: Playbook for Antigravity (Gemini 4 Neon) x local Codex (gpt-6.2-sol
 ## 4. 强制模型与配额可见性汇报
 
 每次调用 Codex 后，回复中必须明确标出工具返回的实际模型、思考强度与关键状态，例如：
-- 编码：`已委派 Codex（gpt-6.2-sol / high，thread：<id>，scope：backend/）完成后端实现...`
+- 方案：`已完成方案对撞（codex_ask，gpt-6.2-sol / medium，thread：<id>）`
+- 编码：`已委派 Codex（gpt-6.2-sol / high，thread：<id>，scope：codex_mcp/）完成后端实现...`
 - 终审：`已完成独立终审（codex_review，第 1/2 轮，gpt-6.2-sol / medium，结论：PASS，挡上线 0 / 建议 2）`
 - 若返回包含 `quota_warning`，主动提示用户当前 5h 额度剩余百分比。

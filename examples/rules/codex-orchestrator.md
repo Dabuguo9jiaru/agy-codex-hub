@@ -1,31 +1,37 @@
 ---
 trigger: always_on
-description: Antigravity (Gemini 4 Neon) x Codex (Plus 5h quota-aware) 9-step governance, 3-tier task routing, directory-whitelist parallelism, and isolated read-only review rules.
 ---
 
-# Codex Orchestrator Governance Rule (Plus 5h Quota-Aware)
+# Codex Orchestrator Governance Rule (Stage-Based & Per-Project)
 
-When operating in Antigravity with the `codex` / `codex-dev` MCP server, follow this **3-tier task routing** and **9-step delivery framework**:
+When operating in Antigravity with the `codex` / `codex-dev` MCP server, follow this mandatory **per-project**, **two-layer orthogonal** workflow:
 
-## 1. Two-Layer Orthogonal Governance (Check `user_prefs` from `codex_list_models`)
+## 0. Mandatory Preflight (MUST)
 
-1. **Parent Layer — Delegation Strategy (`delegation_strategy`)**:
-   - **`balanced` (Default — Protect Codex Plus 5h Quota)**:
-     - **Simple Tasks → Antigravity (Gemini 4 Neon) Only (0 Codex Cost)**: Copy edits, 1–2 file fixes, config tweaks, simple UI adjustments, or Antigravity-only runtime tools (Browser, DevTools, IDEA Debug, DB, K8s Logs).
-     - **Medium Tasks → Gemini 4 Neon Implements + Optional `codex_review`**: Gemini implements; call `codex_review` (scoped via `paths`) when regression risk warrants a second pair of eyes.
-     - **Complex Tasks → Full 9-Step Framework**: Steps 1–5 (Clarify, lock interfaces & acceptance criteria, wait for user sign-off) → Step 6 (Gemini frontend/copy + Codex backend/tests with disjoint `allowed_paths`/`forbidden_paths` if parallel) → Step 7 (Isolated `codex_review`, max 2 rounds) → Steps 8–9 (Plain-language delivery & human acceptance).
-   - **`codex_first` (Maximize Idle Codex Quota — Translate, Confirm, Delegate)**:
-     - Antigravity (Gemini 4 Neon) focuses on **translating colloquial user requests into structured Codex briefs, confirming the plan/scope with the user, and final plain-language acceptance**.
-     - Once confirmed, delegate **all** simple/medium/complex coding, analysis, refactoring, and testing tasks to Codex (except tasks strictly requiring Antigravity-only tools like Browser/DevTools), passing `task_tier` (`"simple"` / `"medium"` / `"complex"`) so the user's 5-tier orchestration settings apply.
-     - **Minimize Antigravity Quota Overhead in `codex_first`**: prefer synchronous `codex_run_task` / `codex_ask` (1 round-trip) for tasks expected <2.5 min; use `codex_start_task` with 60–90s poll intervals only for long tasks.
-2. **Child Layer — Model & Reasoning Control (`mode`)**:
-   - **`auto` (Orchestrated)**: Follow user's customized `auto_primary_model`, `auto_review_model`, 5-tier `auto_effort_by_tier` (`simple_task`, `medium_task`, `complex_task`, `medium_review`, `complex_review`), `block_high_cost_models`, and `orchestration_note`.
-   - **`manual` (Locked)**: Server automatically enforces the user's locked `manual_model` and `manual_reasoning_effort`.
+- **Before any code-editing, feature, refactor, or bugfix task**, you **MUST** call `codex_list_models(cwd="<current_workspace_path>")` once to load this project's active `user_prefs` (`prefs_scope`: `"project"` | `"global"`, `delegation_strategy`, `mode`, `auto_effort_by_stage`, `orchestration_note`).
+- Only pure Q&A or read-only lookups may skip this preflight. Never assume a previous project's strategy applies to a different workspace.
 
-## 2. Model & Quota Guardrails
+## 1. Two-Layer Orthogonal Governance
 
-- **Primary Model Lock**: Always use **`gpt-6.2-sol`** as the primary Codex model. Do **not** switch to `gpt-6.2-astra` unless explicitly approved by the user (`allow_high_cost_model=true`).
-- **Difficulty-Driven Reasoning Effort**: Tune `reasoning_effort` (`low` / `medium` / `high` / `xhigh`) strictly according to task complexity and difficulty. When `quota_warning` (>=80% 5h used) appears, keep simple work on Gemini 4 Neon and reserve Codex for high-value steps, while still choosing `reasoning_effort` based on actual task difficulty.
-- **Image Branch Switching (Step 3 & Step 7)**: Prefer Antigravity's built-in `image-generator` to save Codex 5h quota, or call `codex_generate_image` when Codex image generation is specifically desired.
+1. **Task Routing Strategy (`delegation_strategy` — Per-Project)**:
+   - **`balanced` (效率优先 — Antigravity Lead + Dual-Plan Synthesis + Split Execution)**:
+     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity understands requirements, inspects code/data/live state, and drafts a plan; **in parallel, call `codex_ask(cwd=...)` so Codex independently drafts a second plan**. Compare item-by-item, synthesize one unified plan (explicitly noting what was adopted/rejected and why), and ask the user to approve. *(Tiny 1–2 line copy/style fixes may skip dual-plan synthesis.)*
+     2. **Interface Lock & Split Execution (`execute`)**: After user approval, Antigravity locks interfaces & acceptance criteria: **Antigravity writes frontend/UI/copy**, while **backend/core logic/algorithms/unit tests are delegated to Codex** (`codex_run_task` / `codex_start_task`, using disjoint `allowed_paths` / `forbidden_paths` when working in parallel).
+     3. **Verification & Isolated Review (`review`)**: Antigravity reads all diffs and runs tests; then **MUST** call `codex_review` (isolated read-only thread, max 2 rounds) before delivery.
+   - **`codex_first` (Codex 优先 — Antigravity Plans & Verifies, Codex Executes All)**:
+     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity inspects code/data/live state and drafts a plan; call `codex_ask(cwd=...)` for Codex's independent plan; synthesize and confirm with the user.
+     2. **Full Delegation (`execute`)**: After user approval, Antigravity **MUST NOT** directly edit project source code (except Antigravity-only runtime tools like Browser/DevTools). Translate the approved plan into a structured brief and delegate **all** coding, refactoring, and testing execution to Codex (`codex_run_task` / `codex_start_task`).
+     3. **Strict Acceptance & Rework**: After Codex finishes, Antigravity reads the diffs and runs tests. If verification fails, send concrete rework items back to Codex; when passing (plus `codex_review` if needed), deliver in plain language.
+
+2. **Model & Reasoning Configuration (`mode` — Per-Project)**:
+   - **`auto` (分级编排)**: Let the MCP server apply the project's `auto_primary_model`, `auto_review_model`, `block_high_cost_models`, and 3-stage `auto_effort_by_stage` automatically — omit `reasoning_effort` on routine calls so stage defaults take effect:
+     - `plan` → `codex_ask`
+     - `execute` → `codex_run_task` / `codex_start_task`
+     - `review` → `codex_review`
+   - **`manual` (固定模型)**: Server automatically enforces the project's fixed `manual_model` and `manual_reasoning_effort` across all calls.
+
+## 2. Guardrails & Mandatory Visibility
+
+- **High-Cost Model Guard**: Primary model defaults to `gpt-6.2-sol`; do not switch to `gpt-6.2-astra` unless explicitly approved by the user (`allow_high_cost_model=true` or selected in `manual` mode).
 - **Mandatory Model Visibility**: Always report the exact Codex `model`, `reasoning_effort`, and `thread_id` (plus `verdict` for reviews) returned by the tool.
-- Read and follow the `codex-orchestration` skill before executing medium/complex delegations.
+- Read `codex-orchestration` skill for brief templates, parallel path-isolation rules, and reset-credit guardrails.

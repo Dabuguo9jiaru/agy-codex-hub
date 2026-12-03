@@ -183,12 +183,10 @@ export interface UserPrefsPayload {
   manual_reasoning_effort: string | null;
   auto_primary_model: string;
   auto_review_model: string;
-  auto_effort_by_tier: {
-    simple_task: string;
-    medium_task: string;
-    complex_task: string;
-    medium_review: string;
-    complex_review: string;
+  auto_effort_by_stage: {
+    plan: string;
+    execute: string;
+    review: string;
   };
   block_high_cost_models: boolean;
   auto_check_update?: boolean;
@@ -196,6 +194,10 @@ export interface UserPrefsPayload {
   reset_credit_policy: ResetCreditPolicy;
   primary_model?: string;
   effective_mode?: string;
+  prefs_scope?: "project" | "global";
+  scope_cwd?: string | null;
+  has_project_override?: boolean;
+  project_overrides_keys?: string[];
 }
 
 export interface ConsumeResetCreditPayload {

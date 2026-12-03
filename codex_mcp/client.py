@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 import uuid
 
 from codex_mcp.__version__ import __version__
@@ -32,7 +32,13 @@ from codex_mcp.git_audit import (
     normalize_rel_path,
     paths_overlap,
 )
-from codex_mcp.prefs import DEFAULT_PRIMARY_MODEL, read_prefs, write_prefs
+from codex_mcp.prefs import (
+    DEFAULT_PRIMARY_MODEL,
+    _resolve_project_directory,
+    normalize_project_key,
+    read_prefs,
+    write_prefs,
+)
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -132,11 +138,18 @@ class CodexAppServerClient:
             primary = prefs["manual_model"].strip() or primary
         return {**prefs, "primary_model": primary, "effective_mode": prefs["mode"]}
 
-    def get_prefs(self) -> dict[str, Any]:
-        return self._with_effective_prefs(read_prefs(self._prefs_path))
+    def get_prefs(self, cwd: str | None = None) -> dict[str, Any]:
+        return self._with_effective_prefs(read_prefs(self._prefs_path, cwd=cwd))
 
-    def set_prefs(self, updates: dict[str, Any]) -> dict[str, Any]:
-        return self._with_effective_prefs(write_prefs(self._prefs_path, updates))
+    def set_prefs(
+        self,
+        updates: dict[str, Any],
+        scope_cwd: str | None = None,
+        reset_project_override: bool = False,
+    ) -> dict[str, Any]:
+        return self._with_effective_prefs(write_prefs(
+            self._prefs_path, updates, scope_cwd=scope_cwd, reset_project_override=reset_project_override
+        ))
 
     def _high_cost_tokens(self) -> tuple[str, ...]:
         raw = os.environ.get("CODEX_HIGH_COST_MODELS", "").strip()
@@ -160,33 +173,35 @@ class CodexAppServerClient:
         model: str | None,
         reasoning_effort: str | None,
         *,
+        stage: Literal["plan", "execute", "review"],
+        cwd: str | None = None,
         allow_high_cost_model: bool = False,
-        tier: str | None = None,
-        is_review: bool = False,
     ) -> tuple[str, str | None]:
-        prefs = self.get_prefs()
+        prefs = self.get_prefs(cwd=cwd)
         primary = prefs["primary_model"]
         if prefs["mode"] == "manual":
-            return primary, prefs["manual_reasoning_effort"] or None
+            return primary, prefs["manual_reasoning_effort"]
 
-        review_model = prefs["auto_review_model"].strip()
-        default_model = (review_model or primary) if is_review else primary
-        chosen = (model or "").strip() or default_model
-        user_models = {prefs["auto_primary_model"].strip(), review_model}
+        default_model = (prefs["auto_review_model"].strip() or primary) if stage == "review" else primary
+        chosen = self._guard_auto_model((model or "").strip() or default_model, prefs, allow_high_cost_model)
+        effort = prefs["auto_effort_by_stage"][stage] if reasoning_effort is None else reasoning_effort
+        return chosen, effort
+
+    def _guard_auto_model(self, chosen: str, prefs: dict[str, Any], allow_high_cost_model: bool) -> str:
+        user_models = {prefs["auto_primary_model"].strip(), prefs["auto_review_model"].strip()}
         if (
             prefs["block_high_cost_models"]
             and chosen not in user_models
             and not allow_high_cost_model
             and any(token in chosen.lower() for token in self._high_cost_tokens())
         ):
+            primary = prefs["primary_model"]
             raise ValueError(
                 f"Model '{chosen}' is blocked by Plus 5h quota guard (high-cost model). "
                 f"Use '{primary}' and tune 'reasoning_effort' (low/medium/high/xhigh) by task difficulty, "
                 "or pass allow_high_cost_model=true to explicitly override."
             )
-        if reasoning_effort is None and tier is not None:
-            reasoning_effort = prefs["auto_effort_by_tier"][tier]
-        return chosen, reasoning_effort
+        return chosen
 
     def _build_quota_warning(self) -> dict[str, Any] | None:
         cached = self.get_cached_rate_limits()
@@ -527,7 +542,8 @@ class CodexAppServerClient:
             shutil.rmtree(self._ask_cwd, ignore_errors=True)
             self._ask_cwd = None
 
-    def list_models(self) -> dict[str, Any]:
+    def list_models(self, cwd: str | None = None) -> dict[str, Any]:
+        prefs = self.get_prefs(cwd=cwd)
         self.ensure_started()
         defaults = read_codex_defaults()
         live = self._request("model/list", {}, timeout_sec=15.0)
@@ -569,7 +585,7 @@ class CodexAppServerClient:
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "models": models,
-            "user_prefs": self.get_prefs(),
+            "user_prefs": prefs,
         }
 
     def run_doctor(self) -> dict[str, Any]:
@@ -657,6 +673,63 @@ class CodexAppServerClient:
         for thread_id in self._thread_locks.keys() - self._thread_lock_users.keys():
             del self._thread_locks[thread_id]
 
+    @staticmethod
+    def _thread_sandbox(response: dict[str, Any]) -> str | None:
+        sandbox = response.get("sandbox")
+        if isinstance(sandbox, dict):
+            sandbox = sandbox.get("type")
+        return sandbox if isinstance(sandbox, str) else None
+
+    def _resume_thread(self, thread_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            tracked = self._threads.get(thread_id)
+            if tracked is not None:
+                return dict(tracked)
+        self.ensure_started()
+        try:
+            resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"Thread '{thread_id}' is not active or could not be resumed: {exc}"
+            ) from exc
+        meta = {
+            "thread_id": thread_id,
+            "model": resumed.get("model"),
+            "reasoning_effort": resumed.get("reasoningEffort"),
+            "model_provider": resumed.get("modelProvider"),
+            "sandbox": self._thread_sandbox(resumed),
+            "cwd": resumed.get("cwd") or (resumed.get("thread") or {}).get("cwd"),
+            "created_at": time.time(),
+            "last_used": time.time(),
+            "turn_count": 0,
+        }
+        with self._state_lock:
+            self._threads[thread_id] = meta
+        return dict(meta)
+
+    def _get_thread_metadata(self, thread_id: str) -> dict[str, Any]:
+        with self._state_lock:
+            tracked = self._threads.get(thread_id)
+            if tracked is not None:
+                return dict(tracked)
+        with self._thread_turn_lock(thread_id):
+            return self._resume_thread(thread_id)
+
+    @staticmethod
+    def _check_thread_workspace(thread_id: str, thread_cwd: str | None, cwd: str) -> None:
+        if not thread_cwd:
+            raise ValueError(f"Thread '{thread_id}' did not report a working directory.")
+        if _resolve_project_directory(cwd) == _resolve_project_directory(thread_cwd):
+            return
+        if normalize_project_key(cwd) != normalize_project_key(thread_cwd):
+            raise ValueError(f"cwd conflicts with thread '{thread_id}' working directory: {thread_cwd}")
+
+    @staticmethod
+    def _check_read_only_thread(thread_id: str, meta: dict[str, Any]) -> None:
+        sandbox = meta.get("sandbox")
+        if sandbox not in ("read-only", "readOnly"):
+            raise ValueError(f"Thread '{thread_id}' must use a read-only sandbox to continue a read-only turn.")
+
     def _start_or_resume_thread(
         self,
         *,
@@ -667,30 +740,7 @@ class CodexAppServerClient:
         thread_id: str | None,
     ) -> tuple[str, dict[str, Any]]:
         if thread_id:
-            with self._state_lock:
-                tracked = self._threads.get(thread_id)
-            if tracked is not None:
-                return thread_id, dict(tracked)
-            try:
-                resumed = self._request("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
-                meta = {
-                    "thread_id": thread_id,
-                    "model": resumed.get("model"),
-                    "reasoning_effort": resumed.get("reasoningEffort"),
-                    "model_provider": resumed.get("modelProvider"),
-                    "sandbox": (resumed.get("sandbox") or {}).get("type") or sandbox,
-                    "cwd": resumed.get("cwd") or cwd,
-                    "created_at": time.time(),
-                    "last_used": time.time(),
-                    "turn_count": 0,
-                }
-                with self._state_lock:
-                    self._threads[thread_id] = meta
-                return thread_id, dict(meta)
-            except RuntimeError as exc:
-                raise RuntimeError(
-                    f"Thread '{thread_id}' is not active or could not be resumed: {exc}"
-                ) from exc
+            return thread_id, self._resume_thread(thread_id)
 
         params: dict[str, Any] = {
             "cwd": cwd,
@@ -708,13 +758,14 @@ class CodexAppServerClient:
         if not new_tid:
             raise RuntimeError("Codex thread/start did not return a thread id.")
 
+        reported_sandbox = self._thread_sandbox(started)
         meta = {
             "thread_id": new_tid,
             "model": started.get("model"),
             "reasoning_effort": started.get("reasoningEffort"),
             "model_provider": started.get("modelProvider"),
-            "sandbox": (started.get("sandbox") or {}).get("type") or sandbox,
-            "cwd": started.get("cwd") or cwd,
+            "sandbox": reported_sandbox,
+            "cwd": started.get("cwd") or (started.get("thread") or {}).get("cwd") or cwd,
             "created_at": time.time(),
             "last_used": time.time(),
             "turn_count": 0,
@@ -748,6 +799,10 @@ class CodexAppServerClient:
             reasoning_effort=reasoning_effort,
             thread_id=thread_id,
         )
+        if thread_id:
+            self._check_thread_workspace(thread_id, meta.get("cwd"), cwd)
+            if sandbox == "read-only":
+                self._check_read_only_thread(thread_id, meta)
 
         with self._thread_turn_lock(tid if not thread_id else None):
             return self._run_turn(
@@ -919,8 +974,18 @@ class CodexAppServerClient:
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
     ) -> dict[str, Any]:
+        if thread_id:
+            tracked = self._get_thread_metadata(thread_id)
+            self._check_read_only_thread(thread_id, tracked)
+            thread_cwd = tracked.get("cwd")
+            if not thread_cwd:
+                raise RuntimeError(f"Thread '{thread_id}' did not report a working directory.")
+            if cwd is not None and _resolve_project_directory(cwd) != _resolve_project_directory(thread_cwd):
+                raise ValueError(f"cwd conflicts with thread '{thread_id}' working directory: {thread_cwd}")
+            cwd = thread_cwd
+
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier="medium_review"
+            model, reasoning_effort, stage="plan", cwd=cwd, allow_high_cost_model=allow_high_cost_model
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
@@ -1001,8 +1066,10 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
+        if thread_id:
+            self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
         guarded_model, reasoning_effort = _execution_options or self._resolve_execution_options(
-            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier=f"{task_tier}_task"
+            model, reasoning_effort, stage="execute", cwd=cwd, allow_high_cost_model=allow_high_cost_model
         )
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
         effective_prompt = self._augment_scoped_prompt(prompt, allowed_paths, forbidden_paths)
@@ -1100,8 +1167,10 @@ class CodexAppServerClient:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
+        if thread_id:
+            self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model, tier=f"{task_tier}_task"
+            model, reasoning_effort, stage="execute", cwd=cwd, allow_high_cost_model=allow_high_cost_model
         )
         if sandbox == "workspace-write":
             root, norm_allowed = self._workspace_write_scope(cwd, allowed_paths)
@@ -1232,9 +1301,9 @@ class CodexAppServerClient:
         guarded_model, reasoning_effort = self._resolve_execution_options(
             model,
             reasoning_effort,
+            stage="review",
+            cwd=cwd,
             allow_high_cost_model=allow_high_cost_model,
-            tier="medium_review" if paths else "complex_review",
-            is_review=True,
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
@@ -1368,9 +1437,12 @@ class CodexAppServerClient:
             raise ValueError("output_dir must stay inside cwd.") from exc
         target_dir.mkdir(parents=True, exist_ok=True)
 
-        guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, allow_high_cost_model=allow_high_cost_model
-        )
+        prefs = self.get_prefs(cwd=cwd)
+        guarded_model = prefs["primary_model"]
+        if prefs["mode"] == "manual":
+            reasoning_effort = prefs["manual_reasoning_effort"]
+        else:
+            guarded_model = self._guard_auto_model((model or "").strip() or guarded_model, prefs, allow_high_cost_model)
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
         def _snapshot_images() -> dict[str, tuple[int, int]]:
