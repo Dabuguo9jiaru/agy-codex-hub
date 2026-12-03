@@ -29,10 +29,10 @@ Decouples **task routing** from **model & reasoning configuration**, persisted l
 
 | Control Layer | Mode | Behavior & Use Case |
 | :--- | :--- | :--- |
-| **Task Routing Strategy** | **Balanced** (Default) | Protects Codex Plus 5h quota: simple edits stay on Antigravity (0 Codex cost), medium tasks add optional review, complex tasks use full 9-step collaboration |
+| **Task Routing Strategy** | **Efficiency-First** (Default) | Prioritizes delivery efficiency using the preset split: simple edits stay on Antigravity, medium tasks add optional review, complex tasks use 9-step collaboration |
 | **Task Routing Strategy** | **Codex-First** | Maximizes idle Codex quota: Antigravity translates colloquial requests into structured plans and confirms with the user, then delegates execution to Codex using the profile below |
-| **Model & Reasoning Configuration** | **Auto-Orchestrated** (Default) | Customize primary coding model, review model, 5-tier default reasoning efforts (`simple_task`, `medium_task`, `complex_task`, `medium_review`, `complex_review`), high-cost model guard (blocks accidental `astra`), and custom planner note |
-| **Model & Reasoning Configuration** | **Manual Lock** | Forces a fixed Codex model and reasoning effort across all calls, overriding planner arguments |
+| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default) | Matches model and reasoning effort to task difficulty (custom primary/review models, 5-tier default efforts, high-cost guard, and planner note) for efficient orchestrated execution |
+| **Model & Reasoning Configuration** | **Fixed Model** | Always uses a single fixed Codex model and reasoning effort across every call, without tier switching |
 
 ### 2. Isolated Read-Only Code Review (`codex_review`)
 - Always spawns a brand-new isolated `read-only` thread (never reuses coding thread history), capped at 2 review rounds by default.
