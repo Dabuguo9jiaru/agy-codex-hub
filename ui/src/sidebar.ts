@@ -30,6 +30,7 @@ import {
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 
 const DEFAULT_PREFS: UserPrefsPayload = {
+  codex_enabled: true,
   delegation_strategy: "balanced",
   mode: "auto",
   manual_model: "gpt-6.2-sol",
@@ -245,7 +246,6 @@ let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
-const SCOPE_STORAGE_KEY = "codex_mcp_sb_project_scope";
 const SESSION_START_KEY = "codex_mcp_sb_session_start_ms";
 
 function loadSessionStartMs(): number {
@@ -258,36 +258,6 @@ function loadSessionStartMs(): number {
   } catch {
     return Date.now();
   }
-}
-
-function loadProjectScope(): string {
-  try {
-    return window.sessionStorage.getItem(SCOPE_STORAGE_KEY) || "__session__";
-  } catch {
-    return "__session__";
-  }
-}
-
-function saveProjectScope(scope: string): void {
-  projectScope = scope;
-  try {
-    window.sessionStorage.setItem(SCOPE_STORAGE_KEY, scope);
-  } catch {
-    // Ignore storage errors in sandboxed frames.
-  }
-}
-
-function normCwdKey(cwd?: string | null): string {
-  const cleaned = (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!cleaned) return "";
-  return /^[a-zA-Z]:|^\/\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
-}
-
-function projectDisplayName(cwd?: string | null): string {
-  const cleaned = (cwd || "").trim().replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!cleaned) return "";
-  const parts = cleaned.split("/").filter(Boolean);
-  return parts[parts.length - 1] || cleaned;
 }
 
 function recordTimeMs(rec: TelemetryRecord): number {
@@ -318,7 +288,6 @@ let activeDrawer: "quota" | "model" | null = null;
 let confirmResetOpen = false;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
-let projectScope: string = loadProjectScope();
 const sessionStartMs: number = loadSessionStartMs();
 let orb: ParticleOrb | null = null;
 let liveStartMono: number | null = null;
@@ -330,17 +299,59 @@ let lastRenderSig = "";
 let prefsReqSeq = 0;
 let prefsLoading = false;
 let prefsLoadFailed = false;
-const scopeRawCwdByKey = new Map<string, string>();
+let contextClearPending = false;
+let currentSessionKey: string | null = null;
 
-function activeScopeCwd(): string | null {
-  if (projectScope === "__session__" || projectScope === "__all__") return null;
-  return scopeRawCwdByKey.get(projectScope) || projectScope;
+function generateSessionKey(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return `conv-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+  }
+  return `conv-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+}
+
+function buildModelContextText(key: string, p: UserPrefsPayload): string {
+  if (!p.codex_enabled) {
+    return [
+      `[Codex Session Config | session_key=${key}]`,
+      `codex_enabled=false`,
+      `This conversation has disabled Codex. Do NOT call any Codex execution tools; complete all tasks locally on Antigravity. If you call codex_list_models or codex_open_status, pass session_key="${key}".`,
+    ].join("\n");
+  }
+  const strat = p.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
+  const modelSummary =
+    p.mode === "manual"
+      ? `mode=manual | model=${p.manual_model || "gpt-6.2-sol"} | effort=${p.manual_reasoning_effort || "medium"}`
+      : `mode=auto | primary=${p.auto_primary_model} | review=${p.auto_review_model || "same"} | stages(plan=${p.auto_effort_by_stage.plan}, execute=${p.auto_effort_by_stage.execute}, review=${p.auto_effort_by_stage.review})`;
+  const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
+  return [
+    `[Codex Session Config | session_key=${key}]`,
+    `codex_enabled=true | strategy=${strat} | ${modelSummary}${noteLine}`,
+    `Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
+  ].join("\n");
+}
+
+async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
+  try {
+    const caps = app.getHostCapabilities();
+    if (!caps?.updateModelContext) return false;
+    if (p.has_session_override && p.session_key) {
+      await app.updateModelContext({
+        content: [{ type: "text", text: buildModelContextText(p.session_key, p) }],
+      });
+    } else {
+      await app.updateModelContext({ content: [] });
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
   const src = raw || {};
   const stg = src.auto_effort_by_stage;
   return {
+    codex_enabled: src.codex_enabled !== false,
     delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
     mode: src.mode === "manual" ? "manual" : "auto",
     manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
@@ -361,10 +372,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
-    prefs_scope: src.prefs_scope === "project" ? "project" : "global",
-    scope_cwd: src.scope_cwd ?? null,
-    has_project_override: Boolean(src.has_project_override),
-    project_overrides_keys: Array.isArray(src.project_overrides_keys) ? src.project_overrides_keys : [],
+    prefs_scope: src.prefs_scope === "session" ? "session" : "global",
+    session_key: src.session_key ?? null,
+    has_session_override: Boolean(src.has_session_override),
+    session_override_count: Number(src.session_override_count ?? 0),
   };
 }
 
@@ -535,62 +546,30 @@ function renderHeaderPills(): void {
     );
   }
 
-  const strategyTag =
-    prefsData.delegation_strategy === "codex_first" ? t("sbPillCodexFirstTag") : t("sbPillBalancedTag");
-  const baseModeLabel =
-    prefsData.mode === "manual"
-      ? t("sbPillManual", {
-          model: shortModelName(prefsData.manual_model),
-          effort: prefsData.manual_reasoning_effort || "medium",
-        })
-      : t("sbPillAuto", { model: shortModelName(prefsData.auto_primary_model) });
-  const modeLabel = `${strategyTag} · ${baseModeLabel}`;
+  let modeLabel: string;
+  let pillToneStyle = "";
+  if (!prefsData.codex_enabled) {
+    modeLabel = t("sbCodexDisabledPill");
+    pillToneStyle = "opacity:0.75;color:var(--fg-muted);";
+  } else {
+    const strategyTag =
+      prefsData.delegation_strategy === "codex_first" ? t("sbPillCodexFirstTag") : t("sbPillBalancedTag");
+    const baseModeLabel =
+      prefsData.mode === "manual"
+        ? t("sbPillManual", {
+            model: shortModelName(prefsData.manual_model),
+            effort: prefsData.manual_reasoning_effort || "medium",
+          })
+        : t("sbPillAuto", { model: shortModelName(prefsData.auto_primary_model) });
+    modeLabel = `${strategyTag} · ${baseModeLabel}`;
+  }
   parts.push(
-    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" style="height:auto;min-height:24px;padding-block:3px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;line-height:1.3;" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" style="height:auto;min-height:24px;padding-block:3px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;line-height:1.3;${pillToneStyle}" title="${escapeHtml(t("sbModelDrawerTitle"))}">
       <span>${escapeHtml(modeLabel)}</span>
     </button>`,
   );
 
   el.innerHTML = parts.join("");
-}
-
-function renderScopeSelect(): void {
-  const sel = document.getElementById("sb-scope-select") as HTMLSelectElement | null;
-  if (!sel) return;
-  const projects = new Map<string, string>();
-  const customSet = new Set((prefsData.project_overrides_keys || []).map((k) => normCwdKey(k)));
-  for (const list of [snapshot?.active_calls || [], snapshot?.history || []]) {
-    for (const rec of list) {
-      const key = normCwdKey(rec.cwd);
-      if (key) {
-        if (rec.cwd && !scopeRawCwdByKey.has(key)) scopeRawCwdByKey.set(key, rec.cwd);
-        if (!projects.has(key)) {
-          projects.set(key, projectDisplayName(rec.cwd));
-        }
-      }
-    }
-  }
-  for (const rawKey of prefsData.project_overrides_keys || []) {
-    const key = normCwdKey(rawKey);
-    if (key) {
-      if (!scopeRawCwdByKey.has(key)) scopeRawCwdByKey.set(key, rawKey);
-      if (!projects.has(key)) projects.set(key, projectDisplayName(rawKey));
-    }
-  }
-  if (projectScope !== "__session__" && projectScope !== "__all__" && !projects.has(projectScope)) {
-    projects.set(projectScope, projectDisplayName(projectScope));
-  }
-  const options: string[] = [
-    `<option value="__session__" ${projectScope === "__session__" ? "selected" : ""}>${escapeHtml(t("sbScopeSession"))}</option>`,
-    `<option value="__all__" ${projectScope === "__all__" ? "selected" : ""}>${escapeHtml(t("sbScopeAll"))}</option>`,
-  ];
-  for (const [key, label] of projects.entries()) {
-    const suffix = customSet.has(key) ? t("sbScopeCustomSuffix") : "";
-    options.push(
-      `<option value="${escapeHtml(key)}" ${projectScope === key ? "selected" : ""}>${escapeHtml(label + suffix)}</option>`,
-    );
-  }
-  sel.innerHTML = options.join("");
 }
 
 function renderQuotaWindowBox(label: string, win: QuotaWindow, isShort: boolean): string {
@@ -770,36 +749,50 @@ function renderDrawer(): void {
     `;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
-  const scopeCwd = activeScopeCwd();
-  const scopeBadge = scopeCwd
-    ? t("sbScopeBadgeProject", { project: projectDisplayName(scopeCwd) })
-    : t("sbScopeBadgeGlobal");
+  const isEnabled = draftPrefs.codex_enabled !== false;
+  const isCustomSession = Boolean(prefsData.has_session_override);
+  const scopeBadge = isCustomSession ? t("sbSessionScopeCustom") : t("sbSessionScopeGlobal");
+  const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
+
+  const strategyAndModelHtml = isEnabled
+    ? `
+      <div class="sb-desc">${escapeHtml(t("sbCodexEnabledHint"))}</div>
+      <div class="sb-divider"></div>
+      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
+      <div class="sb-seg">
+        <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
+        <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+      </div>
+      <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</div>
+      <div class="sb-divider"></div>
+      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
+      <div class="sb-seg">
+        <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
+        <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
+      </div>
+      ${modeFieldsHtml}`
+    : `<div class="sb-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</div>`;
+
   host.innerHTML = `<div class="sb-drawer">
     <div class="sb-drawer-head">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
-        <span class="pill ${prefsData.has_project_override ? "pill-accent" : ""}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
+        <span class="pill ${isCustomSession ? "pill-accent" : ""}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
       </div>
       <div class="sb-drawer-actions">
         <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
       </div>
     </div>
-    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
+    <div class="sb-desc">${escapeHtml(scopeHint)}</div>
+    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
     <div class="sb-seg">
-      <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
-      <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+      <button type="button" class="sb-seg-btn ${isEnabled ? "is-active" : ""}" data-set-enabled="true">${escapeHtml(t("sbCodexEnableBtn"))}</button>
+      <button type="button" class="sb-seg-btn ${!isEnabled ? "is-active" : ""}" data-set-enabled="false">${escapeHtml(t("sbCodexDisableBtn"))}</button>
     </div>
-    <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</div>
-    <div class="sb-divider"></div>
-    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
-    <div class="sb-seg">
-      <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
-      <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
-    </div>
-    ${modeFieldsHtml}
+    ${strategyAndModelHtml}
     <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
-      ${scopeCwd && prefsData.has_project_override ? `<button type="button" class="btn btn-subtle" id="sb-reset-project-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetProjectPrefs"))}</button>` : ""}
-      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
+      ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
+      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
     </div>
   </div>`;
 }
@@ -818,7 +811,6 @@ function mountShell(): void {
         </div>
         <div class="sb-head-pills" id="sb-head-pills"></div>
         <div class="controls">
-          <select id="sb-scope-select" class="sb-scope-select" title="Project scope"></select>
           <button type="button" class="btn btn-subtle" id="sb-copy-thread" hidden>${ICONS.copy}<span>Thread</span></button>
           ${renderLangButton()}
         </div>
@@ -850,7 +842,6 @@ function mountShell(): void {
     }
   }
   renderHeaderPills();
-  renderScopeSelect();
   renderDrawer();
   renderState(true);
 }
@@ -909,12 +900,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (titleEl) titleEl.textContent = t("orbIdle");
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
-      promptEl.textContent =
-        projectScope === "__session__"
-          ? t("sbScopeIdleSub")
-          : projectScope !== "__all__"
-            ? t("sbScopeProjectIdleSub", { project: projectDisplayName(projectScope) })
-            : t("orbIdleSub");
+      promptEl.textContent = !prefsData.codex_enabled ? t("sbCodexDisabledDesc") : t("sbSessionIdleNoCall");
     }
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
@@ -1016,7 +1002,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
       .filter(Boolean)
       .join(" · ");
     const right =
-      isRunning && rec.job_id
+      isRunning && rec.job_id && currentSessionKey && rec.session_key === currentSessionKey
         ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
         : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
     footEl.innerHTML = `<span>${escapeHtml(left || rec.tool)}</span>${right}`;
@@ -1032,57 +1018,26 @@ function renderState(force = false): void {
   const activeCalls = snapshot.active_calls || [];
   const historyCalls = snapshot.history || [];
 
-  renderScopeSelect();
-
-  if (projectScope === "__session__") {
-    // Current Session mode: stay clean idle on fresh windows, then lock to this project
-    // on the first active or newly-finished call without auto-following other projects later.
-    const live = activeCalls[0];
-    if (live) {
-      const key = normCwdKey(live.cwd);
-      if (key) {
-        if (live.cwd) scopeRawCwdByKey.set(key, live.cwd);
-        saveProjectScope(key);
-        renderScopeSelect();
-        void fetchPrefs(true);
-      }
-      renderRecord(live, true, force);
+  if (currentSessionKey) {
+    // Strictly isolate task display & cancellation to this conversation's session_key.
+    const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
+    if (scopedActive) {
+      renderRecord(scopedActive, true, force);
       return;
     }
-    const recentInSession = historyCalls.find((r) => recordTimeMs(r) >= sessionStartMs - 1500);
-    if (recentInSession) {
-      const key = normCwdKey(recentInSession.cwd);
-      if (key) {
-        if (recentInSession.cwd) scopeRawCwdByKey.set(key, recentInSession.cwd);
-        saveProjectScope(key);
-        renderScopeSelect();
-        void fetchPrefs(true);
-      }
-      renderRecord(recentInSession, false, force);
-      return;
-    }
-    renderRecord(null, false, force);
+    const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
+    renderRecord(scopedLatest, false, force);
     return;
   }
 
-  if (projectScope === "__all__") {
-    const active = activeCalls[0];
-    if (active) {
-      renderRecord(active, true, force);
-      return;
-    }
-    renderRecord(historyCalls[0] || null, false, force);
+  // Following global (no custom session_key): only show unbound calls started in this pane's session.
+  const unboundActive = activeCalls.find((r) => !r.session_key && recordTimeMs(r) >= sessionStartMs - 1500);
+  if (unboundActive) {
+    renderRecord(unboundActive, true, force);
     return;
   }
-
-  // Project-scoped view: only show active/latest record belonging to this project's cwd.
-  const scopedActive = activeCalls.find((r) => normCwdKey(r.cwd) === projectScope);
-  if (scopedActive) {
-    renderRecord(scopedActive, true, force);
-    return;
-  }
-  const scopedLatest = historyCalls.find((r) => normCwdKey(r.cwd) === projectScope) || null;
-  renderRecord(scopedLatest, false, force);
+  const unboundRecent = historyCalls.find((r) => !r.session_key && recordTimeMs(r) >= sessionStartMs - 1500) || null;
+  renderRecord(unboundRecent, false, force);
 }
 
 async function fetchTelemetry(): Promise<void> {
@@ -1170,7 +1125,7 @@ async function fetchQuota(force = false): Promise<void> {
 
 async function fetchPrefs(resetDraft = false): Promise<void> {
   const seq = ++prefsReqSeq;
-  const cwd = activeScopeCwd();
+  const sessionKey = currentSessionKey;
   if (resetDraft) {
     prefsLoading = true;
     prefsLoadFailed = false;
@@ -1179,7 +1134,7 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
   try {
     const res = await app.callServerTool({
       name: "codex_app_get_prefs",
-      arguments: cwd ? { cwd } : {},
+      arguments: sessionKey ? { session_key: sessionKey } : {},
     });
     if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
@@ -1190,7 +1145,6 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();
-      renderScopeSelect();
     } else if (resetDraft) {
       prefsLoadFailed = true;
     }
@@ -1209,9 +1163,14 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
   }
 }
 
-async function fetchModels(): Promise<void> {
+async function fetchModels(forceForEnable = false): Promise<void> {
+  if (!forceForEnable && !prefsData.codex_enabled) return;
+  const sessionKey = currentSessionKey;
   try {
-    const res = await app.callServerTool({ name: "codex_app_models", arguments: {} });
+    const res = await app.callServerTool({
+      name: "codex_app_models",
+      arguments: sessionKey ? { session_key: sessionKey } : {},
+    });
     const data = extractStructuredPayload<ModelListPayload>(res);
     if (data?.models?.length) {
       modelList = data.models;
@@ -1230,24 +1189,42 @@ async function savePrefs(
   options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
-  const startScope = projectScope;
   try {
     const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
-    if (!options.accountOnly && (seq !== prefsReqSeq || startScope !== projectScope)) return false;
+    if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       const normalized = normalizePrefs(data);
+      let contextSynced = true;
       if (options.accountOnly) {
         prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
+        if (normalized.has_session_override && normalized.session_key) {
+          currentSessionKey = normalized.session_key;
+        } else if (!normalized.has_session_override) {
+          currentSessionKey = null;
+        }
         draftPrefs = structuredClone(prefsData);
+        contextSynced = await syncConversationContext(prefsData);
+        if (!prefsData.has_session_override) {
+          contextClearPending = !contextSynced;
+        } else {
+          contextClearPending = false;
+        }
+        if (prefsData.codex_enabled && !modelList.length) {
+          void fetchModels(true);
+        }
       }
       renderHeaderPills();
-      renderScopeSelect();
       renderDrawer();
+      renderState(true);
+      if (!contextSynced) {
+        showToast(t("sbContextBindFailed"));
+        return false;
+      }
       showToast(options.toastOnSuccess || t("sbSavedToast"));
       return true;
     } else {
@@ -1326,12 +1303,6 @@ root.addEventListener("input", () => {
 root.addEventListener("change", (event) => {
   const target = event.target as HTMLInputElement | HTMLSelectElement | null;
   if (!target) return;
-  if (target.id === "sb-scope-select") {
-    saveProjectScope(target.value);
-    renderState(true);
-    void fetchPrefs(true);
-    return;
-  }
   syncDraftFromDom();
   if (target.id === "sb-manual-model") {
     const supported = getSupportedEfforts(target.value);
@@ -1371,7 +1342,18 @@ root.addEventListener("click", async (event) => {
     renderHeaderPills();
     renderDrawer();
     if (activeDrawer === "quota") void fetchQuota(false);
-    if (activeDrawer === "model" && !modelList.length) void fetchModels();
+    if (activeDrawer === "model") {
+      void fetchPrefs(true).then(() => {
+        if (prefsData.codex_enabled && !modelList.length) void fetchModels(false);
+      });
+    }
+    return;
+  }
+  if (button.dataset.setEnabled !== undefined) {
+    syncDraftFromDom();
+    draftPrefs.codex_enabled = button.dataset.setEnabled !== "false";
+    renderDrawer();
+    if (draftPrefs.codex_enabled && !modelList.length) void fetchModels(true);
     return;
   }
   if (button.hasAttribute("data-close-drawer")) {
@@ -1450,25 +1432,39 @@ root.addEventListener("click", async (event) => {
     );
     return;
   }
-  if (button.id === "sb-reset-project-prefs") {
+  if (button.id === "sb-reset-session-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
-    const scopeCwd = activeScopeCwd();
-    if (!scopeCwd) return;
+    if (!currentSessionKey) {
+      if (contextClearPending) {
+        const cleared = await syncConversationContext(prefsData);
+        contextClearPending = !cleared;
+        renderDrawer();
+        showToast(cleared ? t("sbResetSessionDone") : t("sbContextBindFailed"));
+      }
+      return;
+    }
     await savePrefs(
-      { scope_cwd: scopeCwd, reset_project_override: true },
-      { toastOnSuccess: t("sbResetProjectDone") },
+      { session_key: currentSessionKey, reset_session_override: true },
+      { toastOnSuccess: t("sbResetSessionDone") },
     );
     return;
   }
   if (button.id === "sb-save-model-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
-    const scopeCwd = activeScopeCwd();
-    const scopePatch = scopeCwd ? { scope_cwd: scopeCwd } : {};
+    const sessionKey = currentSessionKey || generateSessionKey();
+    if (!draftPrefs.codex_enabled) {
+      await savePrefs({
+        session_key: sessionKey,
+        codex_enabled: false,
+      });
+      return;
+    }
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await savePrefs({
-        ...scopePatch,
+        session_key: sessionKey,
+        codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "manual",
         manual_model: m,
@@ -1483,7 +1479,8 @@ root.addEventListener("click", async (event) => {
       const blockHigh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
       const note = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await savePrefs({
-        ...scopePatch,
+        session_key: sessionKey,
+        codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "auto",
         auto_primary_model: primary,
@@ -1535,18 +1532,52 @@ window.setInterval(() => {
   if (!document.hidden) void fetchQuota(false);
 }, 60000);
 
+window.setInterval(() => {
+  if (!document.hidden && !activeDrawer) void fetchPrefs(false);
+}, 15000);
+
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     void fetchTelemetry();
-    void fetchQuota(false);
+    if (prefsData.codex_enabled) void fetchQuota(false);
+    if (!activeDrawer) void fetchPrefs(false);
   }
 });
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<TelemetrySnapshot>(result);
+  const data = extractStructuredPayload<
+    TelemetrySnapshot & { session_key?: string | null; prefs?: Partial<UserPrefsPayload> }
+  >(result);
   if (data) {
     snapshot = data;
-    renderState();
+    if ("session_key" in data || data.prefs) {
+      const prevKey = currentSessionKey;
+      const wasLoading = prefsLoading;
+      ++prefsReqSeq;
+      prefsLoading = false;
+      prefsLoadFailed = false;
+      if (data.prefs) {
+        prefsData = normalizePrefs(data.prefs);
+        currentSessionKey =
+          prefsData.has_session_override && prefsData.session_key
+            ? prefsData.session_key
+            : typeof data.session_key === "string" && data.session_key
+              ? data.session_key
+              : null;
+        if (!activeDrawer || wasLoading || currentSessionKey !== prevKey) {
+          draftPrefs = structuredClone(prefsData);
+        }
+        renderHeaderPills();
+        if (activeDrawer) renderDrawer();
+      } else if (typeof data.session_key === "string" && data.session_key) {
+        currentSessionKey = data.session_key;
+        void fetchPrefs(true);
+      } else {
+        currentSessionKey = null;
+        void fetchPrefs(true);
+      }
+    }
+    renderState(true);
   }
 };
 
@@ -1560,6 +1591,8 @@ await app.connect();
 applyThemeFromContext(app.getHostContext());
 orb?.redraw();
 void fetchTelemetry();
-void fetchQuota(false);
-void fetchPrefs();
-void fetchModels();
+void fetchPrefs().then(() => {
+  if (prefsData.codex_enabled) {
+    void fetchQuota(false);
+  }
+});

@@ -23,16 +23,21 @@
 
 ## Key Enhancements in This Fork (v2.3 Governance & Orchestration Edition)
 
-### 1. Two-Layer Orthogonal Orchestration Control (Per-Project Overrides · Synced Across Sidebar & Monitor)
+### 1. Per-Conversation Native Isolation, Codex Switch & Two-Layer Orchestration
 
-Decouples **task routing** from **model & reasoning configuration** with **Global Default + per-project (`cwd`) overrides** (account-wide reset-credit policy & update check stay global), surfaced to the planner via `codex_list_models(cwd).user_prefs`:
+Cleanly separates **Global Defaults (Codex Monitor)** from **Per-Conversation Overrides (Codex Status sidebar)** using Antigravity's native MCP App `updateModelContext` bridge — no manual project selection or path pasting required, even when multiple conversations run inside the same repo:
+
+- **New Conversations Inherit Global Defaults**: Fresh and following conversations stay synced with **Codex Monitor** global defaults;
+- **One-Click Conversation Override (Independent-First)**: Applying changes in the right **Codex Status** pane snapshots an isolated server-side profile (`session_overrides[session_key]`) and attaches it natively to that conversation via `updateModelContext`; click **Follow Global** anytime to revert;
+- **Enable / Disable Codex Switch (3-Level Guard)**: Toggle Codex on/off globally or per conversation (backend hard-blocks all 5 execution tools with `CODEX_DISABLED` and skips spawning `codex.exe`); when enabled, Antigravity Low-tier sessions automatically short-circuit without calling Codex.
 
 | Control Layer | Mode | Behavior & Use Case |
 | :--- | :--- | :--- |
-| **Task Routing Strategy** (Per-Project) | **Efficiency-First** (Default) | Antigravity + `codex_ask` dual-plan synthesis & approval → Antigravity writes UI/copy, Codex executes backend/logic/tests → Antigravity runs tests & `codex_review` runs isolated review |
-| **Task Routing Strategy** (Per-Project) | **Codex-First** | Dual-plan synthesis & user approval, then all coding/refactoring/testing goes to Codex; Antigravity verifies diffs & tests and requests rework if needed |
-| **Model & Reasoning Configuration** (Per-Project) | **Tiered Orchestration** (Default) | Maps reasoning effort to 3 clear workflow stages — **Plan (`codex_ask`)**, **Execute (`codex_run_task`/`start_task`)**, **Review (`codex_review`)** — with custom review model, high-cost guard & planner note |
-| **Model & Reasoning Configuration** (Per-Project) | **Fixed Model** | Always uses a single fixed Codex model and reasoning effort across every call, without stage switching |
+| **Codex Model Switch** | **Enable / Disable Codex** | Hard-disables all Codex execution when off; when on, follows the routing strategy below (auto-skipped on Antigravity Low tier) |
+| **Task Routing Strategy** | **Efficiency-First** (Default) | Antigravity + `codex_ask` dual-plan synthesis & approval → Antigravity writes UI/copy, Codex executes backend/logic/tests → Antigravity runs tests & `codex_review` runs isolated review |
+| **Task Routing Strategy** | **Codex-First** | Dual-plan synthesis & user approval, then all coding/refactoring/testing goes to Codex; Antigravity verifies diffs & tests and requests rework if needed |
+| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default) | Maps reasoning effort to 3 clear workflow stages — **Plan (`codex_ask`)**, **Execute (`codex_run_task`/`start_task`)**, **Review (`codex_review`)** — with custom review model, high-cost guard & planner note |
+| **Model & Reasoning Configuration** | **Fixed Model** | Always uses a single fixed Codex model and reasoning effort across every call, without stage switching |
 
 ### 2. Isolated Read-Only Code Review (`codex_review`)
 - Always spawns a brand-new isolated `read-only` thread (never reuses coding thread history), capped at 2 review rounds by default.

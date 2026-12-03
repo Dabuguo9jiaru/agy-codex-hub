@@ -10,7 +10,7 @@ import threading
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
-from codex_mcp.prefs import PREFS_UPDATE_SCHEMA
+from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, validate_session_key
 from codex_mcp.updater import apply_update, check_for_updates
 
 
@@ -50,7 +50,7 @@ TOOLS: list[dict[str, Any]] = [
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"cwd": {"type": "string"}},
+            "properties": {"session_key": {"type": "string"}},
             "additionalProperties": False,
         },
         "annotations": {
@@ -70,6 +70,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
+                "session_key": {"type": "string"},
                 "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
                 "reasoning_effort": {
                     "type": "string",
@@ -102,6 +103,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
+                "session_key": {"type": "string"},
                 "model": {"type": "string", "description": "Optional Codex model id."},
                 "reasoning_effort": {
                     "type": "string",
@@ -153,6 +155,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
                 "cwd": {"type": "string", "minLength": 1},
+                "session_key": {"type": "string"},
                 "model": {"type": "string"},
                 "reasoning_effort": {
                     "type": "string",
@@ -204,6 +207,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
                 "acceptance_criteria": {"type": "string", "minLength": 1, "description": "Explicit checklist of acceptance criteria to verify."},
+                "session_key": {"type": "string"},
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -241,6 +245,7 @@ TOOLS: list[dict[str, Any]] = [
                 "prompt": {"type": "string", "minLength": 1, "description": "Visual requirements for the image."},
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
                 "output_dir": {"type": "string", "default": "images", "description": "Relative output directory inside cwd."},
+                "session_key": {"type": "string"},
                 "variants": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
                 "purpose": {"type": "string", "enum": ["reference", "illustration"], "default": "illustration"},
                 "model": {"type": "string"},
@@ -341,7 +346,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Open the minimalist right-pane Codex execution status monitor showing only live task progress and steps.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {"session_key": {"type": "string"}},
             "additionalProperties": False,
         },
         "annotations": {
@@ -457,7 +462,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Read the user's Codex model, orchestration and reset-credit preferences.",
         "inputSchema": {
             "type": "object",
-            "properties": {"cwd": {"type": "string"}},
+            "properties": {"session_key": {"type": "string"}},
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True},
@@ -470,8 +475,8 @@ TOOLS: list[dict[str, Any]] = [
             **PREFS_UPDATE_SCHEMA,
             "properties": {
                 **PREFS_UPDATE_SCHEMA["properties"],
-                "scope_cwd": {"type": "string"},
-                "reset_project_override": {"type": "boolean"},
+                "session_key": {"type": "string"},
+                "reset_session_override": {"type": "boolean"},
             },
         },
         "_meta": {"ui": {"visibility": ["app"]}},
@@ -627,6 +632,10 @@ def _optional_str(args: dict[str, Any], key: str) -> str | None:
     return _require_str(args, key) if key in args else None
 
 
+def _optional_session_key(args: dict[str, Any]) -> str | None:
+    return validate_session_key(args["session_key"]) if "session_key" in args else None
+
+
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     raw = args.get("timeout_sec")
     if raw is None:
@@ -649,7 +658,7 @@ def _optional_str_list(args: dict[str, Any], key: str) -> list[str] | None:
 
 def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
     if name in {"codex_list_models", "codex_app_models"}:
-        return client.list_models(cwd=_optional_str(args, "cwd"))
+        return client.list_models(session_key=_optional_session_key(args))
     if name == "codex_ask":
         return client.ask(
             prompt=_require_str(args, "prompt"),
@@ -657,6 +666,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
             cwd=_optional_str(args, "cwd"),
+            session_key=_optional_session_key(args),
             allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 3600),
         )
@@ -664,6 +674,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         return client.run_task(
             prompt=_require_str(args, "prompt"),
             cwd=_require_str(args, "cwd"),
+            session_key=_optional_session_key(args),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
@@ -678,6 +689,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         return client.start_task(
             prompt=_require_str(args, "prompt"),
             cwd=_require_str(args, "cwd"),
+            session_key=_optional_session_key(args),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             sandbox=args.get("sandbox", "workspace-write"),
@@ -695,6 +707,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         return client.review(
             cwd=_require_str(args, "cwd"),
             acceptance_criteria=_require_str(args, "acceptance_criteria"),
+            session_key=_optional_session_key(args),
             paths=_optional_str_list(args, "paths"),
             base_ref=args.get("base_ref"),
             model=args.get("model"),
@@ -711,6 +724,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             prompt=_require_str(args, "prompt"),
             cwd=_require_str(args, "cwd"),
             output_dir=args.get("output_dir") or "images",
+            session_key=_optional_session_key(args),
             variants=raw_variants,
             purpose=args.get("purpose") or "illustration",
             model=args.get("model"),
@@ -735,6 +749,11 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             raise ValueError("Parameter 'limit' must be an integer between 1 and 200.")
         else:
             limit = raw_limit
+        if name == "codex_open_status":
+            prefs = client.get_prefs(session_key=_optional_session_key(args))
+            session_key = prefs["session_key"]
+            snapshot = client.get_telemetry(limit=limit, session_key=session_key, session_only=True)
+            return {**snapshot, "session_key": session_key, "prefs": prefs}
         return client.get_telemetry(limit=limit)
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
@@ -749,14 +768,19 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
         )
     if name == "codex_app_get_prefs":
-        return client.get_prefs(cwd=_optional_str(args, "cwd"))
+        return client.get_prefs(session_key=_optional_session_key(args))
     if name == "codex_app_set_prefs":
-        scope_cwd = _optional_str(args, "scope_cwd")
-        reset_project_override = _optional_bool(args, "reset_project_override")
-        updates = {key: value for key, value in args.items() if key not in {"scope_cwd", "reset_project_override"}}
-        if reset_project_override and (scope_cwd is None or updates):
-            raise ValueError("reset_project_override requires scope_cwd and no preference updates.")
-        return client.set_prefs(updates, scope_cwd=scope_cwd, reset_project_override=reset_project_override)
+        session_key = _optional_session_key(args)
+        reset_session_override = _optional_bool(args, "reset_session_override")
+        updates = {key: value for key, value in args.items() if key not in {"session_key", "reset_session_override"}}
+        unknown = updates.keys() - PREFS_UPDATE_SCHEMA["properties"].keys()
+        if unknown:
+            raise ValueError(f"Unknown preference: {', '.join(sorted(unknown))}")
+        if "codex_enabled" in updates:
+            _optional_bool(updates, "codex_enabled")
+        if reset_session_override and (session_key is None or updates):
+            raise ValueError("reset_session_override requires session_key and no preference updates.")
+        return client.set_prefs(updates, session_key=session_key, reset_session_override=reset_session_override)
     if name == "codex_app_check_update":
         fetch_flag = _optional_bool(args, "fetch")
         return check_for_updates(REPO_ROOT, fetch=True if fetch_flag is None else fetch_flag)

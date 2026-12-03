@@ -57,12 +57,14 @@ class TelemetryStore:
         prompt: str,
         thread_id: str | None = None,
         job_id: str | None = None,
+        session_key: str | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
         entry: dict[str, Any] = {
             "call_id": call_id,
             "job_id": job_id,
+            "session_key": session_key,
             "tool": tool,
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
@@ -124,6 +126,7 @@ class TelemetryStore:
             record: dict[str, Any] = {
                 "call_id": call_id,
                 "job_id": active.get("job_id"),
+                "session_key": active.get("session_key"),
                 "timestamp": active.get("timestamp") or now_dt.isoformat(timespec="seconds"),
                 "date": now_dt.strftime("%Y-%m-%d"),
                 "tool": active.get("tool") or "codex_ask",
@@ -182,6 +185,7 @@ class TelemetryStore:
                 try:
                     item = json.loads(line)
                     if isinstance(item, dict):
+                        item.setdefault("session_key", None)
                         records.append(item)
                 except ValueError:
                     continue
@@ -192,7 +196,10 @@ class TelemetryStore:
         self._cached_records = records
         return list(records)
 
-    def get_snapshot(self, *, limit: int = 50, defaults: dict[str, Any] | None = None) -> dict[str, Any]:
+    def get_snapshot(
+        self, *, limit: int = 50, defaults: dict[str, Any] | None = None,
+        session_key: str | None = None, session_only: bool = False,
+    ) -> dict[str, Any]:
         today = datetime.now().astimezone().date()
         today_str = today.isoformat()
         daily = {}
@@ -204,6 +211,8 @@ class TelemetryStore:
             now_mono = time.monotonic()
             active_calls: list[dict[str, Any]] = []
             for entry in self._active.values():
+                if session_only and entry["session_key"] != session_key:
+                    continue
                 snap = dict(entry)
                 snap["steps"] = [dict(step) for step in entry["steps"]]
                 started = snap.pop("started_mono", now_mono)
@@ -211,6 +220,8 @@ class TelemetryStore:
                 active_calls.append(snap)
             records = self._read_records_locked()
 
+        if session_only:
+            records = [record for record in records if record["session_key"] == session_key]
         active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
 
         total_calls = len(records)

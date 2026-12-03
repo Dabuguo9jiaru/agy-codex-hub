@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import atexit
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
@@ -138,18 +138,23 @@ class CodexAppServerClient:
             primary = prefs["manual_model"].strip() or primary
         return {**prefs, "primary_model": primary, "effective_mode": prefs["mode"]}
 
-    def get_prefs(self, cwd: str | None = None) -> dict[str, Any]:
-        return self._with_effective_prefs(read_prefs(self._prefs_path, cwd=cwd))
+    def get_prefs(self, session_key: str | None = None) -> dict[str, Any]:
+        return self._with_effective_prefs(read_prefs(self._prefs_path, session_key=session_key))
 
     def set_prefs(
         self,
         updates: dict[str, Any],
-        scope_cwd: str | None = None,
-        reset_project_override: bool = False,
+        session_key: str | None = None,
+        reset_session_override: bool = False,
     ) -> dict[str, Any]:
         return self._with_effective_prefs(write_prefs(
-            self._prefs_path, updates, scope_cwd=scope_cwd, reset_project_override=reset_project_override
+            self._prefs_path, updates, session_key=session_key, reset_session_override=reset_session_override
         ))
+
+    @staticmethod
+    def _ensure_codex_enabled(prefs: dict[str, Any], session_key: str | None = None) -> None:
+        if prefs["codex_enabled"] is False:
+            raise RuntimeError("CODEX_DISABLED: Codex is disabled for this session/global configuration.")
 
     def _high_cost_tokens(self) -> tuple[str, ...]:
         raw = os.environ.get("CODEX_HIGH_COST_MODELS", "").strip()
@@ -174,10 +179,9 @@ class CodexAppServerClient:
         reasoning_effort: str | None,
         *,
         stage: Literal["plan", "execute", "review"],
-        cwd: str | None = None,
+        prefs: dict[str, Any],
         allow_high_cost_model: bool = False,
     ) -> tuple[str, str | None]:
-        prefs = self.get_prefs(cwd=cwd)
         primary = prefs["primary_model"]
         if prefs["mode"] == "manual":
             return primary, prefs["manual_reasoning_effort"]
@@ -542,10 +546,24 @@ class CodexAppServerClient:
             shutil.rmtree(self._ask_cwd, ignore_errors=True)
             self._ask_cwd = None
 
-    def list_models(self, cwd: str | None = None) -> dict[str, Any]:
-        prefs = self.get_prefs(cwd=cwd)
-        self.ensure_started()
+    def list_models(self, session_key: str | None = None) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
         defaults = read_codex_defaults()
+        configured = {
+            "configured_default_model": defaults.get("default_model"),
+            "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
+            "user_prefs": prefs,
+            "codex_enabled": prefs["codex_enabled"],
+        }
+        if prefs["codex_enabled"] is False:
+            return {
+                **configured,
+                "codex_exe": self._resolved_exe,
+                "user_agent": self._user_agent,
+                "account": {"type": self._account.get("type"), "plan_type": self._account.get("planType")},
+                "models": [],
+            }
+        self.ensure_started()
         live = self._request("model/list", {}, timeout_sec=15.0)
         cached = defaults.get("cached_models") or {}
 
@@ -576,16 +594,14 @@ class CodexAppServerClient:
             )
 
         return {
+            **configured,
             "codex_exe": self.codex_exe,
             "user_agent": self._user_agent,
             "account": {
                 "type": self._account.get("type"),
                 "plan_type": self._account.get("planType"),
             },
-            "configured_default_model": defaults.get("default_model"),
-            "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "models": models,
-            "user_prefs": prefs,
         }
 
     def run_doctor(self) -> dict[str, Any]:
@@ -786,10 +802,13 @@ class CodexAppServerClient:
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        before_turn: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
 
+        if before_turn is not None:
+            before_turn()
         self.ensure_started()
         t0 = time.monotonic()
         tid, meta = self._start_or_resume_thread(
@@ -806,7 +825,8 @@ class CodexAppServerClient:
 
         with self._thread_turn_lock(tid if not thread_id else None):
             return self._run_turn(
-                tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb
+                tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb,
+                before_turn=before_turn,
             )
 
     def _run_turn(
@@ -822,6 +842,8 @@ class CodexAppServerClient:
         t0: float,
         progress_cb: Any,
         milestone_cb: Any,
+        *,
+        before_turn: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         effective_model = model or meta.get("model")
         effective_effort = reasoning_effort or meta.get("reasoning_effort")
@@ -845,6 +867,8 @@ class CodexAppServerClient:
             if reasoning_effort:
                 turn_params["effort"] = reasoning_effort
 
+            if before_turn is not None:
+                before_turn()
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
             turn_id = (turn_res.get("turn") or {}).get("id")
             if progress_cb:
@@ -973,7 +997,10 @@ class CodexAppServerClient:
         cwd: str | None = None,
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key)
         if thread_id:
             tracked = self._get_thread_metadata(thread_id)
             self._check_read_only_thread(thread_id, tracked)
@@ -985,13 +1012,14 @@ class CodexAppServerClient:
             cwd = thread_cwd
 
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, stage="plan", cwd=cwd, allow_high_cost_model=allow_high_cost_model
+            model, reasoning_effort, stage="plan", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_ask",
+            session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox="read-only",
@@ -1056,12 +1084,15 @@ class CodexAppServerClient:
         task_tier: str = "complex",
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
+        session_key: str | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
         _execution_options: tuple[str, str | None] | None = None,
     ) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key)
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if task_tier not in {"simple", "medium", "complex"}:
@@ -1069,7 +1100,7 @@ class CodexAppServerClient:
         if thread_id:
             self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
         guarded_model, reasoning_effort = _execution_options or self._resolve_execution_options(
-            model, reasoning_effort, stage="execute", cwd=cwd, allow_high_cost_model=allow_high_cost_model
+            model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
         effective_prompt = self._augment_scoped_prompt(prompt, allowed_paths, forbidden_paths)
@@ -1077,6 +1108,7 @@ class CodexAppServerClient:
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool=_telemetry_tool,
+            session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox=sandbox,
@@ -1097,6 +1129,9 @@ class CodexAppServerClient:
             if milestone_cb:
                 milestone_cb(kind, label)
 
+        def _recheck_enabled() -> None:
+            self._ensure_codex_enabled(self.get_prefs(session_key=session_key), session_key)
+
         try:
             with self._write_scope_guard(cwd, sandbox, allowed_paths), self._thread_turn_lock(thread_id):
                 before_map = get_git_status_map(cwd)
@@ -1110,6 +1145,7 @@ class CodexAppServerClient:
                     timeout_sec=effective_timeout,
                     progress_cb=_combined_progress,
                     milestone_cb=_combined_milestone,
+                    before_turn=_recheck_enabled if _job_id is not None else None,
                 )
                 result.update(
                     compute_git_delta(
@@ -1160,7 +1196,10 @@ class CodexAppServerClient:
         task_tier: str = "complex",
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key)
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if sandbox not in {"read-only", "workspace-write"}:
@@ -1170,7 +1209,7 @@ class CodexAppServerClient:
         if thread_id:
             self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, stage="execute", cwd=cwd, allow_high_cost_model=allow_high_cost_model
+            model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
         if sandbox == "workspace-write":
             root, norm_allowed = self._workspace_write_scope(cwd, allowed_paths)
@@ -1239,6 +1278,7 @@ class CodexAppServerClient:
                     allowed_paths=allowed_paths,
                     forbidden_paths=forbidden_paths,
                     timeout_sec=effective_timeout,
+                    session_key=session_key,
                     progress_cb=_on_progress,
                     milestone_cb=_on_milestone,
                     _telemetry_tool="codex_start_task",
@@ -1292,8 +1332,11 @@ class CodexAppServerClient:
         allow_high_cost_model: bool = False,
         review_round: int = 1,
         timeout_sec: float | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         """Run an isolated read-only final review in a brand-new thread against acceptance criteria."""
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key)
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if review_round < 1 or review_round > 2:
@@ -1302,7 +1345,7 @@ class CodexAppServerClient:
             model,
             reasoning_effort,
             stage="review",
-            cwd=cwd,
+            prefs=prefs,
             allow_high_cost_model=allow_high_cost_model,
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
@@ -1340,6 +1383,7 @@ class CodexAppServerClient:
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_review",
+            session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox="read-only",
@@ -1417,8 +1461,11 @@ class CodexAppServerClient:
         reasoning_effort: str | None = None,
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         """Optional Codex image generation wrapper for Step 3 (reference) and Step 7 (illustration)."""
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key)
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if variants < 1 or variants > 4:
@@ -1435,14 +1482,10 @@ class CodexAppServerClient:
             target_dir.relative_to(base_real)
         except ValueError as exc:
             raise ValueError("output_dir must stay inside cwd.") from exc
+        guarded_model, reasoning_effort = self._resolve_execution_options(
+            model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
+        )
         target_dir.mkdir(parents=True, exist_ok=True)
-
-        prefs = self.get_prefs(cwd=cwd)
-        guarded_model = prefs["primary_model"]
-        if prefs["mode"] == "manual":
-            reasoning_effort = prefs["manual_reasoning_effort"]
-        else:
-            guarded_model = self._guard_auto_model((model or "").strip() or guarded_model, prefs, allow_high_cost_model)
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
         def _snapshot_images() -> dict[str, tuple[int, int]]:
@@ -1467,6 +1510,7 @@ class CodexAppServerClient:
         defaults = read_codex_defaults()
         call_id = self.telemetry.start_call(
             tool="codex_generate_image",
+            session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox="workspace-write",
@@ -1581,7 +1625,9 @@ class CodexAppServerClient:
 
         raise ValueError("action must be one of: 'list', 'close', 'reset'.")
 
-    def get_telemetry(self, limit: int = 50) -> dict[str, Any]:
+    def get_telemetry(
+        self, limit: int = 50, *, session_key: str | None = None, session_only: bool = False,
+    ) -> dict[str, Any]:
         defaults = read_codex_defaults()
         exe_path: str | None = None
         try:
@@ -1590,6 +1636,8 @@ class CodexAppServerClient:
             exe_path = None
         snap = self.telemetry.get_snapshot(
             limit=limit,
+            session_key=session_key,
+            session_only=session_only,
             defaults={
                 "default_model": defaults.get("default_model"),
                 "default_reasoning_effort": defaults.get("default_reasoning_effort"),

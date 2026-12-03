@@ -280,6 +280,7 @@ type ChartMetric = "calls" | "tokens";
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const DEFAULT_PREFS: UserPrefsPayload = {
+  codex_enabled: true,
   delegation_strategy: "balanced",
   mode: "auto",
   manual_model: "gpt-6.2-sol",
@@ -326,6 +327,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
   const src = raw || {};
   const stg = src.auto_effort_by_stage;
   return {
+    codex_enabled: src.codex_enabled !== false,
     delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
     mode: src.mode === "manual" ? "manual" : "auto",
     manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
@@ -347,10 +349,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
-    prefs_scope: src.prefs_scope === "project" ? "project" : "global",
-    scope_cwd: src.scope_cwd ?? null,
-    has_project_override: Boolean(src.has_project_override),
-    project_overrides_keys: Array.isArray(src.project_overrides_keys) ? src.project_overrides_keys : [],
+    prefs_scope: "global",
+    session_key: null,
+    has_session_override: false,
+    session_override_count: Number(src.session_override_count ?? 0),
   };
 }
 
@@ -377,51 +379,9 @@ let checkingUpdate = false;
 let applyingUpdate = false;
 let confirmUpdateOpen = false;
 let autoUpdateCheckedOnce = false;
-let orchScopeCwd = "";
 let prefsReqSeq = 0;
 let prefsLoading = false;
 let prefsLoadFailed = false;
-
-function normDashPath(cwd: string): string {
-  const cleaned = cwd.trim().replaceAll("\\", "/").replace(/\/+$/, "");
-  if (!cleaned) return "";
-  return /^[a-zA-Z]:|^\/\//.test(cleaned) ? cleaned.toLowerCase() : cleaned;
-}
-
-function orchProjectName(cwd: string): string {
-  const cleaned = cwd.trim().replaceAll("\\", "/").replace(/\/+$/, "");
-  const parts = cleaned.split("/").filter(Boolean);
-  return parts[parts.length - 1] || cleaned;
-}
-
-function collectKnownProjectCwds(): Array<{ cwd: string; label: string; hasOverride: boolean }> {
-  const byNorm = new Map<string, string>();
-  const customSet = new Set<string>();
-  for (const key of prefsData.project_overrides_keys || []) {
-    const k = normDashPath(key);
-    if (k) {
-      customSet.add(k);
-      if (!byNorm.has(k)) byNorm.set(k, key);
-    }
-  }
-  for (const list of [snapshot?.active_calls || [], snapshot?.history || []]) {
-    for (const rec of list) {
-      if (rec.cwd) {
-        const k = normDashPath(rec.cwd);
-        if (k && !byNorm.has(k)) byNorm.set(k, rec.cwd);
-      }
-    }
-  }
-  if (orchScopeCwd) {
-    const k = normDashPath(orchScopeCwd);
-    if (k && !byNorm.has(k)) byNorm.set(k, orchScopeCwd);
-  }
-  return Array.from(byNorm.entries()).map(([k, cwd]) => ({
-    cwd,
-    label: orchProjectName(cwd),
-    hasOverride: customSet.has(k),
-  }));
-}
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
@@ -915,24 +875,10 @@ function renderOrchestration(): void {
       </div>`;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
-  const knownProjects = collectKnownProjectCwds();
-  const activeScopeNorm = orchScopeCwd ? normDashPath(orchScopeCwd) : "";
-  const scopeOptionsHtml = [
-    `<option value="" ${!activeScopeNorm ? "selected" : ""}>${escapeHtml(t("sbScopeBadgeGlobal"))}</option>`,
-    ...knownProjects.map(
-      (p) =>
-        `<option value="${escapeHtml(p.cwd)}" ${activeScopeNorm && normDashPath(p.cwd) === activeScopeNorm ? "selected" : ""}>${escapeHtml(p.label + (p.hasOverride ? t("sbScopeCustomSuffix") : ""))}</option>`,
-    ),
-  ].join("");
-  host.innerHTML = `<div class="orch-grid">
-    <section class="fg-shell section">
-      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
-        <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbModelDrawerTitle"))}</h2></span>
-        <div class="controls" style="gap:6px;">
-          <label for="d-orch-scope" class="muted" style="font-size:12px;">${escapeHtml(t("sbScopeSelectLabel"))}</label>
-          <select id="d-orch-scope" class="orch-select mono" style="width:auto;min-width:140px;">${scopeOptionsHtml}</select>
-        </div>
-      </div>
+  const isEnabled = draftPrefs.codex_enabled !== false;
+  const strategyAndModelHtml = isEnabled
+    ? `
+      <p class="orch-desc">${escapeHtml(t("sbCodexEnabledHint"))}</p>
       <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
       <div class="orch-seg">
         <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
@@ -944,10 +890,23 @@ function renderOrchestration(): void {
         <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
         <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
       </div>
-      ${modelFields}
+      ${modelFields}`
+    : `<p class="orch-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</p>`;
+
+  host.innerHTML = `<div class="orch-grid">
+    <section class="fg-shell section">
+      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
+        <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
+      </div>
+      <p class="orch-desc">${escapeHtml(t("sbMonitorGlobalHint"))}</p>
+      <div class="orch-subhead">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${escapeHtml(t("sbCodexEnableBtn"))}</button>
+        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active" : ""}" data-orch-enabled="false">${escapeHtml(t("sbCodexDisableBtn"))}</button>
+      </div>
+      ${strategyAndModelHtml}
       <div class="orch-foot" style="gap:8px;flex-wrap:wrap;">
-        ${orchScopeCwd && prefsData.has_project_override ? `<button type="button" class="btn btn-subtle" id="d-reset-project-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetProjectPrefs"))}</button>` : ""}
-        <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
+        <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveGlobalPolicy"))}</button>
       </div>
     </section>
 
@@ -1774,6 +1733,12 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.dataset.orchEnabled !== undefined) {
+    syncOrchDraftFromDom();
+    draftPrefs.codex_enabled = button.dataset.orchEnabled !== "false";
+    renderOrchestration();
+    return;
+  }
   if (button.dataset.orchStrategy) {
     syncOrchDraftFromDom();
     draftPrefs.delegation_strategy = button.dataset.orchStrategy === "codex_first" ? "codex_first" : "balanced";
@@ -1839,22 +1804,17 @@ root.addEventListener("click", async (event) => {
     );
     return;
   }
-  if (button.id === "d-reset-project-prefs") {
-    if (prefsLoading || prefsLoadFailed || !orchScopeCwd) return;
-    await saveDashboardPrefs(
-      { scope_cwd: orchScopeCwd, reset_project_override: true },
-      { toastOnSuccess: t("sbResetProjectDone") },
-    );
-    return;
-  }
   if (button.id === "d-save-model-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
-    const scopePatch = orchScopeCwd ? { scope_cwd: orchScopeCwd } : {};
+    if (!draftPrefs.codex_enabled) {
+      await saveDashboardPrefs({ codex_enabled: false });
+      return;
+    }
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await saveDashboardPrefs({
-        ...scopePatch,
+        codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "manual",
         manual_model: m,
@@ -1869,7 +1829,7 @@ root.addEventListener("click", async (event) => {
       const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
       const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await saveDashboardPrefs({
-        ...scopePatch,
+        codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "auto",
         auto_primary_model: primary,
@@ -2113,23 +2073,19 @@ async function applyPluginUpdate(): Promise<void> {
 
 async function fetchPrefs(): Promise<void> {
   const seq = ++prefsReqSeq;
-  const targetScope = orchScopeCwd;
   prefsLoading = true;
   prefsLoadFailed = false;
   if (activeTab === "orchestration") renderOrchestration();
   try {
     const res = await app.callServerTool({
       name: "codex_app_get_prefs",
-      arguments: targetScope ? { cwd: targetScope } : {},
+      arguments: {},
     });
-    if (seq !== prefsReqSeq || targetScope !== orchScopeCwd) return;
+    if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
-      if (targetScope && prefsData.scope_cwd) {
-        orchScopeCwd = prefsData.scope_cwd;
-      }
       draftPrefs = structuredClone(prefsData);
       if (prefsData.auto_check_update && !autoUpdateCheckedOnce) {
         autoUpdateCheckedOnce = true;
@@ -2154,10 +2110,9 @@ async function saveDashboardPrefs(
   options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
-  const startScope = orchScopeCwd;
   try {
     const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
-    if (!options.accountOnly && (seq !== prefsReqSeq || startScope !== orchScopeCwd)) return false;
+    if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       const normalized = normalizePrefs(data);
@@ -2169,9 +2124,6 @@ async function saveDashboardPrefs(
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
-        if (startScope && prefsData.scope_cwd) {
-          orchScopeCwd = prefsData.scope_cwd;
-        }
         draftPrefs = structuredClone(prefsData);
       }
       if (activeTab === "orchestration") renderOrchestration();
@@ -2245,11 +2197,6 @@ root.addEventListener("change", (event) => {
     return;
   }
   if (activeTab !== "orchestration") return;
-  if (target.id === "d-orch-scope") {
-    orchScopeCwd = target.value;
-    void fetchPrefs();
-    return;
-  }
   syncOrchDraftFromDom();
   if (target.id === "d-manual-model") {
     const sup = getOrchSupportedEfforts(target.value);

@@ -264,6 +264,149 @@ class TestAppServerClient(unittest.TestCase):
         self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
         self.addCleanup(self.client.shutdown)
 
+    def test_disabled_execution_tools_and_model_listing_do_not_start_codex(self) -> None:
+        cwd = self.tmp
+        key = "chat:disabled"
+        self.client.set_prefs({"codex_enabled": False}, session_key=key)
+        cases = (
+            ("codex_ask", {"prompt": "Check"}),
+            ("codex_ask", {"prompt": "Check", "thread_id": "saved"}),
+            ("codex_run_task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
+            ("codex_start_task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
+            ("codex_review", {"acceptance_criteria": "Check", "cwd": cwd}),
+            ("codex_generate_image", {"prompt": "Check", "cwd": cwd, "output_dir": "blocked-images"}),
+        )
+        with (
+            mock.patch.object(self.client, "ensure_started") as start,
+            mock.patch.object(self.client, "_request") as rpc,
+            mock.patch("codex_mcp.client.subprocess.Popen") as spawn,
+            mock.patch("codex_mcp.client.find_codex_exe") as find,
+            mock.patch("codex_mcp.client.read_codex_defaults", return_value={
+                "default_model": "local-sol", "default_reasoning_effort": "high",
+            }),
+        ):
+            for scope in ({"session_key": key}, {}):
+                if not scope:
+                    self.client.set_prefs({"codex_enabled": False})
+                for name, args in cases:
+                    with self.subTest(name=name, scope=scope, args=args):
+                        result = run_server.handle_message(self.client, {
+                            "method": "tools/call",
+                            "params": {"name": name, "arguments": {**args, **scope}},
+                        })
+                        self.assertTrue(result["isError"])
+                        self.assertEqual(result["content"][0]["text"],
+                                         "CODEX_DISABLED: Codex is disabled for this session/global configuration.")
+                for name in ("codex_list_models", "codex_app_models"):
+                    with self.subTest(name=name, scope=scope):
+                        result = run_server.handle_message(self.client, {
+                            "method": "tools/call", "params": {"name": name, "arguments": scope},
+                        })["structuredContent"]
+                        self.assertIs(result["codex_enabled"], False)
+                        self.assertEqual(result["user_prefs"], self.client.get_prefs(**scope))
+                        self.assertEqual(result["configured_default_model"], "local-sol")
+                        self.assertEqual(result["configured_default_reasoning_effort"], "high")
+                        self.assertEqual(result["models"], [])
+            start.assert_not_called()
+            rpc.assert_not_called()
+            spawn.assert_not_called()
+            find.assert_not_called()
+        self.assertIsNone(self.client._ask_cwd)
+        self.assertEqual(self.client._jobs, {})
+        self.assertFalse((Path(cwd) / "blocked-images").exists())
+        self.assertFalse(self.client.telemetry.path.exists())
+
+    def test_background_task_rechecks_when_disabled_before_worker_starts(self) -> None:
+        key = "chat:queued"
+        with (
+            mock.patch("codex_mcp.client.threading.Thread") as thread,
+            mock.patch.object(self.client, "ensure_started") as start,
+            mock.patch.object(self.client, "_request") as rpc,
+        ):
+            job = self.client.start_task(prompt="Run", cwd=self.tmp, session_key=key, sandbox="read-only")
+            self.client.set_prefs({"codex_enabled": False}, session_key=key)
+            thread.call_args.kwargs["target"]()
+        status = self.client.task_status(job["job_id"])
+        self.assertEqual(status["status"], "failed")
+        self.assertTrue(status["error"].startswith("CODEX_DISABLED:"))
+        start.assert_not_called()
+        rpc.assert_not_called()
+
+    def test_background_task_rechecks_when_disabled_during_thread_setup(self) -> None:
+        key = "chat:starting"
+
+        def request(method, params, *, timeout_sec):
+            self.assertEqual(method, "thread/start")
+            self.client.set_prefs({"codex_enabled": False}, session_key=key)
+            return {"thread": {"id": "new-thread"}}
+
+        with (
+            mock.patch("codex_mcp.client.threading.Thread") as thread,
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", side_effect=request) as rpc,
+        ):
+            job = self.client.start_task(prompt="Run", cwd=self.tmp, session_key=key, sandbox="read-only")
+            thread.call_args.kwargs["target"]()
+        status = self.client.task_status(job["job_id"])
+        self.assertEqual(status["status"], "failed")
+        self.assertTrue(status["error"].startswith("CODEX_DISABLED:"))
+        rpc.assert_called_once()
+        self.assertEqual(rpc.call_args.args[0], "thread/start")
+
+    def test_open_status_returns_effective_session_binding_and_telemetry(self) -> None:
+        self.client.set_prefs({"codex_enabled": False}, session_key="chat:one")
+        self.client.set_prefs({"orchestration_note": "Second chat"}, session_key="chat:two")
+        telemetry = {"stats": {"today_calls": 1}, "active_calls": []}
+        with mock.patch.object(self.client, "get_telemetry", return_value=telemetry) as get_telemetry:
+            for key, scope, enabled in (
+                ("chat:one", "session", False), ("chat:two", "session", True),
+                ("chat:new", "global", True), (None, "global", True),
+            ):
+                with self.subTest(key=key):
+                    result = run_server.handle_message(self.client, {
+                        "method": "tools/call", "params": {
+                            "name": "codex_open_status", "arguments": {"session_key": f" {key} "} if key else {},
+                        },
+                    })["structuredContent"]
+                    self.assertEqual(result, {**telemetry, "session_key": key, "prefs": self.client.get_prefs(key)})
+                    self.assertEqual(result["prefs"]["prefs_scope"], scope)
+                    self.assertIs(result["prefs"]["codex_enabled"], enabled)
+                    get_telemetry.assert_called_with(limit=60, session_key=key, session_only=True)
+
+    def test_models_and_status_expose_only_current_session_prefs_and_status_telemetry(self) -> None:
+        self.client.set_prefs({"codex_enabled": False, "orchestration_note": "Visible guidance"}, session_key="chat:one")
+        self.client.set_prefs({"orchestration_note": "Other private guidance"}, session_key="chat:two")
+        path = Path(self.tmp) / "codex-mcp-dev-prefs.json"
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        saved["project_overrides"] = {"former-project": {"orchestration_note": "Legacy private guidance"}}
+        path.write_text(json.dumps(saved), encoding="utf-8")
+
+        for key in ("chat:one", "chat:two", None):
+            args = {"tool": "codex_ask", "model": None, "reasoning_effort": None,
+                    "sandbox": "read-only", "cwd": self.tmp, "prompt": "Inspect", "session_key": key}
+            self.client.telemetry.start_call(**args)
+            call_id = self.client.telemetry.start_call(**args)
+            self.client.telemetry.finish_call(call_id, status="completed")
+
+        for tool in ("codex_list_models", "codex_open_status"):
+            with self.subTest(tool=tool):
+                result = run_server.handle_message(self.client, {
+                    "method": "tools/call", "params": {"name": tool, "arguments": {"session_key": " chat:one "}},
+                })
+                encoded = json.dumps(result)
+                self.assertIn("Visible guidance", encoded)
+                for private_value in ("chat:two", "Other private guidance", "former-project", "Legacy private guidance"):
+                    self.assertNotIn(private_value, encoded)
+                if tool == "codex_open_status":
+                    snapshot = result["structuredContent"]
+                    for field in ("active_calls", "history"):
+                        self.assertEqual([call["session_key"] for call in snapshot[field]], ["chat:one"])
+
+        for field in ("active_calls", "history"):
+            self.assertCountEqual(
+                [call["session_key"] for call in self.client.get_telemetry()[field]], ["chat:one", "chat:two", None]
+            )
+
     def test_turn_notifications_update_live_steps_and_keep_final_message(self) -> None:
         snapshots = []
         def request(method, params, *, timeout_sec):
@@ -594,15 +737,20 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "orchestration_note", "reset_credit_policy",
-                "scope_cwd", "reset_project_override",
+                "codex_enabled", "session_key", "reset_session_override",
             },
         )
         set_prefs_schema = by_name["codex_app_set_prefs"]["inputSchema"]["properties"]
         self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
-        self.assertEqual(set_prefs_schema["scope_cwd"], {"type": "string"})
-        self.assertEqual(set_prefs_schema["reset_project_override"], {"type": "boolean"})
-        for name in ("codex_list_models", "codex_app_models", "codex_app_get_prefs"):
-            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"cwd": {"type": "string"}})
+        self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
+        self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
+        self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
+        for name in ("codex_list_models", "codex_app_models", "codex_app_get_prefs", "codex_open_status"):
+            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"session_key": {"type": "string"}})
+        for name in ("codex_ask", "codex_run_task", "codex_start_task", "codex_review", "codex_generate_image"):
+            schema = by_name[name]["inputSchema"]
+            self.assertEqual(schema["properties"]["session_key"], {"type": "string"})
+            self.assertNotIn("session_key", schema["required"])
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -637,31 +785,31 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 })
                 self.assertEqual(result["structuredContent"], data)
                 self.assertTrue(result["content"][0]["text"].startswith(header))
-        client.list_models.assert_called_once_with(cwd=None)
+        client.list_models.assert_called_once_with(session_key=None)
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True)
 
     def test_preference_and_reset_credit_tools_dispatch(self) -> None:
         client = mock.Mock()
-        cwd = str(Path.cwd())
-        patch = {"auto_effort_by_stage": {"plan": "high"}}
+        key = "chat:one"
+        patch = {"auto_effort_by_stage": {"plan": "high"}, "codex_enabled": False}
         for name, args, call in (
-            ("codex_list_models", {"cwd": cwd}, mock.call.list_models(cwd=cwd)),
-            ("codex_app_models", {"cwd": cwd}, mock.call.list_models(cwd=cwd)),
-            ("codex_app_get_prefs", {}, mock.call.get_prefs(cwd=None)),
-            ("codex_app_get_prefs", {"cwd": cwd}, mock.call.get_prefs(cwd=cwd)),
+            ("codex_list_models", {"session_key": key}, mock.call.list_models(session_key=key)),
+            ("codex_app_models", {"session_key": key}, mock.call.list_models(session_key=key)),
+            ("codex_app_get_prefs", {}, mock.call.get_prefs(session_key=None)),
+            ("codex_app_get_prefs", {"session_key": f" {key} "}, mock.call.get_prefs(session_key=key)),
             (
                 "codex_app_set_prefs", {"mode": "manual"},
-                mock.call.set_prefs({"mode": "manual"}, scope_cwd=None, reset_project_override=False),
+                mock.call.set_prefs({"mode": "manual"}, session_key=None, reset_session_override=False),
             ),
             (
-                "codex_app_set_prefs", {**patch, "scope_cwd": cwd, "reset_project_override": False},
-                mock.call.set_prefs(patch, scope_cwd=cwd, reset_project_override=False),
+                "codex_app_set_prefs", {**patch, "session_key": key, "reset_session_override": False},
+                mock.call.set_prefs(patch, session_key=key, reset_session_override=False),
             ),
             (
-                "codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": True},
-                mock.call.set_prefs({}, scope_cwd=cwd, reset_project_override=True),
+                "codex_app_set_prefs", {"session_key": key, "reset_session_override": True},
+                mock.call.set_prefs({}, session_key=key, reset_session_override=True),
             ),
             (
                 "codex_use_reset_credit",
@@ -686,21 +834,20 @@ class TestMcpFramingAndApps(unittest.TestCase):
 
     def test_preference_tools_reject_invalid_scope_and_reset_arguments(self) -> None:
         client = mock.Mock()
-        cwd = str(Path.cwd())
+        key = "chat:one"
         cases = [
-            (tool, {"cwd": value}, "cwd")
-            for tool in ("codex_list_models", "codex_app_models", "codex_app_get_prefs")
-            for value in (None, False, 1, [], "")
+            (tool, {"session_key": value}, "session_key")
+            for tool in ("codex_list_models", "codex_app_models", "codex_app_get_prefs", "codex_open_status", "codex_app_set_prefs")
+            for value in (None, False, 1, [], "", "bad/key")
         ] + [
-            ("codex_app_set_prefs", {"scope_cwd": value}, "scope_cwd")
-            for value in (None, False, 1, [], "")
+            ("codex_app_set_prefs", {field: value, "session_key": key}, "must be a boolean")
+            for field in ("codex_enabled", "reset_session_override")
+            for value in (None, 0, 1, "true", [])
         ] + [
-            ("codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": value}, "must be a boolean")
-            for value in (None, 1, "true", [])
-        ] + [
-            ("codex_app_set_prefs", {"reset_project_override": True}, "requires scope_cwd"),
+            ("codex_app_set_prefs", {"scope_cwd": "."}, "Unknown preference: scope_cwd"),
+            ("codex_app_set_prefs", {"reset_session_override": True}, "requires session_key"),
             (
-                "codex_app_set_prefs", {"scope_cwd": cwd, "reset_project_override": True, "block_high_cost_models": False},
+                "codex_app_set_prefs", {"session_key": key, "reset_session_override": True, "codex_enabled": False},
                 "no preference updates",
             ),
         ]

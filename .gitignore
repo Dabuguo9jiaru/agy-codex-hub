@@ -12,6 +12,7 @@ venv/
 # Local telemetry, prefs, cache & runtime logs
 *.jsonl
 *.log
+*.lock
 codex-mcp-*-prefs.json
 codex-mcp-quota-cache.json
 

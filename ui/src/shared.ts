@@ -85,6 +85,7 @@ export interface TelemetryRecord {
   sandbox: string;
   cwd: string;
   thread_id?: string | null;
+  session_key?: string | null;
   duration_ms: number;
   elapsed_ms?: number;
   token_usage?: TokenUsage | null;
@@ -177,6 +178,7 @@ export interface ResetCreditPolicy {
 }
 
 export interface UserPrefsPayload {
+  codex_enabled: boolean;
   delegation_strategy: "balanced" | "codex_first";
   mode: "auto" | "manual";
   manual_model: string | null;
@@ -194,10 +196,10 @@ export interface UserPrefsPayload {
   reset_credit_policy: ResetCreditPolicy;
   primary_model?: string;
   effective_mode?: string;
-  prefs_scope?: "project" | "global";
-  scope_cwd?: string | null;
-  has_project_override?: boolean;
-  project_overrides_keys?: string[];
+  prefs_scope?: "session" | "global";
+  session_key?: string | null;
+  has_session_override?: boolean;
+  session_override_count?: number;
 }
 
 export interface ConsumeResetCreditPayload {

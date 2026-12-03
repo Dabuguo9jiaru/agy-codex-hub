@@ -3,10 +3,12 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+from hashlib import sha256
 import json
 import math
 import os
 from pathlib import Path
+import re
 import tempfile
 import threading
 from typing import Any
@@ -16,7 +18,8 @@ from codex_mcp.git_audit import _git_root
 
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
 DEFAULT_PREFS = {
-    "schema_version": 2,
+    "schema_version": 3,
+    "codex_enabled": True,
     "delegation_strategy": "balanced",
     "mode": "auto",
     "manual_model": DEFAULT_PRIMARY_MODEL,
@@ -34,13 +37,15 @@ DEFAULT_PREFS = {
         "max_hours_to_weekly_reset": 24,
         "min_reset_credits_reserve": 0,
     },
-    "project_overrides": {},
+    "session_overrides": {},
 }
-PROJECT_PREF_FIELDS = {
-    "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
+SESSION_PREF_FIELDS = {
+    "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
     "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
 }
 ACCOUNT_PREF_FIELDS = {"reset_credit_policy", "auto_check_update"}
+_SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
+_MAX_SESSION_OVERRIDES = 4096
 
 _EFFORT_SCHEMA = {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]}
 _PERCENT_SCHEMA = {"type": "number", "minimum": 0, "maximum": 100}
@@ -48,6 +53,7 @@ PREFS_UPDATE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
+        "codex_enabled": {"type": "boolean"},
         "delegation_strategy": {"type": "string", "enum": ["balanced", "codex_first"]},
         "mode": {"type": "string", "enum": ["auto", "manual"]},
         "manual_model": {"type": "string"},
@@ -75,11 +81,18 @@ PREFS_UPDATE_SCHEMA = {
         },
     },
 }
-_PROJECT_PREFS_SCHEMA = {
+_SESSION_PREFS_SCHEMA = {
     **PREFS_UPDATE_SCHEMA,
     "properties": {
         key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
-        if key in PROJECT_PREF_FIELDS
+        if key in SESSION_PREF_FIELDS
+    },
+}
+_LEGACY_PROJECT_PREFS_SCHEMA = {
+    **_SESSION_PREFS_SCHEMA,
+    "properties": {
+        key: value for key, value in _SESSION_PREFS_SCHEMA["properties"].items()
+        if key != "codex_enabled"
     },
 }
 _V1_PREFS_SCHEMA = {
@@ -87,7 +100,7 @@ _V1_PREFS_SCHEMA = {
     "properties": {
         **{
             key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
-            if key != "auto_effort_by_stage"
+            if key not in {"auto_effort_by_stage", "codex_enabled"}
         },
         "auto_effort_by_tier": {
             "type": "object",
@@ -149,12 +162,23 @@ def normalize_project_key(cwd: str) -> str:
     return key.lower() if os.name == "nt" else key
 
 
+def validate_session_key(session_key: str) -> str:
+    if not isinstance(session_key, str):
+        raise ValueError("session_key must be a string.")
+    key = session_key.strip()
+    if not _SESSION_KEY_PATTERN.fullmatch(key):
+        raise ValueError("session_key must match ^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$.")
+    return key
+
+
 @contextmanager
 def _locked_prefs(path: Path) -> Iterator[None]:
-    # Keep the sidecar stable across replacements of the data file.
+    # Keep the lock stable across replacements of the data file.
+    canonical_path = os.path.normcase(str(path.resolve()))
+    digest = sha256(os.fsencode(canonical_path)).hexdigest()[:16]
+    lock_path = Path(tempfile.gettempdir()) / f"codex-mcp-prefs-{digest}.lock"
     with _PREFS_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_name(path.name + ".lock").open("a+b") as lock:
+        with lock_path.open("a+b") as lock:
             if os.name == "nt":
                 import msvcrt
 
@@ -184,12 +208,13 @@ def _load_prefs(path: Path) -> dict[str, Any]:
     if not isinstance(saved, dict):
         raise ValueError("prefs must be of type object.")
     version = saved.pop("schema_version", 1)
-    if type(version) is not int or version not in {1, 2}:
+    if type(version) is not int or version not in {1, 2, 3}:
         raise ValueError(f"Unsupported prefs schema_version: {version!r}")
     if "auto_effort_by_tier" in saved and "auto_effort_by_stage" in saved:
         raise ValueError("prefs cannot mix auto_effort_by_tier and auto_effort_by_stage.")
 
-    overrides = {}
+    legacy_projects = None
+    session_overrides = {}
     if version == 1:
         saved = _merge({}, saved, _V1_PREFS_SCHEMA, "prefs")
         if "auto_effort_by_tier" in saved:
@@ -200,67 +225,97 @@ def _load_prefs(path: Path) -> dict[str, Any]:
                 "review": tiers.get("complex_review") or tiers.get("medium_review") or "medium",
             }
     else:
-        overrides = saved.pop("project_overrides", {})
-        if not isinstance(overrides, dict):
-            raise ValueError("prefs.project_overrides must be of type object.")
-        overrides = {
-            key: _merge({}, patch, _PROJECT_PREFS_SCHEMA, f"prefs.project_overrides[{key!r}]")
-            for key, patch in overrides.items()
-        }
+        if "project_overrides" in saved:
+            legacy_projects = saved.pop("project_overrides")
+            if not isinstance(legacy_projects, dict):
+                raise ValueError("prefs.project_overrides must be of type object.")
+            for key, patch in legacy_projects.items():
+                _merge({}, patch, _LEGACY_PROJECT_PREFS_SCHEMA, f"prefs.project_overrides[{key!r}]")
+        if version == 3:
+            session_overrides = saved.pop("session_overrides", {})
+            if not isinstance(session_overrides, dict):
+                raise ValueError("prefs.session_overrides must be of type object.")
+        elif "codex_enabled" in saved:
+            raise ValueError("Unknown preference: prefs.codex_enabled")
     prefs = _merge(deepcopy(DEFAULT_PREFS), saved, PREFS_UPDATE_SCHEMA, "prefs")
-    prefs["project_overrides"] = overrides
+    if legacy_projects is not None:
+        prefs["project_overrides"] = legacy_projects
+    overrides = prefs["session_overrides"]
+    for raw_key, patch in session_overrides.items():
+        key = validate_session_key(raw_key)
+        if key in overrides:
+            raise ValueError(f"Duplicate session_key in prefs.session_overrides: {key!r}.")
+        overrides[key] = _merge(
+            _session_snapshot(prefs), patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]"
+        )
     return prefs
 
 
-def _effective_prefs(prefs: dict[str, Any], project_key: str | None) -> dict[str, Any]:
-    overrides = prefs["project_overrides"]
-    effective = _merge(deepcopy(prefs), overrides.get(project_key, {}), _PROJECT_PREFS_SCHEMA, "prefs")
+def _session_snapshot(prefs: dict[str, Any]) -> dict[str, Any]:
+    return deepcopy({key: value for key, value in prefs.items() if key in SESSION_PREF_FIELDS})
+
+
+def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str, Any]:
+    overrides = prefs["session_overrides"]
+    override = overrides.get(session_key)
+    session_prefs = prefs if override is None else override
     return {
-        **effective,
-        "prefs_scope": "project" if project_key is not None else "global",
-        "scope_cwd": project_key,
-        "has_project_override": project_key in overrides,
-        "project_overrides_keys": sorted(overrides),
+        **deepcopy({key: session_prefs[key] for key in SESSION_PREF_FIELDS}),
+        **deepcopy({key: prefs[key] for key in ACCOUNT_PREF_FIELDS}),
+        "prefs_scope": "session" if override is not None else "global",
+        "session_key": session_key,
+        "has_session_override": override is not None,
+        "session_override_count": len(overrides),
     }
 
 
-def read_prefs(path: Path, cwd: str | None = None) -> dict[str, Any]:
-    project_key = normalize_project_key(cwd) if cwd is not None else None
+def read_prefs(path: Path, *, session_key: str | None = None) -> dict[str, Any]:
+    key = validate_session_key(session_key) if session_key is not None else None
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return _effective_prefs(DEFAULT_PREFS, key)
     with _locked_prefs(path):
-        return _effective_prefs(_load_prefs(path), project_key)
+        return _effective_prefs(_load_prefs(path), key)
 
 
 def write_prefs(
     path: Path,
     updates: dict[str, Any],
-    scope_cwd: str | None = None,
-    reset_project_override: bool = False,
+    *,
+    session_key: str | None = None,
+    reset_session_override: bool = False,
 ) -> dict[str, Any]:
-    if type(reset_project_override) is not bool:
-        raise ValueError("reset_project_override must be a boolean.")
+    if type(reset_session_override) is not bool:
+        raise ValueError("reset_session_override must be a boolean.")
     if not isinstance(updates, dict):
         raise ValueError("prefs updates must be of type object.")
-    if reset_project_override and (scope_cwd is None or updates):
-        raise ValueError("reset_project_override requires scope_cwd and no preference updates.")
-    if scope_cwd is not None and ACCOUNT_PREF_FIELDS.intersection(updates):
+    if reset_session_override and (session_key is None or updates):
+        raise ValueError("reset_session_override requires session_key and no preference updates.")
+    key = validate_session_key(session_key) if session_key is not None else None
+    if key is not None and ACCOUNT_PREF_FIELDS.intersection(updates):
         raise ValueError("Account preferences can only be updated globally.")
-    project_key = normalize_project_key(scope_cwd) if scope_cwd is not None else None
 
     with _locked_prefs(path):
         prefs = _load_prefs(path)
-        overrides = prefs["project_overrides"]
-        if reset_project_override:
-            overrides.pop(project_key, None)
-        elif project_key is None:
+        overrides = prefs["session_overrides"]
+        if reset_session_override:
+            if key not in overrides:
+                return _effective_prefs(prefs, key)
+            del overrides[key]
+        elif key is None:
             _merge(prefs, updates, PREFS_UPDATE_SCHEMA, "prefs")
         else:
-            patch = _merge(overrides.get(project_key, {}), updates, _PROJECT_PREFS_SCHEMA, "prefs")
-            if patch.get("auto_effort_by_stage") == {}:
-                del patch["auto_effort_by_stage"]
-            if patch:
-                overrides[project_key] = patch
+            if not updates:
+                return _effective_prefs(prefs, key)
+            if key not in overrides:
+                if len(overrides) >= _MAX_SESSION_OVERRIDES:
+                    raise ValueError(f"session_overrides is limited to {_MAX_SESSION_OVERRIDES} entries.")
+                overrides[key] = _session_snapshot(prefs)
+            _merge(overrides[key], updates, _SESSION_PREFS_SCHEMA, "prefs")
         temp_path = None
         try:
+            path.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False
             ) as stream:
@@ -273,4 +328,4 @@ def write_prefs(
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
-        return _effective_prefs(prefs, project_key)
+        return _effective_prefs(prefs, key)

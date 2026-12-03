@@ -1,6 +1,7 @@
 """Unit tests for user preferences and official reset-credit tools."""
 
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 import json
 import os
 from pathlib import Path, PureWindowsPath
@@ -13,7 +14,15 @@ from unittest import mock
 import uuid
 
 from codex_mcp import CodexAppServerClient
-from codex_mcp.prefs import DEFAULT_PREFS, PROJECT_PREF_FIELDS, normalize_project_key, read_prefs, write_prefs
+from codex_mcp.prefs import (
+    DEFAULT_PREFS,
+    ACCOUNT_PREF_FIELDS,
+    SESSION_PREF_FIELDS,
+    normalize_project_key,
+    read_prefs,
+    validate_session_key,
+    write_prefs,
+)
 
 
 CONSUME_RPC = "account/rateLimitResetCredit/consume"
@@ -42,12 +51,17 @@ class ClientTestCase(unittest.TestCase):
 
 class TestPreferences(ClientTestCase):
     def test_defaults_merging_and_persistence(self) -> None:
+        fields = SESSION_PREF_FIELDS | ACCOUNT_PREF_FIELDS
         defaults = {
-            **DEFAULT_PREFS, "primary_model": "gpt-6.2-sol", "effective_mode": "auto",
-            "prefs_scope": "global", "scope_cwd": None,
-            "has_project_override": False, "project_overrides_keys": [],
+            **{key: DEFAULT_PREFS[key] for key in fields},
+            "primary_model": "gpt-6.2-sol", "effective_mode": "auto",
+            "prefs_scope": "global", "session_key": None,
+            "has_session_override": False, "session_override_count": 0,
         }
         self.assertEqual(self.client.get_prefs(), defaults)
+        self.assertEqual(read_prefs(self.prefs_path), {
+            key: value for key, value in defaults.items() if key not in {"primary_model", "effective_mode"}
+        })
         self.assertFalse(self.prefs_path.exists())
 
         self.client.set_prefs({
@@ -69,16 +83,16 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(updated["primary_model"], "gpt-6.2-astra")
         self.assertEqual(updated["effective_mode"], "manual")
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved, {key: updated[key] for key in DEFAULT_PREFS})
+        self.assertEqual(saved, {key: updated[key] for key in fields} | {"schema_version": 3, "session_overrides": {}})
         self.assertEqual(saved["orchestration_note"], "终审前先检查测试")
         new_client = CodexAppServerClient(sys.executable)
         self.addCleanup(new_client.shutdown)
         self.assertEqual(new_client.get_prefs(), updated)
-        self.assertEqual(new_client.set_prefs({key: DEFAULT_PREFS[key] for key in PROJECT_PREF_FIELDS} | {
+        self.assertEqual(new_client.set_prefs({key: DEFAULT_PREFS[key] for key in SESSION_PREF_FIELDS} | {
             "reset_credit_policy": DEFAULT_PREFS["reset_credit_policy"],
         }), defaults)
 
-    def test_v1_preferences_migrate_in_memory_and_are_saved_as_v2(self) -> None:
+    def test_v1_preferences_migrate_in_memory_and_are_saved_as_v3(self) -> None:
         for version, tiers, expected in (
             ({}, {
                 "simple_task": "low", "medium_task": "medium", "complex_task": "xhigh",
@@ -98,7 +112,8 @@ class TestPreferences(ClientTestCase):
                 original = json.dumps(legacy)
                 self.prefs_path.write_text(original, encoding="utf-8")
                 prefs = read_prefs(self.prefs_path)
-                self.assertEqual(prefs["schema_version"], 2)
+                self.assertIs(prefs["codex_enabled"], True)
+                self.assertEqual(prefs["session_override_count"], 0)
                 self.assertEqual(prefs["auto_effort_by_stage"], expected)
                 self.assertEqual(prefs["auto_primary_model"], "legacy-sol")
                 self.assertEqual(prefs["reset_credit_policy"]["min_reset_credits_reserve"], 3)
@@ -107,7 +122,7 @@ class TestPreferences(ClientTestCase):
 
                 write_prefs(self.prefs_path, {"orchestration_note": "Save changes"})
                 saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["schema_version"], 2)
+                self.assertEqual(saved["schema_version"], 3)
                 self.assertEqual(saved["auto_effort_by_stage"], expected)
                 self.assertNotIn("auto_effort_by_tier", saved)
 
@@ -116,12 +131,40 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(prefs["mode"], "manual")
         self.assertEqual(prefs["auto_effort_by_stage"], DEFAULT_PREFS["auto_effort_by_stage"])
 
+    def test_v2_project_overrides_are_preserved_without_affecting_session_resolution(self) -> None:
+        legacy_projects = {
+            "legacy-session": {"mode": "manual", "auto_effort_by_stage": {"execute": "low"}},
+            str(self.root): {"orchestration_note": "Project instructions"},
+        }
+        original = json.dumps({
+            "schema_version": 2, "auto_primary_model": "global-sol", "project_overrides": legacy_projects,
+        })
+        self.prefs_path.write_text(original, encoding="utf-8")
+        prefs = read_prefs(self.prefs_path, session_key="legacy-session")
+        self.assertIs(prefs["codex_enabled"], True)
+        self.assertEqual(prefs["session_override_count"], 0)
+        self.assertNotIn("session_overrides", prefs)
+        self.assertNotIn("project_overrides", prefs)
+        self.assertEqual(prefs["prefs_scope"], "global")
+        self.assertEqual(prefs["mode"], "auto")
+        self.assertEqual(prefs["auto_primary_model"], "global-sol")
+        self.assertEqual(prefs["auto_effort_by_stage"]["execute"], "high")
+        self.assertEqual(self.prefs_path.read_text(encoding="utf-8"), original)
+
+        self.client.set_prefs({"codex_enabled": False}, session_key="legacy-session")
+        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema_version"], 3)
+        self.assertEqual(saved["project_overrides"], legacy_projects)
+        self.assertEqual(saved["session_overrides"]["legacy-session"]["mode"], "auto")
+        self.assertNotIn("project_overrides", self.client.get_prefs("legacy-session"))
+
     def test_invalid_disk_schemas_fail_closed(self) -> None:
         for document in (
             {"auto_effort_by_tier": {}, "auto_effort_by_stage": {}},
             {"schema_version": 2, "auto_effort_by_tier": {}, "auto_effort_by_stage": {}},
             {"schema_version": 2, "auto_effort_by_tier": {}},
-            {"schema_version": 3},
+            {"schema_version": 3, "auto_effort_by_tier": {}, "auto_effort_by_stage": {}},
+            {"schema_version": 4},
             {"schema_version": True},
             {"schema_version": 2.0},
             {"schema_version": None},
@@ -129,6 +172,11 @@ class TestPreferences(ClientTestCase):
             {"schema_version": 1, "auto_effort_by_tier": {"unknown": "high"}},
             {"schema_version": 2, "project_overrides": []},
             {"schema_version": 2, "project_overrides": {"project": {"auto_check_update": True}}},
+            {"schema_version": 3, "session_overrides": []},
+            {"schema_version": 3, "session_overrides": {"bad/key": {}}},
+            {"schema_version": 3, "session_overrides": {"session-1": {"codex_enabled": 0}}},
+            {"schema_version": 3, "session_overrides": {"session-1": {"auto_check_update": True}}},
+            {"schema_version": 3, "session_overrides": {"session-1": {}, " session-1 ": {}}},
         ):
             with self.subTest(document=document):
                 original = json.dumps(document)
@@ -153,12 +201,15 @@ class TestPreferences(ClientTestCase):
             {"auto_review_model": None},
             {"orchestration_note": []},
             {"block_high_cost_models": 1},
+            {"codex_enabled": 0},
+            {"codex_enabled": "false"},
             {"auto_effort_by_tier": {"complex_review": "high"}},
             {"auto_effort_by_stage": []},
             {"auto_effort_by_stage": {"review": "minimal"}},
             {"auto_effort_by_stage": {"unknown": "high"}},
             {"schema_version": 2},
             {"project_overrides": {}},
+            {"session_overrides": {}},
             {"reset_credit_policy": {"allow_model_auto_use": "true"}},
             {"reset_credit_policy": {"min_5h_remaining_percent": -1}},
             {"reset_credit_policy": {"min_weekly_remaining_percent": 101}},
@@ -179,13 +230,38 @@ class TestPreferences(ClientTestCase):
         with mock.patch("codex_mcp.prefs.os.replace", side_effect=OSError("replace failed")):
             with self.assertRaisesRegex(OSError, "replace failed"):
                 self.client.set_prefs({"mode": "auto"})
+            with self.assertRaisesRegex(OSError, "replace failed"):
+                self.client.set_prefs({"mode": "auto"}, session_key="chat:one")
         self.assertEqual(self.client.get_prefs()["mode"], "manual")
-        self.assertEqual(set(self.root.glob("codex-mcp-dev-prefs.json*")), {
-            self.prefs_path, self.root / "codex-mcp-dev-prefs.json.lock",
-        })
+        self.assertFalse(self.client.get_prefs("chat:one")["has_session_override"])
+        self.assertEqual(set(self.root.glob("codex-mcp-dev-prefs.json*")), {self.prefs_path})
 
-    def test_project_sparse_overrides_inherit_and_reset(self) -> None:
+    def test_prefs_lock_uses_one_temp_file_for_canonical_path_outside_repo(self) -> None:
+        repo = self.root / "repo"
+        lock_dir = self.root / "locks"
+        lock_dir.mkdir()
+        (repo / "nested").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+        path = repo / "prefs.json"
+        canonical_path = os.path.normcase(str(path.resolve()))
+        digest = sha256(os.fsencode(canonical_path)).hexdigest()[:16]
+        with mock.patch("codex_mcp.prefs.tempfile.gettempdir", return_value=str(lock_dir)):
+            write_prefs(path, {"codex_enabled": False})
+            self.assertFalse(read_prefs(repo / "nested" / ".." / "prefs.json")["codex_enabled"])
+        self.assertEqual(list(lock_dir.iterdir()), [lock_dir / f"codex-mcp-prefs-{digest}.lock"])
+        self.assertEqual(list(repo.rglob("*.lock")), [])
+
+    def test_session_follows_global_until_first_write_and_after_reset(self) -> None:
+        key, other = "chat:one", "chat:two"
+        initial = self.client.get_prefs(f" {key} ")
+        self.assertIs(initial["codex_enabled"], True)
+        self.assertEqual(initial["session_key"], key)
+        self.assertEqual(initial["prefs_scope"], "global")
+        self.assertEqual(self.client.set_prefs({}, session_key=key), initial)
+        self.assertFalse(self.prefs_path.exists())
+
         global_updates = {
+            "codex_enabled": False,
             "delegation_strategy": "codex_first",
             "auto_primary_model": "global-sol",
             "auto_review_model": "global-review",
@@ -195,30 +271,28 @@ class TestPreferences(ClientTestCase):
             "auto_check_update": True,
             "reset_credit_policy": {"min_reset_credits_reserve": 2},
         }
-        self.client.set_prefs(global_updates)
-        project = self.root / "Project"
-        other = self.root / "Other"
-        project.mkdir()
-        other.mkdir()
-        cwd = str(project)
-        key = normalize_project_key(cwd)
-        other_key = normalize_project_key(str(other))
-        self.client.set_prefs({"mode": "manual"}, scope_cwd=str(other))
+        global_prefs = self.client.set_prefs(global_updates)
+        following = self.client.get_prefs(key)
+        self.assertIs(following["codex_enabled"], False)
+        self.assertFalse(following["has_session_override"])
+        self.assertEqual(following["auto_primary_model"], "global-sol")
+
+        self.client.set_prefs({"mode": "manual"}, session_key=other)
         patch = {
+            "codex_enabled": True,
             "delegation_strategy": "balanced",
             "auto_effort_by_stage": {"plan": "low"},
             "auto_review_model": "",
             "block_high_cost_models": False,
             "orchestration_note": "",
         }
-        self.client.set_prefs(patch, scope_cwd=cwd)
-        effective = self.client.set_prefs({"auto_effort_by_stage": {"review": "xhigh"}}, scope_cwd=cwd)
-        global_prefs = self.client.get_prefs()
-        self.assertEqual(effective, self.client.get_prefs(cwd))
-        self.assertEqual(effective["prefs_scope"], "project")
-        self.assertEqual(effective["scope_cwd"], key)
-        self.assertTrue(effective["has_project_override"])
-        self.assertEqual(effective["project_overrides_keys"], sorted([key, other_key]))
+        self.client.set_prefs(patch, session_key=f" {key} ")
+        effective = self.client.set_prefs({"auto_effort_by_stage": {"review": "xhigh"}}, session_key=key)
+        self.assertEqual(effective, self.client.get_prefs(key))
+        self.assertEqual(effective["prefs_scope"], "session")
+        self.assertEqual(effective["session_key"], key)
+        self.assertTrue(effective["has_session_override"])
+        self.assertEqual(effective["session_override_count"], 2)
         self.assertEqual(effective["delegation_strategy"], "balanced")
         self.assertEqual(effective["auto_primary_model"], "global-sol")
         self.assertEqual(effective["auto_review_model"], "")
@@ -228,39 +302,79 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(effective["reset_credit_policy"], global_prefs["reset_credit_policy"])
         self.assertTrue(effective["auto_check_update"])
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["project_overrides"], {
-            key: {**patch, "auto_effort_by_stage": {"plan": "low", "review": "xhigh"}},
-            other_key: {"mode": "manual"},
+        self.assertEqual(saved["session_overrides"], {
+            key: {field: effective[field] for field in SESSION_PREF_FIELDS},
+            other: {field: global_prefs[field] for field in SESSION_PREF_FIELDS} | {"mode": "manual"},
         })
 
-        self.client.set_prefs({"auto_effort_by_stage": {"plan": "ultra", "execute": "high"}})
-        self.assertEqual(self.client.get_prefs(cwd)["auto_effort_by_stage"], {
-            "plan": "low", "execute": "high", "review": "xhigh",
+        self.client.set_prefs({
+            "auto_primary_model": "later-sol", "auto_effort_by_stage": {"plan": "ultra", "execute": "high"},
+            "auto_check_update": False, "reset_credit_policy": {"min_reset_credits_reserve": 3},
         })
-        reset = self.client.set_prefs({}, scope_cwd=cwd, reset_project_override=True)
-        self.assertEqual(reset, self.client.get_prefs(cwd))
-        self.assertFalse(reset["has_project_override"])
-        self.assertEqual(reset["scope_cwd"], key)
-        self.assertEqual(reset["project_overrides_keys"], [other_key])
+        changed_global = self.client.get_prefs("chat:new")
+        self.assertIs(changed_global["codex_enabled"], False)
+        self.assertEqual(changed_global["auto_primary_model"], "later-sol")
+        unchanged_session = self.client.get_prefs(key)
+        for field in SESSION_PREF_FIELDS:
+            self.assertEqual(unchanged_session[field], effective[field], field)
+        self.assertFalse(unchanged_session["auto_check_update"])
+        self.assertEqual(unchanged_session["reset_credit_policy"]["min_reset_credits_reserve"], 3)
+        self.client.set_prefs({"codex_enabled": True})
+        self.assertIs(self.client.get_prefs(other)["codex_enabled"], False)
+        self.client.set_prefs({"codex_enabled": False})
+        reset = self.client.set_prefs({}, session_key=key, reset_session_override=True)
+        self.assertEqual(reset, self.client.set_prefs({}, session_key=key, reset_session_override=True))
+        self.assertEqual(reset, self.client.get_prefs(key))
+        self.assertEqual(reset["prefs_scope"], "global")
+        self.assertFalse(reset["has_session_override"])
+        self.assertEqual(reset["session_key"], key)
+        self.assertEqual(reset["session_override_count"], 1)
         global_prefs = self.client.get_prefs()
-        for field in PROJECT_PREF_FIELDS:
+        for field in SESSION_PREF_FIELDS:
             self.assertEqual(reset[field], global_prefs[field], field)
-        self.assertEqual(self.client.get_prefs(str(other))["mode"], "manual")
+        self.client.set_prefs({"codex_enabled": True})
+        self.assertIs(self.client.get_prefs(key)["codex_enabled"], True)
+        self.assertEqual(self.client.get_prefs(other)["mode"], "manual")
 
-    def test_project_rejects_account_fields_and_invalid_reset_requests(self) -> None:
-        self.client.set_prefs({"mode": "manual"}, scope_cwd=str(self.root))
+    def test_session_rejects_account_fields_and_invalid_reset_requests(self) -> None:
+        self.client.set_prefs({"mode": "manual"}, session_key="chat:one")
         original = self.prefs_path.read_bytes()
         for updates, controls in (
-            ({"auto_check_update": False}, {"scope_cwd": str(self.root)}),
-            ({"reset_credit_policy": {}}, {"scope_cwd": str(self.root)}),
-            ({}, {"reset_project_override": True}),
-            ({"mode": "auto"}, {"scope_cwd": str(self.root), "reset_project_override": True}),
-            ({}, {"scope_cwd": str(self.root), "reset_project_override": 1}),
+            ({"auto_check_update": False}, {"session_key": "chat:one"}),
+            ({"reset_credit_policy": {}}, {"session_key": "chat:one"}),
+            ({}, {"reset_session_override": True}),
+            ({"mode": "auto"}, {"session_key": "chat:one", "reset_session_override": True}),
+            ({}, {"session_key": "chat:one", "reset_session_override": 1}),
+            ({"codex_enabled": False}, {"session_key": "bad/key"}),
         ):
             with self.subTest(updates=updates, controls=controls):
                 with self.assertRaises(ValueError):
                     self.client.set_prefs(updates, **controls)
                 self.assertEqual(self.prefs_path.read_bytes(), original)
+
+    def test_session_key_validation(self) -> None:
+        for key in ("a01", "A._:-9", "x" * 64):
+            with self.subTest(key=key):
+                self.assertEqual(validate_session_key(f"  {key}\t"), key)
+        for key in (None, True, 123, "", "  ", "ab", "x" * 65, "-chat", "a/b", "a b", "聊天一"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "session_key"):
+                validate_session_key(key)
+
+    def test_session_override_limit_allows_updates_and_reset(self) -> None:
+        snapshot = {key: DEFAULT_PREFS[key] for key in SESSION_PREF_FIELDS}
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 3, "session_overrides": {f"chat:{i}": snapshot for i in range(4096)},
+        }), encoding="utf-8")
+        original = self.prefs_path.read_bytes()
+        with self.assertRaisesRegex(ValueError, "4096"):
+            self.client.set_prefs({"codex_enabled": False}, session_key="chat:new")
+        self.assertEqual(self.prefs_path.read_bytes(), original)
+        updated = self.client.set_prefs({"codex_enabled": False}, session_key="chat:0")
+        self.assertEqual(updated["session_override_count"], 4096)
+        self.assertIs(updated["codex_enabled"], False)
+        reset = self.client.set_prefs({}, session_key="chat:0", reset_session_override=True)
+        self.assertEqual(reset["session_override_count"], 4095)
+        self.assertEqual(self.client.set_prefs({"codex_enabled": False}, session_key="chat:new")["session_override_count"], 4096)
 
     def test_project_key_shares_nearest_git_root(self) -> None:
         repo = self.root / "Repo"
@@ -273,11 +387,8 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(normalize_project_key(str(nested)), key)
         if os.name == "nt":
             self.assertEqual(normalize_project_key(nested.as_posix().swapcase() + "/"), key)
-        self.client.set_prefs({"orchestration_note": "Repo instructions"}, scope_cwd=str(nested))
-        self.assertEqual(self.client.get_prefs(str(repo))["orchestration_note"], "Repo instructions")
         subprocess.run(["git", "init", "-q", str(nested)], check=True, capture_output=True)
         self.assertNotEqual(normalize_project_key(str(nested)), key)
-        self.assertFalse(self.client.get_prefs(str(nested))["has_project_override"])
 
     def test_project_key_windows_paths_preserve_roots(self) -> None:
         for cwd, key in (
@@ -303,7 +414,7 @@ class TestPreferences(ClientTestCase):
         with self.assertRaisesRegex(ValueError, "must be a directory"):
             normalize_project_key(str(file_path))
 
-    def test_concurrent_process_saves_keep_both_project_patches(self) -> None:
+    def test_concurrent_process_saves_keep_both_session_snapshots(self) -> None:
         script = """
 from pathlib import Path
 import sys
@@ -317,23 +428,26 @@ def delayed_load(path):
     return saved
 
 prefs._load_prefs = delayed_load
-prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[3]}, scope_cwd=sys.argv[2])
+prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[2]}, session_key=sys.argv[2])
 """
 
-        def save(project: Path) -> None:
+        def save(session_key: str) -> None:
             subprocess.run(
-                [sys.executable, "-c", script, str(self.prefs_path), str(project), project.name],
-                cwd=Path(__file__).resolve().parents[1],
+                [sys.executable, "-c", script, str(self.prefs_path), session_key],
+                cwd=project,
+                env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
                 check=True, capture_output=True, timeout=15,
             )
 
-        projects = [self.root / name for name in ("ProjectOne", "ProjectTwo")]
-        for project in projects:
-            project.mkdir()
+        project = self.root / "SharedProject"
+        project.mkdir()
+        sessions = ("chat:one", "chat:two")
         with ThreadPoolExecutor(max_workers=2) as pool:
-            list(pool.map(save, projects))
-        self.assertEqual(read_prefs(self.prefs_path)["project_overrides"], {
-            normalize_project_key(str(project)): {"orchestration_note": project.name} for project in projects
+            list(pool.map(save, sessions))
+        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["session_overrides"], {
+            key: {field: DEFAULT_PREFS[field] for field in SESSION_PREF_FIELDS} | {"orchestration_note": key}
+            for key in sessions
         })
 
     def test_list_models_exposes_current_preferences(self) -> None:
@@ -343,8 +457,8 @@ prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[3]}, scope_
             self.client.set_prefs({"orchestration_note": note})
             self.assertEqual(self.client.list_models()["user_prefs"], self.client.get_prefs())
             self.assertEqual(self.client.list_models()["user_prefs"]["orchestration_note"], note)
-        self.client.set_prefs({"orchestration_note": "Project note"}, scope_cwd=str(self.root))
-        self.assertEqual(self.client.list_models(cwd=str(self.root))["user_prefs"], self.client.get_prefs(str(self.root)))
+        self.client.set_prefs({"orchestration_note": "Session note"}, session_key="chat:one")
+        self.assertEqual(self.client.list_models(session_key="chat:one")["user_prefs"], self.client.get_prefs("chat:one"))
         self.assertEqual(self.client.list_models()["user_prefs"]["orchestration_note"], "Updated")
         self.rpc.assert_called_with("model/list", {}, timeout_sec=15.0)
 
@@ -354,6 +468,7 @@ class TestPreferenceResolution(ClientTestCase):
         super().setUp()
         self.enterContext(mock.patch.object(self.client, "_execute_turn", side_effect=self._fake_turn))
         self.cwd = str(self.root)
+        self.session_key = "chat:one"
 
     @staticmethod
     def _fake_turn(**kwargs):
@@ -407,14 +522,14 @@ class TestPreferenceResolution(ClientTestCase):
             "auto_primary_model": "global-sol",
         })
         self.client.set_prefs({
-            "auto_primary_model": "project-sol",
+            "auto_primary_model": "session-sol",
             "auto_review_model": "user-astra",
             "auto_effort_by_stage": {"plan": "xhigh", "execute": "max", "review": "low"},
-        }, scope_cwd=self.cwd)
+        }, session_key=self.session_key)
         cases = [
-            ("ask", self.client.ask, {"prompt": "Check"}, "project-sol", "xhigh"),
-            ("run_task", self.client.run_task, {"prompt": "Check"}, "project-sol", "max"),
-            ("start_task", self._start_task, {"prompt": "Check"}, "project-sol", "max"),
+            ("ask", self.client.ask, {"prompt": "Check"}, "session-sol", "xhigh"),
+            ("run_task", self.client.run_task, {"prompt": "Check"}, "session-sol", "max"),
+            ("start_task", self._start_task, {"prompt": "Check"}, "session-sol", "max"),
             ("review", self.client.review, {"acceptance_criteria": "Check"}, "user-astra", "low"),
             (
                 "scoped review", self.client.review,
@@ -424,26 +539,29 @@ class TestPreferenceResolution(ClientTestCase):
                 "review with empty paths", self.client.review,
                 {"acceptance_criteria": "Check", "paths": []}, "user-astra", "low",
             ),
-            ("generate_image", self.client.generate_image, {"prompt": "Check"}, "project-sol", None),
+            ("generate_image", self.client.generate_image, {"prompt": "Check"}, "session-sol", "max"),
         ]
         for tier in ("simple", "medium", "complex"):
             cases.extend([
-                (f"run_task {tier}", self.client.run_task, {"prompt": "Check", "task_tier": tier}, "project-sol", "max"),
-                (f"start_task {tier}", self._start_task, {"prompt": "Check", "task_tier": tier}, "project-sol", "max"),
+                (f"run_task {tier}", self.client.run_task, {"prompt": "Check", "task_tier": tier}, "session-sol", "max"),
+                (f"start_task {tier}", self._start_task, {"prompt": "Check", "task_tier": tier}, "session-sol", "max"),
             ])
         for name, invoke, arguments, default_model, default_effort in cases:
             with self.subTest(name=name):
-                result = invoke(cwd=self.cwd, **arguments)
+                result = invoke(cwd=self.cwd, session_key=f" {self.session_key} ", **arguments)
                 self.assertEqual(result["model"], default_model)
                 self.assertEqual(result["reasoning_effort"], default_effort)
-                result = invoke(cwd=self.cwd, model="other-sol", reasoning_effort="ultra", **arguments)
+                result = invoke(cwd=self.cwd, session_key=self.session_key, model="other-sol", reasoning_effort="ultra", **arguments)
                 self.assertEqual(result["model"], "other-sol")
                 self.assertEqual(result["reasoning_effort"], "ultra")
+        history = self.client.telemetry.get_snapshot()["history"]
+        self.assertEqual(len(history), len(cases) * 2)
+        self.assertTrue(all(record["session_key"] == self.session_key for record in history))
 
-    def test_project_manual_mode_has_one_model_and_effort_for_all_stages(self) -> None:
+    def test_session_manual_mode_has_one_model_and_effort_for_all_stages(self) -> None:
         self.client.set_prefs({
             "mode": "manual", "manual_model": "fixed-astra", "manual_reasoning_effort": "xhigh",
-        }, scope_cwd=self.cwd)
+        }, session_key=self.session_key)
         for invoke, args in (
             (self.client.ask, {"prompt": "Plan"}),
             (self.client.run_task, {"prompt": "Execute"}),
@@ -451,27 +569,27 @@ class TestPreferenceResolution(ClientTestCase):
             (self.client.review, {"acceptance_criteria": "Review"}),
         ):
             with self.subTest(invoke=invoke):
-                result = invoke(cwd=self.cwd, model="try-override", reasoning_effort="low", **args)
+                result = invoke(cwd=self.cwd, session_key=self.session_key, model="try-override", reasoning_effort="low", **args)
                 self.assertEqual((result["model"], result["reasoning_effort"]), ("fixed-astra", "xhigh"))
 
     def test_ask_uses_thread_cwd_and_rejects_a_conflicting_cwd(self) -> None:
         self.client.set_prefs({
             "auto_primary_model": "thread-sol", "auto_effort_by_stage": {"plan": "ultra"},
-        }, scope_cwd=self.cwd)
-        # An isolated new thread still uses global preferences when cwd is omitted.
+        }, session_key=self.session_key)
         with mock.patch.object(self.client, "_get_ask_cwd", return_value=self.cwd):
             new = self.client.ask(prompt="New")
         self.assertEqual((new["model"], new["reasoning_effort"]), ("gpt-6.2-sol", "medium"))
 
         self.rpc.side_effect = None
         self.rpc.return_value = {"thread": {"id": "saved", "cwd": self.cwd}, "sandbox": {"type": "readOnly"}}
-        resumed = self.client.ask(prompt="Resume", thread_id="saved")
+        resumed = self.client.ask(prompt="Resume", thread_id="saved", session_key=self.session_key)
         self.assertEqual((resumed["cwd"], resumed["model"], resumed["reasoning_effort"]), (
             self.cwd, "thread-sol", "ultra",
         ))
         self.rpc.assert_called_once_with("thread/resume", {"threadId": "saved"}, timeout_sec=15.0)
-        self.assertEqual(self.client.ask(prompt="Continue", thread_id="saved", cwd=self.cwd), resumed)
-        self.assertEqual(self.client.ask(prompt="Continue", thread_id="saved"), resumed)
+        self.assertEqual(self.client.ask(prompt="Continue", thread_id="saved", cwd=self.cwd, session_key=self.session_key), resumed)
+        global_result = self.client.ask(prompt="Continue", thread_id="saved", cwd=self.cwd)
+        self.assertEqual((global_result["model"], global_result["reasoning_effort"]), ("gpt-6.2-sol", "medium"))
         with self.assertRaisesRegex(ValueError, "conflicts with thread"):
             self.client.ask(prompt="Wrong directory", thread_id="saved", cwd=str(self.root.parent))
         self.assertEqual(self.client._execute_turn.call_count, 4)
@@ -526,22 +644,30 @@ class TestPreferenceResolution(ClientTestCase):
                 self.rpc.assert_called_with("thread/resume", {"threadId": thread_id}, timeout_sec=15.0)
         self.client._execute_turn.assert_not_called()
 
-    def test_start_task_resolves_preferences_once_at_submission(self) -> None:
+    def test_start_task_keeps_submitted_model_when_session_preferences_change(self) -> None:
         initial_patch = {"auto_primary_model": "submit-sol", "auto_effort_by_stage": {"execute": "xhigh"}}
-        self.client.set_prefs(initial_patch, scope_cwd=self.cwd)
-        with (
-            mock.patch("codex_mcp.client.threading", wraps=threading) as client_threading,
-            mock.patch.object(self.client, "get_prefs", wraps=self.client.get_prefs) as get_prefs,
-        ):
-            job = self.client.start_task(prompt="Execute", cwd=self.cwd, task_tier="simple", sandbox="read-only")
+        self.client.set_prefs(initial_patch, session_key=self.session_key)
+        with mock.patch("codex_mcp.client.threading.Thread") as thread:
+            job = self.client.start_task(prompt="Execute", cwd=self.cwd, session_key=self.session_key, sandbox="read-only")
             self.client.set_prefs({
                 "auto_primary_model": "later-sol", "auto_effort_by_stage": {"execute": "low"},
-            }, scope_cwd=self.cwd)
-            client_threading.Thread.call_args.kwargs["target"]()
-        get_prefs.assert_called_once_with(cwd=self.cwd)
-        result = self.client.task_status(job["job_id"])["result"]
-        for payload in (job, result):
+            }, session_key=self.session_key)
+            thread.call_args.kwargs["target"]()
+        status = self.client.task_status(job["job_id"])
+        self.assertEqual(status["status"], "completed", status["error"])
+        for payload in (job, status["result"]):
             self.assertEqual((payload["model"], payload["reasoning_effort"]), ("submit-sol", "xhigh"))
+
+    def test_execution_in_same_workspace_uses_independent_session_preferences(self) -> None:
+        self.client.set_prefs({"auto_primary_model": "first-sol"}, session_key="chat:one")
+        self.client.set_prefs({"auto_primary_model": "second-sol"}, session_key="chat:two")
+        self.client.set_prefs({"codex_enabled": False})
+
+        for key, model in (("chat:one", "first-sol"), ("chat:two", "second-sol")):
+            result = self.client.ask(cwd=self.cwd, prompt="Check", session_key=key)
+            self.assertEqual(result["model"], model)
+        with self.assertRaisesRegex(RuntimeError, "CODEX_DISABLED"):
+            self.client.ask(cwd=self.cwd, prompt="Check", session_key="chat:new")
 
     def test_auto_fallbacks_and_high_cost_guard(self) -> None:
         self.client.set_prefs({"auto_primary_model": "", "auto_review_model": ""})
@@ -558,8 +684,8 @@ class TestPreferenceResolution(ClientTestCase):
         self.client.set_prefs({"auto_primary_model": "primary-astra", "auto_review_model": "review-astra"})
         self.assertEqual(self.client.ask(**ask)["model"], "primary-astra")
         self.assertEqual(self.client.ask(cwd=self.cwd, prompt="Check", model="review-astra")["model"], "review-astra")
-        self.client.set_prefs({"auto_review_model": ""}, scope_cwd=self.cwd)
-        self.assertEqual(self.client.review(cwd=self.cwd, acceptance_criteria="Check")["model"], "primary-astra")
+        self.client.set_prefs({"auto_review_model": ""}, session_key=self.session_key)
+        self.assertEqual(self.client.review(cwd=self.cwd, session_key=self.session_key, acceptance_criteria="Check")["model"], "primary-astra")
         self.client.set_prefs({"block_high_cost_models": False})
         self.assertEqual(self.client.ask(cwd=self.cwd, prompt="Check", model="other-astra")["model"], "other-astra")
 
