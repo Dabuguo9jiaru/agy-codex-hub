@@ -2,10 +2,11 @@
 
 # Antigravity Codex MCP (`antigravity-codex-mcp`)
 
-**让 Google Antigravity（尤其是 Orchestrator 编排模式）无缝调度本机官方 OpenAI Codex，内置右侧 Frosted Graphite 监控面板、3D 旋转连线粒子球与中英文实时切换**
+**让 Google Antigravity 无缝调度本机官方 OpenAI Codex：融合 9 步协作治理、两层正交编排控制、独立隔离终审、官方 5h/周额度与重置券管理，内置 Frosted Graphite 侧栏与全局监控大盘。**
 
 **简体中文** · [English](./README.en.md)
 
+[![Forked From](https://img.shields.io/badge/Forked%20From-poliucode%2Fantigravity--codex--mcp-1f6feb?style=flat-square&logo=github)](https://github.com/poliucode/antigravity-codex-mcp)
 [![CI](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
@@ -14,6 +15,42 @@
 
 </div>
 
+> [!NOTE]
+> **项目来源说明（Fork Attribution）**
+> 本项目 Fork 并二次开发自 **[poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)**（MIT License）。在完整继承原项目官方直连协议与 Frosted Graphite UI 架构的基础上，重点扩展了 **Antigravity × Codex 9 步协作治理、两层正交编排控制、独立隔离终审、目录白名单并行写隔离与官方重置券管理** 等能力。
+
+---
+
+## 本分支核心增强（v2.3 协作治理与编排增强版）
+
+### 1. 两层正交编排控制（侧栏 + 全局大盘双入口实时同步）
+
+将「谁来干活」与「怎么配模型」彻底解耦为两层正交配置，持久化在本机偏好文件并实时透传给主模型（`codex_list_models().user_prefs`）：
+
+| 控制层级 | 选项 | 适用场景与行为说明 |
+| :--- | :--- | :--- |
+| **任务调度策略** | **均衡省额**（默认） | 保护 Codex Plus 5h 滑动额度：简单修改留给 Antigravity（0 Codex 消耗），中等任务按需触发审查，复杂任务走完整 9 步分工协作 |
+| **任务调度策略** | **Codex 优先** | 充分利用闲置 Codex 额度：由 Antigravity 负责将口语化需求转译为结构化方案并与用户确认，随后按下方模型与推理配置全权交由 Codex 执行 |
+| **模型与推理配置** | **自动编排**（默认） | 自定义编码主力模型、终审模型、5 档任务/审查默认推理强度（`simple_task` / `medium_task` / `complex_task` / `medium_review` / `complex_review`）、高耗模型护栏（拦截误调 `astra`）与自定义透传说明 |
+| **模型与推理配置** | **手动锁定** | 强制锁定指定 Codex 模型与思考强度，覆盖主模型传参，适合定向压测或显式指定高耗模型 |
+
+### 2. 独立隔离代码终审（`codex_review`）
+- 每次审查自动创建**全新隔离只读线程**（不复用编码线程上下文，避免“既当运动员又当裁判”），默认上限 2 轮。
+- 自动分别采集暂存区与工作区 diff（完整保留 `MM` 双改态与未追踪文件预览，自动跳过符号链接），并按 fail-closed 规则解析结构化 `verdict` / `blockers` / `suggestions`。
+
+### 3. 目录白名单并行写隔离
+- `codex_run_task` / `codex_start_task` 支持 `allowed_paths` 与 `forbidden_paths`，按 Git 根目录与跨平台大小写归一化加锁。
+- 当目录互不相交时，允许 Antigravity（如前端/文案）与 Codex（如后端/测试）在同一仓库安全并行写入；发生路径重叠时自动拒绝。
+
+### 4. 官方免费重置券管理（100% 原生 RPC）
+- 直接调用 OpenAI 官方 `account/rateLimitResetCredit/consume` RPC（零逆向、零抓包）：
+  - **手动用卡（`codex_app_consume_reset_credit`）**：在侧边栏抽屉与全局大盘「编排与策略」Tab 提供二次确认按钮与持久化幂等键保护，防止重复扣卡。
+  - **策略自动用卡（`codex_use_reset_credit`）**：需同时满足 4 项 fail-closed 硬条件（已开启开关、5h 剩余阈值、周剩余阈值、距周重置小时数），支持 `dry_run` 预检。
+
+### 5. 右侧 Codex Status 与全局 Codex Monitor UI 升级
+- **右侧 Codex Status**：顶栏新增 5h/7d 实时额度胶囊、重置卡余量与策略状态胶囊；支持内联展开「额度与重置卡」「模型与编排控制」抽屉；修复窄栏水平溢出并支持按项目目录（`cwd`）手动筛选视图。
+- **全局 Codex Monitor**：新增第 4 个 **「编排与策略」** 标签页，与右侧栏共享同一份后端配置与重置券通道。
+
 ---
 
 ## 官方协议直连 · 无风控与封号风险说明
@@ -21,99 +58,57 @@
 > [!IMPORTANT]
 > **本项目 100% 基于 OpenAI 官方本地客户端与官方 `codex app-server --stdio` 协议运行，绝非逆向网页版、抓包 Cookie、劫持 OAuth 或第三方中转反代。**
 
-为什么没有非官方接入导致的封号 / 风控风险？
-
-1. **纯官方二进制与官方协议**：服务端直接拉起你本机安装的 OpenAI 官方 Codex 可执行文件执行 `codex app-server --stdio`——这是 OpenAI 官方 Codex 桌面端与官方 IDE 插件自身使用的标准本地 JSON-RPC 接口。
-2. **零凭证接触**：代码**不会**读取、解析或上传 `~/.codex` 中的任何 Cookie、Session 或 Token；所有登录与鉴权完全交由 OpenAI 官方客户端自身维护。
-3. **零外部网络请求、零第三方中转**：本 MCP 服务本身不发起任何对外 HTTP 请求，不伪造请求头，也不经过任何中转服务器；网络通信 100% 由官方 `codex` 进程直连 OpenAI 官方服务，**与你在终端中正常使用官方 `codex` 完全等价**。
-4. **遥测数据仅存本机**：所有调用统计仅保存在本机 `~/.gemini/config/codex-mcp-telemetry.jsonl`，不上传任何第三方。
-
 | 安全维度 | 本项目 (`antigravity-codex-mcp`) | 常见非官方反代 / Cookie 逆向工具 |
 | :--- | :--- | :--- |
 | **底层协议** | OpenAI 官方 `codex app-server --stdio` | 逆向网页接口 / 非公开私有 API |
 | **凭证处理** | 不接触任何凭证，完全由官方 CLI 管理 | 提取并转发 ChatGPT Cookie / OAuth Token |
 | **网络链路** | 本机官方 `codex` 进程直连 OpenAI | 经由第三方代理服务器 / 共享号池 |
-| **遥测隐私** | 仅存本机 JSONL 文件，零外传 | 常在远程中转端留存请求日志 |
+| **遥测隐私** | 仅存本机 JSONL / 偏好 JSON 文件，零外传 | 常在远程中转端留存请求日志 |
 | **账号安全性** | **无非官方接入封号 / 风控风险**（遵循官方正常配额） | 高风控，极易触发异常风控或封号 |
 
-> 提示：正常开发使用完全遵循 OpenAI 官方 ChatGPT 订阅配额，无封号风险；如果你有超高频自动化批处理需求，希望使用更高的按量配额上限，可设置环境变量 `CODEX_ALLOW_API_KEY=1` 切换为官方 API Key 计费模式。
+> 提示：如需切换为官方 API Key 按量计费模式，可设置环境变量 `CODEX_ALLOW_API_KEY=1`。
 
 ---
 
-## 界面预览（v2.2 Frosted Graphite · 7 态物理变形粒子球 + 线性图标微动效 + 官方 5h/周额度）
-
-右侧辅助面板与左侧全局视图**职责彻底分离**，聊天对话内零卡片干扰、同时精简模型返回载荷节省 Token；两套视图均自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
-
-### 1. 右侧辅助面板（极简任务执行视图 · 36px 7 态变形粒子球）
-
-只保留当前 / 最近一次任务执行信息（零冗余）：根据 Codex 实时阶段自动切换 **7 种专属粒子物理动效**（等待响应声呐脉冲 / 深度思考 3D 星网 / 修改代码双轨流 / 执行测试动能核心 / 已完成弹性收敛为虚线点环+对勾 `✓` / 失败阻尼微震红环+`×`），配合按动作类型分色的线性步骤图标与一键复制回弹反馈。
-
-![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
-
-### 2. Codex 官方 5 小时额度 & 周额度实时监控（28px 环形微仪表 · 中英切换）
-
-直接通过 OpenAI 官方本地 `codex app-server --stdio` 的原生 **`account/rateLimits/read`** RPC 读取订阅配额（**零逆向、零抓包、不接触凭证**），内置 60 秒本地内存缓存，全程经由 `app`-only 工具 `codex_app_quota` 拉取，**不消耗主模型 Token**：
-
-- **5 小时滑动窗口额度**：实时展示剩余百分比、已用占比、语义水位条（正常蓝 / `>=70%` 暖琥珀 / `>=90%` 珊瑚红）及精确重置倒计时（如 `2h 18m 后重置`）。
-- **周额度（7 天窗口）**：实时展示剩余与已用占比，以及精确重置日期时间（如 `12-03 20:27 重置`）。
-- **订阅与免费重置券**：自动识别当前官方订阅类型（如 `PLUS` / `PRO` / `TEAM`）与官方赠送的免费重置券次数；若开启 `CODEX_ALLOW_API_KEY=1` 走官方 API Key 按量计费，则自动友好提示无窗口限制。
-
-![Official Codex Quota](./docs/images/quota-overview.png)
-
-### 3. 左侧全局大盘 — 浅色主题（Light）
-
-![Codex Monitor Light](./docs/images/dashboard-light.png)
-
-### 4. 左侧全局大盘 — 深色主题（Dark）
-
-![Codex Monitor Dark](./docs/images/dashboard-dark.png)
-
-**核心功能说明**：
-- **7 态形态变换粒子球（36px 侧栏 / 40px 大盘）**：联动 Codex 事件流自动平滑变形——`idle`（慢旋星轨呼吸环）⇄ `connecting`（声呐脉冲）⇄ `thinking`（3D 神经星网+突触闪光）⇄ `coding`（双轨粒子流）⇄ `executing`（高频动能核心）⇄ `completed`（弹性舒张收敛为虚线点环+描边 `✓`）⇄ `failed`（阻尼微震红环+`×`），后台不可见时自动休眠 0% CPU。
-- **线性图标体系与克制微动效**：统一 `1.5px` 线性 SVG 图标、刷新 360° 旋动、复制弹性变绿 `✓`、玻璃流光进度条、卡片微浮与 DOM 签名脏检查（零闪烁）。
-- **Codex 官方 5 小时额度 & 周额度**：通过 OpenAI 官方原生 `account/rateLimits/read` RPC 直接读取（60 秒缓存，零逆向），配 28px SVG 环形微仪表、重置倒计时与免费重置券统计。
-- **KPI 指标与近 7 天趋势**：近 7 天柱状图配 3 条参考虚线、纵向微渐变、自定义毛玻璃悬浮 Tooltip 与 **`调用数 / Token 量`** 切换，并与右侧卡片等高对齐。
-- **官方协议与环境健康卡**：实时展示 `codex app-server --stdio` 协议状态、官方认证模式、无外部代理状态与本机 JSONL 存储说明；在「系统与线程」中可管理本机模型矩阵与活跃线程（全通过 `app`-only 工具轮询，**不消耗主模型 Token**）。
-
----
-
-## 架构与 Orchestrator 工作流
+## 架构与协作工作流
 
 ```mermaid
 flowchart LR
-    subgraph AGY["Google Antigravity (Orchestrator)"]
-        P["Planner (强推理规划)<br/>读取 codex-orchestrator Rule"]
-        E["Executor (轻量执行/验收)<br/>遵循 codex-orchestration Skill"]
-        UI["右侧辅助面板<br/>Codex Monitor (3D 粒子球 · 中英切换)"]
+    subgraph AGY["Google Antigravity"]
+        P["主模型 / Orchestrator<br/>读取 codex-orchestrator Rule & Skill"]
+        SB["右侧 Codex Status<br/>7 态粒子球 · 额度/策略胶囊 · 内联配置抽屉"]
+        DB["全局 Codex Monitor<br/>概览 · 历史 · 系统与线程 · 编排与策略"]
     end
 
     subgraph MCP["antigravity-codex-mcp (零依赖 Python)"]
-        SRV["run_server.py<br/>MCP Tools + ui://dashboard.html"]
-        PKG["codex_mcp/ 模块包<br/>client · discovery · git_audit · telemetry"]
+        SRV["run_server.py<br/>21 MCP Tools + SEP-1865 Apps"]
+        PKG["codex_mcp/ 核心模块<br/>client · prefs · git_audit · discovery · telemetry"]
     end
 
-    CODEX["本机 OpenAI 官方 Codex<br/>codex app-server --stdio<br/>(官方进程直连，零代理)"]
+    CODEX["本机 OpenAI 官方 Codex<br/>codex app-server --stdio<br/>(rateLimits / resetCredit / turns)"]
 
-    P -->|"拆解并委派复杂编码 / 评审"| E
-    E <-->|"MCP stdio (精简 JSON 省 Token)"| SRV
-    SRV <--> UI
+    P -->|"按任务调度策略派发编码 / 隔离终审"| SRV
+    SB <-->|"app-only 工具轮询与配置保存 (0 Token)"| SRV
+    DB <-->|"app-only 工具轮询与用卡控制 (0 Token)"| SRV
     SRV <--> PKG
     PKG <-->|"官方本地 JSON-RPC"| CODEX
 ```
 
 ---
 
-## 新增核心能力（协作治理与编排增强版）
+## 界面预览（Frosted Graphite UI）
 
-本项目基于 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT License）二次开发，深度融合 Antigravity × 本地 Codex 9 步协作工作流与 Plus 5h 额度精细治理：
+两套视图职责彻底分离，自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
 
-- **两层正交编排控制（侧栏 + 全局大盘双入口）**：
-  - **任务调度策略**：支持 **均衡省额**（保护 5h 额度，简单任务留 Antigravity，中等按需审查，复杂 9 步分工）与 **Codex 优先**（Antigravity 转译需求并确认方案后，全权交由 Codex 执行以充分利用闲置额度）。
-  - **模型与推理配置**：支持 **自动编排**（可分别自定义编码主力模型、终审模型、5 档任务/审查默认推理强度 `simple_task` / `medium_task` / `complex_task` / `medium_review` / `complex_review`、高耗模型护栏与自定义透传说明）与 **手动锁定**（强制指定模型与思考强度）。
-- **独立隔离代码终审（`codex_review`）**：每次自动创建全新只读线程，采集暂存区 + 工作区完整 diff 与未追踪文件预览，返回结构化 `verdict` / `blockers` / `suggestions`（fail-closed 解析，默认最多 2 轮）。
-- **目录白名单并行写隔离**：支持 `allowed_paths` / `forbidden_paths` 写锁与 Git 审计边界校验，支持 Antigravity 与 Codex 在互不相交目录安全并行开发。
-- **官方免费重置券治理**：通过 OpenAI 官方原生 `account/rateLimitResetCredit/consume` RPC 支持侧边栏/大盘二次确认手动用卡（带幂等键保护）及可配置 4 条件 fail-closed 自动用卡通道（`codex_use_reset_credit`）。
-- **右侧 Codex Status 面板增强**：支持窄栏完整换行、顶栏额度/重置卡/策略胶囊、内联展开配置抽屉与按项目目录（`cwd`）筛选视图。
+### 1. 右侧辅助面板（Codex Status · 7 态物理变形粒子球）
+![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
+
+### 2. 官方 5 小时额度 & 周额度实时监控（原生 `account/rateLimits/read`）
+![Official Codex Quota](./docs/images/quota-overview.png)
+
+### 3. 全局监控大盘 — 浅色 / 深色主题
+![Codex Monitor Light](./docs/images/dashboard-light.png)
+![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
 ---
 
@@ -129,7 +124,7 @@ flowchart LR
 git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
 ```
 
-打开 Antigravity 全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`，参考 [examples/mcp_config.json](./examples/mcp_config.json) 添加 `"codex"` 服务（将路径替换为实际克隆路径）：
+打开 Antigravity 全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`，参考 [examples/mcp_config.json](./examples/mcp_config.json) 添加 `"codex"` 服务（将路径替换为你的实际克隆路径）：
 
 ```json
 {
@@ -139,23 +134,33 @@ git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
       "args": [
         "C:/path/to/antigravity-codex-mcp/run_server.py"
       ],
+      "env": {
+        "CODEX_PRIMARY_MODEL": "gpt-6.2-sol",
+        "CODEX_QUOTA_WARN_PERCENT": "80"
+      },
       "enabled": true,
       "tools": {
         "codex_list_models": { "approval_mode": "approve" },
         "codex_ask": { "approval_mode": "approve" },
         "codex_run_task": { "approval_mode": "approve" },
         "codex_start_task": { "approval_mode": "approve" },
+        "codex_review": { "approval_mode": "approve" },
+        "codex_generate_image": { "approval_mode": "approve" },
         "codex_task_status": { "approval_mode": "approve" },
         "codex_cancel_task": { "approval_mode": "approve" },
         "codex_manage_threads": { "approval_mode": "approve" },
         "codex_open_monitor": { "approval_mode": "approve" },
         "codex_open_status": { "approval_mode": "approve" },
+        "codex_use_reset_credit": { "approval_mode": "approve" },
         "codex_get_telemetry": { "approval_mode": "approve" },
         "codex_clear_telemetry": { "approval_mode": "approve" },
         "codex_app_health": { "approval_mode": "approve" },
         "codex_app_quota": { "approval_mode": "approve" },
         "codex_app_models": { "approval_mode": "approve" },
-        "codex_app_threads": { "approval_mode": "approve" }
+        "codex_app_threads": { "approval_mode": "approve" },
+        "codex_app_get_prefs": { "approval_mode": "approve" },
+        "codex_app_set_prefs": { "approval_mode": "approve" },
+        "codex_app_consume_reset_credit": { "approval_mode": "approve" }
       }
     }
   }
@@ -168,36 +173,36 @@ git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
 python run_server.py --doctor
 ```
 
-### 3. 开启 Orchestrator 自主分派（推荐）
-将仓库自带的规则与 Skill 模板复制到你的 Antigravity 全局配置目录：
+### 3. 开启 Orchestrator 协作规则（推荐）
+将仓库自带的规则与 Skill 模板复制到 Antigravity 全局配置目录：
 - Rule：[examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - Skill：[examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
 
-刷新或重启 Antigravity MCP Servers 后即可生效。
+重启 Antigravity 后即可生效。
 
 ---
 
-## MCP 工具与资源一览
+## MCP 工具与资源一览（共 21 个工具）
 
 | 名称 | 类型 | 可见性 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级与默认配置 |
+| `codex_list_models` | 只读查询 | Model | 列出本机官方 Codex 可用模型、推理等级、默认配置与当前 `user_prefs` |
 | `codex_ask` | 只读问答 | Model | 只读技术咨询、架构二审、根因分析与代码评审（聊天内零卡片干扰） |
 | `codex_run_task` | 同步任务 | Model | 在指定 `cwd` 执行编码任务（支持 `task_tier` 与 `allowed_paths`/`forbidden_paths` 写隔离），返回精简 JSON、`changed_files` 与 `diff_stat` |
 | `codex_start_task` | 异步任务 | Model | 后台启动长耗时任务并立即返回 `job_id`（支持 `task_tier` 与目录白名单隔离） |
 | `codex_review` | 隔离终审 | Model | 在全新只读线程对指定目录/变更执行结构化代码终审，返回 `verdict`、`blockers`、`suggestions`（最多 2 轮） |
 | `codex_generate_image` | 图像生成 | Model | 按需调用 Codex 生成参考图或插图（配额紧张时可优先使用 Antigravity 内置生图） |
-| `codex_use_reset_credit` | 重置券策略 | Model | 满足 4 项 fail-closed 策略条件时调用官方 `account/rateLimitResetCredit/consume` 消耗重置券（支持 `dry_run`） |
 | `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
 | `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
-| `codex_open_monitor` | Dashboard | Model + 左侧全局 | 打开完整全局 **Codex Monitor**（5h/周官方额度、KPI、7 天趋势、历史、线程管控） |
-| `codex_open_status` | Sidebar | Model + 右侧面板 | 在右侧辅助面板打开极简 **Codex Status**（仅展示当前任务执行进度与 4 态变形粒子球） |
+| `codex_open_monitor` | Dashboard | Model + 全局 | 打开完整全局 **Codex Monitor**（额度、KPI、7 天趋势、历史、线程管控、编排与策略） |
+| `codex_open_status` | Sidebar | Model + 右侧 | 在右侧辅助面板打开 **Codex Status**（7 态粒子球、顶栏额度/策略胶囊、内联配置抽屉与项目筛选） |
+| `codex_use_reset_credit` | 重置券策略 | Model | 满足 4 项 fail-closed 策略条件时调用官方 `account/rateLimitResetCredit/consume` 消耗重置券（支持 `dry_run`） |
 | `codex_get_telemetry` | 数据拉取 | App-only | 供面板轮询实时在途调用、7 天趋势、统计与历史（零主模型 Token） |
 | `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |
 | `codex_app_health` | 健康诊断 | App-only | 供面板展示官方协议直连状态、认证模式、二进制路径与 UI 产物健康度 |
-| `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存，零主模型 Token） |
-| `codex_app_models` | 模型列表 | App-only | 供「系统与线程」面板读取本机 Codex 模型矩阵 |
+| `codex_app_quota` | 官方额度 | App-only | 通过官方 `account/rateLimits/read` 读取 5 小时额度与周额度（60s 缓存 + SWR 磁盘缓存，零主模型 Token） |
+| `codex_app_models` | 模型列表 | App-only | 供「系统与线程」及编排面板读取本机 Codex 模型矩阵 |
 | `codex_app_threads` | 线程管控 | App-only | 供「系统与线程」面板列出、关闭或重置 `app-server` 线程 |
 | `codex_app_get_prefs` | 偏好读取 | App-only | 读取持久化的任务调度策略、5 档推理配置与自动用卡策略 |
 | `codex_app_set_prefs` | 偏好保存 | App-only | 保存侧边栏或大盘修改的编排与重置券策略 |
@@ -210,16 +215,18 @@ python run_server.py --doctor
 | 变量名 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `CODEX_BIN` | 自动探测 | 显式指定官方 `codex.exe`（或 `codex`）可执行文件路径 |
+| `CODEX_PRIMARY_MODEL` | `gpt-6.2-sol` | 默认主力 Codex 模型（同时用于高耗模型护栏基准） |
+| `CODEX_QUOTA_WARN_PERCENT` | `80` | 5 小时额度已用百分比告警阈值（达到阈值后在响应中附带提醒，不强制降档推理强度） |
 | `CODEX_ALLOW_API_KEY` | 未开启 | 设为 `1` / `true` 时使用官方 `OPENAI_API_KEY` / `CODEX_API_KEY` 按量计费 |
 | `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | 自定义本机遥测历史文件路径 |
-| `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期，不误杀长思考任务 |
+| `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | 全局覆盖默认空闲无响应超时（秒）；Codex 持续输出推理或工具事件时会自动续期 |
 
 ---
 
 ## 二次开发与测试
 
 ```powershell
-# 运行 Python 单元测试（零依赖）
+# 运行 Python 单元测试（零依赖，49 项用例，重置券测试 100% Mock 不消耗真实额度）
 python -m unittest discover -s tests -v
 
 # 修改 ui/src/ 后重新打包单文件 UI
@@ -228,7 +235,9 @@ cd ui && npm install && npm run build
 
 版本变更记录请参见 [CHANGELOG.md](./CHANGELOG.md)。
 
+---
+
 ## 致谢与协议
 
-- 上游项目：[poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)
-- 开源协议：[MIT License](./LICENSE)
+- **Fork 来源（上游项目）**：[poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) — 感谢原作者打造的零依赖官方协议 MCP 服务端与精美的 Frosted Graphite 监控面板。
+- **开源协议**：本项目沿用原仓库的 [MIT License](./LICENSE)。

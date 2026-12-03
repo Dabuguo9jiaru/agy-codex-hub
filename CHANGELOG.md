@@ -2,6 +2,22 @@
 
 All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
+> Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
+
+## [2.3.0] - 2026-12-03
+
+### Added
+- **Two-Layer Orthogonal Orchestration Preferences (`codex_mcp/prefs.py`)**: Added persistent user preferences exposed via `codex_app_get_prefs`, `codex_app_set_prefs`, and `codex_list_models().user_prefs`, cleanly separating **Task Routing Strategy** (`balanced` vs `codex_first`) from **Model & Reasoning Configuration** (`auto` with editable primary/review models, 5-tier default efforts `simple_task`/`medium_task`/`complex_task`/`medium_review`/`complex_review`, high-cost model guard, and custom planner note vs `manual` lock).
+- **Isolated Read-Only Code Review (`codex_review`)**: Spawns a brand-new read-only Codex thread per review (max 2 rounds), captures both staged and unstaged diffs (preserving `MM` states and untracked previews while skipping symlinks), and parses structured `verdict` / `blockers` / `suggestions` fail-closed.
+- **Directory-Whitelist Parallel Write Isolation**: Added `allowed_paths`, `forbidden_paths`, and `task_tier` support to `codex_run_task` / `codex_start_task` with git-root normalized, Windows case-insensitive write locks so Antigravity and Codex can safely edit disjoint directories in parallel.
+- **Official Free Reset-Credit Governance**: Integrated OpenAI's official `account/rateLimitResetCredit/consume` RPC via `codex_app_consume_reset_credit` (manual UI 2-step confirm with persisted UUID idempotency key) and `codex_use_reset_credit` (fail-closed 4-condition auto-use policy with `dry_run` preview).
+- **Upgraded Sidebar & Monitor UI**:
+  - Added compact header pills (5h/7d quota, reset credits, active strategy), inline Quota/Reset-Credit and Model/Orchestration drawers, narrow-pane full text wrapping, and per-project (`cwd`) scope filtering in **Codex Status** (`ui/src/sidebar.ts`).
+  - Added a dedicated **Orchestration & Policy** 4th tab to **Codex Monitor** (`ui/src/dashboard.ts`) synced with the same backend preferences and reset-credit RPC.
+- **Codex Image Generation Wrapper (`codex_generate_image`)**: Added optional image generation tool with quota-aware fallback hints.
+- **Governance Rule & Skill Templates**: Updated `examples/rules/codex-orchestrator.md`, `examples/skills/codex-orchestration/SKILL.md`, and `examples/mcp_config.json` to match the 9-step collaboration workflow and 21-tool surface.
+- **Expanded Test Suite**: Added `tests/test_prefs_and_reset_credit.py` and governance tests in `tests/test_codex_mcp.py` (49 tests total; all reset-credit tests 100% mocked).
+
 ## [2.2.0] - 2026-12-02
 
 ### Added

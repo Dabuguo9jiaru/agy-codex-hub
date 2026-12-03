@@ -2,11 +2,12 @@
 
 # Antigravity Codex MCP (`antigravity-codex-mcp`)
 
-**Seamlessly delegate coding, refactoring, testing, and code review from Google Antigravity (Orchestrator) to your local official OpenAI Codex — with a right-pane Frosted Graphite MCP App Monitor, 3D constellation particle orb, and ZH/EN bilingual switching.**
+**Seamlessly delegate coding, refactoring, testing, and isolated code review from Google Antigravity to your local official OpenAI Codex — featuring 9-step collaboration governance, 2-layer orthogonal orchestration controls, official 5h/weekly quota & reset-credit management, and a Frosted Graphite MCP App UI.**
 
 [简体中文](./README.md) · **English**
 
-[![CI](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/poliucode/antigravity-codex-mcp/actions/workflows/ci.yml)
+[![Forked From](https://img.shields.io/badge/Forked%20From-poliucode%2Fantigravity--codex--mcp-1f6feb?style=flat-square&logo=github)](https://github.com/poliucode/antigravity-codex-mcp)
+[![CI](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
 [![MCP Apps](https://img.shields.io/badge/MCP-Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
@@ -14,48 +15,98 @@
 
 </div>
 
+> [!NOTE]
+> **Fork Attribution**
+> This repository is forked from and built upon **[poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)** (MIT License). Building on the upstream official-protocol server and Frosted Graphite UI, this fork adds **9-step Antigravity × Codex governance, 2-layer orthogonal orchestration controls, isolated read-only code review, directory-whitelist parallel write isolation, and official reset-credit management**.
+
 ---
 
-## Official Protocol Guarantee · Zero Unofficial Ban or Risk-Control Risk
+## Key Enhancements in This Fork (v2.3 Governance & Orchestration Edition)
+
+### 1. Two-Layer Orthogonal Orchestration Control (Synced Across Sidebar & Monitor)
+
+Decouples **task routing** from **model & reasoning configuration**, persisted locally and surfaced to the planner via `codex_list_models().user_prefs`:
+
+| Control Layer | Mode | Behavior & Use Case |
+| :--- | :--- | :--- |
+| **Task Routing Strategy** | **Balanced** (Default) | Protects Codex Plus 5h quota: simple edits stay on Antigravity (0 Codex cost), medium tasks add optional review, complex tasks use full 9-step collaboration |
+| **Task Routing Strategy** | **Codex-First** | Maximizes idle Codex quota: Antigravity translates colloquial requests into structured plans and confirms with the user, then delegates execution to Codex using the profile below |
+| **Model & Reasoning Configuration** | **Auto-Orchestrated** (Default) | Customize primary coding model, review model, 5-tier default reasoning efforts (`simple_task`, `medium_task`, `complex_task`, `medium_review`, `complex_review`), high-cost model guard (blocks accidental `astra`), and custom planner note |
+| **Model & Reasoning Configuration** | **Manual Lock** | Forces a fixed Codex model and reasoning effort across all calls, overriding planner arguments |
+
+### 2. Isolated Read-Only Code Review (`codex_review`)
+- Always spawns a brand-new isolated `read-only` thread (never reuses coding thread history), capped at 2 review rounds by default.
+- Captures both staged and unstaged diffs (preserving `MM` dual-modified states and untracked file previews while skipping symlinks) and parses structured `verdict` / `blockers` / `suggestions` fail-closed.
+
+### 3. Directory-Whitelist Parallel Write Isolation
+- `codex_run_task` and `codex_start_task` support `allowed_paths` and `forbidden_paths` with git-root normalized, Windows case-insensitive write locks.
+- Enables safe parallel edits between Antigravity and Codex on disjoint directories while automatically rejecting overlapping write scopes.
+
+### 4. Official Free Reset-Credit Management (Native RPC)
+- Uses OpenAI's official `account/rateLimitResetCredit/consume` RPC directly:
+  - **Manual Redeem (`codex_app_consume_reset_credit`)**: Inline 2-step confirmation in both Sidebar and Monitor with persisted UUID idempotency key protection.
+  - **Policy-Gated Auto Redeem (`codex_use_reset_credit`)**: Fail-closed 4-condition validation (feature toggle, 5h remaining threshold, weekly remaining threshold, hours until weekly reset) plus `dry_run` preview.
+
+### 5. Upgraded Codex Status & Codex Monitor UI
+- **Codex Status (Right Pane)**: Compact header pills for 5h/7d quota, reset credits, and active strategy; inline drawers for Quota/Reset-Credit and Model/Orchestration controls; full narrow-pane text wrapping and per-project (`cwd`) scope filter.
+- **Codex Monitor (Global Dashboard)**: Adds a dedicated **Orchestration & Policy** 4th tab synced to the same backend preferences and reset-credit RPC.
+
+---
+
+## Official Protocol Guarantee · Zero Unofficial Ban Risk
 
 > [!IMPORTANT]
 > **`antigravity-codex-mcp` runs 100% on OpenAI's official local `codex app-server --stdio` protocol.**
 > It is **NOT** a reverse-engineered web wrapper, cookie harvester, OAuth hijacker, or third-party proxy pool.
-
-- **Direct Official Binary**: Spawns your locally installed official OpenAI Codex executable (`codex app-server --stdio`), the exact same JSON-RPC protocol used by the official Codex desktop app and IDE extensions.
-- **Zero Credential Access**: Never reads, extracts, or transmits cookies, session tokens, or API keys from `~/.codex`.
-- **Zero External Proxy / Zero Outbound HTTP**: This MCP server makes **zero** network requests of its own. All traffic goes directly from your local official OpenAI Codex binary to OpenAI's official servers—identical to running `codex` yourself in a terminal.
-- **No Unofficial Account Ban Risk**: Because every call goes through OpenAI's official client and respects official subscription or API quotas, there is **no ban or risk-control exposure caused by unofficial reverse-engineered clients**.
 
 | Security Dimension | `antigravity-codex-mcp` (This Project) | Unofficial Reverse Proxies / Cookie Wrappers |
 | :--- | :--- | :--- |
 | **Underlying Protocol** | Official OpenAI `codex app-server --stdio` | Reverse-engineered web endpoints / private APIs |
 | **Credential Handling** | Never touches tokens or cookies (managed by official CLI) | Extracts & forwards ChatGPT cookies / OAuth tokens |
 | **Network Path** | Local official `codex` binary → OpenAI directly | Routed through third-party proxies / shared pools |
-| **Telemetry Storage** | Local JSONL file only (`~/.gemini/config/`), zero upload | Often logged on remote relay servers |
+| **Telemetry & Prefs** | Local JSONL / JSON files only, zero upload | Often logged on remote relay servers |
 | **Account Safety** | **Safe · Official OpenAI client behavior** | High risk of fraud detection or account suspension |
 
 ---
 
-## Interface Preview (v2.2 Frosted Graphite · 7-State Morphing Orb + Micro-Interactions + 5h/Weekly Quota)
+## Architecture
 
-Clean separation of concerns: the **right auxiliary pane (`codex_open_status`)** shows only active/latest task execution with a compact 36px **7-state phase-aware morphing orb**, while the **global dashboard (`codex_open_monitor`)** presents 28px mini ring quota gauges, 7-day charts with frosted tooltips, history, and thread controls—all with zero-flicker DOM diffing and automatic background sleep.
+```mermaid
+flowchart LR
+    subgraph AGY["Google Antigravity"]
+        P["Planner / Orchestrator<br/>Reads codex-orchestrator Rule & Skill"]
+        SB["Right Sidebar (Codex Status)<br/>7-State Orb · Quota/Policy Pills · Inline Drawers"]
+        DB["Global Dashboard (Codex Monitor)<br/>Overview · History · System · Orchestration"]
+    end
 
-### Right Auxiliary Pane (Execution-Only · 7-State Morphing Orb & Typed Step Icons)
+    subgraph MCP["antigravity-codex-mcp (Zero-Dep Python)"]
+        SRV["run_server.py<br/>21 MCP Tools + SEP-1865 Apps"]
+        PKG["codex_mcp/ Package<br/>client · prefs · git_audit · discovery · telemetry"]
+    end
+
+    CODEX["Local Official OpenAI Codex<br/>codex app-server --stdio<br/>(rateLimits / resetCredit / turns)"]
+
+    P -->|"Routes coding & isolated review"| SRV
+    SB <-->|"App-only polling & prefs (0 LLM Tokens)"| SRV
+    DB <-->|"App-only polling & reset-credit (0 LLM Tokens)"| SRV
+    SRV <--> PKG
+    PKG <-->|"Official Local JSON-RPC"| CODEX
+```
+
+---
+
+## Interface Preview (Frosted Graphite UI)
+
+Clean separation of concerns with automatic Dark/Light host theme sync and instant **`EN / 中文`** switching.
+
+### Right Auxiliary Pane (`codex_open_status` · 7-State Morphing Orb)
 ![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
 
 ### Official 5-Hour & Weekly Codex Quota (Live Official RPC · Zero LLM Tokens)
-
-Reads live subscription rate limits directly from OpenAI's official local `codex app-server --stdio` RPC (`account/rateLimits/read`, 60s cache, zero reverse-engineering) via the app-only tool `codex_app_quota`:
-- **5-Hour Window & Weekly (7d) Limit**: Remaining/used percentages, color-coded threshold bars (`<70%` blue, `>=70%` amber, `>=90%` coral), and exact reset countdowns/timestamps.
-- **Plan & Reset Credits**: Shows active plan tier (`PLUS` / `PRO` / `TEAM`) and available free reset credits; gracefully notes pay-as-you-go status when `CODEX_ALLOW_API_KEY=1` is enabled.
-
 ![Official Codex Quota](./docs/images/quota-overview.png)
 
-### Global Dashboard — Light Theme
+### Global Dashboard — Light & Dark Themes
 ![Codex Monitor Light](./docs/images/dashboard-light.png)
-
-### Global Dashboard — Dark Theme
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
 ---
@@ -63,35 +114,86 @@ Reads live subscription rate limits directly from OpenAI's official local `codex
 ## Quick Start
 
 ### 1. Prerequisites
-- **Python 3.11+** (3.13 recommended, zero external packages needed)
-- **Official OpenAI Codex** installed and signed in locally (`codex login` or Codex Desktop app)
+- Python **3.11+** (zero external dependencies — no `pip install` needed)
+- Official **OpenAI Codex** installed and authenticated locally (`codex login`)
 
 ### 2. Clone & Register MCP Server
 
 ```powershell
-git clone https://github.com/poliucode/antigravity-codex-mcp.git
+git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
 ```
 
-Add `"codex"` to your Antigravity MCP config `~/.gemini/config/mcp_config.json` (see [examples/mcp_config.json](./examples/mcp_config.json)) and verify your setup:
+Add the `"codex"` server to `~/.gemini/config/mcp_config.json` (see [examples/mcp_config.json](./examples/mcp_config.json) for the full 21-tool approval list), then run the built-in self-check:
 
 ```powershell
 python run_server.py --doctor
 ```
 
-### 3. Enable Autonomous Orchestrator Delegation (Recommended)
-Copy the bundled Rule and Skill into your Antigravity global config directory:
+### 3. Enable Orchestrator Rules (Recommended)
+Copy the bundled governance rule and skill into your Antigravity global config directory:
 - Rule: [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - Skill: [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
+
+Restart Antigravity to load the server and rules.
+
+---
+
+## MCP Tools Overview (21 Tools)
+
+| Tool | Category | Visibility | Description |
+| :--- | :--- | :--- | :--- |
+| `codex_list_models` | Query | Model | Lists local official Codex models, reasoning efforts, defaults, and active `user_prefs` |
+| `codex_ask` | Read-only | Model | Read-only architecture advice, root-cause analysis, and second opinions |
+| `codex_run_task` | Sync Task | Model | Runs a coding task in `cwd` with `task_tier` and `allowed_paths`/`forbidden_paths` write isolation |
+| `codex_start_task` | Async Task | Model | Starts a long-running background task and returns `job_id` immediately |
+| `codex_review` | Review | Model | Runs an isolated brand-new read-only review returning structured `verdict`, `blockers`, `suggestions` |
+| `codex_generate_image` | Image | Model | Optional Codex image generation wrapper with quota-aware fallback hint |
+| `codex_task_status` | Status | Model | Polls async job progress, model, elapsed time, and final result |
+| `codex_cancel_task` | Control | Model + App | Cancels a running background job |
+| `codex_manage_threads` | Threads | Model | Lists active threads, closes a thread, or resets `app-server` |
+| `codex_open_monitor` | Dashboard | Model + Global | Opens full **Codex Monitor** (Quota, KPIs, 7-day trend, History, Threads, Orchestration & Policy) |
+| `codex_open_status` | Sidebar | Model + Right | Opens right-pane **Codex Status** (7-state orb, quota/policy pills, inline drawers, project filter) |
+| `codex_use_reset_credit` | Reset Credit | Model | Policy-gated reset-credit consumption via official RPC (`dry_run` supported) |
+| `codex_get_telemetry` | Telemetry | App-only | Polls live active calls, 7-day stats, and call history (zero LLM tokens) |
+| `codex_clear_telemetry` | Telemetry | App-only | Clears persisted local telemetry history |
+| `codex_app_health` | Health | App-only | Reports official transport, auth mode, binary path, and UI bundle status |
+| `codex_app_quota` | Quota | App-only | Reads official 5h/7d rate limits via `account/rateLimits/read` (60s + SWR disk cache) |
+| `codex_app_models` | Models | App-only | Feeds local model matrix to Monitor & Sidebar dropdowns |
+| `codex_app_threads` | Threads | App-only | Lists, closes, or resets threads from the UI |
+| `codex_app_get_prefs` | Prefs | App-only | Loads persisted routing strategy, 5-tier reasoning profile, and reset-credit policy |
+| `codex_app_set_prefs` | Prefs | App-only | Saves updated orchestration and reset-credit preferences from the UI |
+| `codex_app_consume_reset_credit` | Reset Credit | App-only | Manual UI-confirmed reset-credit redemption with idempotency key |
+
+---
+
+## Environment Variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `CODEX_BIN` | Auto-detected | Explicit path to the official `codex` / `codex.exe` binary |
+| `CODEX_PRIMARY_MODEL` | `gpt-6.2-sol` | Default primary Codex model and baseline for the high-cost guard |
+| `CODEX_QUOTA_WARN_PERCENT` | `80` | 5h quota usage warning threshold (adds advisory warning without downgrading reasoning effort) |
+| `CODEX_ALLOW_API_KEY` | Disabled | Set `1` / `true` to use official `OPENAI_API_KEY` / `CODEX_API_KEY` billing |
+| `CODEX_TELEMETRY_FILE` | `~/.gemini/config/codex-mcp-telemetry.jsonl` | Custom local telemetry history file path |
+| `CODEX_DEFAULT_TIMEOUT_SEC` | `ask=600` / `run=900` / `start=1800` | Global idle timeout override (seconds); auto-renews on active Codex events |
 
 ---
 
 ## Development & Testing
 
-- **Timeout Protection**: Defaults to generous idle timeouts (`codex_ask`: 600s, `codex_run_task`: 900s, `codex_start_task`: 1800s; override via `CODEX_DEFAULT_TIMEOUT_SEC`) that automatically extend whenever Codex emits active progress events so long-thinking runs are never cut short.
-
 ```powershell
+# Run Python unit tests (zero deps, 49 tests; reset-credit tests are 100% mocked)
 python -m unittest discover -s tests -v
+
+# Rebuild single-file UI bundles after editing ui/src/
 cd ui && npm install && npm run build
 ```
 
-See [CHANGELOG.md](./CHANGELOG.md) for release history.
+See [CHANGELOG.md](./CHANGELOG.md) for full release history.
+
+---
+
+## Credits & License
+
+- **Forked From**: [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) — huge thanks to the original author for the zero-dependency official-protocol MCP server and Frosted Graphite UI.
+- **License**: [MIT License](./LICENSE).
