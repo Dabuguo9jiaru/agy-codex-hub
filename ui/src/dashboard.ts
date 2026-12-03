@@ -37,6 +37,7 @@ import {
   type TelemetryRecord,
   type TelemetrySnapshot,
   type ThreadListPayload,
+  type UpdateStatusPayload,
   type UserPrefsPayload,
 } from "./shared.js";
 
@@ -293,6 +294,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     complex_review: "medium",
   },
   block_high_cost_models: true,
+  auto_check_update: false,
   orchestration_note: "",
   reset_credit_policy: {
     allow_model_auto_use: false,
@@ -339,6 +341,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       complex_review: src.auto_effort_by_tier?.complex_review || DEFAULT_PREFS.auto_effort_by_tier.complex_review,
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
+    auto_check_update: Boolean(src.auto_check_update),
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: {
       allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
@@ -368,6 +371,11 @@ let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let confirmResetOpen = false;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
+let updateStatus: UpdateStatusPayload | null = null;
+let checkingUpdate = false;
+let applyingUpdate = false;
+let confirmUpdateOpen = false;
+let autoUpdateCheckedOnce = false;
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
@@ -538,7 +546,7 @@ function renderShell(): void {
               ${tabs
                 .map(
                   ([id, label, icon]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
-                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span></button>`,
+                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:10px;">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
                 )
                 .join("")}
             </div>
@@ -607,6 +615,15 @@ function renderShell(): void {
         </section>
 
         <div class="dashboard-tab" id="tab-system" ${activeTab !== "system" ? "hidden" : ""}>
+          <section class="fg-shell section">
+            <div class="section-head">
+              <span class="section-title">${ICONS.download}<h2>${escapeHtml(t("updTitle"))}</h2></span>
+              <div class="controls">
+                <button type="button" class="btn" id="check-update-btn" ${checkingUpdate || applyingUpdate ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(checkingUpdate ? t("updChecking") : t("updCheckBtn"))}</span></button>
+              </div>
+            </div>
+            <div id="system-update"></div>
+          </section>
           <section class="fg-shell section">
             <div class="section-head">
               <span class="section-title">${SHIELD_SVG}<h2>${escapeHtml(t("healthTitle"))}</h2></span>
@@ -1375,7 +1392,101 @@ function renderTimeline(): void {
   );
 }
 
+function renderUpdateSection(): string {
+  const autoChecked = Boolean(prefsData.auto_check_update);
+  const autoToggleHtml = `<label class="orch-check" style="margin-top:10px;">
+    <input type="checkbox" id="d-auto-check-update" ${autoChecked ? "checked" : ""}/>
+    <span>${escapeHtml(t("updAutoCheckLabel"))}</span>
+  </label>`;
+
+  if (!updateStatus) {
+    return `<p class="notice">${escapeHtml(t("updNotChecked"))}</p>${autoToggleHtml}`;
+  }
+
+  if (updateStatus.supported === false) {
+    return `<p class="notice">${escapeHtml(t("updNotGit"))}</p>${autoToggleHtml}`;
+  }
+
+  const metaLine = [
+    updateStatus.current_version ? `v${updateStatus.current_version}` : "",
+    updateStatus.branch || "",
+    updateStatus.local_commit ? `#${updateStatus.local_commit}` : "",
+    updateStatus.remote_commit && updateStatus.remote_commit !== updateStatus.local_commit
+      ? `→ #${updateStatus.remote_commit}`
+      : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  let statusPill = `<span class="pill pill-ok">${escapeHtml(t("updUpToDate"))}</span>`;
+  let bodyHtml = "";
+
+  if (!updateStatus.ok && updateStatus.error) {
+    statusPill = `<span class="pill pill-err">${escapeHtml(t("updFailed", { err: updateStatus.error.slice(0, 90) }))}</span>`;
+  } else if (updateStatus.updated) {
+    const msg = updateStatus.restart_required
+      ? t("updSuccessRestart", {
+          prev: updateStatus.previous_commit || "-",
+          curr: updateStatus.local_commit || "-",
+        })
+      : t("updSuccessUiOnly", {
+          prev: updateStatus.previous_commit || "-",
+          curr: updateStatus.local_commit || "-",
+        });
+    statusPill = `<span class="pill pill-ok">${escapeHtml(t("updUpToDate"))}</span>`;
+    bodyHtml += `<p class="notice" style="color:var(--fg-ok);margin-top:8px;">${escapeHtml(msg)}</p>`;
+    if (updateStatus.examples_updated) {
+      bodyHtml += `<p class="notice" style="margin-top:4px;">${escapeHtml(t("updExamplesHint"))}</p>`;
+    }
+  } else if (updateStatus.has_update) {
+    statusPill = `<span class="pill pill-accent">${escapeHtml(t("updAvailable", { n: updateStatus.behind_count || 0 }))}</span>`;
+  }
+
+  if (updateStatus.dirty) {
+    bodyHtml += `<p class="notice" style="color:var(--fg-warn);margin-top:8px;">${escapeHtml(t("updDirtyWarn", { n: updateStatus.dirty_count || 1 }))}</p>`;
+  } else if ((updateStatus.ahead_count || 0) > 0 && updateStatus.has_update) {
+    bodyHtml += `<p class="notice" style="color:var(--fg-warn);margin-top:8px;">${escapeHtml(t("updDivergedWarn", { n: updateStatus.ahead_count || 0 }))}</p>`;
+  }
+
+  if (updateStatus.has_update && updateStatus.commits && updateStatus.commits.length) {
+    bodyHtml += `<div style="margin-top:10px;display:grid;gap:4px;">${updateStatus.commits
+      .map(
+        (c) =>
+          `<div style="display:flex;gap:8px;align-items:baseline;font-size:12px;"><span class="mono subtle">${escapeHtml(c.sha)}</span><span class="mono subtle">${escapeHtml(c.date)}</span><span style="color:var(--fg-ink);overflow-wrap:anywhere;">${escapeHtml(c.subject)}</span></div>`,
+      )
+      .join("")}</div>`;
+  }
+
+  let actionHtml = "";
+  if (updateStatus.has_update && updateStatus.can_fast_forward) {
+    actionHtml = confirmUpdateOpen
+      ? `<div class="controls" style="margin-top:10px;">
+          <span class="muted" style="font-size:12px;">${escapeHtml(t("updConfirmPrompt"))}</span>
+          <button type="button" class="btn btn-primary" id="confirm-update-yes" ${applyingUpdate ? "disabled" : ""}>${escapeHtml(applyingUpdate ? t("updUpdating") : t("sbConfirmYes"))}</button>
+          <button type="button" class="btn" id="confirm-update-no" ${applyingUpdate ? "disabled" : ""}>${escapeHtml(t("sbConfirmNo"))}</button>
+        </div>`
+      : `<div class="controls" style="margin-top:10px;">
+          <button type="button" class="btn btn-primary" id="apply-update-btn" ${applyingUpdate ? "disabled" : ""}>${ICONS.download}<span>${escapeHtml(applyingUpdate ? t("updUpdating") : t("updApplyBtn"))}</span></button>
+        </div>`;
+  }
+
+  return `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+    <span class="mono muted" style="font-size:12px;">${escapeHtml(metaLine)}</span>
+    ${statusPill}
+  </div>${bodyHtml}${actionHtml}${autoToggleHtml}`;
+}
+
 function renderSystem(): void {
+  setHtmlIfChanged(
+    "system-update",
+    JSON.stringify({ updateStatus, checkingUpdate, applyingUpdate, confirmUpdateOpen, auto: Boolean(prefsData.auto_check_update) }),
+    renderUpdateSection(),
+  );
+  const checkBtn = document.getElementById("check-update-btn") as HTMLButtonElement | null;
+  if (checkBtn) {
+    checkBtn.disabled = checkingUpdate || applyingUpdate;
+    checkBtn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(checkingUpdate ? t("updChecking") : t("updCheckBtn"))}</span>`;
+  }
   setHtmlIfChanged("system-health", JSON.stringify(healthData), renderHealthCard(false));
 
   setHtmlIfChanged(
@@ -1759,6 +1870,24 @@ root.addEventListener("click", async (event) => {
     });
     return;
   }
+  if (button.id === "check-update-btn") {
+    void checkPluginUpdate(false);
+    return;
+  }
+  if (button.id === "apply-update-btn") {
+    confirmUpdateOpen = true;
+    renderSystem();
+    return;
+  }
+  if (button.id === "confirm-update-no") {
+    confirmUpdateOpen = false;
+    renderSystem();
+    return;
+  }
+  if (button.id === "confirm-update-yes") {
+    void applyPluginUpdate();
+    return;
+  }
   if (button.id === "refresh-health") {
     void runRefreshAction("refresh-health", t("healthChecking"), t("healthRefresh"), ["tab-system"], false, async () => {
       await fetchHealth();
@@ -1872,6 +2001,60 @@ void fetchHealth();
 void fetchQuota(false);
 void fetchPrefs();
 
+async function checkPluginUpdate(silent = false): Promise<void> {
+  if (checkingUpdate || applyingUpdate) return;
+  checkingUpdate = true;
+  confirmUpdateOpen = false;
+  renderSystem();
+  try {
+    const res = await app.callServerTool({ name: "codex_app_check_update", arguments: { fetch: true } });
+    const data = extractStructuredPayload<UpdateStatusPayload>(res);
+    if (data) {
+      updateStatus = data;
+      if (!silent) {
+        if (!data.ok && data.error) showToast(t("updFailed", { err: data.error.slice(0, 60) }));
+        else if (data.has_update) showToast(t("updAvailable", { n: data.behind_count || 0 }));
+        else if (data.supported !== false) showToast(t("updUpToDate"));
+      }
+      if (data.has_update) renderShell();
+    }
+  } catch (err) {
+    if (!silent) showToast(t("updFailed", { err: String(err).slice(0, 60) }));
+  } finally {
+    checkingUpdate = false;
+    renderSystem();
+  }
+}
+
+async function applyPluginUpdate(): Promise<void> {
+  if (applyingUpdate) return;
+  applyingUpdate = true;
+  renderSystem();
+  try {
+    const res = await app.callServerTool({ name: "codex_app_apply_update", arguments: {} });
+    const data = extractStructuredPayload<UpdateStatusPayload>(res);
+    if (data) {
+      updateStatus = data;
+      confirmUpdateOpen = false;
+      if (data.ok && data.updated) {
+        showToast(
+          data.restart_required
+            ? t("updSuccessRestart", { prev: data.previous_commit || "-", curr: data.local_commit || "-" })
+            : t("updSuccessUiOnly", { prev: data.previous_commit || "-", curr: data.local_commit || "-" }),
+        );
+        renderShell();
+      } else if (!data.ok && data.error) {
+        showToast(t("updFailed", { err: data.error.slice(0, 60) }));
+      }
+    }
+  } catch (err) {
+    showToast(t("updFailed", { err: String(err).slice(0, 60) }));
+  } finally {
+    applyingUpdate = false;
+    renderSystem();
+  }
+}
+
 async function fetchPrefs(): Promise<void> {
   try {
     const res = await app.callServerTool({ name: "codex_app_get_prefs", arguments: {} });
@@ -1880,6 +2063,11 @@ async function fetchPrefs(): Promise<void> {
       prefsData = normalizePrefs(data);
       draftPrefs = structuredClone(prefsData);
       if (activeTab === "orchestration") renderOrchestration();
+      renderSystem();
+      if (prefsData.auto_check_update && !autoUpdateCheckedOnce) {
+        autoUpdateCheckedOnce = true;
+        void checkPluginUpdate(true);
+      }
     }
   } catch {
     // Ignore if older server lacks prefs tool.
@@ -1952,9 +2140,13 @@ async function redeemDashboardResetCredit(): Promise<void> {
 }
 
 root.addEventListener("change", (event) => {
-  if (activeTab !== "orchestration") return;
   const target = event.target as HTMLSelectElement | HTMLInputElement | null;
   if (!target) return;
+  if (target.id === "d-auto-check-update") {
+    void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked });
+    return;
+  }
+  if (activeTab !== "orchestration") return;
   syncOrchDraftFromDom();
   if (target.id === "d-manual-model") {
     const sup = getOrchSupportedEfforts(target.value);

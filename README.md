@@ -48,8 +48,8 @@
   - **策略自动用卡（`codex_use_reset_credit`）**：需同时满足 4 项 fail-closed 硬条件（已开启开关、5h 剩余阈值、周剩余阈值、距周重置小时数），支持 `dry_run` 预检。
 
 ### 5. 右侧 Codex Status 与全局 Codex Monitor UI 升级
-- **右侧 Codex Status**：顶栏新增 5h/7d 实时额度胶囊、重置卡余量与策略状态胶囊；支持内联展开「额度与重置卡」「模型与编排控制」抽屉；修复窄栏水平溢出并支持按项目目录（`cwd`）手动筛选视图。
-- **全局 Codex Monitor**：新增第 4 个 **「编排与策略」** 标签页，与右侧栏共享同一份后端配置与重置券通道。
+- **右侧 Codex Status**：顶栏新增 5h/7d 实时额度胶囊、重置卡余量与策略状态胶囊；支持内联展开「额度与重置卡」「模型与编排控制」抽屉；修复窄栏水平溢出并支持按「当前会话 / 全部项目 / 具体项目」筛选视图。
+- **全局 Codex Monitor**：新增第 4 个 **「编排与策略」** 标签页（与右侧栏共享同一份后端配置与重置券通道），并在 **「系统与线程」** 新增 **「版本与插件更新」** 卡片，支持手动检查更新、二次确认一键快进更新（`git pull --ff-only`，工作区有未提交修改自动拦截保护）以及可选的「打开面板时自动检查更新」开关（默认关闭，不静默联网）。
 
 ---
 
@@ -166,17 +166,26 @@ git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
         "codex_app_threads": { "approval_mode": "approve" },
         "codex_app_get_prefs": { "approval_mode": "approve" },
         "codex_app_set_prefs": { "approval_mode": "approve" },
-        "codex_app_consume_reset_credit": { "approval_mode": "approve" }
+        "codex_app_consume_reset_credit": { "approval_mode": "approve" },
+        "codex_app_check_update": { "approval_mode": "approve" },
+        "codex_app_apply_update": { "approval_mode": "approve" }
       }
     }
   }
 }
 ```
 
-运行一键环境自检：
+运行一键环境自检与后续版本同步：
 
 ```powershell
+# 环境自检
 python run_server.py --doctor
+
+# 检查是否有新版本（默认不静默联网）
+python run_server.py --check-update
+
+# 一键安全快进更新（同步后端 + 预构建前端 UI，无需安装 Node.js）
+python run_server.py --update
 ```
 
 ### 3. 开启 Orchestrator 协作规则（推荐）
@@ -188,7 +197,7 @@ python run_server.py --doctor
 
 ---
 
-## MCP 工具与资源一览（共 21 个工具）
+## MCP 工具与资源一览（共 23 个工具）
 
 | 名称 | 类型 | 可见性 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -213,6 +222,8 @@ python run_server.py --doctor
 | `codex_app_get_prefs` | 偏好读取 | App-only | 读取持久化的任务调度策略、5 档推理配置与自动用卡策略 |
 | `codex_app_set_prefs` | 偏好保存 | App-only | 保存侧边栏或大盘修改的编排与重置券策略 |
 | `codex_app_consume_reset_credit` | 手动用卡 | App-only | 经界面二次确认后调用官方 RPC 消耗免费重置券（携带幂等键） |
+| `codex_app_check_update` | 检查更新 | App-only | 对比本地 Git 仓库与上游最新提交（默认由用户手动点击触发，不静默联网） |
+| `codex_app_apply_update` | 一键更新 | App-only | 工作区干净时执行 `git pull --ff-only` 同步后端与预构建前端，并提示是否需重启 Antigravity |
 
 ---
 

@@ -48,8 +48,8 @@ Decouples **task routing** from **model & reasoning configuration**, persisted l
   - **Policy-Gated Auto Redeem (`codex_use_reset_credit`)**: Fail-closed 4-condition validation (feature toggle, 5h remaining threshold, weekly remaining threshold, hours until weekly reset) plus `dry_run` preview.
 
 ### 5. Upgraded Codex Status & Codex Monitor UI
-- **Codex Status (Right Pane)**: Compact header pills for 5h/7d quota, reset credits, and active strategy; inline drawers for Quota/Reset-Credit and Model/Orchestration controls; full narrow-pane text wrapping and per-project (`cwd`) scope filter.
-- **Codex Monitor (Global Dashboard)**: Adds a dedicated **Orchestration & Policy** 4th tab synced to the same backend preferences and reset-credit RPC.
+- **Codex Status (Right Pane)**: Compact header pills for 5h/7d quota, reset credits, and active strategy; inline drawers for Quota/Reset-Credit and Model/Orchestration controls; full narrow-pane text wrapping and Current Session / All Projects / per-project (`cwd`) scope filter.
+- **Codex Monitor (Global Dashboard)**: Adds a dedicated **Orchestration & Policy** 4th tab synced to the same backend preferences and reset-credit RPC, plus a **Plugin Version & Updates** card in **System & Threads** for manual update checks, safe `git pull --ff-only` one-click updates (with dirty-worktree protection), and an opt-in auto-check toggle (off by default).
 
 ---
 
@@ -132,7 +132,14 @@ git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
 Add the `"codex"` server to `~/.gemini/config/mcp_config.json` (see [examples/mcp_config.json](./examples/mcp_config.json) for the full 21-tool approval list), then run the built-in self-check:
 
 ```powershell
+# Self-check
 python run_server.py --doctor
+
+# Check for upstream updates (manual by default)
+python run_server.py --check-update
+
+# Safe fast-forward update (syncs backend + prebuilt UI, no Node.js required)
+python run_server.py --update
 ```
 
 ### 3. Enable Orchestrator Rules (Recommended)
@@ -144,7 +151,7 @@ Restart Antigravity to load the server and rules.
 
 ---
 
-## MCP Tools Overview (21 Tools)
+## MCP Tools Overview (23 Tools)
 
 | Tool | Category | Visibility | Description |
 | :--- | :--- | :--- | :--- |
@@ -169,6 +176,8 @@ Restart Antigravity to load the server and rules.
 | `codex_app_get_prefs` | Prefs | App-only | Loads persisted routing strategy, 5-tier reasoning profile, and reset-credit policy |
 | `codex_app_set_prefs` | Prefs | App-only | Saves updated orchestration and reset-credit preferences from the UI |
 | `codex_app_consume_reset_credit` | Reset Credit | App-only | Manual UI-confirmed reset-credit redemption with idempotency key |
+| `codex_app_check_update` | Update Check | App-only | Compares local git HEAD with upstream commits (manual by default) |
+| `codex_app_apply_update` | Safe Update | App-only | Runs `git pull --ff-only` when the worktree is clean and reports restart requirements |
 
 ---
 

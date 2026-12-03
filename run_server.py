@@ -11,9 +11,11 @@ from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA
+from codex_mcp.updater import apply_update, check_for_updates
 
 
 SERVER_INFO = {"name": "codex-mcp", "version": __version__}
+REPO_ROOT = Path(__file__).resolve().parent
 
 CARD_URI = "ui://codex/card.html"
 SIDEBAR_URI = "ui://codex/sidebar.html"
@@ -463,6 +465,26 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": PREFS_UPDATE_SCHEMA,
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "codex_app_check_update",
+        "description": "Check whether the antigravity-codex-mcp git repository has newer commits upstream.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "fetch": {"type": "boolean"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_apply_update",
+        "description": "Safely fast-forward update antigravity-codex-mcp when the local git worktree is clean.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"destructiveHint": False, "idempotentHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
@@ -715,6 +737,11 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         return client.get_prefs()
     if name == "codex_app_set_prefs":
         return client.set_prefs(args)
+    if name == "codex_app_check_update":
+        fetch_flag = _optional_bool(args, "fetch")
+        return check_for_updates(REPO_ROOT, fetch=True if fetch_flag is None else fetch_flag)
+    if name == "codex_app_apply_update":
+        return apply_update(REPO_ROOT)
     raise LookupError(f"Unknown tool: {name}")
 
 
@@ -780,8 +807,18 @@ def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> 
 
 
 def main(argv: list[str] | None = None) -> int:
+    cli_args = sys.argv[1:] if argv is None else argv
+    if "--check-update" in cli_args:
+        report = check_for_updates(REPO_ROOT, fetch=True)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
+    if "--update" in cli_args:
+        report = apply_update(REPO_ROOT)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
+
     client = CodexAppServerClient()
-    if "--doctor" in (sys.argv[1:] if argv is None else argv):
+    if "--doctor" in cli_args:
         report = client.run_doctor()
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1

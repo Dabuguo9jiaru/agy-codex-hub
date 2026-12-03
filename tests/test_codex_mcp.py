@@ -540,6 +540,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_consume_reset_credit",
                 "codex_app_get_prefs",
                 "codex_app_set_prefs",
+                "codex_app_check_update",
+                "codex_app_apply_update",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -562,7 +564,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertNotIn("_meta", by_name["codex_use_reset_credit"])
-        for name in ("codex_app_consume_reset_credit", "codex_app_get_prefs", "codex_app_set_prefs"):
+        for name in (
+            "codex_app_consume_reset_credit",
+            "codex_app_get_prefs",
+            "codex_app_set_prefs",
+            "codex_app_check_update",
+            "codex_app_apply_update",
+        ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
         self.assertEqual(
@@ -570,7 +578,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             {
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_tier", "block_high_cost_models",
-                "orchestration_note", "reset_credit_policy",
+                "auto_check_update", "orchestration_note", "reset_credit_policy",
             },
         )
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):

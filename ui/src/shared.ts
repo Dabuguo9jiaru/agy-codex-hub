@@ -191,6 +191,7 @@ export interface UserPrefsPayload {
     complex_review: string;
   };
   block_high_cost_models: boolean;
+  auto_check_update?: boolean;
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
   primary_model?: string;
@@ -202,6 +203,40 @@ export interface ConsumeResetCreditPayload {
   outcome: "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed" | string;
   idempotency_key?: string;
   quota?: QuotaPayload | null;
+}
+
+export interface UpdateCommitItem {
+  sha: string;
+  date: string;
+  subject: string;
+}
+
+export interface UpdateStatusPayload {
+  ok: boolean;
+  supported?: boolean;
+  updated?: boolean;
+  reason?: string;
+  error?: string;
+  current_version?: string;
+  branch?: string;
+  local_commit?: string;
+  previous_commit?: string;
+  remote_commit?: string;
+  remote?: string;
+  remote_branch?: string;
+  upstream?: string;
+  dirty?: boolean;
+  dirty_count?: number;
+  ahead_count?: number;
+  behind_count?: number;
+  has_update?: boolean;
+  can_fast_forward?: boolean;
+  commits?: UpdateCommitItem[];
+  changed_files?: string[];
+  ui_updated?: boolean;
+  backend_updated?: boolean;
+  examples_updated?: boolean;
+  restart_required?: boolean;
 }
 
 export interface HealthPayload {

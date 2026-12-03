@@ -26,6 +26,7 @@ DEFAULT_PREFS = {
         "complex_review": "medium",
     },
     "block_high_cost_models": True,
+    "auto_check_update": False,
     "orchestration_note": "",
     "reset_credit_policy": {
         "allow_model_auto_use": False,
@@ -60,6 +61,7 @@ PREFS_UPDATE_SCHEMA = {
             },
         },
         "block_high_cost_models": {"type": "boolean"},
+        "auto_check_update": {"type": "boolean"},
         "orchestration_note": {"type": "string"},
         "reset_credit_policy": {
             "type": "object",

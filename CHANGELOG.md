@@ -16,7 +16,8 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
   - Added a dedicated **Orchestration & Policy** 4th tab to **Codex Monitor** (`ui/src/dashboard.ts`) synced with the same backend preferences and reset-credit RPC.
 - **Codex Image Generation Wrapper (`codex_generate_image`)**: Added optional image generation tool with quota-aware fallback hints.
 - **Governance Rule & Skill Templates**: Updated `examples/rules/codex-orchestrator.md`, `examples/skills/codex-orchestration/SKILL.md`, and `examples/mcp_config.json` to match the 9-step collaboration workflow and 21-tool surface.
-- **Expanded Test Suite**: Added `tests/test_prefs_and_reset_credit.py` and governance tests in `tests/test_codex_mcp.py` (49 tests total; all reset-credit tests 100% mocked).
+- **Safe Plugin Update Checker & One-Click Fast-Forward Updater (`codex_mcp/updater.py`)**: Added CLI commands (`--check-update`, `--update`), app-only MCP tools (`codex_app_check_update`, `codex_app_apply_update`), a **Plugin Version & Updates** card in **Codex Monitor → System & Threads**, and an opt-in `auto_check_update` toggle (off by default). Automatically blocks overwrites when local uncommitted changes exist and classifies UI vs backend changes to advise when an Antigravity restart is needed.
+- **Expanded Test Suite**: Added `tests/test_prefs_and_reset_credit.py`, `tests/test_updater.py`, and governance tests in `tests/test_codex_mcp.py` (53 tests total; all reset-credit tests 100% mocked).
 
 ## [2.2.0] - 2026-12-02
 
