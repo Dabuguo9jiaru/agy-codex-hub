@@ -96,18 +96,20 @@ flowchart LR
 
 ---
 
-## 界面预览（Frosted Graphite UI）
+## 界面预览（v2.3 Frosted Graphite UI）
 
 两套视图职责彻底分离，自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
 
-### 1. 右侧辅助面板（Codex Status · 7 态物理变形粒子球）
-![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
+### 1. 右侧辅助面板（Codex Status · 顶栏额度/策略胶囊 + 内联编排抽屉 + 项目筛选）
+![Codex Status Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
 
-### 2. 官方 5 小时额度 & 周额度实时监控（原生 `account/rateLimits/read`）
-![Official Codex Quota](./docs/images/quota-overview.png)
+### 2. 全局监控大盘 — 编排与策略（两层正交编排控制 + 官方重置券手动/自动策略）
+![Codex Monitor Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
 
-### 3. 全局监控大盘 — 浅色 / 深色主题
-![Codex Monitor Light](./docs/images/dashboard-light.png)
+### 3. 全局监控大盘 — 概览（官方 5h/周额度实时同步、KPI、7 天趋势与协议健康）
+![Codex Monitor Overview](./docs/images/monitor-overview.png)
+
+### 4. 全局监控大盘 — 深色主题（Dark）
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
 ---

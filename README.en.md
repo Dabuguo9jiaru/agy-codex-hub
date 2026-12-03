@@ -95,18 +95,20 @@ flowchart LR
 
 ---
 
-## Interface Preview (Frosted Graphite UI)
+## Interface Preview (v2.3 Frosted Graphite UI)
 
 Clean separation of concerns with automatic Dark/Light host theme sync and instant **`EN / 中文`** switching.
 
-### Right Auxiliary Pane (`codex_open_status` · 7-State Morphing Orb)
-![Codex Monitor Right Sidebar](./docs/images/dashboard-sidebar.png)
+### Right Auxiliary Pane (`codex_open_status` · Quota/Policy Pills, Inline Orchestration Drawer & Project Filter)
+![Codex Status Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
 
-### Official 5-Hour & Weekly Codex Quota (Live Official RPC · Zero LLM Tokens)
-![Official Codex Quota](./docs/images/quota-overview.png)
+### Global Dashboard — Orchestration & Policy (2-Layer Controls & Official Reset-Credit Management)
+![Codex Monitor Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
 
-### Global Dashboard — Light & Dark Themes
-![Codex Monitor Light](./docs/images/dashboard-light.png)
+### Global Dashboard — Overview (Official 5h/Weekly Quota, KPIs, 7-Day Trend & Health)
+![Codex Monitor Overview](./docs/images/monitor-overview.png)
+
+### Global Dashboard — Dark Theme
 ![Codex Monitor Dark](./docs/images/dashboard-dark.png)
 
 ---
