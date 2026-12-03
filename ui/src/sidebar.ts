@@ -248,14 +248,25 @@ let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const SCOPE_STORAGE_KEY = "codex_mcp_sb_project_scope";
+const SESSION_START_KEY = "codex_mcp_sb_session_start_ms";
+
+function loadSessionStartMs(): number {
+  try {
+    const raw = window.sessionStorage.getItem(SESSION_START_KEY);
+    if (raw && Number.isFinite(Number(raw))) return Number(raw);
+    const now = Date.now();
+    window.sessionStorage.setItem(SESSION_START_KEY, String(now));
+    return now;
+  } catch {
+    return Date.now();
+  }
+}
 
 function loadProjectScope(): string {
   try {
-    const saved = window.sessionStorage.getItem(SCOPE_STORAGE_KEY);
-    if (!saved || saved === "__session__") return "__all__";
-    return saved;
+    return window.sessionStorage.getItem(SCOPE_STORAGE_KEY) || "__session__";
   } catch {
-    return "__all__";
+    return "__session__";
   }
 }
 
@@ -277,6 +288,11 @@ function projectDisplayName(cwd?: string | null): string {
   if (!cleaned) return "";
   const parts = cleaned.split("/").filter(Boolean);
   return parts[parts.length - 1] || cleaned;
+}
+
+function recordTimeMs(rec: TelemetryRecord): number {
+  const parsed = Date.parse(rec.timestamp || "");
+  return Number.isFinite(parsed) ? parsed : 0;
 }
 
 function loadPendingRedeemKey(): string | null {
@@ -303,6 +319,7 @@ let confirmResetOpen = false;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
 let projectScope: string = loadProjectScope();
+const sessionStartMs: number = loadSessionStartMs();
 let orb: ParticleOrb | null = null;
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
@@ -538,10 +555,11 @@ function renderScopeSelect(): void {
       }
     }
   }
-  if (projectScope !== "__all__" && !projects.has(projectScope)) {
+  if (projectScope !== "__session__" && projectScope !== "__all__" && !projects.has(projectScope)) {
     projects.set(projectScope, projectDisplayName(projectScope));
   }
   const options: string[] = [
+    `<option value="__session__" ${projectScope === "__session__" ? "selected" : ""}>${escapeHtml(t("sbScopeSession"))}</option>`,
     `<option value="__all__" ${projectScope === "__all__" ? "selected" : ""}>${escapeHtml(t("sbScopeAll"))}</option>`,
   ];
   for (const [key, label] of projects.entries()) {
@@ -872,9 +890,11 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
       promptEl.textContent =
-        projectScope !== "__all__"
-          ? t("sbScopeProjectIdleSub", { project: projectDisplayName(projectScope) })
-          : t("orbIdleSub");
+        projectScope === "__session__"
+          ? t("sbScopeIdleSub")
+          : projectScope !== "__all__"
+            ? t("sbScopeProjectIdleSub", { project: projectDisplayName(projectScope) })
+            : t("orbIdleSub");
     }
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
@@ -993,6 +1013,33 @@ function renderState(force = false): void {
   const historyCalls = snapshot.history || [];
 
   renderScopeSelect();
+
+  if (projectScope === "__session__") {
+    // Current Session mode: stay clean idle on fresh windows, then lock to this project
+    // on the first active or newly-finished call without auto-following other projects later.
+    const live = activeCalls[0];
+    if (live) {
+      const key = normCwdKey(live.cwd);
+      if (key) {
+        saveProjectScope(key);
+        renderScopeSelect();
+      }
+      renderRecord(live, true, force);
+      return;
+    }
+    const recentInSession = historyCalls.find((r) => recordTimeMs(r) >= sessionStartMs - 1500);
+    if (recentInSession) {
+      const key = normCwdKey(recentInSession.cwd);
+      if (key) {
+        saveProjectScope(key);
+        renderScopeSelect();
+      }
+      renderRecord(recentInSession, false, force);
+      return;
+    }
+    renderRecord(null, false, force);
+    return;
+  }
 
   if (projectScope === "__all__") {
     const active = activeCalls[0];
