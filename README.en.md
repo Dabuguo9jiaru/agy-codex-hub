@@ -33,10 +33,11 @@ Cleanly separates **Global Defaults (Codex Monitor)** from **Per-Conversation Ov
 
 | Control Layer | Mode | Behavior & Use Case |
 | :--- | :--- | :--- |
-| **Codex Model Switch** | **Enable / Disable Codex** | Hard-disables all Codex execution when off; when on, follows the routing strategy below (auto-skipped on Antigravity Low tier) |
-| **Task Routing Strategy** | **Efficiency-First** (Default) | Antigravity + `codex_ask` dual-plan synthesis & approval → Antigravity writes UI/copy, Codex executes backend/logic/tests → Antigravity runs tests & `codex_review` runs isolated review |
-| **Task Routing Strategy** | **Codex-First** | Dual-plan synthesis & user approval, then all coding/refactoring/testing goes to Codex; Antigravity verifies diffs & tests and requests rework if needed |
-| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default) | Maps reasoning effort to 3 clear workflow stages — **Plan (`codex_ask`)**, **Execute (`codex_run_task`/`start_task`)**, **Review (`codex_review`)** — with custom review model, high-cost guard & planner note |
+| **Codex Model Switch** | **Enable / Disable Codex** | Hard-disables all Codex execution when off; when on, follows the boundary & strategy below (auto-skipped on Antigravity Low tier) |
+| **Task Complexity Boundary (Server Policy `v1`)** | **Track S (Simple)** / **Track C (Large · Multi · Complex)** | **ALL required for Simple** (single goal · ≤ 2 concrete files · ≤ 80 changed lines · clear single path · zero contract/arch change · low risk) → runs locally on Antigravity under both strategies, skipping dual-plan & translation overhead. **ANY trigger escalates to Complex** (multi-goal / ≥ 3 files / > 80 lines / cross-module or schema/API change / multi-option design / high-risk auth·billing·migration·deploy) → dual-plan synthesis first, backed by server `execution_track` pre-checks & unfiltered `git_audit` post-execution escalation |
+| **Task Routing Strategy** | **Efficiency-First** (Default) | Simple tasks run locally on Antigravity; large/multi/complex tasks run Antigravity + `codex_ask` dual-plan synthesis & approval → Antigravity writes UI/copy, Codex executes backend/logic/tests → Antigravity runs tests & `codex_review` runs isolated review |
+| **Task Routing Strategy** | **Codex-First** | Simple tasks run locally on Antigravity to avoid translation overhead (explicit requests can route direct to Codex); large/multi/complex tasks run dual-plan synthesis & approval, then all coding/refactoring/testing goes to Codex with Antigravity verification & isolated `codex_review` |
+| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default · v3) | Maps reasoning effort to 3 clear workflow stages — **Plan (`codex_ask`)**, **Execute (`codex_run_task`/`start_task`)**, **Review (`codex_review`)** — with custom review model, high-cost guard & planner note |
 | **Model & Reasoning Configuration** | **Fixed Model** | Always uses a single fixed Codex model and reasoning effort across every call, without stage switching |
 
 ### 2. Isolated Read-Only Code Review (`codex_review`)

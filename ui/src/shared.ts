@@ -95,6 +95,8 @@ export interface TelemetryRecord {
   steps?: CallStep[];
   changed_files?: ChangedFile[];
   diff_stat?: string;
+  execution_track?: "direct" | "dual_plan" | "escalated" | null;
+  track_reasons?: string[];
   error?: string | null;
 }
 
@@ -177,6 +179,29 @@ export interface ResetCreditPolicy {
   min_reset_credits_reserve: number;
 }
 
+export interface RoutingPolicyPayload {
+  policy_version: string;
+  simple_owner: string;
+  track_s: {
+    mode: string;
+    max_files: number;
+    max_changed_lines: number;
+    single_goal: boolean;
+    clear_single_path: boolean;
+    zero_contract_or_arch_change: boolean;
+    low_risk_only: boolean;
+    skip_dual_plan: boolean;
+    skip_routine_review: boolean;
+    allow_explicit_codex_direct: boolean;
+  };
+  track_c: {
+    mode: string;
+    triggers: string[];
+    require_dual_plan: boolean;
+    require_isolated_review_on_write: boolean;
+  };
+}
+
 export interface UserPrefsPayload {
   codex_enabled: boolean;
   delegation_strategy: "balanced" | "codex_first";
@@ -194,6 +219,7 @@ export interface UserPrefsPayload {
   auto_check_update?: boolean;
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
+  routing_policy?: RoutingPolicyPayload;
   primary_model?: string;
   effective_mode?: string;
   prefs_scope?: "session" | "global";
@@ -369,6 +395,20 @@ export function pulseReloaded(elements: (HTMLElement | null | undefined)[]): voi
 
 export function renderModelBadge(model?: string | null): string {
   return `<span class="pill pill-mono pill-model">${escapeHtml(model || "default")}</span>`;
+}
+
+export function renderTrackBadge(track?: string | null, reasons?: string[]): string {
+  if (track === "direct") {
+    return `<span class="pill">${escapeHtml(t("trackDirect"))}</span>`;
+  }
+  if (track === "dual_plan") {
+    return `<span class="pill pill-official">${escapeHtml(t("trackDualPlan"))}</span>`;
+  }
+  if (track === "escalated") {
+    const tip = reasons?.length ? reasons.join(", ") : "";
+    return `<span class="pill pill-run" title="${escapeHtml(tip)}">${escapeHtml(t("trackEscalated"))}</span>`;
+  }
+  return "";
 }
 
 const effortLevels = ["low", "medium", "high", "xhigh", "max", "ultra"];

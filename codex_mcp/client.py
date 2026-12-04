@@ -27,6 +27,7 @@ from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import (
     _git_root,
     collect_review_context,
+    capture_git_baseline,
     compute_git_delta,
     get_git_status_map,
     normalize_rel_path,
@@ -39,6 +40,7 @@ from codex_mcp.prefs import (
     read_prefs,
     write_prefs,
 )
+from codex_mcp.routing import EXECUTION_TRACKS, audit_track_compliance, get_routing_policy, validate_direct_scope
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 
 
@@ -553,6 +555,7 @@ class CodexAppServerClient:
             "configured_default_model": defaults.get("default_model"),
             "configured_default_reasoning_effort": defaults.get("default_reasoning_effort"),
             "user_prefs": prefs,
+            "routing_policy": get_routing_policy(),
             "codex_enabled": prefs["codex_enabled"],
         }
         if prefs["codex_enabled"] is False:
@@ -1085,6 +1088,7 @@ class CodexAppServerClient:
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
         session_key: str | None = None,
+        execution_track: str | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
@@ -1095,6 +1099,10 @@ class CodexAppServerClient:
         self._ensure_codex_enabled(prefs, session_key)
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        if execution_track is not None and execution_track not in EXECUTION_TRACKS:
+            raise ValueError(f"Invalid execution_track: {execution_track!r}")
+        if execution_track == "direct" and allowed_paths:
+            validate_direct_scope(cwd, allowed_paths)
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
         if thread_id:
@@ -1116,6 +1124,7 @@ class CodexAppServerClient:
             prompt=prompt,
             thread_id=thread_id,
             job_id=_job_id,
+            execution_track=execution_track,
         )
         t0 = time.monotonic()
 
@@ -1132,29 +1141,46 @@ class CodexAppServerClient:
         def _recheck_enabled() -> None:
             self._ensure_codex_enabled(self.get_prefs(session_key=session_key), session_key)
 
+        before_map = None
+        delta: dict[str, Any] = {}
+
+        def _audit_workspace() -> dict[str, Any]:
+            return compute_git_delta(
+                cwd,
+                before_map,
+                allowed_paths=allowed_paths,
+                forbidden_paths=forbidden_paths,
+                exact_allowed_files=execution_track == "direct",
+            )
+
         try:
             with self._write_scope_guard(cwd, sandbox, allowed_paths), self._thread_turn_lock(thread_id):
-                before_map = get_git_status_map(cwd)
-                result = self._execute_turn(
-                    prompt=effective_prompt,
-                    cwd=cwd,
-                    sandbox=sandbox,
-                    model=guarded_model,
-                    reasoning_effort=reasoning_effort,
-                    thread_id=thread_id,
-                    timeout_sec=effective_timeout,
-                    progress_cb=_combined_progress,
-                    milestone_cb=_combined_milestone,
-                    before_turn=_recheck_enabled if _job_id is not None else None,
-                )
-                result.update(
-                    compute_git_delta(
-                        cwd,
-                        before_map,
-                        allowed_paths=allowed_paths,
-                        forbidden_paths=forbidden_paths,
+                before_map = capture_git_baseline(cwd)
+                try:
+                    result = self._execute_turn(
+                        prompt=effective_prompt,
+                        cwd=cwd,
+                        sandbox=sandbox,
+                        model=guarded_model,
+                        reasoning_effort=reasoning_effort,
+                        thread_id=thread_id,
+                        timeout_sec=effective_timeout,
+                        progress_cb=_combined_progress,
+                        milestone_cb=_combined_milestone,
+                        before_turn=_recheck_enabled if _job_id is not None else None,
                     )
-                )
+                    delta = _audit_workspace()
+                except Exception:
+                    if execution_track is not None and before_map is not None:
+                        try:
+                            delta = _audit_workspace()
+                        except Exception:
+                            delta = {"is_git_repo": True, "audit_complete": False}
+                    raise
+                result.update(delta)
+            if execution_track is not None:
+                result["track_audit"] = audit_track_compliance(execution_track, result)
+            track_audit = result.get("track_audit", {})
             quota_warning = self._build_quota_warning()
             if quota_warning:
                 result["quota_warning"] = quota_warning
@@ -1169,16 +1195,28 @@ class CodexAppServerClient:
                 duration_ms=result.get("duration_ms", 0),
                 token_usage=result.get("token_usage"),
                 summary_preview=result.get("text", ""),
+                execution_track=track_audit.get("effective_track"),
+                track_reasons=track_audit.get("reason_codes"),
                 changed_files=result.get("changed_files"),
                 diff_stat=result.get("diff_stat", ""),
             )
             return result
         except Exception as exc:
+            failed_audit: dict[str, Any] = {}
+            if execution_track is not None and delta:
+                try:
+                    failed_audit = audit_track_compliance(execution_track, delta)
+                except Exception:
+                    pass  # Preserve the original task error if auditing also fails.
             self.telemetry.finish_call(
                 call_id,
                 status="failed",
                 duration_ms=int((time.monotonic() - t0) * 1000),
                 error=str(exc),
+                changed_files=delta.get("changed_files"),
+                diff_stat=delta.get("diff_stat", ""),
+                execution_track=failed_audit.get("effective_track"),
+                track_reasons=failed_audit.get("reason_codes"),
             )
             raise
 
@@ -1197,6 +1235,7 @@ class CodexAppServerClient:
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
         session_key: str | None = None,
+        execution_track: str | None = None,
     ) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
         self._ensure_codex_enabled(prefs, session_key)
@@ -1204,6 +1243,10 @@ class CodexAppServerClient:
             raise ValueError(f"Working directory does not exist: {cwd}")
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
+        if execution_track is not None and execution_track not in EXECUTION_TRACKS:
+            raise ValueError(f"Invalid execution_track: {execution_track!r}")
+        if execution_track == "direct" and allowed_paths:
+            validate_direct_scope(cwd, allowed_paths)
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
         if thread_id:
@@ -1281,6 +1324,7 @@ class CodexAppServerClient:
                     session_key=session_key,
                     progress_cb=_on_progress,
                     milestone_cb=_on_milestone,
+                    execution_track=execution_track,
                     _telemetry_tool="codex_start_task",
                     _job_id=job_id,
                     _execution_options=(guarded_model, reasoning_effort),

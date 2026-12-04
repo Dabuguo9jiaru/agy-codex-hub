@@ -24,6 +24,7 @@ import {
   renderStepsStrip,
   renderTokenBreakdown,
   renderTokenVial,
+  renderTrackBadge,
   SHIELD_SVG,
   shortCwd,
   showToast,
@@ -233,14 +234,51 @@ body { padding: clamp(10px, 2vw, 20px); }
 .orch-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
 @container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } }
 .orch-seg {
-  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px;
+  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
   border-radius: 9px; background: var(--fg-surface-2); border: 1px solid var(--fg-border); width: fit-content;
 }
 .orch-seg-btn {
-  border: 0; border-radius: 7px; padding: 5px 14px; font-size: 12px; font-weight: 600;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  border: 1px solid transparent; border-radius: 7px; padding: 5px 14px;
+  font-family: var(--fg-sans); font-size: 12px; font-weight: 600;
   background: transparent; color: var(--fg-muted); cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
-.orch-seg-btn.is-active { background: var(--fg-surface); color: var(--fg-text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+.orch-seg-btn:hover:not(.is-active) { color: var(--fg-text); background: color-mix(in srgb, var(--fg-surface) 60%, transparent); }
+.orch-seg-btn.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 13%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 44%, transparent);
+  color: var(--fg-accent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-accent) 14%, transparent);
+}
+.orch-seg-btn.is-active.is-warn-tone {
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 48%, transparent);
+  color: var(--fg-warn);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-warn) 14%, transparent);
+}
+.orch-status-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 8px 10px; border-radius: 9px;
+  background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+  font-size: 11.5px;
+}
+.orch-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 550;
+  background: var(--fg-surface); border: 1px solid var(--fg-border); color: var(--fg-text);
+}
+.orch-chip.is-on {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
+}
+.orch-chip.is-off {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 36%, transparent);
+}
+.orch-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .orch-desc { font-size: 12px; color: var(--fg-subtle); line-height: 1.5; }
 .orch-subhead { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); margin-top: 2px; }
 .orch-form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
@@ -349,6 +387,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
+    routing_policy: src.routing_policy ?? prefsData?.routing_policy,
     prefs_scope: "global",
     session_key: null,
     has_session_override: false,
@@ -876,22 +915,58 @@ function renderOrchestration(): void {
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
   const isEnabled = draftPrefs.codex_enabled !== false;
+  const savedEnabled = prefsData.codex_enabled !== false;
+  const savedStratLabel =
+    prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
+  const savedReasoningLabel =
+    prefsData.mode === "manual"
+      ? t("sbStatusReasoningManual", {
+          model: (prefsData.manual_model || "gpt-6.2-sol").replace(/^gpt-/i, ""),
+          effort: prefsData.manual_reasoning_effort || "medium",
+        })
+      : t("sbStatusReasoningAuto", {
+          model: (prefsData.auto_primary_model || "gpt-6.2-sol").replace(/^gpt-/i, ""),
+          efforts: `${prefsData.auto_effort_by_stage.plan}/${prefsData.auto_effort_by_stage.execute}/${prefsData.auto_effort_by_stage.review}`,
+        });
+  const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
+  const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
+  const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
+  const policyVer = draftPrefs.routing_policy?.policy_version || "v1";
   const strategyAndModelHtml = isEnabled
     ? `
       <p class="orch-desc">${escapeHtml(t("sbCodexEnabledHint"))}</p>
       <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
       <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
-        <button type="button" class="orch-seg-btn ${isCodexFirst ? "is-active" : ""}" data-orch-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+        <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span></button>
+        <button type="button" class="orch-seg-btn ${isCodexFirst ? "is-active" : ""}" data-orch-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span></button>
       </div>
-      <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</p>
+      <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</p>
+      <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
+        <div style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:11.5px;color:var(--fg-text);">
+          <span>${escapeHtml(t("trackPolicyTitle"))}</span>
+          <span class="pill mono" style="font-size:10px;padding:0 6px;">${escapeHtml(policyVer)}</span>
+        </div>
+        <div style="font-size:11.5px;line-height:1.45;color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
+        <div style="font-size:11.5px;line-height:1.45;color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
+      </div>
       <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
       <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
-        <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
+        <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span></button>
+        <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
       </div>
       ${modelFields}`
     : `<p class="orch-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</p>`;
+
+  const globalStatusHtml = `<div class="orch-status-bar">
+    <span style="font-weight:600;color:var(--fg-subtle);">${escapeHtml(t("sbStatusGlobalPrefix"))}</span>
+    <span class="orch-chip ${savedEnabled ? "is-on" : "is-off"}"><span class="orch-chip-dot"></span>${escapeHtml(savedEnabled ? t("sbStatusSwitchOn") : t("sbStatusSwitchOff"))}</span>
+    ${
+      savedEnabled
+        ? `<span class="orch-chip">${escapeHtml(t("sbStatusStrategy", { strategy: savedStratLabel }))}</span>
+           <span class="orch-chip">${escapeHtml(savedReasoningLabel)}</span>`
+        : ""
+    }
+  </div>`;
 
   host.innerHTML = `<div class="orch-grid">
     <section class="fg-shell section">
@@ -899,10 +974,11 @@ function renderOrchestration(): void {
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
       </div>
       <p class="orch-desc">${escapeHtml(t("sbMonitorGlobalHint"))}</p>
+      ${globalStatusHtml}
       <div class="orch-subhead">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
       <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${escapeHtml(t("sbCodexEnableBtn"))}</button>
-        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active" : ""}" data-orch-enabled="false">${escapeHtml(t("sbCodexDisableBtn"))}</button>
+        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span></button>
+        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-orch-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span></button>
       </div>
       ${strategyAndModelHtml}
       <div class="orch-foot" style="gap:8px;flex-wrap:wrap;">
@@ -1368,6 +1444,7 @@ function renderTimeline(): void {
             <div class="call-head">
               <div class="controls">
                 <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(rec.tool)}</span>
+                ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
               </div>

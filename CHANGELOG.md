@@ -4,6 +4,14 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.3.1] - 2026-12-04
+
+### Added
+- **Two-Track Complexity Routing Architecture (`codex_mcp/routing.py`, Policy `v1`)**: Decoupled **Task Complexity Triage (Track S Simple vs Track C Complex)** from **Execution Strategy (`balanced` vs `codex_first`)** and **Effort Control (Schema v3 3-stage `plan`/`execute`/`review`)** with a single server-side source of truth (`ROUTING_POLICY`) exposed via `codex_list_models`, `codex_app_get_prefs`, and `codex_open_status`:
+  - **Option A Unified Simple Fast-Track**: Under both `balanced` and `codex_first`, tasks meeting all 5 Track S gates (single goal, ≤ 2 concrete files, ≤ 80 total insertions+deletions, clear single path, zero contract/architecture changes, low risk) run directly locally on Antigravity with zero dual-plan collision or translation overhead; any complex/multi-goal/high-risk trigger escalates to Track C dual-plan synthesis.
+  - **Pre-Execution Scope Gate & Unfiltered Post-Execution `git_audit`**: Added optional `execution_track` (`"direct"` | `"dual_plan"`) to `codex_run_task` / `codex_start_task`, strict concrete-file pre-checks for `"direct"`, unfiltered file/line/delete/rename counting in `codex_mcp/git_audit.py`, and structured `track_audit` escalation (`effective_track="escalated"`, `requires_review=True`) recorded into `codex_mcp/telemetry.py`.
+  - **Synced UI, Context Bridge & Governance**: Surfaced live server-driven **Task Complexity Boundary** rules in **Codex Monitor**, track badges (`Direct` / `Dual-Plan` / `Escalated · Review`) in history & **Codex Status**, updated `updateModelContext` payloads, and aligned `examples/rules/codex-orchestrator.md` and `examples/skills/codex-orchestration/SKILL.md`.
+
 ## [2.3.0] - 2026-12-03
 
 ### Added

@@ -66,36 +66,81 @@ body { padding: 10px; box-sizing: border-box; }
 .sb-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .sb-head-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
 .sb-head .controls { flex: none; margin-left: auto; display: flex; align-items: center; gap: 5px; }
-.sb-head-title { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
+.sb-head .btn {
+  height: 24px; padding: 0 9px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 550; line-height: 1;
+}
+.sb-head-title { font-size: 12px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
 .sb-badge {
   display: inline-flex; align-items: center; justify-content: center;
-  min-width: 20px; height: 18px; padding: 0 6px; border-radius: 999px;
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
   font-size: 11px; font-weight: 600; background: var(--fg-surface-2); color: var(--fg-muted);
 }
 .phase-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 8px; border-radius: 999px;
-  font-size: 11px; font-weight: 600;
+  height: 22px; padding: 0 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 600; line-height: 1;
 }
 
 .ctx-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  height: 24px; padding: 0 8px; border-radius: 999px;
+  height: 24px; padding: 0 9px; border-radius: 999px;
   border: 1px solid var(--fg-border); background: var(--fg-surface);
-  color: var(--fg-text); font-size: 11px; font-weight: 550; cursor: pointer;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  color: var(--fg-text); font-family: var(--fg-sans); font-size: 11.5px; font-weight: 550; line-height: 1;
+  cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
   white-space: nowrap;
 }
 .ctx-pill:hover { border-color: var(--fg-border-strong); background: var(--fg-surface-2); }
 .ctx-pill.is-open {
   border-color: var(--fg-accent);
   background: color-mix(in srgb, var(--fg-accent) 12%, var(--fg-surface));
-  color: var(--fg-text);
+  color: var(--fg-accent);
 }
 .ctx-pill .mini-ring { width: 13px; height: 13px; flex: none; }
-.ctx-pill-sub { font-size: 10px; color: var(--fg-subtle); font-weight: 500; }
+.ctx-pill-sub { font-size: 10.5px; color: var(--fg-subtle); font-weight: 500; }
 .ctx-pill.is-warn { border-color: color-mix(in srgb, var(--fg-warn) 50%, var(--fg-border)); }
 .ctx-pill.is-err { border-color: color-mix(in srgb, var(--fg-err) 55%, var(--fg-border)); color: var(--fg-err); }
+
+.sb-status-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px;
+  width: 100%; text-align: left;
+  padding: 7px 9px; border-radius: 9px;
+  background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+  font-family: var(--fg-sans); font-size: 11px; cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.sb-status-bar:hover { border-color: var(--fg-border-strong); }
+.sb-status-label { font-size: 11px; font-weight: 600; color: var(--fg-subtle); margin-right: 1px; }
+.sb-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  font-size: 11px; font-weight: 550; line-height: 1.35;
+  background: var(--fg-surface); border: 1px solid var(--fg-border); color: var(--fg-text);
+  max-width: 100%; overflow-wrap: anywhere;
+}
+.sb-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
+.sb-chip.is-on {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
+}
+.sb-chip.is-off {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 36%, transparent);
+}
+.sb-chip.is-custom {
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 32%, transparent);
+}
+.sb-chip.is-muted { color: var(--fg-muted); }
+.sb-chip.is-dirty {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 40%, transparent);
+  font-weight: 600;
+}
 
 .sb-drawer {
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px;
@@ -135,14 +180,33 @@ body { padding: 10px; box-sizing: border-box; }
 }
 
 .sb-seg {
-  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 3px;
-  border-radius: 9px; background: var(--fg-surface); border: 1px solid var(--fg-border);
+  display: inline-grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
+  border-radius: 9px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
 }
 .sb-seg-btn {
-  border: 0; border-radius: 7px; padding: 5px 10px; font-size: 11.5px; font-weight: 600;
-  background: transparent; color: var(--fg-muted); cursor: pointer; transition: background 140ms ease, color 140ms ease;
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  border: 1px solid transparent; border-radius: 7px; padding: 5px 10px;
+  font-family: var(--fg-sans); font-size: 11.5px; font-weight: 600;
+  background: transparent; color: var(--fg-muted); cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
-.sb-seg-btn.is-active { background: var(--fg-surface-2); color: var(--fg-text); box-shadow: 0 1px 2px rgba(0,0,0,0.08); }
+.sb-seg-btn:hover:not(.is-active) { color: var(--fg-text); background: color-mix(in srgb, var(--fg-surface) 60%, transparent); }
+.sb-seg-btn.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 13%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 44%, transparent);
+  color: var(--fg-accent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-accent) 14%, transparent);
+}
+.sb-seg-btn.is-active.is-warn-tone {
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 48%, transparent);
+  color: var(--fg-warn);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-warn) 14%, transparent);
+}
+.sb-seg-live {
+  font-size: 10px; font-weight: 550; padding: 0 5px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg-ok) 14%, transparent); color: var(--fg-ok);
+}
 .sb-desc { font-size: 11px; color: var(--fg-subtle); line-height: 1.45; }
 
 .sb-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
@@ -310,10 +374,14 @@ function generateSessionKey(): string {
 }
 
 function buildModelContextText(key: string, p: UserPrefsPayload): string {
+  const maxFiles = p.routing_policy?.track_s?.max_files ?? 2;
+  const maxLines = p.routing_policy?.track_s?.max_changed_lines ?? 80;
+  const policyVer = p.routing_policy?.policy_version || "v1";
+  const trackClause = `track_policy=${policyVer}(simple->antigravity<=${maxFiles}f/${maxLines}L; complex->dual_plan)`;
   if (!p.codex_enabled) {
     return [
       `[Codex Session Config | session_key=${key}]`,
-      `codex_enabled=false`,
+      `codex_enabled=false | ${trackClause}`,
       `This conversation has disabled Codex. Do NOT call any Codex execution tools; complete all tasks locally on Antigravity. If you call codex_list_models or codex_open_status, pass session_key="${key}".`,
     ].join("\n");
   }
@@ -325,7 +393,7 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
   const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
   return [
     `[Codex Session Config | session_key=${key}]`,
-    `codex_enabled=true | strategy=${strat} | ${modelSummary}${noteLine}`,
+    `codex_enabled=true | strategy=${strat} | ${trackClause} | ${modelSummary}${noteLine}`,
     `Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
   ].join("\n");
 }
@@ -372,6 +440,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
       min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
     },
+    routing_policy: src.routing_policy ?? prefsData?.routing_policy,
     prefs_scope: src.prefs_scope === "session" ? "session" : "global",
     session_key: src.session_key ?? null,
     has_session_override: Boolean(src.has_session_override),
@@ -506,6 +575,65 @@ function getSupportedEfforts(modelId?: string | null): string[] {
   return found?.supported_reasoning_efforts?.length ? found.supported_reasoning_efforts : DEFAULT_EFFORTS;
 }
 
+function hasUnsavedModelChanges(): boolean {
+  return (
+    draftPrefs.codex_enabled !== prefsData.codex_enabled ||
+    draftPrefs.delegation_strategy !== prefsData.delegation_strategy ||
+    draftPrefs.mode !== prefsData.mode ||
+    draftPrefs.manual_model !== prefsData.manual_model ||
+    draftPrefs.manual_reasoning_effort !== prefsData.manual_reasoning_effort ||
+    draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
+    draftPrefs.auto_review_model !== prefsData.auto_review_model ||
+    draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
+    draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
+    draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
+    draftPrefs.block_high_cost_models !== prefsData.block_high_cost_models ||
+    draftPrefs.orchestration_note !== prefsData.orchestration_note
+  );
+}
+
+function renderEffectiveStatusBar(): void {
+  const host = document.getElementById("sb-status-bar-host");
+  if (!host) return;
+  const isCustom = Boolean(prefsData.has_session_override);
+  const isEnabled = prefsData.codex_enabled !== false;
+  const scopeLabel = isCustom ? t("sbSessionScopeCustom") : t("sbSessionScopeGlobal");
+  const switchChip = isEnabled
+    ? `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOn"))}</span>`
+    : `<span class="sb-chip is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
+
+  let detailChips = "";
+  if (isEnabled) {
+    const stratLabel =
+      prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
+    const reasoningLabel =
+      prefsData.mode === "manual"
+        ? t("sbStatusReasoningManual", {
+            model: shortModelName(prefsData.manual_model),
+            effort: prefsData.manual_reasoning_effort || "medium",
+          })
+        : t("sbStatusReasoningAuto", {
+            model: shortModelName(prefsData.auto_primary_model),
+            efforts: `${prefsData.auto_effort_by_stage.plan}/${prefsData.auto_effort_by_stage.execute}/${prefsData.auto_effort_by_stage.review}`,
+          });
+    detailChips = `
+      <span class="sb-chip">${escapeHtml(t("sbStatusStrategy", { strategy: stratLabel }))}</span>
+      <span class="sb-chip">${escapeHtml(reasoningLabel)}</span>`;
+  }
+  const dirtyChip =
+    activeDrawer === "model" && hasUnsavedModelChanges()
+      ? `<span class="sb-chip is-dirty">${escapeHtml(t("sbUnsavedBadge"))}</span>`
+      : "";
+
+  host.innerHTML = `<button type="button" class="sb-status-bar" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+    <span class="sb-status-label">${escapeHtml(t("sbStatusPrefix"))}</span>
+    <span class="sb-chip ${isCustom ? "is-custom" : "is-muted"}">${escapeHtml(scopeLabel)}</span>
+    ${switchChip}
+    ${detailChips}
+    ${dirtyChip}
+  </button>`;
+}
+
 function renderHeaderPills(): void {
   const el = document.getElementById("sb-head-pills");
   if (!el) return;
@@ -517,8 +645,8 @@ function renderHeaderPills(): void {
       const rem = quotaData.primary.remaining_percent;
       const tone = quotaTone(used);
       parts.push(
-        `<button type="button" class="ctx-pill mono tabular ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quota5h"))}">
-          ${miniRingSvg(rem, tone.color)}<span>${rem}%</span><span class="ctx-pill-sub">5h</span>
+        `<button type="button" class="ctx-pill ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quota5h"))}">
+          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">5h</span>
         </button>`,
       );
     }
@@ -527,14 +655,14 @@ function renderHeaderPills(): void {
       const rem = quotaData.secondary.remaining_percent;
       const tone = quotaTone(used);
       parts.push(
-        `<button type="button" class="ctx-pill mono tabular ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quotaWeekly"))}">
-          ${miniRingSvg(rem, tone.color)}<span>${rem}%</span><span class="ctx-pill-sub">7d</span>
+        `<button type="button" class="ctx-pill ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quotaWeekly"))}">
+          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">7d</span>
         </button>`,
       );
     }
     const credits = quotaData.reset_credits_available ?? 0;
     parts.push(
-      `<button type="button" class="ctx-pill mono tabular ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
+      `<button type="button" class="ctx-pill ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
         <span>${escapeHtml(t("sbPillCredits", { n: credits }))}</span>
       </button>`,
     );
@@ -546,30 +674,17 @@ function renderHeaderPills(): void {
     );
   }
 
-  let modeLabel: string;
-  let pillToneStyle = "";
-  if (!prefsData.codex_enabled) {
-    modeLabel = t("sbCodexDisabledPill");
-    pillToneStyle = "opacity:0.75;color:var(--fg-muted);";
-  } else {
-    const strategyTag =
-      prefsData.delegation_strategy === "codex_first" ? t("sbPillCodexFirstTag") : t("sbPillBalancedTag");
-    const baseModeLabel =
-      prefsData.mode === "manual"
-        ? t("sbPillManual", {
-            model: shortModelName(prefsData.manual_model),
-            effort: prefsData.manual_reasoning_effort || "medium",
-          })
-        : t("sbPillAuto", { model: shortModelName(prefsData.auto_primary_model) });
-    modeLabel = `${strategyTag} · ${baseModeLabel}`;
-  }
+  const isEnabled = prefsData.codex_enabled !== false;
+  const dotColor = isEnabled ? "var(--fg-ok)" : "var(--fg-warn)";
+  const configBtnLabel = isEnabled ? t("sbPillConfigBtn") : t("sbCodexDisabledPill");
   parts.push(
-    `<button type="button" class="ctx-pill mono ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" style="height:auto;min-height:24px;padding-block:3px;max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;line-height:1.3;${pillToneStyle}" title="${escapeHtml(t("sbModelDrawerTitle"))}">
-      <span>${escapeHtml(modeLabel)}</span>
+    `<button type="button" class="ctx-pill ${activeDrawer === "model" ? "is-open" : ""} ${!isEnabled ? "is-warn" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+      <span class="sb-chip-dot" style="color:${dotColor};"></span><span>${escapeHtml(configBtnLabel)}</span>
     </button>`,
   );
 
   el.innerHTML = parts.join("");
+  renderEffectiveStatusBar();
 }
 
 function renderQuotaWindowBox(label: string, win: QuotaWindow, isShort: boolean): string {
@@ -750,6 +865,14 @@ function renderDrawer(): void {
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
   const isEnabled = draftPrefs.codex_enabled !== false;
+  const savedEnabled = prefsData.codex_enabled !== false;
+  const savedCodexFirst = prefsData.delegation_strategy === "codex_first";
+  const savedManual = prefsData.mode === "manual";
+  const liveTag = (isLive: boolean, isSelected: boolean): string =>
+    isLive && !isSelected ? `<span class="sb-seg-live">${escapeHtml(t("sbEffectiveTag"))}</span>` : "";
+  const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
+  const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
+  const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
   const isCustomSession = Boolean(prefsData.has_session_override);
   const scopeBadge = isCustomSession ? t("sbSessionScopeCustom") : t("sbSessionScopeGlobal");
   const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
@@ -760,15 +883,15 @@ function renderDrawer(): void {
       <div class="sb-divider"></div>
       <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
       <div class="sb-seg">
-        <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${escapeHtml(t("sbDelegationBalanced"))}</button>
-        <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${escapeHtml(t("sbDelegationCodexFirst"))}</button>
+        <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span>${liveTag(savedEnabled && !savedCodexFirst, !isCodexFirst)}</button>
+        <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span>${liveTag(savedEnabled && savedCodexFirst, isCodexFirst)}</button>
       </div>
-      <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc") : t("sbDelegationBalancedDesc"))}</div>
+      <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</div>
       <div class="sb-divider"></div>
       <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
       <div class="sb-seg">
-        <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${escapeHtml(t("sbModeAuto"))}</button>
-        <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${escapeHtml(t("sbModeManual"))}</button>
+        <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span>${liveTag(savedEnabled && !savedManual, !isManual)}</button>
+        <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span>${liveTag(savedEnabled && savedManual, isManual)}</button>
       </div>
       ${modeFieldsHtml}`
     : `<div class="sb-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</div>`;
@@ -777,7 +900,7 @@ function renderDrawer(): void {
     <div class="sb-drawer-head">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
-        <span class="pill ${isCustomSession ? "pill-accent" : ""}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
+        <span class="sb-chip ${isCustomSession ? "is-custom" : "is-muted"}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
       </div>
       <div class="sb-drawer-actions">
         <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
@@ -786,8 +909,8 @@ function renderDrawer(): void {
     <div class="sb-desc">${escapeHtml(scopeHint)}</div>
     <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
     <div class="sb-seg">
-      <button type="button" class="sb-seg-btn ${isEnabled ? "is-active" : ""}" data-set-enabled="true">${escapeHtml(t("sbCodexEnableBtn"))}</button>
-      <button type="button" class="sb-seg-btn ${!isEnabled ? "is-active" : ""}" data-set-enabled="false">${escapeHtml(t("sbCodexDisableBtn"))}</button>
+      <button type="button" class="sb-seg-btn ${isEnabled ? "is-active" : ""}" data-set-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span>${liveTag(savedEnabled, isEnabled)}</button>
+      <button type="button" class="sb-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-set-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span>${liveTag(!savedEnabled, !isEnabled)}</button>
     </div>
     ${strategyAndModelHtml}
     <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
@@ -795,6 +918,7 @@ function renderDrawer(): void {
       <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
     </div>
   </div>`;
+  renderEffectiveStatusBar();
 }
 
 function mountShell(): void {
@@ -811,10 +935,11 @@ function mountShell(): void {
         </div>
         <div class="sb-head-pills" id="sb-head-pills"></div>
         <div class="controls">
-          <button type="button" class="btn btn-subtle" id="sb-copy-thread" hidden>${ICONS.copy}<span>Thread</span></button>
+          <button type="button" class="btn btn-subtle" id="sb-copy-thread" hidden>${ICONS.copy}<span>${escapeHtml(t("sbCopyThreadShort"))}</span></button>
           ${renderLangButton()}
         </div>
       </div>
+      <div id="sb-status-bar-host"></div>
       <div id="sb-drawer-host"></div>
       <div class="sb-hero">
         <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
@@ -933,13 +1058,22 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     }
   }
 
+  const trackLabel =
+    rec.execution_track === "escalated"
+      ? t("trackEscalated")
+      : rec.execution_track === "dual_plan"
+        ? t("trackDualPlan")
+        : rec.execution_track === "direct"
+          ? t("trackDirect")
+          : "";
+
   if (isRunning) {
     liveCallId = rec.call_id;
     liveStartMono = performance.now() - (rec.elapsed_ms || 0);
     const elapsed = formatDuration(rec.elapsed_ms || 0);
     const pct = Math.min(92, 16 + steps.length * 14);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
-    if (metaEl) metaEl.textContent = `${rec.model || "codex"} · ${pct}%`;
+    if (metaEl) metaEl.textContent = [trackLabel, rec.model || "codex", `${pct}%`].filter(Boolean).join(" · ");
     if (progEl) {
       const ticks = 12;
       const done = Math.max(1, Math.round((pct / 100) * ticks));
@@ -955,7 +1089,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     liveStartMono = null;
     liveCallId = null;
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
-    if (metaEl) metaEl.textContent = `${rec.model || "codex"} · ${formatDuration(rec.duration_ms)}`;
+    if (metaEl) metaEl.textContent = [trackLabel, rec.model || "codex", formatDuration(rec.duration_ms)].filter(Boolean).join(" · ");
     if (progEl) {
       progEl.innerHTML = `<div class="dot-progress">
         <div class="dot-pill ${phase === "completed" ? "is-done" : "is-failed"}" style="width:100%"></div>
@@ -1297,7 +1431,10 @@ async function redeemResetCredit(): Promise<void> {
 }
 
 root.addEventListener("input", () => {
-  if (activeDrawer) syncDraftFromDom();
+  if (activeDrawer) {
+    syncDraftFromDom();
+    if (activeDrawer === "model") renderEffectiveStatusBar();
+  }
 });
 
 root.addEventListener("change", (event) => {
@@ -1323,6 +1460,8 @@ root.addEventListener("change", (event) => {
       draftPrefs.auto_effort_by_stage.review = revEfforts[0] || "medium";
     }
     renderDrawer();
+  } else if (activeDrawer === "model") {
+    renderEffectiveStatusBar();
   }
 });
 

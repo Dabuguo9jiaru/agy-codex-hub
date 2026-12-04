@@ -38,12 +38,14 @@ class TestUpdater(unittest.TestCase):
         (self.seed / "README.md").write_text("hello\n", encoding="utf-8")
         _git(self.seed, "add", "README.md")
         _git(self.seed, "commit", "-m", "init commit")
-        _git(self.seed, "remote", "add", "origin", str(self.remote))
-        _git(self.seed, "push", "-u", "origin", "main")
+        self._advance_remote()
 
         _git(self.root, "clone", str(self.remote), str(self.local))
         _git(self.local, "config", "user.name", "Tester")
         _git(self.local, "config", "user.email", "tester@example.com")
+
+    def _advance_remote(self) -> None:
+        _git(self.remote, "fetch", str(self.seed), "refs/heads/main:refs/heads/main")
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -61,7 +63,7 @@ class TestUpdater(unittest.TestCase):
         (self.seed / "ui" / "dist" / "sidebar.html").write_text("<html></html>\n", encoding="utf-8")
         _git(self.seed, "add", ".")
         _git(self.seed, "commit", "-m", "feat: add backend and ui update")
-        _git(self.seed, "push", "origin", "main")
+        self._advance_remote()
 
         checked = check_for_updates(self.local, fetch=True)
         self.assertTrue(checked["ok"])
@@ -75,7 +77,7 @@ class TestUpdater(unittest.TestCase):
         (self.seed / "README.md").write_text("hello v2\n", encoding="utf-8")
         _git(self.seed, "add", "README.md")
         _git(self.seed, "commit", "-m", "docs: update readme")
-        _git(self.seed, "push", "origin", "main")
+        self._advance_remote()
 
         # Dirty local file.
         (self.local / "README.md").write_text("local edit\n", encoding="utf-8")
@@ -93,7 +95,7 @@ class TestUpdater(unittest.TestCase):
         (self.seed / "examples" / "rules" / "codex-orchestrator.md").write_text("# rule\n", encoding="utf-8")
         _git(self.seed, "add", ".")
         _git(self.seed, "commit", "-m", "feat: update backend ui and examples")
-        _git(self.seed, "push", "origin", "main")
+        self._advance_remote()
 
         res = apply_update(self.local)
         self.assertTrue(res["ok"])

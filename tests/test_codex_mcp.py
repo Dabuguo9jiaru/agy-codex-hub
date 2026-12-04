@@ -368,7 +368,11 @@ class TestAppServerClient(unittest.TestCase):
                             "name": "codex_open_status", "arguments": {"session_key": f" {key} "} if key else {},
                         },
                     })["structuredContent"]
-                    self.assertEqual(result, {**telemetry, "session_key": key, "prefs": self.client.get_prefs(key)})
+                    self.assertEqual(result, {
+                        **telemetry,
+                        "session_key": key,
+                        "prefs": {**self.client.get_prefs(key), "routing_policy": run_server.get_routing_policy()},
+                    })
                     self.assertEqual(result["prefs"]["prefs_scope"], scope)
                     self.assertIs(result["prefs"]["codex_enabled"], enabled)
                     get_telemetry.assert_called_with(limit=60, session_key=key, session_only=True)
@@ -829,6 +833,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 result = run_server.handle_message(client, {
                     "method": "tools/call", "params": {"name": name, "arguments": args},
                 })
+                if name in {"codex_app_get_prefs", "codex_app_set_prefs"}:
+                    payload = {**payload, "routing_policy": run_server.get_routing_policy()}
                 self.assertEqual(result["structuredContent"], payload)
                 self.assertEqual(client.mock_calls, [call])
 

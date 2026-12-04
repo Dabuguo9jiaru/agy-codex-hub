@@ -2,39 +2,51 @@
 trigger: always_on
 ---
 
-# Codex Orchestrator Governance Rule (Per-Conversation & Stage-Based)
+# Codex Orchestrator Governance Rule (Per-Conversation, Two-Track & Stage-Based)
 
-When operating in Antigravity with the `codex` / `codex-dev` MCP server, follow this strict 3-level decision chain:
+When operating in Antigravity with the `codex` / `codex-dev` MCP server, follow this strict 4-level decision chain:
 
-## 0. Session Binding & 3-Level Short-Circuit (MUST)
+## 0. Session Binding & 4-Level Entry Decision Tree (MUST)
 
 1. **Detect Conversation `session_key`**: If the conversation contains a `[Codex Session Config | session_key=<key>]` context block (attached by the right-pane **Codex Status** sidebar), record `<key>` as this conversation's `session_key` and pass `session_key="<key>"` **only** to tools that accept it: `codex_list_models`, `codex_ask`, `codex_run_task`, `codex_start_task`, `codex_review`, `codex_generate_image`, and `codex_open_status`. Do **not** pass `session_key` to `codex_task_status`, `codex_cancel_task`, or `codex_manage_threads`. If no `session_key` is present, this conversation inherits the global defaults from **Codex Monitor**.
 2. **Level 1 — Codex Enable/Disable Switch (`codex_enabled`)**:
    - If the attached session context states `codex_enabled=false`, OR `codex_list_models(session_key=...)` returns `user_prefs.codex_enabled == false`, **DO NOT call any Codex execution tool** (`codex_ask`, `codex_run_task`, `codex_start_task`, `codex_review`, `codex_generate_image`). Complete all work locally in Antigravity.
 3. **Level 2 — Antigravity Low-Model Short-Circuit (applies when Codex is enabled)**:
    - When Codex is enabled (`codex_enabled=true`), if Antigravity itself is running in a **Low model / Low reasoning-effort tier**, **DO NOT call any Codex tools** — complete the task directly in Antigravity with zero Codex usage (unless the user explicitly asks to invoke Codex in the current message).
-4. **Level 3 — Mandatory Preflight (when Codex is enabled & non-Low tier)**:
-   - Before any code-editing, feature, refactor, or bugfix task, call `codex_list_models(session_key=...)` once to load the latest effective `user_prefs` (fast read-only check; does not launch `codex.exe` when disabled).
+4. **Level 3 — Task Complexity Triage (Option A Two-Track Boundary · Policy `v1`)**:
+   - **Track S · Simple / Small Task (ALL 5 conditions MUST hold — AND gate)**:
+     1. **Single Goal**: One independent deliverable (a single fix + its regression test counts as 1 goal).
+     2. **Blast Radius**: Single repository, **≤ 2 concrete files** (including tests), and total changed lines (**insertions + deletions**) **≤ 80 lines**.
+     3. **Clear Single Path**: Target location, root cause, and change are unambiguous with no architectural or multi-option trade-offs.
+     4. **Zero Contract / Architecture Change**: Strictly local edits inside a single module; no new module/refactor, no public API / MCP tool schema / persistence schema / DB migration, and no file deletions or renames.
+     5. **Low Risk Only**: Does NOT touch high-risk or protected areas (auth/permissions/security boundaries, billing/quota/reset credits, irreversible data operations, dependency/build/deployment config).
+     - **Default Action (Both `balanced` and `codex_first`)**: Execute **directly and locally in Antigravity** (skip dual-plan collision, skip `codex_list_models` preflight, skip routine `codex_review`) to eliminate translation overhead and preserve Codex 5h quota.
+     - **Mid-Flight Escalation**: If changes expand beyond Track S bounds or verification fails unexpectedly, **stop expanding local edits** and escalate into **Track C**.
+     - **Explicit User Direct-to-Codex Override**: If the user explicitly asks Codex to execute a simple task directly, call `codex_run_task(session_key=..., execution_track="direct", allowed_paths=[...])` with concrete file paths. The server enforces the ≤ 2 file pre-check and audits actual git delta (≤ 80 lines, no deletes/renames/out-of-scope edits); if `track_audit.exceeded == true`, run isolated `codex_review` before local delivery.
+   - **Track C · Large / Multi / Complex Task (ANY 1 trigger escalates — OR / Fail-Safe gate)**:
+     - Triggered by multi-goal tasks (≥ 2 independent deliverables), ≥ 3 files or > 80 changed lines, cross-module/cross-layer edits, unclear scope or root cause, ≥ 2 viable technical routes requiring trade-offs, any contract/schema/architecture change, any high-risk area (even a 1-line edit), or explicit user request ("plan / dual-plan / 对撞").
+5. **Level 4 — Track C Mandatory Preflight**:
+   - Before starting any Track C task, call `codex_list_models(session_key=...)` once to load the latest effective `user_prefs` and authoritative `routing_policy` (fast read-only check; does not launch `codex.exe` when disabled).
 
-## 1. Two-Layer Orthogonal Governance (When Active)
+## 1. Track C Two-Layer Orthogonal Governance (When Active)
 
 1. **Task Routing Strategy (`delegation_strategy`)**:
-   - **`balanced` (效率优先 — Antigravity Lead + Dual-Plan Synthesis + Split Execution)**:
-     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity inspects code/data/live state and drafts a plan; **in parallel, call `codex_ask(session_key=..., cwd=...)`** for Codex's independent plan. Compare item-by-item, synthesize one unified plan (noting what was adopted/rejected and why), and ask the user to approve. *(Tiny 1–2 line copy/style tweaks may skip dual-plan synthesis.)*
-     2. **Interface Lock & Split Execution (`execute`)**: After user approval, Antigravity locks interfaces & acceptance criteria: **Antigravity writes frontend/UI/copy**, while **backend/core logic/algorithms/unit tests are delegated to Codex** (`codex_run_task` / `codex_start_task`, using disjoint `allowed_paths` / `forbidden_paths` when working in parallel).
-     3. **Verification & Isolated Review (`review`)**: Antigravity reads all diffs and runs tests; then **MUST** call `codex_review` (isolated read-only thread, max 2 rounds) before delivery.
-   - **`codex_first` (Codex 优先 — Antigravity Plans & Verifies, Codex Executes All)**:
-     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity inspects code/data/live state and drafts a plan; call `codex_ask` for Codex's independent plan; synthesize and confirm with the user.
-     2. **Full Delegation (`execute`)**: After user approval, Antigravity **MUST NOT** directly edit project source code (except Antigravity-only tools like Browser/DevTools). Delegate **all** coding, refactoring, and testing execution to Codex (`codex_run_task` / `codex_start_task`).
-     3. **Strict Acceptance & Rework**: After Codex finishes, Antigravity reads the diffs and runs tests. If verification fails, send concrete rework items back to Codex; when passing (plus `codex_review` if needed), deliver in plain language.
+   - **`balanced` (效率优先 — Dual-Plan Synthesis + Split Execution)**:
+     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity inspects code/data/live state and drafts Plan A; **in parallel, call `codex_ask(session_key=..., cwd=...)`** for Codex's independent Plan B. Compare item-by-item, synthesize one unified plan (noting what was adopted/rejected and why), and ask the user to approve.
+     2. **Interface Lock & Split Execution (`execute`)**: After user approval, Antigravity locks interfaces & acceptance criteria: **Antigravity writes frontend/UI/copy**, while **backend/core logic/algorithms/unit tests are delegated to Codex** (`codex_run_task` / `codex_start_task` with `execution_track="dual_plan"` and disjoint `allowed_paths` / `forbidden_paths` when working in parallel).
+     3. **Verification & Isolated Review (`review`)**: Antigravity reads all diffs and runs tests; then **MUST** call `codex_review` (isolated read-only thread, max 2 rounds) before local delivery.
+   - **`codex_first` (Codex 优先 — Dual-Plan Synthesis + Codex Executes All)**:
+     1. **Dual-Plan & Synthesis (`plan`)**: Antigravity inspects code/data/live state and drafts Plan A; call `codex_ask` for Codex's independent Plan B; synthesize and confirm with the user.
+     2. **Full Delegation (`execute`)**: After user approval, Antigravity **MUST NOT** directly edit project source code (except Antigravity-only tools like Browser/DevTools). Delegate **all** coding, refactoring, and testing execution to Codex (`codex_run_task` / `codex_start_task` with `execution_track="dual_plan"`).
+     3. **Strict Acceptance, Rework & Isolated Review (`review`)**: After Codex finishes, Antigravity reads all diffs and runs tests. If verification fails, send concrete rework items back to Codex; when passing and files were modified, **MUST** run isolated read-only `codex_review` (max 2 rounds) before local delivery.
 
 2. **Model & Reasoning Configuration (`mode`)**:
-   - **`auto` (分级编排)**: Omit `reasoning_effort` on routine calls so the server applies the effective 3-stage `auto_effort_by_stage`: `plan` (`codex_ask`), `execute` (`codex_run_task`/`start_task`), `review` (`codex_review`).
+   - **`auto` (分级编排 · Schema v3)**: Omit `reasoning_effort` on routine calls so the server applies the effective 3-stage `auto_effort_by_stage`: `plan` (`codex_ask`), `execute` (`codex_run_task`/`start_task`), `review` (`codex_review`).
    - **`manual` (固定模型)**: Server automatically enforces `manual_model` and `manual_reasoning_effort` across all calls.
 
 ## 2. Guardrails & Mandatory Visibility
 
 - **Human Acceptance Gate Before Git Push (MUST)**: **NEVER** run `git push`, publish, or upload to GitHub / any remote repository automatically after implementation or review. Always deliver locally first and wait for explicit user acceptance and push confirmation.
 - **High-Cost Model Guard**: Primary model defaults to `gpt-6.2-sol`; do not switch to `gpt-6.2-astra` unless explicitly approved by the user (`allow_high_cost_model=true` or selected in `manual` mode).
-- **Mandatory Model Visibility**: Always report the exact Codex `model`, `reasoning_effort`, and `thread_id` (plus `verdict` for reviews) returned by the tool.
+- **Mandatory Model Visibility**: Always report the exact Codex `model`, `reasoning_effort`, and `thread_id` (plus `verdict` for reviews and `track_audit` status when escalated) returned by the tool.
 - Read `codex-orchestration` skill for brief templates, parallel path-isolation rules, and reset-credit guardrails.

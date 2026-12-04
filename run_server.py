@@ -11,6 +11,7 @@ from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, validate_session_key
+from codex_mcp.routing import EXECUTION_TRACKS, get_routing_policy
 from codex_mcp.updater import apply_update, check_for_updates
 
 
@@ -116,6 +117,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
+                "execution_track": {"type": "string", "enum": list(EXECUTION_TRACKS)},
                 "allowed_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -167,6 +169,7 @@ TOOLS: list[dict[str, Any]] = [
                     "default": "workspace-write",
                 },
                 "thread_id": {"type": "string"},
+                "execution_track": {"type": "string", "enum": list(EXECUTION_TRACKS)},
                 "allowed_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -647,11 +650,11 @@ def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
     return float(raw)
 
 
-def _optional_str_list(args: dict[str, Any], key: str) -> list[str] | None:
+def _optional_str_list(args: dict[str, Any], key: str, *, allow_blank: bool = False) -> list[str] | None:
     raw = args.get(key)
     if raw is None:
         return None
-    if not isinstance(raw, list) or not all(isinstance(x, str) and x.strip() for x in raw):
+    if not isinstance(raw, list) or not all(isinstance(x, str) and (allow_blank or x.strip()) for x in raw):
         raise ValueError(f"Parameter '{key}' must be an array of non-empty strings.")
     return [x.strip() for x in raw]
 
@@ -670,35 +673,27 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 3600),
         )
-    if name == "codex_run_task":
-        return client.run_task(
+    if name in {"codex_run_task", "codex_start_task"}:
+        start = name == "codex_start_task"
+        task = client.start_task if start else client.run_task
+        track = args.get("execution_track")
+        sandbox = args.get("sandbox", "workspace-write")
+        return task(
             prompt=_require_str(args, "prompt"),
             cwd=_require_str(args, "cwd"),
             session_key=_optional_session_key(args),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
-            sandbox=args.get("sandbox", "workspace-write"),
+            sandbox=sandbox,
             thread_id=args.get("thread_id"),
-            allowed_paths=_optional_str_list(args, "allowed_paths"),
+            allowed_paths=_optional_str_list(
+                args, "allowed_paths", allow_blank=track == "direct",
+            ),
+            execution_track=track,
             forbidden_paths=_optional_str_list(args, "forbidden_paths"),
             task_tier=args.get("task_tier") or "complex",
             allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
-            timeout_sec=_optional_timeout(args, 3600),
-        )
-    if name == "codex_start_task":
-        return client.start_task(
-            prompt=_require_str(args, "prompt"),
-            cwd=_require_str(args, "cwd"),
-            session_key=_optional_session_key(args),
-            model=args.get("model"),
-            reasoning_effort=args.get("reasoning_effort"),
-            sandbox=args.get("sandbox", "workspace-write"),
-            thread_id=args.get("thread_id"),
-            allowed_paths=_optional_str_list(args, "allowed_paths"),
-            forbidden_paths=_optional_str_list(args, "forbidden_paths"),
-            task_tier=args.get("task_tier") or "complex",
-            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
-            timeout_sec=_optional_timeout(args, 7200),
+            timeout_sec=_optional_timeout(args, 7200 if start else 3600),
         )
     if name == "codex_review":
         raw_round = args.get("review_round", 1)
@@ -753,7 +748,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             prefs = client.get_prefs(session_key=_optional_session_key(args))
             session_key = prefs["session_key"]
             snapshot = client.get_telemetry(limit=limit, session_key=session_key, session_only=True)
-            return {**snapshot, "session_key": session_key, "prefs": prefs}
+            return {**snapshot, "session_key": session_key, "prefs": {**prefs, "routing_policy": get_routing_policy()}}
         return client.get_telemetry(limit=limit)
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
@@ -768,7 +763,7 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
         )
     if name == "codex_app_get_prefs":
-        return client.get_prefs(session_key=_optional_session_key(args))
+        return {**client.get_prefs(session_key=_optional_session_key(args)), "routing_policy": get_routing_policy()}
     if name == "codex_app_set_prefs":
         session_key = _optional_session_key(args)
         reset_session_override = _optional_bool(args, "reset_session_override")
@@ -780,7 +775,8 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             _optional_bool(updates, "codex_enabled")
         if reset_session_override and (session_key is None or updates):
             raise ValueError("reset_session_override requires session_key and no preference updates.")
-        return client.set_prefs(updates, session_key=session_key, reset_session_override=reset_session_override)
+        prefs = client.set_prefs(updates, session_key=session_key, reset_session_override=reset_session_override)
+        return {**prefs, "routing_policy": get_routing_policy()}
     if name == "codex_app_check_update":
         fetch_flag = _optional_bool(args, "fetch")
         return check_for_updates(REPO_ROOT, fetch=True if fetch_flag is None else fetch_flag)

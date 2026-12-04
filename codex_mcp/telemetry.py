@@ -58,6 +58,7 @@ class TelemetryStore:
         thread_id: str | None = None,
         job_id: str | None = None,
         session_key: str | None = None,
+        execution_track: str | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -66,6 +67,8 @@ class TelemetryStore:
             "job_id": job_id,
             "session_key": session_key,
             "tool": tool,
+            "execution_track": execution_track,
+            "track_reasons": None,
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
             "started_mono": time.monotonic(),
@@ -119,6 +122,8 @@ class TelemetryStore:
         changed_files: list[dict[str, str]] | None = None,
         diff_stat: str = "",
         error: str | None = None,
+        execution_track: str | None = None,
+        track_reasons: list[str] | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -131,6 +136,8 @@ class TelemetryStore:
                 "date": now_dt.strftime("%Y-%m-%d"),
                 "tool": active.get("tool") or "codex_ask",
                 "status": status,
+                "execution_track": execution_track or active.get("execution_track"),
+                "track_reasons": list(track_reasons or []),
                 "model": model or active.get("model") or "unknown",
                 "reasoning_effort": reasoning_effort or active.get("reasoning_effort") or "unknown",
                 "sandbox": sandbox or active.get("sandbox") or "unknown",
