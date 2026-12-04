@@ -218,17 +218,17 @@ class TelemetryStore:
             now_mono = time.monotonic()
             active_calls: list[dict[str, Any]] = []
             for entry in self._active.values():
-                if session_only and entry["session_key"] != session_key:
+                if session_only and (not session_key or entry.get("session_key") != session_key):
                     continue
                 snap = dict(entry)
                 snap["steps"] = [dict(step) for step in entry["steps"]]
                 started = snap.pop("started_mono", now_mono)
                 snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
                 active_calls.append(snap)
-            records = self._read_records_locked()
+            records = [] if session_only and not session_key else self._read_records_locked()
 
         if session_only:
-            records = [record for record in records if record["session_key"] == session_key]
+            records = [record for record in records if record.get("session_key") == session_key]
         active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
 
         total_calls = len(records)

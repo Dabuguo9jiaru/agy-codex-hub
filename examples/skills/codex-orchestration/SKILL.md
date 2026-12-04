@@ -11,7 +11,10 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
 
 ## 1. 对话绑定与四级入口决策树（MUST）
 
-1. **识别本对话 `session_key`**：若当前对话上下文中出现右侧 **Codex Status** 附着的 `[Codex Session Config | session_key=<key>]`，则本对话后续调用以下 7 个支持会话键的工具时**必须透传 `session_key="<key>"`**：`codex_list_models`、`codex_ask`、`codex_run_task`、`codex_start_task`、`codex_review`、`codex_generate_image`、`codex_open_status`（注意：`codex_task_status`、`codex_cancel_task`、`codex_manage_threads` 不接受 `session_key`，切勿传入）；未出现则自动继承 **Codex Monitor** 的全局默认配置。
+1. **对话永久主键绑定（`session_key` = `Conversation ID`）**：
+   - 每条对话无论是否自定义配置，都以 Antigravity 宿主提供的本对话永久 **`Conversation ID`** 作为唯一主键，并在调用以下 7 个支持会话键的工具时**必须始终透传 `session_key="<conversation-id>"`**（即使处于「跟随全局设置」也绝不省略，彻底消除 `session_key=null` 跨对话串台）：`codex_list_models`、`codex_ask`、`codex_run_task`、`codex_start_task`、`codex_review`、`codex_generate_image`、`codex_open_status`（注意：`codex_task_status`、`codex_cancel_task`、`codex_manage_threads` 不接受 `session_key`，切勿传入）。
+   - 若上下文中出现右侧栏附着的临时 `[Codex Session Config | session_key=<conv-xxx>]` 且与 `<conversation-id>` 不同：无论 `codex_enabled` 为 `true` 还是 `false`，均先调用一次 `codex_open_status(session_key="<conversation-id>", adopt_session_key="<conv-xxx>")` 将覆写原子迁移到永久主键（`codex_open_status` 不拉起 `codex.exe`、不执行 Codex，确保预先关闭 Codex 的配置永久落盘到 `<conversation-id>`）；若为 `codex_enabled=false`，随后直接本地完成任务，严禁调用任何 Codex 执行工具。
+   - **右侧面板同步**：不含 `adopt_session_key` 的常规同步仅在用户主动请求打开/同步 **Codex Status**，或本对话首次实际进入 Track C 调用 Codex 时调用一次 `codex_open_status(session_key="<conversation-id>")`（Track S 本地任务、关闭 Codex、Low 短路时绝不触发常规同步）；而针对临时 `conv-*` 键的一次性迁移（带 `adopt_session_key`）则始终执行，不受 `codex_enabled=false` 限制。
 2. **第 1 级 · Codex 启停总开关（`codex_enabled`）**：若本对话或继承的全局配置为 `codex_enabled=false`（不使用 Codex），**严禁调用任何 Codex 执行工具**，全部工作由反重力本地完成（后端 5 个执行工具硬拦截返回 `CODEX_DISABLED`）。
 3. **第 2 级 · 开启 Codex 前提下的 Low 模型短路**：在 `codex_enabled=true` 前提下，当 Antigravity 当前使用 **Low 模型 / 低思考档位** 时，**自动短路不调用 Codex**，由反重力直接快速完成；仅当用户在本轮消息中**显式指名要求**调用 Codex 时才破例执行。
 4. **第 3 级 · 任务分级判轨（方案 A 两轨边界 · 服务端策略 `v1`）**：

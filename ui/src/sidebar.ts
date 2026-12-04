@@ -310,24 +310,6 @@ let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
-const SESSION_START_KEY = "codex_mcp_sb_session_start_ms";
-
-function loadSessionStartMs(): number {
-  try {
-    const raw = window.sessionStorage.getItem(SESSION_START_KEY);
-    if (raw && Number.isFinite(Number(raw))) return Number(raw);
-    const now = Date.now();
-    window.sessionStorage.setItem(SESSION_START_KEY, String(now));
-    return now;
-  } catch {
-    return Date.now();
-  }
-}
-
-function recordTimeMs(rec: TelemetryRecord): number {
-  const parsed = Date.parse(rec.timestamp || "");
-  return Number.isFinite(parsed) ? parsed : 0;
-}
 
 function loadPendingRedeemKey(): string | null {
   try {
@@ -352,7 +334,6 @@ let activeDrawer: "quota" | "model" | null = null;
 let confirmResetOpen = false;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
-const sessionStartMs: number = loadSessionStartMs();
 let orb: ParticleOrb | null = null;
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
@@ -361,6 +342,7 @@ let currentCwd = "";
 let currentThreadId = "";
 let lastRenderSig = "";
 let prefsReqSeq = 0;
+let telemetryReqSeq = 0;
 let prefsLoading = false;
 let prefsLoadFailed = false;
 let contextClearPending = false;
@@ -378,6 +360,13 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
   const maxLines = p.routing_policy?.track_s?.max_changed_lines ?? 80;
   const policyVer = p.routing_policy?.policy_version || "v1";
   const trackClause = `track_policy=${policyVer}(simple->antigravity<=${maxFiles}f/${maxLines}L; complex->dual_plan)`;
+  if (!p.has_session_override) {
+    return [
+      `[Codex Session Config | session_key=${key}]`,
+      `prefs_scope=global | ${trackClause}`,
+      `This conversation follows Codex Monitor global defaults. Read effective settings via codex_list_models(session_key="${key}"). Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
+    ].join("\n");
+  }
   if (!p.codex_enabled) {
     return [
       `[Codex Session Config | session_key=${key}]`,
@@ -402,9 +391,10 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
   try {
     const caps = app.getHostCapabilities();
     if (!caps?.updateModelContext) return false;
-    if (p.has_session_override && p.session_key) {
+    const key = p.session_key || currentSessionKey;
+    if (key) {
       await app.updateModelContext({
-        content: [{ type: "text", text: buildModelContextText(p.session_key, p) }],
+        content: [{ type: "text", text: buildModelContextText(key, p) }],
       });
     } else {
       await app.updateModelContext({ content: [] });
@@ -1025,13 +1015,23 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (titleEl) titleEl.textContent = t("orbIdle");
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
-      promptEl.textContent = !prefsData.codex_enabled ? t("sbCodexDisabledDesc") : t("sbSessionIdleNoCall");
+      promptEl.textContent = !prefsData.codex_enabled
+        ? t("sbCodexDisabledDesc")
+        : currentSessionKey
+          ? t("sbSessionIdleNoCall")
+          : t("sbSessionUnboundHint");
     }
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
     if (filesEl) filesEl.innerHTML = "";
     if (errEl) errEl.innerHTML = "";
-    if (footEl) footEl.innerHTML = "";
+    if (footEl) {
+      const canMessage = Boolean(app.getHostCapabilities()?.message);
+      footEl.innerHTML =
+        !currentSessionKey && canMessage
+          ? `<span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button>`
+          : "";
+    }
     return;
   }
 
@@ -1144,7 +1144,15 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
 }
 
 function renderState(force = false): void {
-  if (!snapshot) return;
+  if (!currentSessionKey) {
+    // Strictly never render calls from other conversations or unbound session_key=null records.
+    renderRecord(null, false, force);
+    return;
+  }
+  if (!snapshot) {
+    renderRecord(null, false, force);
+    return;
+  }
   if (snapshot.quota && !quotaData) {
     quotaData = snapshot.quota;
     renderHeaderPills();
@@ -1152,31 +1160,28 @@ function renderState(force = false): void {
   const activeCalls = snapshot.active_calls || [];
   const historyCalls = snapshot.history || [];
 
-  if (currentSessionKey) {
-    // Strictly isolate task display & cancellation to this conversation's session_key.
-    const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
-    if (scopedActive) {
-      renderRecord(scopedActive, true, force);
-      return;
-    }
-    const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
-    renderRecord(scopedLatest, false, force);
+  const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
+  if (scopedActive) {
+    renderRecord(scopedActive, true, force);
     return;
   }
-
-  // Following global (no custom session_key): only show unbound calls started in this pane's session.
-  const unboundActive = activeCalls.find((r) => !r.session_key && recordTimeMs(r) >= sessionStartMs - 1500);
-  if (unboundActive) {
-    renderRecord(unboundActive, true, force);
-    return;
-  }
-  const unboundRecent = historyCalls.find((r) => !r.session_key && recordTimeMs(r) >= sessionStartMs - 1500) || null;
-  renderRecord(unboundRecent, false, force);
+  const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
+  renderRecord(scopedLatest, false, force);
 }
 
 async function fetchTelemetry(): Promise<void> {
+  const boundKey = currentSessionKey;
+  if (!boundKey) {
+    renderState();
+    return;
+  }
+  const seq = ++telemetryReqSeq;
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 30 } });
+    const res = await app.callServerTool({
+      name: "codex_get_telemetry",
+      arguments: { limit: 30, session_key: boundKey, session_only: true },
+    });
+    if (seq !== telemetryReqSeq || currentSessionKey !== boundKey) return;
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
@@ -1241,8 +1246,11 @@ function isEditingDrawer(): boolean {
 }
 
 async function fetchQuota(force = false): Promise<void> {
+  if (!prefsData.codex_enabled) return;
   try {
-    const res = await app.callServerTool({ name: "codex_app_quota", arguments: { force } });
+    const args: Record<string, unknown> = { force };
+    if (currentSessionKey) args.session_key = currentSessionKey;
+    const res = await app.callServerTool({ name: "codex_app_quota", arguments: args });
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
       quotaData = data;
@@ -1336,10 +1344,8 @@ async function savePrefs(
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
-        if (normalized.has_session_override && normalized.session_key) {
+        if (normalized.session_key) {
           currentSessionKey = normalized.session_key;
-        } else if (!normalized.has_session_override) {
-          currentSessionKey = null;
         }
         draftPrefs = structuredClone(prefsData);
         contextSynced = await syncConversationContext(prefsData);
@@ -1644,6 +1650,30 @@ root.addEventListener("click", async (event) => {
     await openFileInAuxPane(app, currentCwd, button.dataset.file);
     return;
   }
+  if (button.id === "sb-sync-session") {
+    const caps = app.getHostCapabilities();
+    if (!caps?.message) {
+      showToast(t("sbSyncUnavailableToast"));
+      return;
+    }
+    button.disabled = true;
+    try {
+      const res = await app.sendMessage({
+        role: "user",
+        content: [{ type: "text", text: t("sbSyncChatPrompt") }],
+      });
+      if (res?.isError) {
+        showToast(t("sbSyncUnavailableToast"));
+        button.disabled = false;
+      } else {
+        showToast(t("sbSyncSentToast"));
+      }
+    } catch {
+      showToast(t("sbSyncUnavailableToast"));
+      button.disabled = false;
+    }
+    return;
+  }
   if (button.dataset.cancel) {
     button.disabled = true;
     button.textContent = t("cancelling");
@@ -1668,7 +1698,7 @@ window.setInterval(() => {
 }, 2500);
 
 window.setInterval(() => {
-  if (!document.hidden) void fetchQuota(false);
+  if (!document.hidden && prefsData.codex_enabled) void fetchQuota(false);
 }, 60000);
 
 window.setInterval(() => {
@@ -1687,37 +1717,55 @@ app.ontoolresult = (result) => {
   const data = extractStructuredPayload<
     TelemetrySnapshot & { session_key?: string | null; prefs?: Partial<UserPrefsPayload> }
   >(result);
-  if (data) {
-    snapshot = data;
-    if ("session_key" in data || data.prefs) {
-      const prevKey = currentSessionKey;
-      const wasLoading = prefsLoading;
-      ++prefsReqSeq;
-      prefsLoading = false;
-      prefsLoadFailed = false;
-      if (data.prefs) {
-        prefsData = normalizePrefs(data.prefs);
-        currentSessionKey =
-          prefsData.has_session_override && prefsData.session_key
-            ? prefsData.session_key
-            : typeof data.session_key === "string" && data.session_key
-              ? data.session_key
-              : null;
-        if (!activeDrawer || wasLoading || currentSessionKey !== prevKey) {
-          draftPrefs = structuredClone(prefsData);
-        }
-        renderHeaderPills();
-        if (activeDrawer) renderDrawer();
-      } else if (typeof data.session_key === "string" && data.session_key) {
-        currentSessionKey = data.session_key;
-        void fetchPrefs(true);
-      } else {
-        currentSessionKey = null;
-        void fetchPrefs(true);
-      }
-    }
-    renderState(true);
+  if (!data) return;
+
+  const incomingKey =
+    typeof data.session_key === "string" && data.session_key.trim()
+      ? data.session_key.trim()
+      : typeof data.prefs?.session_key === "string" && data.prefs.session_key.trim()
+        ? data.prefs.session_key.trim()
+        : null;
+
+  // Ignore late unbound `{}` tool results once this pane is already bound to a conversation.
+  if (!incomingKey && currentSessionKey) {
+    return;
   }
+
+  const prevKey = currentSessionKey;
+  if (incomingKey) {
+    // Always invalidate in-flight polling requests so stale polls cannot overwrite a fresher tool result.
+    ++telemetryReqSeq;
+    if (incomingKey !== prevKey) {
+      snapshot = null;
+      currentCwd = "";
+      currentThreadId = "";
+      liveCallId = null;
+      liveStartMono = null;
+      currentSessionKey = incomingKey;
+    }
+    snapshot = data;
+  }
+
+  if ("session_key" in data || data.prefs) {
+    const wasLoading = prefsLoading;
+    ++prefsReqSeq;
+    prefsLoading = false;
+    prefsLoadFailed = false;
+    if (data.prefs) {
+      prefsData = normalizePrefs(data.prefs);
+      if (!activeDrawer || wasLoading || currentSessionKey !== prevKey) {
+        draftPrefs = structuredClone(prefsData);
+      }
+      renderHeaderPills();
+      if (activeDrawer) renderDrawer();
+      if (currentSessionKey && currentSessionKey !== prevKey) {
+        void syncConversationContext(prefsData);
+      }
+    } else if (incomingKey) {
+      void fetchPrefs(true);
+    }
+  }
+  renderState(true);
 };
 
 app.onhostcontextchanged = (ctx) => {

@@ -411,6 +411,63 @@ class TestAppServerClient(unittest.TestCase):
                 [call["session_key"] for call in self.client.get_telemetry()[field]], ["chat:one", "chat:two", None]
             )
 
+    def test_session_telemetry_filters_global_prefs_followers_by_key(self) -> None:
+        for key in ("chat:one", "chat:two", None):
+            if key is not None:
+                self.assertEqual(self.client.get_prefs(key)["prefs_scope"], "global")
+            args = {"tool": "codex_ask", "model": None, "reasoning_effort": None,
+                    "sandbox": "read-only", "cwd": self.tmp, "prompt": "Inspect", "session_key": key}
+            self.client.telemetry.start_call(**args)
+            call_id = self.client.telemetry.start_call(**args)
+            self.client.telemetry.finish_call(call_id, status="completed")
+
+        empty_snapshots = (
+            self.client.telemetry.get_snapshot(session_key=None, session_only=True),
+            run_server._call_tool(self.client, "codex_open_status", {}),
+            run_server._call_tool(self.client, "codex_get_telemetry", {"session_only": True}),
+        )
+        for snapshot in empty_snapshots:
+            self.assertEqual(snapshot["active_calls"], [])
+            self.assertEqual(snapshot["history"], [])
+
+        for args, expected in (
+            ({"session_key": " chat:one ", "session_only": True}, ["chat:one"]),
+            ({"session_key": "chat:two", "session_only": True}, ["chat:two"]),
+            ({}, ["chat:one", "chat:two", None]),
+        ):
+            with self.subTest(args=args):
+                snapshot = run_server._call_tool(self.client, "codex_get_telemetry", args)
+                for field in ("active_calls", "history"):
+                    self.assertCountEqual([call["session_key"] for call in snapshot[field]], expected)
+
+    def test_status_adopts_sidebar_override_and_list_models_stays_read_only(self) -> None:
+        tools_by_name = {tool["name"]: tool for tool in run_server.TOOLS}
+        self.assertIs(tools_by_name["codex_list_models"]["annotations"]["readOnlyHint"], True)
+        self.assertNotIn("adopt_session_key", tools_by_name["codex_list_models"]["inputSchema"]["properties"])
+        self.assertIs(tools_by_name["codex_open_status"]["annotations"]["readOnlyHint"], False)
+        self.assertEqual(
+            tools_by_name["codex_open_status"]["inputSchema"].get("dependentRequired"),
+            {"adopt_session_key": ["session_key"]},
+        )
+
+        with mock.patch.object(self.client, "ensure_started") as start:
+            self.client.set_prefs(
+                {"codex_enabled": False, "mode": "manual", "manual_model": "gpt-5.4"},
+                session_key="conv-temp",
+            )
+            with self.assertRaisesRegex(ValueError, r"adopt_session_key requires session_key\."):
+                run_server._call_tool(self.client, "codex_open_status", {"adopt_session_key": "conv-temp"})
+            result = run_server._call_tool(self.client, "codex_open_status", {
+                "session_key": " chat:permanent ", "adopt_session_key": " conv-temp ",
+            })
+            prefs = result["prefs"]
+            self.assertEqual(prefs["session_key"], "chat:permanent")
+            self.assertEqual(prefs["primary_model"], "gpt-5.4")
+            self.assertIs(prefs["codex_enabled"], False)
+            self.assertEqual(self.client.get_prefs("conv-temp")["prefs_scope"], "global")
+            self.assertEqual(prefs["routing_policy"], run_server.get_routing_policy())
+            start.assert_not_called()
+
     def test_turn_notifications_update_live_steps_and_keep_final_message(self) -> None:
         snapshots = []
         def request(method, params, *, timeout_sec):
@@ -749,8 +806,22 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
-        for name in ("codex_list_models", "codex_app_models", "codex_app_get_prefs", "codex_open_status"):
-            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"session_key": {"type": "string"}})
+        session_key_schema = {"type": "string"}
+        self.assertEqual(by_name["codex_app_get_prefs"]["inputSchema"]["properties"], {
+            "session_key": session_key_schema,
+        })
+        for name in ("codex_list_models", "codex_app_models"):
+            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"session_key": session_key_schema})
+        self.assertEqual(by_name["codex_open_status"]["inputSchema"]["properties"], {
+            "session_key": session_key_schema, "adopt_session_key": session_key_schema,
+        })
+        self.assertEqual(by_name["codex_app_quota"]["inputSchema"]["properties"], {
+            "force": {"type": "boolean", "default": False},
+            "session_key": session_key_schema,
+        })
+        telemetry_schema = by_name["codex_get_telemetry"]["inputSchema"]["properties"]
+        self.assertEqual(telemetry_schema["session_key"], session_key_schema)
+        self.assertEqual(telemetry_schema["session_only"], {"type": "boolean", "default": False})
         for name in ("codex_ask", "codex_run_task", "codex_start_task", "codex_review", "codex_generate_image"):
             schema = by_name[name]["inputSchema"]
             self.assertEqual(schema["properties"]["session_key"], {"type": "string"})
@@ -792,7 +863,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         client.list_models.assert_called_once_with(session_key=None)
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
-        client.get_rate_limits.assert_called_once_with(force=True)
+        client.get_rate_limits.assert_called_once_with(force=True, session_key=None)
 
     def test_preference_and_reset_credit_tools_dispatch(self) -> None:
         client = mock.Mock()

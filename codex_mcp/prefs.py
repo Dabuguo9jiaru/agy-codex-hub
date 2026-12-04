@@ -279,6 +279,49 @@ def read_prefs(path: Path, *, session_key: str | None = None) -> dict[str, Any]:
         return _effective_prefs(_load_prefs(path), key)
 
 
+def _write_prefs_atomic(path: Path, prefs: dict[str, Any]) -> None:
+    temp_path = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False
+        ) as stream:
+            temp_path = Path(stream.name)
+            json.dump(prefs, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp_path, path)
+    finally:
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+def adopt_session_override(path: Path, *, source_key: str, target_key: str) -> dict[str, Any]:
+    """Migrate a temporary `conv-*` sidebar override onto a permanent conversation key.
+
+    Only temporary `conv-*` source keys are accepted so callers cannot steal overrides from
+    another permanent conversation. If `target_key` already has a persisted override, its
+    existing configuration is preserved while the temporary `source_key` entry is cleaned up.
+    """
+    source_key = validate_session_key(source_key)
+    target_key = validate_session_key(target_key)
+    if not source_key.startswith("conv-"):
+        raise ValueError("adopt_session_key must be a temporary 'conv-' sidebar key.")
+    if source_key == target_key:
+        return read_prefs(path, session_key=target_key)
+
+    with _locked_prefs(path):
+        prefs = _load_prefs(path)
+        overrides = prefs["session_overrides"]
+        if source_key in overrides:
+            migrated = overrides.pop(source_key)
+            if target_key not in overrides:
+                overrides[target_key] = migrated
+            _write_prefs_atomic(path, prefs)
+        return _effective_prefs(prefs, target_key)
+
+
 def write_prefs(
     path: Path,
     updates: dict[str, Any],
@@ -313,19 +356,5 @@ def write_prefs(
                     raise ValueError(f"session_overrides is limited to {_MAX_SESSION_OVERRIDES} entries.")
                 overrides[key] = _session_snapshot(prefs)
             _merge(overrides[key], updates, _SESSION_PREFS_SCHEMA, "prefs")
-        temp_path = None
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False
-            ) as stream:
-                temp_path = Path(stream.name)
-                json.dump(prefs, stream, ensure_ascii=False, indent=2)
-                stream.write("\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(temp_path, path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        _write_prefs_atomic(path, prefs)
         return _effective_prefs(prefs, key)

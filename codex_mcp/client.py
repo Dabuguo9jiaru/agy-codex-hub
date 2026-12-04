@@ -35,6 +35,7 @@ from codex_mcp.git_audit import (
 )
 from codex_mcp.prefs import (
     DEFAULT_PRIMARY_MODEL,
+    adopt_session_override,
     _resolve_project_directory,
     normalize_project_key,
     read_prefs,
@@ -142,6 +143,11 @@ class CodexAppServerClient:
 
     def get_prefs(self, session_key: str | None = None) -> dict[str, Any]:
         return self._with_effective_prefs(read_prefs(self._prefs_path, session_key=session_key))
+
+    def adopt_session_override(self, source_key: str, target_key: str) -> dict[str, Any]:
+        return self._with_effective_prefs(adopt_session_override(
+            self._prefs_path, source_key=source_key, target_key=target_key
+        ))
 
     def set_prefs(
         self,
@@ -1780,11 +1786,25 @@ class CodexAppServerClient:
         self._save_quota_disk_cache(payload)
         return dict(payload)
 
-    def get_rate_limits(self, *, force: bool = False) -> dict[str, Any]:
+    def get_rate_limits(self, *, force: bool = False, session_key: str | None = None) -> dict[str, Any]:
         """Read official 5h/weekly rate limits with disk-backed SWR cache (60s fresh TTL)."""
         now = time.monotonic()
         if self._allow_api_key():
             return self.get_cached_rate_limits() or {}
+
+        if self.get_prefs(session_key=session_key)["codex_enabled"] is False:
+            cached_only = self.get_cached_rate_limits()
+            if cached_only is not None:
+                return cached_only
+            return {
+                "available": False,
+                "mode": "unavailable",
+                "reason": "Codex is disabled for this session/global configuration.",
+                "primary": None,
+                "secondary": None,
+                "plan_type": None,
+                "reset_credits_available": 0,
+            }
 
         with self._state_lock:
             cached = self._quota_cache

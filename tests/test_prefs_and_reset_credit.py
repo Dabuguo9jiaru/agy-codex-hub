@@ -18,6 +18,7 @@ from codex_mcp.prefs import (
     DEFAULT_PREFS,
     ACCOUNT_PREF_FIELDS,
     SESSION_PREF_FIELDS,
+    adopt_session_override,
     normalize_project_key,
     read_prefs,
     validate_session_key,
@@ -351,6 +352,59 @@ class TestPreferences(ClientTestCase):
                 with self.assertRaises(ValueError):
                     self.client.set_prefs(updates, **controls)
                 self.assertEqual(self.prefs_path.read_bytes(), original)
+
+    def test_adopt_session_override_moves_temp_source_and_preserves_existing_target(self) -> None:
+        source_new = "conv-new"
+        target_new = "chat:fresh"
+        source_prefs = write_prefs(self.prefs_path, {
+            "orchestration_note": "Latest", "codex_enabled": False,
+        }, session_key=source_new)
+        result = adopt_session_override(self.prefs_path, source_key=f" {source_new} ", target_key=target_new)
+        self.assertEqual(result, read_prefs(self.prefs_path, session_key=target_new))
+        self.assertEqual(
+            {key: result[key] for key in SESSION_PREF_FIELDS},
+            {key: source_prefs[key] for key in SESSION_PREF_FIELDS},
+        )
+        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["schema_version"], 3)
+        self.assertNotIn(source_new, saved["session_overrides"])
+
+        # Existing permanent override is preserved while stale temporary conv-* entry is cleaned up.
+        source_stale = "conv-stale"
+        target_existing = "chat:existing"
+        existing_prefs = write_prefs(self.prefs_path, {"orchestration_note": "KeepMe"}, session_key=target_existing)
+        write_prefs(self.prefs_path, {"orchestration_note": "Temp", "codex_enabled": False}, session_key=source_stale)
+        preserved = adopt_session_override(self.prefs_path, source_key=source_stale, target_key=target_existing)
+        self.assertEqual(preserved["orchestration_note"], existing_prefs["orchestration_note"])
+        self.assertIs(preserved["codex_enabled"], True)
+        saved_after = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertNotIn(source_stale, saved_after["session_overrides"])
+
+        # Non-temporary permanent keys cannot be stolen or accepted as source_key (even when source == target).
+        for bad_target in ("chat:other", target_existing):
+            with self.assertRaisesRegex(ValueError, "temporary 'conv-'"):
+                adopt_session_override(self.prefs_path, source_key=target_existing, target_key=bad_target)
+
+        expected_fresh = read_prefs(self.prefs_path, session_key=target_new)
+        with mock.patch("codex_mcp.prefs.os.replace") as replace:
+            for no_op_source in (source_new, "conv-missing"):
+                self.assertEqual(
+                    adopt_session_override(self.prefs_path, source_key=no_op_source, target_key=target_new),
+                    expected_fresh,
+                )
+            self.assertEqual(
+                adopt_session_override(self.prefs_path, source_key="conv-same", target_key="conv-same"),
+                read_prefs(self.prefs_path, session_key="conv-same"),
+            )
+            replace.assert_not_called()
+
+    def test_adopt_session_override_validates_both_keys_and_skips_missing_file_write(self) -> None:
+        for source, target in (("bad/key", "chat:target"), ("conv-source", "")):
+            with self.subTest(source=source, target=target), self.assertRaisesRegex(ValueError, "session_key"):
+                adopt_session_override(self.prefs_path, source_key=source, target_key=target)
+        result = adopt_session_override(self.prefs_path, source_key="conv-source", target_key="chat:target")
+        self.assertEqual(result, read_prefs(self.prefs_path, session_key="chat:target"))
+        self.assertFalse(self.prefs_path.exists())
 
     def test_session_key_validation(self) -> None:
         for key in ("a01", "A._:-9", "x" * 64):

@@ -349,11 +349,15 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Open the minimalist right-pane Codex execution status monitor showing only live task progress and steps.",
         "inputSchema": {
             "type": "object",
-            "properties": {"session_key": {"type": "string"}},
+            "properties": {
+                "session_key": {"type": "string"},
+                "adopt_session_key": {"type": "string"},
+            },
+            "dependentRequired": {"adopt_session_key": ["session_key"]},
             "additionalProperties": False,
         },
         "annotations": {
-            "readOnlyHint": True,
+            "readOnlyHint": False,
             "destructiveHint": False,
             "openWorldHint": False,
         },
@@ -373,6 +377,8 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 60},
+                "session_key": {"type": "string"},
+                "session_only": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -420,6 +426,7 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "force": {"type": "boolean", "default": False},
+                "session_key": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -635,8 +642,8 @@ def _optional_str(args: dict[str, Any], key: str) -> str | None:
     return _require_str(args, key) if key in args else None
 
 
-def _optional_session_key(args: dict[str, Any]) -> str | None:
-    return validate_session_key(args["session_key"]) if "session_key" in args else None
+def _optional_session_key(args: dict[str, Any], key: str = "session_key") -> str | None:
+    return validate_session_key(args[key]) if key in args else None
 
 
 def _optional_timeout(args: dict[str, Any], maximum: float) -> float | None:
@@ -745,17 +752,30 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
         else:
             limit = raw_limit
         if name == "codex_open_status":
-            prefs = client.get_prefs(session_key=_optional_session_key(args))
-            session_key = prefs["session_key"]
+            session_key = _optional_session_key(args)
+            adopt_key = _optional_session_key(args, "adopt_session_key")
+            if adopt_key is not None:
+                if session_key is None:
+                    raise ValueError("adopt_session_key requires session_key.")
+                prefs = client.adopt_session_override(adopt_key, session_key)
+            else:
+                prefs = client.get_prefs(session_key=session_key)
             snapshot = client.get_telemetry(limit=limit, session_key=session_key, session_only=True)
             return {**snapshot, "session_key": session_key, "prefs": {**prefs, "routing_policy": get_routing_policy()}}
+        if name == "codex_get_telemetry":
+            return client.get_telemetry(
+                limit=limit, session_key=_optional_session_key(args), session_only=_optional_bool(args, "session_only")
+            )
         return client.get_telemetry(limit=limit)
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
     if name == "codex_app_health":
         return client.run_doctor()
     if name == "codex_app_quota":
-        return client.get_rate_limits(force=_optional_bool(args, "force"))
+        return client.get_rate_limits(
+            force=_optional_bool(args, "force"),
+            session_key=_optional_session_key(args),
+        )
     if name == "codex_use_reset_credit":
         return client.use_reset_credit(dry_run=_optional_bool(args, "dry_run"), reason=args.get("reason"))
     if name == "codex_app_consume_reset_credit":
