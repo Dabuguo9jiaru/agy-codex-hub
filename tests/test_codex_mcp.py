@@ -57,7 +57,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
     def test_find_codex_exe_prefers_config_windowsapps_over_glob(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             fake_root = r"C:\Program Files\WindowsApps\OpenAI.Codex_26.1120.6357.0_x64__abc"
-            expected_exe = os.path.normpath(fake_root + r"\app\resources\codex.exe")
+            expected_exe = os.path.normpath(os.path.join(fake_root, "app", "resources", "codex.exe"))
 
             cfg_file = Path(tmp) / "config.toml"
             cfg_file.write_text(
@@ -68,6 +68,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
             with (
                 mock.patch.dict(os.environ, {"CODEX_BIN": ""}),
                 mock.patch("codex_mcp.discovery.sys.platform", "win32"),
+                mock.patch("codex_mcp.discovery.shutil.which", return_value=None),
                 mock.patch("codex_mcp.discovery.os.path.isfile", side_effect=lambda p: os.path.normpath(p) == expected_exe),
             ):
                 resolved = codex_client.find_codex_exe(
@@ -75,7 +76,7 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
                     config_path=cfg_file,
                     appx_location_fn=lambda: None,
                 )
-            self.assertEqual(resolved, expected_exe)
+            self.assertEqual(os.path.normpath(resolved), expected_exe)
 
     def test_find_codex_exe_uses_platform_fallbacks(self) -> None:
         cases = (
