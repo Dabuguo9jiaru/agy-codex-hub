@@ -1,0 +1,102 @@
+"""Inject the Antigravity conversation ID into eligible Codex tool calls."""
+
+import json
+import re
+import sys
+from typing import Any
+
+
+CODEX_SERVERS = frozenset({"codex", "codex-dev", "codex-mcp"})
+SESSION_KEY_TOOLS = frozenset({
+    "codex_list_models",
+    "codex_ask",
+    "codex_run_task",
+    "codex_start_task",
+    "codex_review",
+    "codex_generate_image",
+    "codex_open_status",
+})
+_SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
+
+
+PASS_THROUGH: dict[str, Any] = {"decision": "ask"}
+
+
+def _is_codex_server(name: Any) -> bool:
+    return isinstance(name, str) and name.lower() in CODEX_SERVERS
+
+
+def _is_session_key_tool(name: Any) -> bool:
+    return isinstance(name, str) and name in SESSION_KEY_TOOLS
+
+
+def _needs_session_key(args: dict[str, Any]) -> bool:
+    value = args.get("session_key")
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def process_hook_payload(payload: Any) -> dict[str, Any]:
+    """Return a PreToolUse rewrite, or a safe pass-through decision."""
+    if not isinstance(payload, dict):
+        return dict(PASS_THROUGH)
+    conversation_id = payload.get("conversationId")
+    if not isinstance(conversation_id, str) or not _SESSION_KEY_PATTERN.fullmatch(conversation_id):
+        return dict(PASS_THROUGH)
+
+    tool_call = payload.get("toolCall")
+    if not isinstance(tool_call, dict):
+        return dict(PASS_THROUGH)
+    name = tool_call.get("name")
+    if not isinstance(name, str):
+        return dict(PASS_THROUGH)
+    args = tool_call.get("args")
+    if args is None:
+        args = {}
+    if not isinstance(args, dict):
+        return dict(PASS_THROUGH)
+
+    if name == "call_mcp_tool":
+        if not _is_session_key_tool(args.get("ToolName")) or not _is_codex_server(args.get("ServerName")):
+            return dict(PASS_THROUGH)
+        inner_args = args.get("Arguments")
+        if inner_args is None:
+            inner_args = {}
+        if not isinstance(inner_args, dict) or not _needs_session_key(inner_args):
+            return dict(PASS_THROUGH)
+        overwrite = {"Arguments": {**inner_args, "session_key": conversation_id}}
+    else:
+        if name.startswith("mcp_"):
+            server, delimiter, tool_suffix = name[4:].rpartition("_codex_")
+            if not delimiter or not _is_codex_server(server):
+                return dict(PASS_THROUGH)
+            name = "codex_" + tool_suffix
+        if not _is_session_key_tool(name) or not _needs_session_key(args):
+            return dict(PASS_THROUGH)
+        overwrite = {"session_key": conversation_id}
+
+    # JSON decoding can turn an exponent such as 1e400 into infinity.
+    try:
+        json.dumps(args, allow_nan=False)
+        json.dumps(overwrite, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return dict(PASS_THROUGH)
+    return {"decision": "ask", "overwrite": overwrite}
+
+
+def _reject_json_constant(value: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def main() -> int:
+    try:
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8"), parse_constant=_reject_json_constant)
+        result = process_hook_payload(payload)
+        output = json.dumps(result, separators=(",", ":"), allow_nan=False)
+    except (ValueError, RecursionError):
+        output = json.dumps(PASS_THROUGH, separators=(",", ":"))
+    sys.stdout.buffer.write((output + "\n").encode("utf-8"))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

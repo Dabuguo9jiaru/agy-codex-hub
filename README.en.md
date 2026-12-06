@@ -148,10 +148,11 @@ python run_server.py --check-update
 python run_server.py --update
 ```
 
-### 3. Enable Orchestrator Rules (Recommended)
+### 3. Enable Orchestrator Rules & Session Hook (Recommended)
 Copy the bundled governance rule and skill into your Antigravity global config directory:
 - Rule: [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - Skill: [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
+- PreToolUse Hook (optional, automatic `session_key` fallback): Merge the `codex-session-key` group from [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json` using the absolute path to `examples/hooks/inject_session_key.py` (injects a valid host `conversationId` matching `^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$` only when `session_key` is missing, `null`, or blank on the 7 session-scoped tools of `codex` / `codex-dev` / `codex-mcp`; passes all other MCP calls through untouched).
 
 Restart Antigravity to load the server and rules.
 

@@ -194,10 +194,11 @@ python run_server.py --check-update
 python run_server.py --update
 ```
 
-### 3. 开启 Orchestrator 协作规则（推荐）
+### 3. 开启 Orchestrator 协作规则与 Session Hook（推荐）
 将仓库自带的规则与 Skill 模板复制到 Antigravity 全局配置目录：
 - Rule：[examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - Skill：[examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
+- PreToolUse Hook（可选，防漏传 `session_key` 兜底）：参考 [examples/hooks/hooks.json](./examples/hooks/hooks.json)，将 `codex-session-key` 合并至 `~/.gemini/config/hooks.json` 并将命令中的路径改为本机 `examples/hooks/inject_session_key.py` 绝对路径（仅针对 `codex` / `codex-dev` / `codex-mcp` 的 7 个会话工具在 `session_key` 缺失、`null` 或空白且宿主 `conversationId` 符合 `^[A-Za-z0-9][A-Za-z0-9._:-]{2,63}$` 时自动注入，不影响其他 MCP 服务）。
 
 重启 Antigravity 后即可生效。
 

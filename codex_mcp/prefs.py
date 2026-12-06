@@ -29,6 +29,7 @@ DEFAULT_PREFS = {
     "auto_effort_by_stage": {"plan": "medium", "execute": "high", "review": "medium"},
     "block_high_cost_models": True,
     "auto_check_update": False,
+    "sidebar_default_view": "all",
     "orchestration_note": "",
     "reset_credit_policy": {
         "allow_model_auto_use": False,
@@ -43,7 +44,7 @@ SESSION_PREF_FIELDS = {
     "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
     "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
 }
-ACCOUNT_PREF_FIELDS = {"reset_credit_policy", "auto_check_update"}
+ACCOUNT_PREF_FIELDS = {"reset_credit_policy", "auto_check_update", "sidebar_default_view"}
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 _MAX_SESSION_OVERRIDES = 4096
 
@@ -67,6 +68,7 @@ PREFS_UPDATE_SCHEMA = {
         },
         "block_high_cost_models": {"type": "boolean"},
         "auto_check_update": {"type": "boolean"},
+        "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
         "orchestration_note": {"type": "string"},
         "reset_credit_policy": {
             "type": "object",
@@ -100,7 +102,7 @@ _V1_PREFS_SCHEMA = {
     "properties": {
         **{
             key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
-            if key not in {"auto_effort_by_stage", "codex_enabled"}
+            if key not in {"auto_effort_by_stage", "codex_enabled", "sidebar_default_view"}
         },
         "auto_effort_by_tier": {
             "type": "object",

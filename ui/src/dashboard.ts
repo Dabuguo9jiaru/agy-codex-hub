@@ -100,6 +100,34 @@ body { padding: clamp(10px, 2vw, 20px); }
 .call-meta { font-size: 11.5px; color: var(--fg-muted); }
 
 .orb-hero { display: grid; gap: 11px; padding: 14px 15px; }
+.orb-scope-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 8px; border-bottom: 1px solid var(--fg-border);
+}
+.orb-scope-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.orb-scope-chip {
+  display: inline-flex; align-items: center; gap: 5px;
+  max-width: 240px; height: 24px; padding: 0 9px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
+  color: var(--fg-muted); font-size: 11px; font-weight: 550; cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+.orb-scope-chip:hover { color: var(--fg-text); border-color: var(--fg-border-strong); }
+.orb-scope-chip.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border));
+  color: var(--fg-accent); font-weight: 600;
+}
+.orb-scope-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orb-scope-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--fg-ok); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-ok) 22%, transparent);
+}
+.orb-scope-hint {
+  font-size: 10.5px; color: var(--fg-subtle); flex: none;
+  padding: 2px 7px; border-radius: 999px;
+  background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+}
 .orb-hero-top { display: flex; align-items: center; gap: 12px; }
 .orb-canvas-wrap { width: 42px; height: 42px; flex: none; display: grid; place-items: center; }
 .orb-head-info { flex: 1; min-width: 0; display: grid; gap: 3px; }
@@ -332,6 +360,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   },
   block_high_cost_models: true,
   auto_check_update: false,
+  sidebar_default_view: "all",
   orchestration_note: "",
   reset_credit_policy: {
     allow_model_auto_use: false,
@@ -379,6 +408,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
     auto_check_update: Boolean(src.auto_check_update),
+    sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: {
       allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
@@ -402,6 +432,7 @@ let searchQuery = "";
 let modelFilter = "";
 let typeFilter: TypeFilter = "all";
 let autoRefresh = true;
+let overviewSessionFilter = "";
 let snapshot: TelemetrySnapshot | null = null;
 let healthData: HealthPayload | null = null;
 let quotaData: QuotaPayload | null = null;
@@ -603,6 +634,7 @@ function renderShell(): void {
 
         <div class="dashboard-tab" id="tab-overview" ${activeTab !== "overview" ? "hidden" : ""}>
           <section class="fg-shell orb-hero" id="orb-hero">
+            <div class="orb-scope-bar" id="orb-scope-bar"></div>
             <div class="orb-hero-top">
               <div class="orb-canvas-wrap"><canvas id="codex-orb" aria-hidden="true"></canvas></div>
               <div class="orb-head-info">
@@ -981,6 +1013,12 @@ function renderOrchestration(): void {
         <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-orch-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span></button>
       </div>
       ${strategyAndModelHtml}
+      <div class="orch-subhead">${escapeHtml(t("sbDefaultViewTitle"))}</div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view !== "session" ? "is-active" : ""}" data-orch-sidebar-view="all">${activeMark(draftPrefs.sidebar_default_view !== "session")}<span>${escapeHtml(t("sbDefaultViewAll"))}</span></button>
+        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view === "session" ? "is-active" : ""}" data-orch-sidebar-view="session">${activeMark(draftPrefs.sidebar_default_view === "session")}<span>${escapeHtml(t("sbDefaultViewSession"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(t("sbDefaultViewHint"))}</p>
       <div class="orch-foot" style="gap:8px;flex-wrap:wrap;">
         <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveGlobalPolicy"))}</button>
       </div>
@@ -1018,6 +1056,7 @@ function renderOrchestration(): void {
         <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
         <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
       </label>
+      <p class="orch-desc">${escapeHtml(t("sbAutoCreditAndHint"))}</p>
       <div class="orch-form-2">
         <div class="orch-field">
           <label for="d-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
@@ -1162,10 +1201,72 @@ function renderChart(days: TelemetryDay[]): string {
   </section>`;
 }
 
+interface TrackedSessionOption {
+  key: string;
+  running: boolean;
+  project: string;
+  fullCwd: string;
+  count: number;
+}
+
+function isTempAskCwd(cwd?: string | null): boolean {
+  if (!cwd) return true;
+  return /(?:^|[\\/])codex-mcp-ask-[^\\/]+$/i.test(cwd.trim());
+}
+
+function extractTrackedSessions(snap: TelemetrySnapshot): TrackedSessionOption[] {
+  const byKey = new Map<string, TrackedSessionOption>();
+  const ingest = (rec: TelemetryRecord, running: boolean): void => {
+    const rawKey = typeof rec.session_key === "string" ? rec.session_key.trim() : "";
+    if (!rawKey) return;
+    const cwd = (rec.cwd || "").trim();
+    const project = cwd && !isTempAskCwd(cwd) ? shortCwd(cwd) : "";
+    const existing = byKey.get(rawKey);
+    if (existing) {
+      existing.count += 1;
+      if (running) existing.running = true;
+      if (!existing.project && project) {
+        existing.project = project;
+        existing.fullCwd = cwd;
+      } else if (!existing.fullCwd && cwd) {
+        existing.fullCwd = cwd;
+      }
+      return;
+    }
+    byKey.set(rawKey, {
+      key: rawKey,
+      running,
+      project,
+      fullCwd: cwd,
+      count: 1,
+    });
+  };
+  for (const call of snap.active_calls || []) ingest(call, true);
+  for (const call of snap.history || []) ingest(call, false);
+  return [...byKey.values()];
+}
+
 function updateOrbHero(snap: TelemetrySnapshot): void {
   const { active_calls, stats } = snap;
-  const primary = active_calls[0];
-  const lastHistory = snap.history[0];
+  const allSessions = extractTrackedSessions(snap);
+  const selectedSession = overviewSessionFilter
+    ? allSessions.find((s) => s.key === overviewSessionFilter) || null
+    : null;
+  if (overviewSessionFilter && !selectedSession) {
+    overviewSessionFilter = "";
+  }
+  const visibleSessions = allSessions.slice(0, 8);
+  if (selectedSession && !visibleSessions.some((s) => s.key === selectedSession.key)) {
+    visibleSessions.push(selectedSession);
+  }
+  const scopedActive = overviewSessionFilter
+    ? active_calls.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
+    : active_calls;
+  const scopedHistory = overviewSessionFilter
+    ? snap.history.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
+    : snap.history;
+  const primary = scopedActive[0];
+  const lastHistory = scopedHistory[0];
   const phase = resolveOrbPhase(
     Boolean(primary),
     primary ? primary.status : lastHistory?.status,
@@ -1178,14 +1279,48 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const heroEl = document.getElementById("orb-hero");
   heroEl?.classList.toggle("fg-live-glow", Boolean(primary));
 
+  const scopeSig = JSON.stringify([
+    overviewSessionFilter,
+    visibleSessions.map((s) => [s.key, s.running, s.project, s.count]),
+  ]);
+  const scopeBarEl = document.getElementById("orb-scope-bar");
+  if (scopeBarEl && domSig.get("orb-scope-bar") !== scopeSig) {
+    domSig.set("orb-scope-bar", scopeSig);
+    const chipsHtml = [
+      `<button type="button" class="orb-scope-chip ${!overviewSessionFilter ? "is-active" : ""}" data-orb-session="" title="${escapeHtml(t("orbScopeAllTitle"))}"><span class="orb-scope-label">${escapeHtml(t("orbScopeAll"))}</span></button>`,
+      ...visibleSessions.map((s) => {
+        const shortId = s.key.slice(0, 8);
+        const label = s.project
+          ? `${s.project} · ${shortId} (${s.count})`
+          : `${t("orbScopeChatFallback", { id: shortId })} (${s.count})`;
+        const title = t("orbScopeSessionTitle", { key: s.key, cwd: s.fullCwd || "—" });
+        return `<button type="button" class="orb-scope-chip ${overviewSessionFilter === s.key ? "is-active" : ""}" data-orb-session="${escapeHtml(s.key)}" title="${escapeHtml(title)}">${s.running ? '<span class="orb-scope-dot"></span>' : ""}<span class="orb-scope-label">${escapeHtml(label)}</span></button>`;
+      }),
+    ].join("");
+    scopeBarEl.innerHTML = `<div class="orb-scope-chips">${chipsHtml}</div><span class="orb-scope-hint mono">${escapeHtml(t("orbScopeZeroToken"))}</span>`;
+  }
+
+  const scopedTotal = scopedActive.length + scopedHistory.length;
+  const nowDate = new Date();
+  const localToday = `${nowDate.getFullYear()}-${String(nowDate.getMonth() + 1).padStart(2, "0")}-${String(nowDate.getDate()).padStart(2, "0")}`;
+  const todayStr = stats.daily_7d?.[stats.daily_7d.length - 1]?.date || localToday;
+  const scopedToday = [...scopedActive, ...scopedHistory].filter((r) => r.date === todayStr).length;
+  const scopedTokens = [...scopedActive, ...scopedHistory].reduce(
+    (sum, r) => sum + (r.token_usage?.total_tokens || 0),
+    0,
+  );
+  const scopedCompleted = scopedHistory.filter((r) => r.status === "completed").length;
+  const scopedSuccessRate = scopedHistory.length ? Math.round((100 * scopedCompleted) / scopedHistory.length) : 100;
+
   const heroSig = JSON.stringify([
+    overviewSessionFilter,
     phase,
     primary?.call_id || lastHistory?.call_id || "none",
     primary?.steps?.length || 0,
     primary?.steps?.[primary.steps.length - 1]?.label || "",
-    stats.total_calls,
-    stats.today_calls,
-    stats.avg_duration_ms,
+    overviewSessionFilter ? scopedTotal : stats.total_calls,
+    overviewSessionFilter ? scopedToday : stats.today_calls,
+    overviewSessionFilter ? scopedTokens : stats.avg_duration_ms,
   ]);
   if (domSig.get("orb-hero-content") === heroSig) return;
   domSig.set("orb-hero-content", heroSig);
@@ -1209,7 +1344,12 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
   }
 
-  const successRate = stats.total_calls ? Math.round((100 * stats.success_count) / stats.total_calls) : 100;
+  const successRate = overviewSessionFilter
+    ? scopedSuccessRate
+    : stats.total_calls
+      ? Math.round((100 * stats.success_count) / stats.total_calls)
+      : 100;
+  const hasAnyCalls = overviewSessionFilter ? scopedHistory.length > 0 : stats.total_calls > 0;
   if (primary) {
     const stepCount = primary.steps?.length || 0;
     const elapsed = formatDuration(primary.elapsed_ms);
@@ -1249,12 +1389,12 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
   } else {
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
-    if (pctEl) pctEl.textContent = stats.total_calls ? `${successRate}%` : "";
+    if (pctEl) pctEl.textContent = hasAnyCalls ? `${successRate}%` : "";
     if (subEl) subEl.textContent = lastHistory?.prompt_preview || t("orbIdleSub");
     if (progEl) {
       const tickCount = 14;
       progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill" style="width:${stats.total_calls ? Math.max(14, Math.round(successRate * 0.36)) : 14}%;background:${tone};"></div>
+        <div class="dot-pill" style="width:${hasAnyCalls ? Math.max(14, Math.round(successRate * 0.36)) : 14}%;background:${tone};"></div>
         <div class="dot-ticks">${Array.from({ length: tickCount }, () => '<span class="dot-tick"></span>').join("")}</div>
       </div>`;
     }
@@ -1262,7 +1402,9 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 
   if (footEl) {
-    footEl.innerHTML = `<span>${escapeHtml(t("orbCallsFooter", { total: stats.total_calls, today: stats.today_calls }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
+    footEl.innerHTML = overviewSessionFilter
+      ? `<span>${escapeHtml(t("orbSessionFooterCalls", { total: scopedTotal, today: scopedToday }))}</span><span>${escapeHtml(t("orbSessionFooterTokens", { tokens: formatTokens(scopedTokens) }))}</span>`
+      : `<span>${escapeHtml(t("orbCallsFooter", { total: stats.total_calls, today: stats.today_calls }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
   }
 }
 
@@ -1822,6 +1964,17 @@ root.addEventListener("click", async (event) => {
     renderOrchestration();
     return;
   }
+  if (button.dataset.orbSession !== undefined) {
+    overviewSessionFilter = button.dataset.orbSession;
+    if (snapshot) updateOrbHero(snapshot);
+    return;
+  }
+  if (button.dataset.orchSidebarView) {
+    syncOrchDraftFromDom();
+    draftPrefs.sidebar_default_view = button.dataset.orchSidebarView === "session" ? "session" : "all";
+    renderOrchestration();
+    return;
+  }
   if (button.dataset.orchMode) {
     syncOrchDraftFromDom();
     draftPrefs.mode = button.dataset.orchMode === "manual" ? "manual" : "auto";
@@ -1883,8 +2036,9 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "d-save-model-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
+    const sidebarView = draftPrefs.sidebar_default_view === "session" ? "session" : "all";
     if (!draftPrefs.codex_enabled) {
-      await saveDashboardPrefs({ codex_enabled: false });
+      await saveDashboardPrefs({ codex_enabled: false, sidebar_default_view: sidebarView });
       return;
     }
     if (draftPrefs.mode === "manual") {
@@ -1892,6 +2046,7 @@ root.addEventListener("click", async (event) => {
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await saveDashboardPrefs({
         codex_enabled: true,
+        sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "manual",
         manual_model: m,
@@ -1907,6 +2062,7 @@ root.addEventListener("click", async (event) => {
       const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await saveDashboardPrefs({
         codex_enabled: true,
+        sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
         mode: "auto",
         auto_primary_model: primary,

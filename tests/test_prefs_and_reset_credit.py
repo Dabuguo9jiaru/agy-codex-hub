@@ -93,6 +93,30 @@ class TestPreferences(ClientTestCase):
             "reset_credit_policy": DEFAULT_PREFS["reset_credit_policy"],
         }), defaults)
 
+    def test_sidebar_default_view_defaults_to_all(self) -> None:
+        self.assertEqual(self.client.get_prefs()["sidebar_default_view"], "all")
+        self.assertEqual(self.client.get_prefs(session_key="chat:one")["sidebar_default_view"], "all")
+
+    def test_legacy_preferences_inherit_sidebar_default_view(self) -> None:
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                self.prefs_path.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+                self.assertEqual(self.client.get_prefs()["sidebar_default_view"], "all")
+                self.assertEqual(self.client.get_prefs(session_key="chat:one")["sidebar_default_view"], "all")
+
+    def test_sidebar_default_view_round_trips_and_applies_to_session_overrides(self) -> None:
+        key = "chat:one"
+        self.client.set_prefs({"mode": "manual"}, session_key=key)
+        for view in ("session", "all"):
+            with self.subTest(view=view):
+                updated = self.client.set_prefs({"sidebar_default_view": view})
+                self.assertEqual(updated["sidebar_default_view"], view)
+                saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved["sidebar_default_view"], view)
+                self.assertNotIn("sidebar_default_view", saved["session_overrides"][key])
+                self.assertEqual(self.client.get_prefs()["sidebar_default_view"], view)
+                self.assertEqual(self.client.get_prefs(session_key=key)["sidebar_default_view"], view)
+
     def test_v1_preferences_migrate_in_memory_and_are_saved_as_v3(self) -> None:
         for version, tiers, expected in (
             ({}, {
@@ -171,12 +195,15 @@ class TestPreferences(ClientTestCase):
             {"schema_version": None},
             {"auto_effort_by_tier": {"medium_review": "invalid"}},
             {"schema_version": 1, "auto_effort_by_tier": {"unknown": "high"}},
+            {"schema_version": 1, "sidebar_default_view": "session"},
             {"schema_version": 2, "project_overrides": []},
             {"schema_version": 2, "project_overrides": {"project": {"auto_check_update": True}}},
             {"schema_version": 3, "session_overrides": []},
             {"schema_version": 3, "session_overrides": {"bad/key": {}}},
             {"schema_version": 3, "session_overrides": {"session-1": {"codex_enabled": 0}}},
             {"schema_version": 3, "session_overrides": {"session-1": {"auto_check_update": True}}},
+            {"schema_version": 3, "session_overrides": {"session-1": {"sidebar_default_view": "session"}}},
+            {"schema_version": 3, "sidebar_default_view": "unknown"},
             {"schema_version": 3, "session_overrides": {"session-1": {}, " session-1 ": {}}},
         ):
             with self.subTest(document=document):
@@ -195,6 +222,8 @@ class TestPreferences(ClientTestCase):
             [],
             {"unknown": True},
             {"mode": "automatic"},
+            {"sidebar_default_view": "unknown"},
+            {"sidebar_default_view": True},
             {"delegation_strategy": "unknown"},
             {"manual_model": 42},
             {"manual_reasoning_effort": "extreme"},
@@ -342,6 +371,7 @@ class TestPreferences(ClientTestCase):
         original = self.prefs_path.read_bytes()
         for updates, controls in (
             ({"auto_check_update": False}, {"session_key": "chat:one"}),
+            ({"sidebar_default_view": "session"}, {"session_key": "chat:one"}),
             ({"reset_credit_policy": {}}, {"session_key": "chat:one"}),
             ({}, {"reset_session_override": True}),
             ({"mode": "auto"}, {"session_key": "chat:one", "reset_session_override": True}),

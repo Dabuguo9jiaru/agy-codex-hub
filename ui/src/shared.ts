@@ -217,6 +217,7 @@ export interface UserPrefsPayload {
   };
   block_high_cost_models: boolean;
   auto_check_update?: boolean;
+  sidebar_default_view?: "all" | "session";
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
   routing_policy?: RoutingPolicyPayload;

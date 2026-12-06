@@ -62,15 +62,65 @@ body { padding: 10px; box-sizing: border-box; }
   width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden;
 }
 .sb-card > * { min-width: 0; }
-.sb-head { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 8px; }
+.sb-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 8px 10px; padding-bottom: 9px; border-bottom: 1px solid var(--fg-border);
+}
 .sb-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.sb-head-pills { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
-.sb-head .controls { flex: none; margin-left: auto; display: flex; align-items: center; gap: 5px; }
+.sb-head-right {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-left: auto; min-width: 0;
+}
+.sb-head-divider { width: 1px; height: 14px; background: var(--fg-border); flex: none; }
+.sb-head .controls { flex: none; display: inline-flex; align-items: center; gap: 5px; }
 .sb-head .btn {
   height: 24px; padding: 0 9px; border-radius: 999px;
   font-size: 11.5px; font-weight: 550; line-height: 1;
 }
-.sb-head-title { font-size: 12px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
+.sb-head-title { font-size: 12.5px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
+.sb-meta-groups { display: grid; gap: 6px; }
+.sb-group-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; text-align: left;
+  padding: 6px 9px; border-radius: 9px;
+  background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+  font-family: var(--fg-sans); font-size: 11px; cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.sb-group-bar:hover { border-color: var(--fg-border-strong); }
+.sb-group-bar.is-open {
+  border-color: color-mix(in srgb, var(--fg-accent) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface-2));
+}
+.sb-group-main {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px;
+  flex: 1; min-width: 0;
+}
+.sb-group-label {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 30px; font-size: 10.5px; font-weight: 650; color: var(--fg-subtle);
+  letter-spacing: 0.02em; flex: none;
+}
+.sb-group-action {
+  display: inline-flex; align-items: center; gap: 3px;
+  font-size: 10.5px; font-weight: 600; color: var(--fg-subtle); flex: none;
+  padding: 2px 6px; border-radius: 999px; background: var(--fg-surface);
+  border: 1px solid var(--fg-border); white-space: nowrap;
+}
+.sb-group-bar.is-open .sb-group-action {
+  color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 40%, var(--fg-border));
+}
+.sb-quota-chip {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 8px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-text); font-size: 11px; font-weight: 550; line-height: 1.3;
+  white-space: nowrap;
+}
+.sb-quota-chip .mini-ring { width: 12px; height: 12px; flex: none; }
+.sb-quota-chip.is-warn { border-color: color-mix(in srgb, var(--fg-warn) 50%, var(--fg-border)); }
+.sb-quota-chip.is-err { border-color: color-mix(in srgb, var(--fg-err) 55%, var(--fg-border)); color: var(--fg-err); }
 .sb-badge {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
@@ -81,6 +131,56 @@ body { padding: 10px; box-sizing: border-box; }
   height: 22px; padding: 0 8px; border-radius: 999px;
   font-size: 11px; font-weight: 600; line-height: 1;
 }
+.sb-view-toggle {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  border-radius: 999px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+}
+.sb-view-btn {
+  height: 20px; padding: 0 8px; border: 1px solid transparent; border-radius: 999px;
+  background: transparent; color: var(--fg-muted);
+  font-family: var(--fg-sans); font-size: 10.5px; font-weight: 600; line-height: 1;
+  cursor: pointer; transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+  white-space: nowrap;
+}
+.sb-view-btn:hover:not(.is-active) { color: var(--fg-text); }
+.sb-view-btn.is-active {
+  background: var(--fg-surface); color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 36%, transparent);
+}
+.sb-view-banner {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  width: 100%; text-align: left;
+  padding: 5px 9px; border-radius: 8px;
+  background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface-2));
+  border: 1px solid color-mix(in srgb, var(--fg-accent) 28%, var(--fg-border));
+  color: var(--fg-accent); font-family: var(--fg-sans); font-size: 11px; font-weight: 550; line-height: 1.35;
+}
+.sb-view-banner-main { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+.sb-view-banner.is-session-bound {
+  background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface-2));
+  border-color: color-mix(in srgb, var(--fg-ok) 28%, var(--fg-border));
+  color: var(--fg-ok);
+}
+.sb-view-banner.is-session-unbound {
+  background: color-mix(in srgb, var(--fg-warn) 9%, var(--fg-surface-2));
+  border-color: color-mix(in srgb, var(--fg-warn) 32%, var(--fg-border));
+  color: var(--fg-warn);
+}
+.sb-view-banner.is-running {
+  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface-2));
+  border-color: color-mix(in srgb, var(--fg-accent) 34%, var(--fg-border));
+  color: var(--fg-text); cursor: pointer;
+}
+.sb-view-banner.is-running:hover { border-color: color-mix(in srgb, var(--fg-accent) 55%, var(--fg-border)); }
+.sb-tip-tag {
+  display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px;
+  font-size: 10px; font-weight: 650; flex: none;
+  background: color-mix(in srgb, var(--fg-accent) 14%, var(--fg-surface));
+  color: var(--fg-accent);
+}
+.sb-tip-idx { font-size: 10px; color: var(--fg-subtle); flex: none; }
+.sb-dot-pulse { animation: sb-pulse 1.5s ease-in-out infinite; }
+@keyframes sb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
 .ctx-pill {
   display: inline-flex; align-items: center; gap: 4px;
@@ -346,6 +446,20 @@ let telemetryReqSeq = 0;
 let prefsLoading = false;
 let prefsLoadFailed = false;
 let contextClearPending = false;
+let latestSessionSaveId = 0;
+let inFlightSessionSave: {
+  saveId: number;
+  payload: Record<string, unknown>;
+  options: { accountOnly?: boolean; toastOnSuccess?: string };
+  targetKey: string | null;
+} | null = null;
+type TelemetryViewMode = "session" | "all";
+let telemetryViewMode: TelemetryViewMode = "all";
+let hasUserToggledView = false;
+let hasAppliedDefaultView = false;
+let runningTipIndex = Math.floor(Math.random() * 9);
+let lastBannerSig = "";
+let displayedRecord: TelemetryRecord | null = null;
 let currentSessionKey: string | null = null;
 
 function generateSessionKey(): string {
@@ -422,6 +536,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
       review: stg?.review || DEFAULT_PREFS.auto_effort_by_stage.review,
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
+    sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: {
       allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
@@ -615,17 +730,21 @@ function renderEffectiveStatusBar(): void {
       ? `<span class="sb-chip is-dirty">${escapeHtml(t("sbUnsavedBadge"))}</span>`
       : "";
 
-  host.innerHTML = `<button type="button" class="sb-status-bar" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
-    <span class="sb-status-label">${escapeHtml(t("sbStatusPrefix"))}</span>
-    <span class="sb-chip ${isCustom ? "is-custom" : "is-muted"}">${escapeHtml(scopeLabel)}</span>
-    ${switchChip}
-    ${detailChips}
-    ${dirtyChip}
+  const actionLabel = activeDrawer === "model" ? t("sbGroupActionClose") : t("sbGroupActionManage");
+  host.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "model" ? "is-open" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+    <span class="sb-group-main">
+      <span class="sb-group-label">${escapeHtml(t("sbStatusPrefix"))}</span>
+      ${switchChip}
+      <span class="sb-chip ${isCustom ? "is-custom" : "is-muted"}">${escapeHtml(scopeLabel)}</span>
+      ${detailChips}
+      ${dirtyChip}
+    </span>
+    <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
   </button>`;
 }
 
 function renderHeaderPills(): void {
-  const el = document.getElementById("sb-head-pills");
+  const el = document.getElementById("sb-quota-bar-host");
   if (!el) return;
   const parts: string[] = [];
 
@@ -635,9 +754,9 @@ function renderHeaderPills(): void {
       const rem = quotaData.primary.remaining_percent;
       const tone = quotaTone(used);
       parts.push(
-        `<button type="button" class="ctx-pill ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quota5h"))}">
+        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(t("quota5h"))}">
           ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">5h</span>
-        </button>`,
+        </span>`,
       );
     }
     if (quotaData.secondary) {
@@ -645,35 +764,33 @@ function renderHeaderPills(): void {
       const rem = quotaData.secondary.remaining_percent;
       const tone = quotaTone(used);
       parts.push(
-        `<button type="button" class="ctx-pill ${tone.pillCls} ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("quotaWeekly"))}">
+        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(t("quotaWeekly"))}">
           ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">7d</span>
-        </button>`,
+        </span>`,
       );
     }
     const credits = quotaData.reset_credits_available ?? 0;
     parts.push(
-      `<button type="button" class="ctx-pill ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
+      `<span class="sb-quota-chip" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
         <span>${escapeHtml(t("sbPillCredits", { n: credits }))}</span>
-      </button>`,
+      </span>`,
     );
   } else {
     parts.push(
-      `<button type="button" class="ctx-pill ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota">
+      `<span class="sb-quota-chip">
         ${ICONS.gauge}<span>${escapeHtml(t("quotaTitle"))}</span>
-      </button>`,
+      </span>`,
     );
   }
 
-  const isEnabled = prefsData.codex_enabled !== false;
-  const dotColor = isEnabled ? "var(--fg-ok)" : "var(--fg-warn)";
-  const configBtnLabel = isEnabled ? t("sbPillConfigBtn") : t("sbCodexDisabledPill");
-  parts.push(
-    `<button type="button" class="ctx-pill ${activeDrawer === "model" ? "is-open" : ""} ${!isEnabled ? "is-warn" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
-      <span class="sb-chip-dot" style="color:${dotColor};"></span><span>${escapeHtml(configBtnLabel)}</span>
-    </button>`,
-  );
-
-  el.innerHTML = parts.join("");
+  const actionLabel = activeDrawer === "quota" ? t("sbGroupActionClose") : t("sbGroupActionDetails");
+  el.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
+    <span class="sb-group-main">
+      <span class="sb-group-label">${escapeHtml(t("sbQuotaGroupLabel"))}</span>
+      ${parts.join("")}
+    </span>
+    <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
+  </button>`;
   renderEffectiveStatusBar();
 }
 
@@ -743,6 +860,7 @@ function renderDrawer(): void {
           <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
           <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
         </label>
+        <div class="sb-desc">${escapeHtml(t("sbAutoCreditAndHint"))}</div>
         <div class="sb-form-grid">
           <div class="sb-field">
             <label for="sb-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
@@ -904,8 +1022,8 @@ function renderDrawer(): void {
     </div>
     ${strategyAndModelHtml}
     <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
-      ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
-      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
+      ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${prefsLoading || prefsLoadFailed || Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
+      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed || Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
     </div>
   </div>`;
   renderEffectiveStatusBar();
@@ -915,6 +1033,7 @@ function mountShell(): void {
   orb?.destroy();
   orb = null;
   lastRenderSig = "";
+  lastBannerSig = "";
   root.innerHTML = `
     <section class="fg-shell sb-card" id="sb-card">
       <div class="sb-head">
@@ -923,14 +1042,24 @@ function mountShell(): void {
           <span class="sb-badge mono tabular" id="sb-count">0</span>
           <span class="phase-pill" id="sb-phase"></span>
         </div>
-        <div class="sb-head-pills" id="sb-head-pills"></div>
-        <div class="controls">
-          <button type="button" class="btn btn-subtle" id="sb-copy-thread" hidden>${ICONS.copy}<span>${escapeHtml(t("sbCopyThreadShort"))}</span></button>
-          ${renderLangButton()}
+        <div class="sb-head-right">
+          <div class="sb-view-toggle" role="group" aria-label="Telemetry scope">
+            <button type="button" class="sb-view-btn ${telemetryViewMode === "session" ? "is-active" : ""}" data-view-mode="session" aria-pressed="${telemetryViewMode === "session"}" title="${escapeHtml(t("sbViewSessionTitle"))}">${escapeHtml(t("sbViewSession"))}</button>
+            <button type="button" class="sb-view-btn ${telemetryViewMode === "all" ? "is-active" : ""}" data-view-mode="all" aria-pressed="${telemetryViewMode === "all"}" title="${escapeHtml(t("sbViewAllTitle"))}">${escapeHtml(t("sbViewAll"))}</button>
+          </div>
+          <span class="sb-head-divider" aria-hidden="true"></span>
+          <div class="controls" aria-label="${escapeHtml(t("sbToolsGroupLabel"))}">
+            <button type="button" class="btn btn-subtle" id="sb-copy-thread" title="${escapeHtml(t("sbCopyThreadTitle"))}" hidden>${ICONS.copy}<span>${escapeHtml(t("sbCopyThreadShort"))}</span></button>
+            ${renderLangButton()}
+          </div>
         </div>
       </div>
-      <div id="sb-status-bar-host"></div>
+      <div class="sb-meta-groups">
+        <div id="sb-quota-bar-host"></div>
+        <div id="sb-status-bar-host"></div>
+      </div>
       <div id="sb-drawer-host"></div>
+      <div id="sb-view-banner-host"></div>
       <div class="sb-hero">
         <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
         <div class="sb-info">
@@ -961,9 +1090,69 @@ function mountShell(): void {
   renderState(true);
 }
 
+const RUNNING_TIP_KEYS = [
+  "sbRunningTip1",
+  "sbRunningTip2",
+  "sbRunningTip3",
+  "sbRunningTip4",
+  "sbRunningTip5",
+  "sbRunningTip6",
+  "sbRunningTip7",
+  "sbRunningTip8",
+  "sbRunningTip9",
+] as const;
+
+function renderStatusBanner(isRunning: boolean): void {
+  const bannerHost = document.getElementById("sb-view-banner-host");
+  if (!bannerHost) return;
+  const sig = isRunning
+    ? `run:${runningTipIndex}`
+    : `idle:${telemetryViewMode}:${Boolean(currentSessionKey)}`;
+  if (sig === lastBannerSig) return;
+  lastBannerSig = sig;
+
+  if (isRunning) {
+    const idx = ((runningTipIndex % RUNNING_TIP_KEYS.length) + RUNNING_TIP_KEYS.length) % RUNNING_TIP_KEYS.length;
+    const tipText = t(RUNNING_TIP_KEYS[idx]);
+    bannerHost.innerHTML = `<button type="button" class="sb-view-banner is-running" data-next-tip="1" title="${escapeHtml(t("sbRunningTipTitle"))}">
+      <span class="sb-view-banner-main">
+        <span class="sb-chip-dot sb-dot-pulse" style="color:var(--fg-accent);"></span>
+        <span class="sb-tip-tag">${escapeHtml(t("sbRunningTipPrefix"))}</span>
+        <span>${escapeHtml(tipText)}</span>
+      </span>
+      <span class="sb-tip-idx mono tabular">${idx + 1}/${RUNNING_TIP_KEYS.length}</span>
+    </button>`;
+    return;
+  }
+
+  if (telemetryViewMode === "all") {
+    bannerHost.innerHTML = `<div class="sb-view-banner"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbAllLiveBanner"))}</span></span></div>`;
+  } else if (currentSessionKey) {
+    bannerHost.innerHTML = `<div class="sb-view-banner is-session-bound"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbSessionBoundBanner"))}</span></span></div>`;
+  } else {
+    bannerHost.innerHTML = `<div class="sb-view-banner is-session-unbound"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbSessionUnboundBanner"))}</span></span></div>`;
+  }
+}
+
+function renderViewControls(isRunning = Boolean(liveCallId)): void {
+  const buttons = root.querySelectorAll<HTMLButtonElement>("[data-view-mode]");
+  buttons.forEach((btn) => {
+    const active = btn.dataset.viewMode === telemetryViewMode;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-pressed", String(active));
+  });
+  renderStatusBanner(isRunning);
+}
+
 function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = false): void {
+  renderStatusBanner(isRunning);
+  const canMessage = Boolean(app.getHostCapabilities()?.message);
+  const isOwnedByCurrentSession = Boolean(rec && currentSessionKey && rec.session_key === currentSessionKey);
   const sig = rec
     ? JSON.stringify([
+        telemetryViewMode,
+        currentSessionKey || "",
+        isOwnedByCurrentSession,
         isRunning,
         rec.call_id,
         rec.status,
@@ -975,7 +1164,13 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.steps?.[rec.steps.length - 1]?.label || "",
         rec.changed_files?.length || 0,
       ])
-    : "empty";
+    : JSON.stringify([
+        "empty",
+        telemetryViewMode,
+        currentSessionKey || "",
+        Boolean(prefsData.codex_enabled),
+        canMessage,
+      ]);
   if (!force && sig === lastRenderSig) {
     if (isRunning && rec) {
       liveStartMono = performance.now() - (rec.elapsed_ms || 0);
@@ -998,6 +1193,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   const footEl = document.getElementById("sb-foot");
 
   if (!rec) {
+    displayedRecord = null;
     livePhase = "idle";
     orb?.setState("idle");
     cardEl?.classList.remove("fg-live-glow");
@@ -1008,6 +1204,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (copyBtn) copyBtn.hidden = true;
     if (countEl) countEl.textContent = "0";
     if (phaseEl) {
+      phaseEl.hidden = false;
       phaseEl.textContent = t("phaseIdle");
       phaseEl.style.color = "var(--fg-muted)";
       phaseEl.style.background = "var(--fg-surface-2)";
@@ -1015,26 +1212,31 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (titleEl) titleEl.textContent = t("orbIdle");
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
-      promptEl.textContent = !prefsData.codex_enabled
-        ? t("sbCodexDisabledDesc")
-        : currentSessionKey
-          ? t("sbSessionIdleNoCall")
-          : t("sbSessionUnboundHint");
+      promptEl.title = "";
+      if (telemetryViewMode === "all") {
+        promptEl.textContent = t("sbAllIdleNoCall");
+      } else if (!prefsData.codex_enabled) {
+        promptEl.textContent = t("sbCodexDisabledDesc");
+      } else if (currentSessionKey) {
+        promptEl.textContent = t("sbSessionIdleNoCall");
+      } else {
+        promptEl.textContent = canMessage ? t("sbSessionUnboundHint") : t("sbSessionUnboundHostHint");
+      }
     }
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
     if (filesEl) filesEl.innerHTML = "";
     if (errEl) errEl.innerHTML = "";
     if (footEl) {
-      const canMessage = Boolean(app.getHostCapabilities()?.message);
       footEl.innerHTML =
-        !currentSessionKey && canMessage
+        telemetryViewMode === "session" && !currentSessionKey && canMessage
           ? `<span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button>`
           : "";
     }
     return;
   }
 
+  displayedRecord = rec;
   currentCwd = rec.cwd || "";
   currentThreadId = rec.thread_id || "";
   if (copyBtn) copyBtn.hidden = !currentThreadId;
@@ -1067,13 +1269,22 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
           ? t("trackDirect")
           : "";
 
+  const sourceLabel =
+    telemetryViewMode === "all"
+      ? !rec.session_key
+        ? t("sbSourceUnbound")
+        : isOwnedByCurrentSession
+          ? t("sbSourceThisChat")
+          : t("sbSourceOtherChat")
+      : "";
+
   if (isRunning) {
     liveCallId = rec.call_id;
     liveStartMono = performance.now() - (rec.elapsed_ms || 0);
     const elapsed = formatDuration(rec.elapsed_ms || 0);
     const pct = Math.min(92, 16 + steps.length * 14);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
-    if (metaEl) metaEl.textContent = [trackLabel, rec.model || "codex", `${pct}%`].filter(Boolean).join(" · ");
+    if (metaEl) metaEl.textContent = [sourceLabel, trackLabel, rec.model || "codex", `${pct}%`].filter(Boolean).join(" · ");
     if (progEl) {
       const ticks = 12;
       const done = Math.max(1, Math.round((pct / 100) * ticks));
@@ -1089,7 +1300,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     liveStartMono = null;
     liveCallId = null;
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
-    if (metaEl) metaEl.textContent = [trackLabel, rec.model || "codex", formatDuration(rec.duration_ms)].filter(Boolean).join(" · ");
+    if (metaEl) metaEl.textContent = [sourceLabel, trackLabel, rec.model || "codex", formatDuration(rec.duration_ms)].filter(Boolean).join(" · ");
     if (progEl) {
       progEl.innerHTML = `<div class="dot-progress">
         <div class="dot-pill ${phase === "completed" ? "is-done" : "is-failed"}" style="width:100%"></div>
@@ -1136,7 +1347,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
       .filter(Boolean)
       .join(" · ");
     const right =
-      isRunning && rec.job_id && currentSessionKey && rec.session_key === currentSessionKey
+      telemetryViewMode === "session" && isRunning && rec.job_id && isOwnedByCurrentSession
         ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
         : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
     footEl.innerHTML = `<span>${escapeHtml(left || rec.tool)}</span>${right}`;
@@ -1144,11 +1355,34 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
 }
 
 function renderState(force = false): void {
-  if (!currentSessionKey) {
-    // Strictly never render calls from other conversations or unbound session_key=null records.
-    renderRecord(null, false, force);
+  renderViewControls();
+  if (telemetryViewMode === "session") {
+    if (!currentSessionKey) {
+      // Strictly never render calls from other conversations or unbound session_key=null records.
+      renderRecord(null, false, force);
+      return;
+    }
+    if (!snapshot) {
+      renderRecord(null, false, force);
+      return;
+    }
+    if (snapshot.quota && !quotaData) {
+      quotaData = snapshot.quota;
+      renderHeaderPills();
+    }
+    const activeCalls = snapshot.active_calls || [];
+    const historyCalls = snapshot.history || [];
+
+    const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
+    if (scopedActive) {
+      renderRecord(scopedActive, true, force);
+      return;
+    }
+    const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
+    renderRecord(scopedLatest, false, force);
     return;
   }
+
   if (!snapshot) {
     renderRecord(null, false, force);
     return;
@@ -1159,29 +1393,32 @@ function renderState(force = false): void {
   }
   const activeCalls = snapshot.active_calls || [];
   const historyCalls = snapshot.history || [];
-
-  const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
-  if (scopedActive) {
-    renderRecord(scopedActive, true, force);
+  if (activeCalls.length) {
+    renderRecord(activeCalls[0], true, force);
     return;
   }
-  const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
-  renderRecord(scopedLatest, false, force);
+  renderRecord(historyCalls[0] || null, false, force);
 }
 
 async function fetchTelemetry(): Promise<void> {
+  const mode = telemetryViewMode;
   const boundKey = currentSessionKey;
-  if (!boundKey) {
+  if (mode === "session" && !boundKey) {
     renderState();
     return;
   }
   const seq = ++telemetryReqSeq;
   try {
+    const args: Record<string, unknown> =
+      mode === "all"
+        ? { limit: 30, session_only: false }
+        : { limit: 30, session_key: boundKey, session_only: true };
     const res = await app.callServerTool({
       name: "codex_get_telemetry",
-      arguments: { limit: 30, session_key: boundKey, session_only: true },
+      arguments: args,
     });
-    if (seq !== telemetryReqSeq || currentSessionKey !== boundKey) return;
+    if (seq !== telemetryReqSeq || telemetryViewMode !== mode) return;
+    if (mode === "session" && currentSessionKey !== boundKey) return;
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
@@ -1281,12 +1518,35 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
     if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
+      const prevEnabled = prefsData.codex_enabled;
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
+      let switchedDefaultView = false;
+      if (!hasAppliedDefaultView && !hasUserToggledView) {
+        hasAppliedDefaultView = true;
+        const desired: TelemetryViewMode = prefsData.sidebar_default_view === "session" ? "session" : "all";
+        if (desired !== telemetryViewMode) {
+          telemetryViewMode = desired;
+          ++telemetryReqSeq;
+          snapshot = null;
+          displayedRecord = null;
+          currentCwd = "";
+          currentThreadId = "";
+          liveCallId = null;
+          liveStartMono = null;
+          switchedDefaultView = true;
+        }
+      }
       if (resetDraft || !activeDrawer) {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();
+      if (switchedDefaultView || prefsData.codex_enabled !== prevEnabled) {
+        renderState(true);
+        if (switchedDefaultView && (telemetryViewMode === "all" || currentSessionKey)) {
+          void fetchTelemetry();
+        }
+      }
     } else if (resetDraft) {
       prefsLoadFailed = true;
     }
@@ -1331,9 +1591,43 @@ async function savePrefs(
   options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
+  const saveId = options.accountOnly ? 0 : ++latestSessionSaveId;
+  const targetKey = typeof payload.session_key === "string" && payload.session_key.trim() ? payload.session_key.trim() : null;
+  const saveRecord = options.accountOnly ? null : { saveId, payload: structuredClone(payload), options, targetKey };
+  if (saveRecord) {
+    inFlightSessionSave = saveRecord;
+    if (activeDrawer === "model") renderDrawer();
+  }
   try {
     const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
-    if (!options.accountOnly && seq !== prefsReqSeq) return false;
+    if (saveRecord && inFlightSessionSave === saveRecord) {
+      inFlightSessionSave = null;
+    }
+    if (!options.accountOnly && seq !== prefsReqSeq) {
+      if (
+        saveRecord &&
+        saveRecord.saveId === latestSessionSaveId &&
+        currentSessionKey &&
+        targetKey &&
+        targetKey !== currentSessionKey &&
+        targetKey.startsWith("conv-")
+      ) {
+        // First-bind arrived while the latest temporary conv-* save was in flight:
+        // replay onto the permanent key first, and only remove the temp key after permanent write succeeds.
+        const replayedOk = await savePrefs({ ...saveRecord.payload, session_key: currentSessionKey }, options);
+        if (replayedOk) {
+          await app
+            .callServerTool({
+              name: "codex_app_set_prefs",
+              arguments: { session_key: targetKey, reset_session_override: true },
+            })
+            .catch(() => {});
+        }
+        return replayedOk;
+      }
+      if (activeDrawer === "model") renderDrawer();
+      return false;
+    }
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       const normalized = normalizePrefs(data);
@@ -1375,6 +1669,10 @@ async function savePrefs(
       return false;
     }
   } catch (err) {
+    if (saveRecord && inFlightSessionSave === saveRecord) {
+      inFlightSessionSave = null;
+      if (activeDrawer === "model") renderDrawer();
+    }
     if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
@@ -1477,6 +1775,22 @@ root.addEventListener("click", async (event) => {
 
   if (button.hasAttribute("data-toggle-lang")) {
     toggleLang();
+    return;
+  }
+  if (button.dataset.viewMode) {
+    const nextMode: TelemetryViewMode = button.dataset.viewMode === "all" ? "all" : "session";
+    hasUserToggledView = true;
+    hasAppliedDefaultView = true;
+    if (nextMode !== telemetryViewMode) {
+      telemetryViewMode = nextMode;
+      ++telemetryReqSeq;
+      snapshot = null;
+      displayedRecord = null;
+      liveCallId = null;
+      liveStartMono = null;
+      renderState(true);
+      void fetchTelemetry();
+    }
     return;
   }
   if (button.dataset.drawer) {
@@ -1674,10 +1988,25 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.dataset.nextTip) {
+    runningTipIndex = (runningTipIndex + 1) % RUNNING_TIP_KEYS.length;
+    renderStatusBanner(true);
+    return;
+  }
   if (button.dataset.cancel) {
+    const cancelJobId = button.dataset.cancel;
+    if (
+      telemetryViewMode !== "session" ||
+      !currentSessionKey ||
+      !displayedRecord ||
+      displayedRecord.job_id !== cancelJobId ||
+      displayedRecord.session_key !== currentSessionKey
+    ) {
+      return;
+    }
     button.disabled = true;
     button.textContent = t("cancelling");
-    await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: button.dataset.cancel } });
+    await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: cancelJobId } });
     showToast(t("cancelledToast"));
     await fetchTelemetry();
   }
@@ -1692,6 +2021,12 @@ window.setInterval(() => {
   const elapsed = formatDuration(performance.now() - liveStartMono);
   titleEl.textContent = phaseTitle(livePhase, elapsed);
 }, 250);
+
+window.setInterval(() => {
+  if (document.hidden || !liveCallId) return;
+  runningTipIndex = (runningTipIndex + 1) % RUNNING_TIP_KEYS.length;
+  renderStatusBanner(true);
+}, 6000);
 
 window.setInterval(() => {
   if (!document.hidden) void fetchTelemetry();
@@ -1731,41 +2066,79 @@ app.ontoolresult = (result) => {
     return;
   }
 
+  const incomingDefaultView: TelemetryViewMode | null =
+    data.prefs?.sidebar_default_view === "session"
+      ? "session"
+      : data.prefs?.sidebar_default_view === "all"
+        ? "all"
+        : null;
+  if (incomingDefaultView && !hasAppliedDefaultView) {
+    hasAppliedDefaultView = true;
+    if (!hasUserToggledView && incomingDefaultView !== telemetryViewMode) {
+      telemetryViewMode = incomingDefaultView;
+      ++telemetryReqSeq;
+      if (telemetryViewMode === "session" && !incomingKey && !currentSessionKey) {
+        snapshot = null;
+        displayedRecord = null;
+        currentCwd = "";
+        currentThreadId = "";
+        liveCallId = null;
+        liveStartMono = null;
+      }
+    }
+  }
+
   const prevKey = currentSessionKey;
+  let shouldRepollAll = false;
   if (incomingKey) {
     // Always invalidate in-flight polling requests so stale polls cannot overwrite a fresher tool result.
     ++telemetryReqSeq;
-    if (incomingKey !== prevKey) {
-      snapshot = null;
-      currentCwd = "";
-      currentThreadId = "";
-      liveCallId = null;
-      liveStartMono = null;
-      currentSessionKey = incomingKey;
+    const effectiveDefaultView = incomingDefaultView ?? (hasAppliedDefaultView ? prefsData.sidebar_default_view : null);
+    if (!hasUserToggledView && effectiveDefaultView === "session") {
+      telemetryViewMode = "session";
     }
-    snapshot = data;
+    if (incomingKey !== prevKey) {
+      currentSessionKey = incomingKey;
+      if (telemetryViewMode === "session") {
+        snapshot = null;
+        displayedRecord = null;
+        currentCwd = "";
+        currentThreadId = "";
+        liveCallId = null;
+        liveStartMono = null;
+      }
+    }
+    if (telemetryViewMode === "session") {
+      snapshot = data;
+    } else {
+      shouldRepollAll = true;
+    }
   }
 
   if ("session_key" in data || data.prefs) {
     const wasLoading = prefsLoading;
+    const hasPendingUserSave = Boolean(inFlightSessionSave);
     ++prefsReqSeq;
     prefsLoading = false;
     prefsLoadFailed = false;
     if (data.prefs) {
       prefsData = normalizePrefs(data.prefs);
-      if (!activeDrawer || wasLoading || currentSessionKey !== prevKey) {
+      if (!hasPendingUserSave && (!activeDrawer || wasLoading || currentSessionKey !== prevKey)) {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();
       if (activeDrawer) renderDrawer();
-      if (currentSessionKey && currentSessionKey !== prevKey) {
+      if (!hasPendingUserSave && currentSessionKey && currentSessionKey !== prevKey) {
         void syncConversationContext(prefsData);
       }
-    } else if (incomingKey) {
+    } else if (incomingKey && !hasPendingUserSave) {
       void fetchPrefs(true);
     }
   }
   renderState(true);
+  if (shouldRepollAll) {
+    void fetchTelemetry();
+  }
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -1777,6 +2150,7 @@ mountShell();
 await app.connect();
 applyThemeFromContext(app.getHostContext());
 orb?.redraw();
+renderState(true);
 void fetchTelemetry();
 void fetchPrefs().then(() => {
   if (prefsData.codex_enabled) {

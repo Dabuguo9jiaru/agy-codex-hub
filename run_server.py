@@ -549,7 +549,28 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         )
     elif tool_name in {"codex_manage_threads", "codex_app_threads"}:
         header = f"[Codex Threads Action: {data.get('action')}]"
-    elif tool_name in {"codex_open_monitor", "codex_open_status", "codex_get_telemetry"}:
+    elif tool_name == "codex_open_status":
+        stats = data.get("stats") or {}
+        active = data.get("active_calls") or []
+        prefs = data.get("prefs") or {}
+        session_key = data.get("session_key") or "unbound"
+        enabled = prefs.get("codex_enabled")
+        enabled_str = str(enabled).lower() if isinstance(enabled, bool) else "unknown"
+        mode = prefs.get("effective_mode") or prefs.get("mode") or "unknown"
+        return (
+            f"[Codex Status | Session: {session_key} | Enabled: {enabled_str} | Mode: {mode} | "
+            f"Active: {len(active)} | Today: {stats.get('today_calls', 0)} | "
+            f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}]"
+        )
+    elif tool_name == "codex_open_monitor":
+        stats = data.get("stats") or {}
+        active = data.get("active_calls") or []
+        return (
+            f"[Codex Monitor | Active: {len(active)} | "
+            f"Today: {stats.get('today_calls', 0)} | Total: {stats.get('total_calls', 0)} | "
+            f"Tokens: {stats.get('total_tokens', 0)}]"
+        )
+    elif tool_name == "codex_get_telemetry":
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
         header = (

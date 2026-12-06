@@ -797,7 +797,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             {
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
-                "auto_check_update", "orchestration_note", "reset_credit_policy",
+                "auto_check_update", "sidebar_default_view", "orchestration_note", "reset_credit_policy",
                 "codex_enabled", "session_key", "reset_session_override",
             },
         )
@@ -1452,6 +1452,44 @@ class TestGovernanceExtensions(unittest.TestCase):
         names = {t["name"] for t in tools_res["tools"]}
         self.assertIn("codex_review", names)
         self.assertIn("codex_generate_image", names)
+
+    def test_open_status_and_monitor_return_compact_text_with_full_structured_content(self) -> None:
+        call_id = self.client.telemetry.start_call(
+            tool="codex_ask",
+            model="gpt-6.2-sol",
+            reasoning_effort="high",
+            sandbox="read-only",
+            cwd=self.tmp,
+            prompt="Inspect huge payload",
+            session_key="chat:compact",
+        )
+        self.client.telemetry.finish_call(call_id, status="completed", token_usage={"total_tokens": 1234})
+
+        status_res = run_server.handle_message(
+            self.client,
+            {"method": "tools/call", "params": {"name": "codex_open_status", "arguments": {"session_key": "chat:compact"}}},
+        )
+        status_text = status_res["content"][0]["text"]
+        self.assertEqual(
+            status_text,
+            "[Codex Status | Session: chat:compact | Enabled: true | Mode: auto | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]",
+        )
+        self.assertNotIn("Inspect huge payload", status_text)
+        self.assertEqual(len(status_res["structuredContent"]["history"]), 1)
+        self.assertEqual(status_res["structuredContent"]["session_key"], "chat:compact")
+        self.assertIn("prefs", status_res["structuredContent"])
+
+        monitor_res = run_server.handle_message(
+            self.client,
+            {"method": "tools/call", "params": {"name": "codex_open_monitor", "arguments": {}}},
+        )
+        monitor_text = monitor_res["content"][0]["text"]
+        self.assertEqual(
+            monitor_text,
+            "[Codex Monitor | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]",
+        )
+        self.assertNotIn("Inspect huge payload", monitor_text)
+        self.assertEqual(len(monitor_res["structuredContent"]["history"]), 1)
 
 
 if __name__ == "__main__":
