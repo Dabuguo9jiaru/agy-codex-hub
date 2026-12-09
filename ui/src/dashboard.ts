@@ -39,6 +39,8 @@ import {
   SHIELD_SVG,
   shortCwd,
   showToast,
+  sortResetConditionsByPriority,
+  sortResetScenariosByPriority,
   syncResetScenariosFromDom,
   triggerButtonSpin,
   type AccountPoolPayload,
@@ -64,17 +66,17 @@ body { padding: clamp(10px, 2vw, 20px); }
 .dash { display: grid; gap: 12px; }
 .dash h1, .dash h2, .dash h3, .dash p { margin: 0; }
 .topbar-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 15px; }
-.brand h1 { font-size: 15.5px; font-weight: 700; letter-spacing: -0.01em; }
+.brand h1 { font-size: var(--fg-fs-lg); font-weight: var(--fg-w-semibold); letter-spacing: -0.01em; }
 .topbar-tabs { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 15px; border-top: 1px solid var(--fg-border); }
 .nav-tabs { display: flex; gap: 18px; }
 .nav-tab {
   position: relative; display: inline-flex; align-items: center; gap: 6px;
   padding: 9px 2px; border: 0; background: transparent;
-  color: var(--fg-muted); font: 550 12.5px/1.2 var(--fg-sans); cursor: pointer;
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: var(--fg-fs-base); font-weight: var(--fg-w-medium); line-height: 1.25; cursor: pointer;
   transition: color 150ms ease;
 }
 .nav-tab:hover { color: var(--fg-text); }
-.nav-tab[aria-selected="true"] { color: var(--fg-text); font-weight: 650; }
+.nav-tab[aria-selected="true"] { color: var(--fg-text); font-weight: var(--fg-w-semibold); }
 .nav-tab[aria-selected="true"]::after {
   content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 2px;
   border-radius: 2px; background: var(--fg-accent);
@@ -86,17 +88,17 @@ body { padding: clamp(10px, 2vw, 20px); }
 .section-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
 .section-title { display: inline-flex; align-items: center; gap: 7px; }
 .section-title .icon-md, .section-title .icon-sm { color: var(--fg-accent); opacity: 0.9; }
-.section h2 { font-size: 13px; font-weight: 650; letter-spacing: -0.005em; }
+.section h2 { font-size: var(--fg-fs-md); font-weight: var(--fg-w-semibold); letter-spacing: -0.005em; }
 
 .kpi-grid { display: grid; gap: 10px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .kpi-card { display: grid; align-content: start; gap: 4px; padding: 13px 14px; }
 .kpi-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
-.kpi-card h2 { color: var(--fg-muted); font-size: 11.5px; font-weight: 600; }
+.kpi-card h2 { color: var(--fg-muted); font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); }
 .kpi-icon { color: var(--fg-muted); opacity: 0.48; transition: opacity 180ms ease, color 180ms ease, transform 180ms ease; }
 .kpi-card:hover .kpi-icon { opacity: 0.95; color: var(--fg-accent); transform: scale(1.07); }
-.kpi-value { font: 700 20px/1.2 var(--fg-mono); overflow-wrap: anywhere; padding-top: 2px; }
-.kpi-model { font-size: 15px; }
-.kpi-foot { font-size: 11.5px; color: var(--fg-subtle); }
+.kpi-value { font-family: var(--fg-mono); font-size: var(--fg-fs-xl); font-weight: var(--fg-w-bold); line-height: 1.2; overflow-wrap: anywhere; padding-top: 2px; }
+.kpi-model { font-size: var(--fg-fs-lg); }
+.kpi-foot { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .kpi-card .vial-track { margin: 4px 0 2px; }
 
 .bento { display: grid; gap: 12px; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: stretch; }
@@ -111,8 +113,8 @@ body { padding: clamp(10px, 2vw, 20px); }
 }
 .call { display: grid; gap: 8px; border-color: color-mix(in srgb, var(--fg-warn) 32%, var(--fg-border)); }
 .call-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
-.call p, .hist-body p, .local-model p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; }
-.call-meta { font-size: 11.5px; color: var(--fg-muted); }
+.call p, .hist-body p, .local-model p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fg-fs-base); line-height: var(--fg-lh-base); }
+.call-meta { font-size: var(--fg-fs-sm); color: var(--fg-muted); }
 
 .orb-hero { display: grid; gap: 11px; padding: 14px 15px; }
 .orb-scope-bar {
@@ -124,14 +126,14 @@ body { padding: clamp(10px, 2vw, 20px); }
   display: inline-flex; align-items: center; gap: 5px;
   max-width: 240px; height: 24px; padding: 0 9px; border-radius: 999px;
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
-  color: var(--fg-muted); font-size: 11px; font-weight: 550; cursor: pointer;
+  color: var(--fg-muted); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
 }
 .orb-scope-chip:hover { color: var(--fg-text); border-color: var(--fg-border-strong); }
 .orb-scope-chip.is-active {
   background: color-mix(in srgb, var(--fg-accent) 12%, var(--fg-surface));
   border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border));
-  color: var(--fg-accent); font-weight: 600;
+  color: var(--fg-accent); font-weight: var(--fg-w-semibold);
 }
 .orb-scope-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .orb-scope-dot {
@@ -139,7 +141,7 @@ body { padding: clamp(10px, 2vw, 20px); }
   background: var(--fg-ok); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-ok) 22%, transparent);
 }
 .orb-scope-hint {
-  font-size: 10.5px; color: var(--fg-subtle); flex: none;
+  font-size: var(--fg-fs-xs); color: var(--fg-subtle); flex: none;
   padding: 2px 7px; border-radius: 999px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
 }
@@ -148,13 +150,13 @@ body { padding: clamp(10px, 2vw, 20px); }
 .orb-head-info { flex: 1; min-width: 0; display: grid; gap: 3px; }
 .orb-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
 .orb-title-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
-.orb-title { font-size: 14px; font-weight: 650; color: var(--fg-text); letter-spacing: -0.01em; }
+.orb-title { font-size: var(--fg-fs-md); font-weight: var(--fg-w-semibold); color: var(--fg-text); letter-spacing: -0.01em; }
 .phase-chip {
   display: inline-flex; align-items: center; padding: 1.5px 8px; border-radius: 999px;
-  font-size: 11px; font-weight: 600;
+  font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
 }
-.orb-pct { font-size: 12px; color: var(--fg-muted); flex: none; }
-.orb-sub { font-size: 11.5px; color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.orb-pct { font-size: var(--fg-fs-sm); color: var(--fg-muted); flex: none; }
+.orb-sub { font-size: var(--fg-fs-sm); color: var(--fg-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; }
 .dot-pill {
@@ -169,9 +171,9 @@ body { padding: clamp(10px, 2vw, 20px); }
 .orb-step-item {
   display: flex; align-items: center; gap: 8px;
   padding: 5px 8px; border-radius: 8px;
-  font-size: 12px; color: var(--fg-muted);
+  font-size: var(--fg-fs-base); color: var(--fg-muted);
 }
-.orb-step-item.is-active { background: var(--fg-surface-2); color: var(--fg-text); font-weight: 550; }
+.orb-step-item.is-active { background: var(--fg-surface-2); color: var(--fg-text); font-weight: var(--fg-w-medium); }
 .orb-step-icon { width: 15px; height: 15px; flex: none; display: grid; place-items: center; }
 .orb-step-icon.is-pulse { animation: fg-step-pulse 1.5s ease-in-out infinite; }
 @keyframes fg-step-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
@@ -179,7 +181,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .orb-hero-foot {
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
   padding-top: 8px; border-top: 1px solid var(--fg-border);
-  font-size: 11.5px; color: var(--fg-subtle);
+  font-size: var(--fg-fs-xs); color: var(--fg-subtle);
 }
 
 .chart-stage { position: relative; flex: 1; display: flex; flex-direction: column; padding: 18px 0 4px; min-height: 176px; }
@@ -190,8 +192,8 @@ body { padding: clamp(10px, 2vw, 20px); }
 .chart-gridlines i { display: block; border-top: 1px dashed var(--fg-border); }
 .chart-bars { position: relative; z-index: 1; flex: 1; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; align-items: end; }
 .chart-col { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; height: 100%; }
-.chart-val { font-size: 11px; color: var(--fg-subtle); }
-.chart-col.is-today .chart-val { color: var(--fg-text); font-weight: 650; }
+.chart-val { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.chart-col.is-today .chart-val { color: var(--fg-text); font-weight: var(--fg-w-semibold); }
 .chart-bar-wrap { width: 100%; flex: 1; min-height: 110px; display: flex; align-items: flex-end; justify-content: center; }
 .chart-bar {
   width: 100%; max-width: 28px; border-radius: 7px 7px 3px 3px;
@@ -202,7 +204,7 @@ body { padding: clamp(10px, 2vw, 20px); }
   background: linear-gradient(180deg, var(--fg-bar-1), color-mix(in srgb, var(--fg-bar-1) 78%, #1d4ed8));
 }
 .chart-col:hover .chart-bar { filter: brightness(1.1); transform: scaleX(1.06); }
-.chart-day { font-size: 11px; color: var(--fg-subtle); }
+.chart-day { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .chart-tooltip {
   position: absolute; bottom: calc(100% + 6px); left: 50%;
   transform: translateX(-50%) translateY(4px);
@@ -212,7 +214,7 @@ body { padding: clamp(10px, 2vw, 20px); }
   backdrop-filter: blur(10px);
   border: 1px solid var(--fg-border-strong);
   box-shadow: 0 10px 26px rgba(0, 0, 0, 0.18);
-  color: var(--fg-text); font-size: 11px; line-height: 1.45;
+  color: var(--fg-text); font-size: var(--fg-fs-xs); line-height: 1.48;
   transition: opacity 150ms ease, transform 150ms cubic-bezier(.22,1,.36,1);
 }
 .chart-col:hover .chart-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
@@ -222,7 +224,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .bar-track { height: 6px; border-radius: 999px; overflow: hidden; background: var(--fg-surface-2); }
 .bar-fill { height: 100%; border-radius: inherit; background: var(--fg-bar-1); transition: width 260ms ease; }
 
-.health-list { display: grid; gap: 7px; font-size: 12px; }
+.health-list { display: grid; gap: 7px; font-size: var(--fg-fs-sm); }
 .health-row { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .health-key { color: var(--fg-subtle); flex: none; }
 .health-val { color: var(--fg-text); text-align: right; overflow-wrap: anywhere; }
@@ -236,20 +238,20 @@ body { padding: clamp(10px, 2vw, 20px); }
 .quota-ring { width: 28px; height: 28px; flex: none; }
 .quota-body { flex: 1; min-width: 0; display: grid; gap: 6px; }
 .quota-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
-.quota-name { font-size: 12px; font-weight: 600; color: var(--fg-muted); }
-.quota-rem { font-size: 15.5px; font-weight: 700; color: var(--fg-text); }
+.quota-name { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); color: var(--fg-muted); }
+.quota-rem { font-size: var(--fg-fs-lg); font-weight: var(--fg-w-semibold); color: var(--fg-text); }
 .quota-bar { height: 6px; border-radius: 999px; overflow: hidden; background: var(--fg-surface); border: 1px solid var(--fg-border); }
 .quota-fill { height: 100%; border-radius: inherit; transition: width 320ms cubic-bezier(.22,1,.36,1); }
 .quota-fill.q-ok { background: var(--fg-bar-1); }
 .quota-fill.q-warn { background: var(--fg-warn); }
 .quota-fill.q-err { background: var(--fg-err); }
-.quota-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 11px; color: var(--fg-subtle); }
-.quota-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 11.5px; color: var(--fg-subtle); }
+.quota-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.quota-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 
 .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .filters input, .filters select {
   min-width: 0; border: 1px solid var(--fg-border); border-radius: 9px;
-  padding: 6px 10px; background: var(--fg-bg); color: var(--fg-text); font: inherit;
+  padding: 6px 10px; background: var(--fg-bg); color: var(--fg-text); font: inherit; font-size: var(--fg-fs-sm);
 }
 .filters input { flex: 1 1 180px; }
 .filters select { max-width: 190px; }
@@ -260,9 +262,9 @@ body { padding: clamp(10px, 2vw, 20px); }
 .hist-row summary::-webkit-details-marker { display: none; }
 .hist-body { display: grid; gap: 9px; margin-top: 10px; border-top: 1px solid var(--fg-border); padding-top: 10px; }
 .local-model, .thread { display: grid; align-content: start; gap: 6px; }
-.local-model h3 { font-size: 12.5px; }
-.notice { color: var(--fg-muted); font-size: 12px; padding: 6px 0; }
-.error { color: var(--fg-err); font-size: 12px; overflow-wrap: anywhere; }
+.local-model h3 { font-size: var(--fg-fs-base); font-weight: var(--fg-w-semibold); }
+.notice { color: var(--fg-muted); font-size: var(--fg-fs-sm); padding: 6px 0; }
+.error { color: var(--fg-err); font-size: var(--fg-fs-sm); overflow-wrap: anywhere; }
 #telemetry-error:empty { display: none; }
 
 @container (max-width: 680px) {
@@ -283,7 +285,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .orch-seg-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;
   border: 1px solid transparent; border-radius: 7px; padding: 5px 14px;
-  font-family: var(--fg-sans); font-size: 12px; font-weight: 600;
+  font-family: var(--fg-sans); font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium);
   background: transparent; color: var(--fg-muted); cursor: pointer;
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
@@ -304,11 +306,11 @@ body { padding: clamp(10px, 2vw, 20px); }
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
   padding: 8px 10px; border-radius: 9px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
-  font-size: 11.5px;
+  font-size: var(--fg-fs-sm);
 }
 .orch-chip {
   display: inline-flex; align-items: center; gap: 5px;
-  padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 550;
+  padding: 2px 8px; border-radius: 999px; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
   background: var(--fg-surface); border: 1px solid var(--fg-border); color: var(--fg-text);
 }
 .orch-chip.is-on {
@@ -322,21 +324,24 @@ body { padding: clamp(10px, 2vw, 20px); }
   border-color: color-mix(in srgb, var(--fg-warn) 36%, transparent);
 }
 .orch-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
-.orch-desc { font-size: 12px; color: var(--fg-subtle); line-height: 1.5; }
-.orch-subhead { font-size: 11.5px; font-weight: 600; color: var(--fg-muted); margin-top: 2px; }
+.orch-desc { font-size: var(--fg-fs-sm); color: var(--fg-subtle); line-height: var(--fg-lh-base); }
+.orch-subhead { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-muted); margin-top: 2px; }
 .orch-form-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
 .orch-form-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 @container (max-width: 520px) { .orch-form-2, .orch-form-3 { grid-template-columns: 1fr; } }
 .orch-field { display: grid; gap: 5px; min-width: 0; }
-.orch-field label { font-size: 11.5px; color: var(--fg-muted); font-weight: 550; }
+.orch-field label { font-size: var(--fg-fs-sm); color: var(--fg-muted); font-weight: var(--fg-w-medium); }
+.orch-field-inline { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.orch-field-inline label { flex: 1; min-width: 0; }
+.orch-field-inline .orch-input { width: 84px; flex: none; text-align: center; }
 .orch-input, .orch-select {
   width: 100%; min-width: 0; box-sizing: border-box;
   height: 32px; padding: 0 10px; border-radius: 8px;
   border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-text);
-  font-size: 12px; font-family: inherit;
+  font-size: var(--fg-fs-sm); font-family: inherit;
 }
 .orch-input:focus, .orch-select:focus { outline: none; border-color: var(--fg-accent); }
-.orch-check { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--fg-text); cursor: pointer; user-select: none; }
+.orch-check { display: flex; align-items: center; gap: 8px; font-size: var(--fg-fs-sm); color: var(--fg-text); cursor: pointer; user-select: none; }
 .orch-check input { accent-color: var(--fg-accent); margin: 0; }
 .orch-credit-row {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px;
@@ -347,7 +352,7 @@ body { padding: clamp(10px, 2vw, 20px); }
   padding: 10px 12px; border-radius: 10px;
   border: 1px solid color-mix(in srgb, var(--fg-warn) 55%, var(--fg-border));
   background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
-  font-size: 12px; color: var(--fg-text);
+  font-size: var(--fg-fs-sm); color: var(--fg-text);
 }
 .orch-foot { display: flex; align-items: center; justify-content: flex-end; gap: 8px; padding-top: 4px; }
 .btn.btn-primary { background: var(--fg-accent, #2563eb); color: var(--fg-accent-ink, #ffffff); border-color: transparent; }
@@ -651,7 +656,7 @@ function renderShell(): void {
               ${tabs
                 .map(
                   ([id, label, icon]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
-                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:10px;">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
+                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
                 )
                 .join("")}
             </div>
@@ -1006,12 +1011,12 @@ function renderOrchestration(): void {
       </div>
       <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</p>
       <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
-        <div style="display:flex;align-items:center;gap:6px;font-weight:600;font-size:11.5px;color:var(--fg-text);">
+        <div style="display:flex;align-items:center;gap:6px;font-weight:var(--fg-w-semibold);font-size:var(--fg-fs-sm);color:var(--fg-text);">
           <span>${escapeHtml(t("trackPolicyTitle"))}</span>
-          <span class="pill mono" style="font-size:10px;padding:0 6px;">${escapeHtml(policyVer)}</span>
+          <span class="pill mono" style="font-size:var(--fg-fs-xs);padding:0 6px;">${escapeHtml(policyVer)}</span>
         </div>
-        <div style="font-size:11.5px;line-height:1.45;color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
-        <div style="font-size:11.5px;line-height:1.45;color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
+        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
+        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
       </div>
       <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
       <div class="orch-seg">
@@ -1085,7 +1090,7 @@ function renderOrchestration(): void {
       }
       <div class="orch-credit-row">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="mono tabular" style="font-size:12.5px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+          <span class="mono tabular" style="font-size:var(--fg-fs-base);font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
           ${renderTiboSaysBadge(tiboData)}
         </div>
         <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
@@ -1115,7 +1120,7 @@ function renderOrchestration(): void {
         pendingRedeemKey && !redeemingCredit
           ? `<div class="credit-hint-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
               <span>${escapeHtml(t("sbCreditRetryPendingHint"))}</span>
-              <button type="button" class="btn btn-subtle" id="d-clear-pending-redeem" style="height:24px;padding:0 8px;font-size:11px;flex:none;">${escapeHtml(t("sbCreditClearPending"))}</button>
+              <button type="button" class="btn btn-subtle" id="d-clear-pending-redeem" style="height:24px;padding:0 8px;font-size:var(--fg-fs-xs);flex:none;">${escapeHtml(t("sbCreditClearPending"))}</button>
             </div>`
           : ""
       }
@@ -1133,7 +1138,7 @@ function renderOrchestration(): void {
       }
       <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
       <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) }))}</p>
-      <div class="orch-field">
+      <div class="orch-field orch-field-inline">
         <label for="d-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
         <input id="d-guard-5h-pct" class="orch-input mono tabular" type="number" min="0" max="50" step="1" value="${Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5)}" />
       </div>
@@ -1144,7 +1149,7 @@ function renderOrchestration(): void {
       </label>
       ${
         pol.allow_model_auto_use
-          ? `<div class="orch-field">
+          ? `<div class="orch-field orch-field-inline">
               <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
               <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
             </div>
@@ -1282,7 +1287,7 @@ function renderChart(days: TelemetryDay[]): string {
             const labelVal = chartMetric === "calls" ? String(day.calls) : formatTokens(day.tokens);
             return `<div class="chart-col ${i === lastIdx ? "is-today" : ""}">
               <div class="chart-tooltip mono tabular">
-                <div style="font-weight:650;margin-bottom:2px;">${escapeHtml(day.date)}</div>
+                <div style="font-weight:var(--fg-w-semibold);margin-bottom:2px;">${escapeHtml(day.date)}</div>
                 <div>${escapeHtml(t("chartCalls"))}: <b>${day.calls}</b> · ${escapeHtml(t("filterFailed"))}: <b>${day.failed}</b></div>
                 <div>Tokens: <b>${day.tokens.toLocaleString()}</b></div>
               </div>
@@ -1482,7 +1487,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
               return `<div class="orb-step-item ${active ? "is-active" : ""}">
                 <span class="orb-step-icon ${active ? "is-pulse" : ""}" style="color:${active ? tone : "var(--fg-ok)"};">${active ? stepKindIcon(step.kind) : ICONS.check}</span>
                 <span class="orb-step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
-                <span class="mono subtle" style="font-size:10.5px;">${escapeHtml(formatClockTime(step.ts))}</span>
+                <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(formatClockTime(step.ts))}</span>
               </div>`;
             })
             .join("")}</div>`
@@ -1597,7 +1602,7 @@ function renderOverview(): void {
     `<section class="fg-shell section">
       <div class="section-head">
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("modelsShareTitle"))}</h2></span>
-        <span class="mono subtle" style="font-size:11.5px;">${escapeHtml(t("modelsCount", { n: models.length }))}</span>
+        <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(t("modelsCount", { n: models.length }))}</span>
       </div>
       ${
         models.length
@@ -1607,7 +1612,7 @@ function renderOverview(): void {
         <div class="model-row">
           <div class="call-head">
             ${renderModelBadge(m.model)}
-            <span class="mono tabular muted" style="font-size:11.5px;">${m.calls} · ${formatTokens(m.total_tokens)}</span>
+            <span class="mono tabular muted" style="font-size:var(--fg-fs-xs);">${m.calls} · ${formatTokens(m.total_tokens)}</span>
           </div>
           <div class="bar-track"><div class="bar-fill" style="width:${(100 * m.calls) / maxCalls}%"></div></div>
           <div class="controls">${Object.entries(m.efforts)
@@ -1859,7 +1864,7 @@ function renderSystem(): void {
               <button type="button" class="btn btn-danger" data-close-thread="${escapeHtml(th.thread_id)}">${escapeHtml(t("closeThread"))}</button>
             </div>
           </div>
-          <span class="mono subtle" style="font-size:11px;">${escapeHtml(th.cwd)}</span>
+          <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(th.cwd)}</span>
         </article>`,
           )
           .join("")
@@ -2919,6 +2924,20 @@ root.addEventListener("change", (event) => {
   syncOrchDraftFromDom();
   if (target.id === "d-auto-credit-chk" || target.id === "d-tibo-enable-chk") {
     renderOrchestration();
+    return;
+  }
+  if (target.dataset.rcScPri === "d") {
+    sortResetScenariosByPriority(draftPrefs.reset_credit_policy.scenarios);
+    renderOrchestration();
+    return;
+  }
+  if (target.dataset.rcCondPri === "d") {
+    const sIdx = Number(target.dataset.scIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc) {
+      sortResetConditionsByPriority(sc.conditions);
+      renderOrchestration();
+    }
     return;
   }
   if (target.dataset.rcMetric === "d") {

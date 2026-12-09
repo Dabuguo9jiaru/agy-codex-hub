@@ -4,6 +4,18 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.4.1] - 2026-12-10
+
+### Improved
+- **Eye-Friendly Unified Typography & Palette (`ui/src/shared.ts`, `sidebar.ts`, `dashboard.ts`, `card.ts`)**:
+  - Consolidated all panel typography into 6 clean size tokens (`11.5px` floor, eliminating sub-11px micro text) and 4 standard weights (`400`/`500`/`600`/`700`, removing fractional `550`/`650` weights that caused uneven Windows font rendering).
+  - Tuned light mode to a warm low-glare neutral paper palette (`#f3f4f0` / `#fbfbfa` / `#1f2933`) and dark mode to low-halation slate (`#12151a` / `#181c23` / `#dce3ec`) with WCAG AA contrast on muted/subtle labels.
+  - Upgraded CJK/Latin font stacks (`Segoe UI Variable Text` / `Microsoft YaHei UI` + `Cascadia Code` / `JetBrains Mono`) and fixed mixed monospace CJK rendering on the `思考: <effort>` chip.
+- **Cleaner Sidebar Execution Tags & Compact Quota Inputs**:
+  - Removed redundant track chips (`对撞`/`直连`) from the sidebar execution sub-panel.
+  - Replaced generic `来自其他对话` with the concrete project folder name (`项目: <workspace>`, full path on hover).
+  - Placed numeric inputs for **5h Pause Threshold** and **Min Credits Reserve** inline to the right of their labels in both Sidebar and Dashboard for better vertical space efficiency.
+
 ## [2.4.0] - 2026-12-09
 
 ### Added
