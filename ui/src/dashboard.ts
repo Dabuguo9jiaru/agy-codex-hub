@@ -7,37 +7,52 @@ import {
   applyThemeFromContext,
   CODEX_MARK_SVG,
   copyWithFeedback,
+  defaultConditionForMetric,
   escapeHtml,
   extractStructuredPayload,
+  extractToolError,
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
+  isQuotaFailureRecovered,
+  normalizeResetCreditPolicy,
+  openExternalLink,
   openFileInAuxPane,
   pulseReloaded,
+  renderAccountPoolPanel,
   renderColorizedDiff,
   renderEffortPips,
   renderFileChips,
+  renderGithubButton,
   renderLangButton,
   renderModelBadge,
+  renderResetScenarioBuilder,
   renderStepsStrip,
+  renderTiboInsightsCard,
+  renderTiboSaysBadge,
   renderTokenBreakdown,
   renderTokenVial,
   renderTrackBadge,
   SHIELD_SVG,
   shortCwd,
   showToast,
+  syncResetScenariosFromDom,
   triggerButtonSpin,
+  type AccountPoolPayload,
   type ConsumeResetCreditPayload,
   type HealthPayload,
   type ModelListPayload,
   type QuotaPayload,
   type QuotaWindow,
+  type ResetCreditMetric,
   type TelemetryDay,
   type TelemetryRecord,
   type TelemetrySnapshot,
   type ThreadListPayload,
+  type TiboMonitorPayload,
   type UpdateStatusPayload,
   type UserPrefsPayload,
 } from "./shared.js";
@@ -361,14 +376,19 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   block_high_cost_models: true,
   auto_check_update: false,
   sidebar_default_view: "all",
+  quota_guard_5h_min_remaining_percent: 5,
+  tibo_monitor_enabled: true,
+  account_rotation_enabled: true,
+  codex_accounts: [],
   orchestration_note: "",
-  reset_credit_policy: {
+  reset_credit_policy: normalizeResetCreditPolicy({
     allow_model_auto_use: false,
     min_5h_remaining_percent: 10,
     min_weekly_remaining_percent: 20,
     max_hours_to_weekly_reset: 24,
     min_reset_credits_reserve: 0,
-  },
+    scenarios: [],
+  }),
 };
 
 function loadPendingRedeemKey(): string | null {
@@ -409,14 +429,12 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     block_high_cost_models: src.block_high_cost_models ?? true,
     auto_check_update: Boolean(src.auto_check_update),
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
+    quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
+    tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
+    account_rotation_enabled: src.account_rotation_enabled !== false,
+    codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
     orchestration_note: src.orchestration_note ?? "",
-    reset_credit_policy: {
-      allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
-      min_5h_remaining_percent: Number(src.reset_credit_policy?.min_5h_remaining_percent ?? 10),
-      min_weekly_remaining_percent: Number(src.reset_credit_policy?.min_weekly_remaining_percent ?? 20),
-      max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
-      min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
-    },
+    reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
     routing_policy: src.routing_policy ?? prefsData?.routing_policy,
     prefs_scope: "global",
     session_key: null,
@@ -443,6 +461,16 @@ let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let confirmResetOpen = false;
 let redeemingCredit = false;
+let lastRedeemError: string | null = null;
+let selectedCreditId = "";
+let tiboData: TiboMonitorPayload | null = null;
+let tiboChecking = false;
+let accountPoolData: AccountPoolPayload | null = null;
+let accountPoolError: string | null = null;
+let accountPoolLoading = false;
+let accountBusy = false;
+let loginPollTimer: number | null = null;
+let lastNotifiedLoginTs: number | null = null;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
 let updateStatus: UpdateStatusPayload | null = null;
 let checkingUpdate = false;
@@ -611,6 +639,7 @@ function renderShell(): void {
               </span>
             </div>
             <div class="controls">
+              ${renderGithubButton()}
               ${renderLangButton()}
               <button type="button" class="btn" id="auto" aria-pressed="${autoRefresh}">${escapeHtml(autoRefresh ? t("autoOn") : t("autoOff"))}</button>
               <button type="button" class="btn" id="refresh">${ICONS.refresh}<span>${escapeHtml(t("refresh"))}</span></button>
@@ -866,14 +895,17 @@ function syncOrchDraftFromDom(): void {
   }
   const chk = document.getElementById("d-auto-credit-chk") as HTMLInputElement | null;
   if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
-  const v5 = (document.getElementById("d-cond-5h") as HTMLInputElement | null)?.value;
-  if (v5 !== undefined && v5 !== "" && Number.isFinite(Number(v5))) draftPrefs.reset_credit_policy.min_5h_remaining_percent = Number(v5);
-  const v7 = (document.getElementById("d-cond-7d") as HTMLInputElement | null)?.value;
-  if (v7 !== undefined && v7 !== "" && Number.isFinite(Number(v7))) draftPrefs.reset_credit_policy.min_weekly_remaining_percent = Number(v7);
-  const vh = (document.getElementById("d-cond-hours") as HTMLInputElement | null)?.value;
-  if (vh !== undefined && vh !== "" && Number.isFinite(Number(vh))) draftPrefs.reset_credit_policy.max_hours_to_weekly_reset = Number(vh);
   const vr = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value;
   if (vr !== undefined && vr !== "" && Number.isFinite(Number(vr))) draftPrefs.reset_credit_policy.min_reset_credits_reserve = Number(vr);
+  const vg = (document.getElementById("d-guard-5h-pct") as HTMLInputElement | null)?.value;
+  if (vg !== undefined && vg !== "" && Number.isFinite(Number(vg))) draftPrefs.quota_guard_5h_min_remaining_percent = Number(vg);
+  const tiboChk = document.getElementById("d-tibo-enable-chk") as HTMLInputElement | null;
+  if (tiboChk) draftPrefs.tibo_monitor_enabled = tiboChk.checked;
+  const rotChk = document.getElementById("d-acc-rotation-chk") as HTMLInputElement | null;
+  if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
+  const cardSel = document.getElementById("d-credit-select") as HTMLSelectElement | null;
+  if (cardSel) selectedCreditId = cardSel.value;
+  syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "d");
 }
 
 function renderOrchestration(): void {
@@ -1001,6 +1033,14 @@ function renderOrchestration(): void {
   </div>`;
 
   host.innerHTML = `<div class="orch-grid">
+    <section class="fg-shell section" style="grid-column: 1 / -1;">
+      ${renderAccountPoolPanel(accountPoolData, draftPrefs.account_rotation_enabled !== false, accountBusy, "d", {
+        activeQuota: quotaData,
+        error: accountPoolError,
+        loading: accountPoolLoading,
+      })}
+    </section>
+
     <section class="fg-shell section">
       <div class="section-head" style="flex-wrap:wrap;gap:8px;">
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
@@ -1034,12 +1074,52 @@ function renderOrchestration(): void {
           ? `<div class="quota-grid">${renderQuotaWindow(t("quota5h"), quotaData.primary, false)}${renderQuotaWindow(t("quotaWeekly"), quotaData.secondary, true)}</div>`
           : `<p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>`
       }
+      ${
+        quotaData?.quota_guard?.paused
+          ? `<div class="guard-banner is-paused" role="status">${escapeHtml(t("sbQuotaGuardPausedBanner", {
+              rem: quotaData.quota_guard.primary_remaining_percent ?? 0,
+              pct: quotaData.quota_guard.threshold_percent ?? 5,
+              reset: quotaData.quota_guard.resets_at_iso || String(quotaData.quota_guard.resets_at || "—"),
+            }))}</div>`
+          : ""
+      }
       <div class="orch-credit-row">
-        <span class="mono tabular" style="font-size:12.5px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <span class="mono tabular" style="font-size:12.5px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+          ${renderTiboSaysBadge(tiboData)}
+        </div>
         <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
           <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
         </button>
       </div>
+      ${
+        (quotaData?.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown").length >= 2
+          ? `<div class="orch-field">
+              <label for="d-credit-select">${escapeHtml(t("sbCreditSelectCard"))}</label>
+              <select id="d-credit-select" class="orch-select">
+                <option value="" ${!selectedCreditId ? "selected" : ""}>${escapeHtml(t("sbCreditAutoSelect"))}</option>
+                ${(quotaData?.reset_credits || [])
+                  .filter((c) => c.status === "available" || c.status === "unknown")
+                  .map((c, idx) => `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`)}</option>`)
+                  .join("")}
+              </select>
+            </div>`
+          : ""
+      }
+      ${
+        quotaData?.reset_eligible_hint === false
+          ? `<div class="credit-hint-box">${escapeHtml(t("sbCreditNotExhaustedHint"))}</div>`
+          : ""
+      }
+      ${
+        pendingRedeemKey && !redeemingCredit
+          ? `<div class="credit-hint-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+              <span>${escapeHtml(t("sbCreditRetryPendingHint"))}</span>
+              <button type="button" class="btn btn-subtle" id="d-clear-pending-redeem" style="height:24px;padding:0 8px;font-size:11px;flex:none;">${escapeHtml(t("sbCreditClearPending"))}</button>
+            </div>`
+          : ""
+      }
+      ${lastRedeemError ? `<div class="credit-error-box">${escapeHtml(lastRedeemError)}</div>` : ""}
       ${
         confirmResetOpen
           ? `<div class="orch-confirm">
@@ -1051,30 +1131,46 @@ function renderOrchestration(): void {
             </div>`
           : ""
       }
+      <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
+      <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) }))}</p>
+      <div class="orch-field">
+        <label for="d-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
+        <input id="d-guard-5h-pct" class="orch-input mono tabular" type="number" min="0" max="50" step="1" value="${Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5)}" />
+      </div>
       <div class="orch-subhead">${escapeHtml(t("sbAutoCreditTitle"))}</div>
       <label class="orch-check">
         <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
         <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
       </label>
-      <p class="orch-desc">${escapeHtml(t("sbAutoCreditAndHint"))}</p>
-      <div class="orch-form-2">
-        <div class="orch-field">
-          <label for="d-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
-          <input id="d-cond-5h" class="orch-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_5h_remaining_percent}" />
-        </div>
-        <div class="orch-field">
-          <label for="d-cond-7d">${escapeHtml(t("sbCondWeeklyRem"))}</label>
-          <input id="d-cond-7d" class="orch-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_weekly_remaining_percent}" />
-        </div>
-        <div class="orch-field">
-          <label for="d-cond-hours">${escapeHtml(t("sbCondWeeklyHours"))}</label>
-          <input id="d-cond-hours" class="orch-input mono tabular" type="number" min="0" max="168" step="0.5" value="${pol.max_hours_to_weekly_reset}" />
-        </div>
-        <div class="orch-field">
-          <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-          <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-        </div>
-      </div>
+      ${
+        pol.allow_model_auto_use
+          ? `<div class="orch-field">
+              <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+              <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+            </div>
+            <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
+            ${renderResetScenarioBuilder(pol.scenarios, "d")}`
+          : ""
+      }
+      <div class="orch-subhead">${escapeHtml(t("tiboMonitorTitle"))}</div>
+      <label class="orch-check">
+        <input type="checkbox" id="d-tibo-enable-chk" ${draftPrefs.tibo_monitor_enabled !== false ? "checked" : ""} />
+        <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
+      </label>
+      ${
+        draftPrefs.tibo_monitor_enabled !== false
+          ? `${renderTiboInsightsCard(tiboData)}
+            ${
+              tiboData?.checked_at
+                ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(tiboData.ok ? (tiboData.has_alert ? t("tiboAlertTag") : t("tiboNoAlert")) : t("tiboFetchFailed"))}</p>`
+                : ""
+            }
+            <div class="controls" style="justify-content:flex-start;">
+              <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+              <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+            </div>`
+          : ""
+      }
       <div class="orch-foot">
         <button type="button" class="btn btn-primary" id="d-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
       </div>
@@ -1266,7 +1362,12 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     ? snap.history.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
     : snap.history;
   const primary = scopedActive[0];
-  const lastHistory = scopedHistory[0];
+  const rawLastHistory = scopedHistory[0];
+  const lastHistory =
+    rawLastHistory &&
+    isQuotaFailureRecovered(rawLastHistory, quotaData, Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5))
+      ? undefined
+      : rawLastHistory;
   const phase = resolveOrbPhase(
     Boolean(primary),
     primary ? primary.status : lastHistory?.status,
@@ -1814,6 +1915,7 @@ async function fetchQuota(force = false): Promise<void> {
     if (data) {
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+      if (snapshot) updateOrbHero(snapshot);
     }
   } catch {
     // Quota endpoint is best-effort.
@@ -1940,6 +2042,235 @@ root.addEventListener("click", async (event) => {
     toggleLang();
     return;
   }
+  if (button.dataset.openUrl) {
+    await openExternalLink(app, button.dataset.openUrl);
+    return;
+  }
+  if (button.id === "d-tibo-check-now") {
+    triggerButtonSpin(button);
+    await fetchDashboardTiboStatus(true);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.dataset.accCopyUrl) {
+    await copyWithFeedback(button.dataset.accCopyUrl, t("accLoginCopyUrl"));
+    flashCopyButton(button);
+    return;
+  }
+  if (button.dataset.accBrowserLogin === "d") {
+    accountBusy = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts_import",
+        arguments: { browser_login: true },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) {
+          accountPoolData = data.pool;
+          syncDashboardLoginPolling(data.pool);
+        }
+        showToast(t("accLoginStartedToast"));
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.accLoginCancel === "d") {
+    accountBusy = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts_import",
+        arguments: { cancel_login: true },
+      });
+      const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+      if (data?.pool) {
+        accountPoolData = data.pool;
+        syncDashboardLoginPolling(data.pool);
+      }
+      showToast(t("accLoginCancelledToast"));
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.accRefresh === "d") {
+    triggerButtonSpin(button);
+    await Promise.allSettled([fetchQuota(true), fetchDashboardAccountPool()]);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.dataset.accBest === "d") {
+    accountBusy = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: "__best__" } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accSwitchedBestToast", { label: data?.active_account?.label || "" }));
+        await fetchQuota(true);
+        await fetchDashboardAccountPool();
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("refreshFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.accSwitch === "d") {
+    const accId = button.dataset.accId;
+    if (!accId) return;
+    accountBusy = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: accId } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accSwitchedToast", { label: data?.active_account?.label || accId }));
+        await fetchQuota(true);
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("refreshFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.accRemove === "d") {
+    const accId = button.dataset.accId;
+    if (!accId) return;
+    accountBusy = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_remove", arguments: { account_id: accId } });
+      const err = extractToolError(res);
+      if (err) showToast(err, true);
+      else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accRemovedToast"));
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.id === "d-clear-pending-redeem") {
+    savePendingRedeemKey(null);
+    lastRedeemError = null;
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.rcAddSc === "d") {
+    syncOrchDraftFromDom();
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length < 12) {
+      list.push({
+        id: `sc-${Date.now().toString(36)}`,
+        name: "",
+        enabled: true,
+        priority: 1,
+        conditions: [defaultConditionForMetric("primary_remaining_percent", 1)],
+      });
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.rcPreset && button.dataset.rcPrefix === "d") {
+    syncOrchDraftFromDom();
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length < 12) {
+      if (button.dataset.rcPreset === "5h") {
+        list.push({
+          id: `sc-5h-${Date.now().toString(36)}`,
+          name: "5h",
+          enabled: true,
+          priority: 1,
+          conditions: [{ metric: "primary_remaining_percent", op: "lte", value: 0, priority: 1 }],
+        });
+      } else {
+        list.push({
+          id: `sc-7d-${Date.now().toString(36)}`,
+          name: "7d",
+          enabled: true,
+          priority: 1,
+          conditions: [
+            { metric: "secondary_remaining_percent", op: "lte", value: 10, priority: 1 },
+            { metric: "hours_to_weekly_reset", op: "lte", value: 24, priority: 2 },
+          ],
+        });
+      }
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.rcDelSc === "d") {
+    syncOrchDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length > 1 && sIdx >= 0 && sIdx < list.length) {
+      list.splice(sIdx, 1);
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.rcAddCond === "d") {
+    syncOrchDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions.length < 8) {
+      const used = new Set(sc.conditions.map((c) => c.metric));
+      const order: ResetCreditMetric[] = [
+        "primary_remaining_percent",
+        "secondary_remaining_percent",
+        "hours_to_weekly_reset",
+        "hours_to_5h_reset",
+        "ordinary_usage_blocked",
+        "reset_credits_available",
+      ];
+      const nextMetric = order.find((m) => !used.has(m)) || "primary_remaining_percent";
+      sc.conditions.push(defaultConditionForMetric(nextMetric));
+      renderOrchestration();
+    }
+    return;
+  }
+  if (button.dataset.rcDelCond === "d") {
+    syncOrchDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const cIdx = Number(button.dataset.condIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions.length > 1 && cIdx >= 0 && cIdx < sc.conditions.length) {
+      sc.conditions.splice(cIdx, 1);
+      renderOrchestration();
+    }
+    return;
+  }
   if (button.dataset.tab) {
     activeTab = button.dataset.tab as Tab;
     renderShell();
@@ -1949,6 +2280,8 @@ root.addEventListener("click", async (event) => {
       renderOrchestration();
       if (!modelsData) void fetchSystem().then(() => renderOrchestration());
       void fetchPrefs();
+      if (!tiboData) void fetchDashboardTiboStatus(false);
+      void fetchDashboardAccountPool();
     }
     return;
   }
@@ -1998,36 +2331,46 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "d-save-credit-policy") {
-    const allow = (document.getElementById("d-auto-credit-chk") as HTMLInputElement | null)?.checked ?? false;
-    const raw5h = (document.getElementById("d-cond-5h") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const raw7d = (document.getElementById("d-cond-7d") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const rawHours = (document.getElementById("d-cond-hours") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const rawReserve = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value?.trim() ?? "";
-    if (!raw5h || !raw7d || !rawHours || !rawReserve) {
-      showToast(t("sbSaveFailed"));
-      return;
-    }
-    const min5h = Number(raw5h);
-    const min7d = Number(raw7d);
-    const maxHours = Number(rawHours);
-    const reserve = Number(rawReserve);
+    syncOrchDraftFromDom();
+    const pol = draftPrefs.reset_credit_policy;
+    const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
+    const reserve = Number(pol.min_reset_credits_reserve);
+    const scenarios = pol.scenarios.map((sc, idx) => ({
+      id: sc.id || `sc-${idx + 1}`,
+      name: (sc.name || "").trim(),
+      enabled: sc.enabled !== false,
+      priority: Math.max(1, Math.min(99, Math.round(Number(sc.priority ?? 1)) || 1)),
+      conditions: sc.conditions.map((c) => ({
+        metric: c.metric,
+        op: c.op,
+        value: Number(c.value),
+        priority: Math.max(1, Math.min(99, Math.round(Number(c.priority ?? 1)) || 1)),
+      })),
+    }));
+    const validScenarios =
+      scenarios.length > 0 &&
+      scenarios.every(
+        (sc) =>
+          sc.conditions.length > 0 &&
+          sc.conditions.every((c) => Number.isFinite(c.value) && c.value >= 0 && c.value <= 1000),
+      );
     if (
-      !Number.isFinite(min5h) || min5h < 0 || min5h > 100 ||
-      !Number.isFinite(min7d) || min7d < 0 || min7d > 100 ||
-      !Number.isFinite(maxHours) || maxHours < 0 || maxHours > 168 ||
-      !Number.isFinite(reserve) || reserve < 0 || reserve > 20
+      !validScenarios ||
+      !Number.isFinite(reserve) || reserve < 0 || reserve > 20 ||
+      !Number.isFinite(guardPct) || guardPct < 0 || guardPct > 50
     ) {
-      showToast(t("sbSaveFailed"));
+      showToast(t("sbScenarioEmptyErr"));
       return;
     }
     await saveDashboardPrefs(
       {
+        quota_guard_5h_min_remaining_percent: Math.round(guardPct),
+        tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
+        account_rotation_enabled: draftPrefs.account_rotation_enabled !== false,
         reset_credit_policy: {
-          allow_model_auto_use: allow,
-          min_5h_remaining_percent: Math.round(min5h),
-          min_weekly_remaining_percent: Math.round(min7d),
-          max_hours_to_weekly_reset: maxHours,
+          allow_model_auto_use: Boolean(pol.allow_model_auto_use),
           min_reset_credits_reserve: Math.round(reserve),
+          scenarios,
         },
       },
       { accountOnly: true },
@@ -2103,11 +2446,14 @@ root.addEventListener("click", async (event) => {
         ? ["orb-hero", "overview-quota", "overview-kpis", "overview-chart"]
         : activeTab === "timeline"
           ? ["tab-timeline"]
-          : ["tab-system"];
+          : activeTab === "orchestration"
+            ? ["tab-orchestration"]
+            : ["tab-system"];
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
         fetchTelemetry(),
         fetchQuota(true),
+        fetchDashboardAccountPool(),
         activeTab === "system" ? fetchSystem() : Promise.resolve(),
       ]);
     });
@@ -2228,9 +2574,15 @@ document.addEventListener("visibilitychange", () => {
 });
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<TelemetrySnapshot>(result);
+  const data = extractStructuredPayload<TelemetrySnapshot & { account_pool?: AccountPoolPayload | null }>(result);
   if (data) {
     snapshot = data;
+    if (data.account_pool) {
+      accountPoolData = data.account_pool;
+      accountPoolError = null;
+      syncDashboardLoginPolling(data.account_pool);
+      if (activeTab === "orchestration") renderOrchestration();
+    }
     renderOverview();
     renderTimeline();
   }
@@ -2249,6 +2601,7 @@ void fetchTelemetry();
 void fetchHealth();
 void fetchQuota(false);
 void fetchPrefs();
+void fetchDashboardAccountPool();
 
 async function checkPluginUpdate(silent = false): Promise<void> {
   if (checkingUpdate || applyingUpdate) return;
@@ -2352,8 +2705,17 @@ async function saveDashboardPrefs(
       if (options.accountOnly) {
         prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         prefsData.auto_check_update = normalized.auto_check_update;
+        prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+        prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+        prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
         draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         draftPrefs.auto_check_update = normalized.auto_check_update;
+        draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+        draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+        draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
+        void fetchQuota(false);
+        void fetchDashboardTiboStatus(false);
+        void fetchDashboardAccountPool();
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
@@ -2376,21 +2738,102 @@ async function saveDashboardPrefs(
   }
 }
 
+function syncDashboardLoginPolling(pool: AccountPoolPayload | null): void {
+  const pl = pool?.pending_login;
+  if (pl?.active) {
+    if (loginPollTimer === null) {
+      loginPollTimer = window.setInterval(() => {
+        if (!document.hidden) void fetchDashboardAccountPool();
+      }, 1500);
+    }
+    return;
+  }
+  if (loginPollTimer !== null) {
+    window.clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+  if (pl && pl.started_at && pl.started_at !== lastNotifiedLoginTs) {
+    if (pl.status === "completed" && pl.completed_account_label) {
+      lastNotifiedLoginTs = pl.started_at;
+      showToast(
+        pl.updated_existing
+          ? t("accLoginUpdatedToast", { label: pl.completed_account_label })
+          : t("accLoginSuccessToast", { label: pl.completed_account_label }),
+      );
+    } else if (pl.status === "failed" && pl.error) {
+      lastNotifiedLoginTs = pl.started_at;
+      showToast(t("accLoginFailedToast", { reason: pl.error }), true);
+    }
+  }
+}
+
+async function fetchDashboardAccountPool(): Promise<void> {
+  accountPoolLoading = true;
+  try {
+    const res = await app.callServerTool({ name: "codex_app_accounts_status", arguments: {} });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      accountPoolError = toolErr;
+    } else {
+      const data = extractStructuredPayload<AccountPoolPayload>(res);
+      if (data) {
+        accountPoolData = data;
+        accountPoolError = null;
+        syncDashboardLoginPolling(data);
+      }
+    }
+  } catch (err) {
+    accountPoolError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    accountPoolLoading = false;
+    if (activeTab === "orchestration") renderOrchestration();
+  }
+}
+
+async function fetchDashboardTiboStatus(force = false): Promise<void> {
+  if (tiboChecking) return;
+  tiboChecking = true;
+  if (activeTab === "orchestration") renderOrchestration();
+  try {
+    const res = await app.callServerTool({ name: "codex_app_tibo_status", arguments: { force } });
+    const data = extractStructuredPayload<TiboMonitorPayload>(res);
+    if (data) tiboData = data;
+  } catch {
+    // Ignore transient monitor errors.
+  } finally {
+    tiboChecking = false;
+    if (activeTab === "orchestration") renderOrchestration();
+  }
+}
+
 async function redeemDashboardResetCredit(): Promise<void> {
   if (redeemingCredit) return;
+  syncOrchDraftFromDom();
   if (!pendingRedeemKey) {
     const key = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : `reset-${Date.now()}-${Math.random().toString(16).slice(2, 10)}`;
     savePendingRedeemKey(key);
   }
+  lastRedeemError = null;
   redeemingCredit = true;
   renderOrchestration();
   try {
+    const args: Record<string, unknown> = { idempotency_key: pendingRedeemKey };
+    if (selectedCreditId) args.credit_id = selectedCreditId;
     const res = await app.callServerTool({
       name: "codex_app_consume_reset_credit",
-      arguments: { idempotency_key: pendingRedeemKey },
+      arguments: args,
     });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      lastRedeemError = t("sbCreditRedeemError", { reason: toolErr });
+      if (/approval|denied|permission|unknown tool|invalid/i.test(toolErr)) {
+        savePendingRedeemKey(null);
+      }
+      showToast(lastRedeemError, true);
+      return;
+    }
     const data = extractStructuredPayload<ConsumeResetCreditPayload>(res);
     if (data?.quota) {
       quotaData = data.quota;
@@ -2400,21 +2843,31 @@ async function redeemDashboardResetCredit(): Promise<void> {
     const outcome = data?.outcome || "";
     if (outcome === "reset") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeReset"));
     } else if (outcome === "nothingToReset") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeNothing"));
     } else if (outcome === "noCredit") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeNone"));
     } else if (outcome === "alreadyRedeemed") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeAlready"));
     } else {
-      showToast(t("refreshFailed"));
+      lastRedeemError = t("sbCreditRedeemError", { reason: outcome || "Unexpected empty response" });
+      showToast(lastRedeemError, true);
     }
-  } catch {
-    showToast(t("refreshFailed"));
+  } catch (err) {
+    const reason = extractToolError(null, err) || t("refreshFailed");
+    lastRedeemError = t("sbCreditRedeemError", { reason });
+    if (/approval|denied|permission|unknown tool|not found|rejected/i.test(reason)) {
+      savePendingRedeemKey(null);
+    }
+    showToast(lastRedeemError, true);
   } finally {
     redeemingCredit = false;
     confirmResetOpen = false;
@@ -2429,8 +2882,55 @@ root.addEventListener("change", (event) => {
     void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;
   }
+  if (target.id === "d-acc-rotation-chk") {
+    void saveDashboardPrefs({ account_rotation_enabled: (target as HTMLInputElement).checked }, { accountOnly: true });
+    return;
+  }
+  if (target.dataset.accPri === "d") {
+    const accId = target.dataset.accId;
+    const pri = Math.max(1, Math.min(99, Math.round(Number(target.value)) || 1));
+    if (accId) {
+      accountBusy = true;
+      renderOrchestration();
+      void (async () => {
+        try {
+          const res = await app.callServerTool({
+            name: "codex_app_accounts_remove",
+            arguments: { account_id: accId, priority: pri },
+          });
+          const err = extractToolError(res);
+          if (err) showToast(err, true);
+          else {
+            const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+            if (data?.pool) accountPoolData = data.pool;
+            showToast(t("accRemovedToast"));
+          }
+        } catch (err) {
+          showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+        } finally {
+          accountBusy = false;
+          renderOrchestration();
+        }
+      })();
+    }
+    return;
+  }
   if (activeTab !== "orchestration") return;
   syncOrchDraftFromDom();
+  if (target.id === "d-auto-credit-chk" || target.id === "d-tibo-enable-chk") {
+    renderOrchestration();
+    return;
+  }
+  if (target.dataset.rcMetric === "d") {
+    const sIdx = Number(target.dataset.scIdx);
+    const cIdx = Number(target.dataset.condIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions[cIdx]) {
+      sc.conditions[cIdx] = defaultConditionForMetric(target.value as ResetCreditMetric, sc.conditions[cIdx].priority);
+      renderOrchestration();
+    }
+    return;
+  }
   if (target.id === "d-manual-model") {
     const sup = getOrchSupportedEfforts(target.value);
     if (draftPrefs.manual_reasoning_effort && !sup.includes(draftPrefs.manual_reasoning_effort)) {

@@ -30,6 +30,10 @@ DEFAULT_PREFS = {
     "block_high_cost_models": True,
     "auto_check_update": False,
     "sidebar_default_view": "all",
+    "quota_guard_5h_min_remaining_percent": 5,
+    "tibo_monitor_enabled": True,
+    "account_rotation_enabled": True,
+    "codex_accounts": [],
     "orchestration_note": "",
     "reset_credit_policy": {
         "allow_model_auto_use": False,
@@ -37,6 +41,7 @@ DEFAULT_PREFS = {
         "min_weekly_remaining_percent": 20,
         "max_hours_to_weekly_reset": 24,
         "min_reset_credits_reserve": 0,
+        "scenarios": [],
     },
     "session_overrides": {},
 }
@@ -44,12 +49,69 @@ SESSION_PREF_FIELDS = {
     "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
     "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
 }
-ACCOUNT_PREF_FIELDS = {"reset_credit_policy", "auto_check_update", "sidebar_default_view"}
+ACCOUNT_PREF_FIELDS = {
+    "reset_credit_policy",
+    "auto_check_update",
+    "sidebar_default_view",
+    "quota_guard_5h_min_remaining_percent",
+    "tibo_monitor_enabled",
+    "account_rotation_enabled",
+    "codex_accounts",
+}
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 _MAX_SESSION_OVERRIDES = 4096
 
 _EFFORT_SCHEMA = {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]}
 _PERCENT_SCHEMA = {"type": "number", "minimum": 0, "maximum": 100}
+RESET_CREDIT_CONDITION_METRICS = (
+    "primary_remaining_percent",
+    "secondary_remaining_percent",
+    "hours_to_5h_reset",
+    "hours_to_weekly_reset",
+    "reset_credits_available",
+    "ordinary_usage_blocked",
+)
+RESET_CREDIT_CONDITION_OPS = ("lte", "lt", "gte", "gt", "eq")
+_PRIORITY_SCHEMA = {"type": "integer", "minimum": 1, "maximum": 99}
+_RESET_CREDIT_CONDITION_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["metric", "op", "value"],
+    "properties": {
+        "metric": {"type": "string", "enum": list(RESET_CREDIT_CONDITION_METRICS)},
+        "op": {"type": "string", "enum": list(RESET_CREDIT_CONDITION_OPS)},
+        "value": {"type": "number", "minimum": 0, "maximum": 1000},
+        "priority": _PRIORITY_SCHEMA,
+    },
+}
+_RESET_CREDIT_SCENARIO_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["conditions"],
+    "properties": {
+        "id": {"type": "string"},
+        "name": {"type": "string"},
+        "enabled": {"type": "boolean"},
+        "priority": _PRIORITY_SCHEMA,
+        "conditions": {
+            "type": "array",
+            "maxItems": 8,
+            "items": _RESET_CREDIT_CONDITION_SCHEMA,
+        },
+    },
+}
+_CODEX_ACCOUNT_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["id", "label"],
+    "properties": {
+        "id": {"type": "string"},
+        "label": {"type": "string"},
+        "codex_home": {"type": "string"},
+        "enabled": {"type": "boolean"},
+        "priority": _PRIORITY_SCHEMA,
+    },
+}
 PREFS_UPDATE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
@@ -69,6 +131,14 @@ PREFS_UPDATE_SCHEMA = {
         "block_high_cost_models": {"type": "boolean"},
         "auto_check_update": {"type": "boolean"},
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
+        "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
+        "tibo_monitor_enabled": {"type": "boolean"},
+        "account_rotation_enabled": {"type": "boolean"},
+        "codex_accounts": {
+            "type": "array",
+            "maxItems": 16,
+            "items": _CODEX_ACCOUNT_SCHEMA,
+        },
         "orchestration_note": {"type": "string"},
         "reset_credit_policy": {
             "type": "object",
@@ -79,6 +149,11 @@ PREFS_UPDATE_SCHEMA = {
                 "min_weekly_remaining_percent": _PERCENT_SCHEMA,
                 "max_hours_to_weekly_reset": {"type": "number", "minimum": 0},
                 "min_reset_credits_reserve": {"type": "integer", "minimum": 0},
+                "scenarios": {
+                    "type": "array",
+                    "maxItems": 12,
+                    "items": _RESET_CREDIT_SCENARIO_SCHEMA,
+                },
             },
         },
     },
@@ -102,7 +177,15 @@ _V1_PREFS_SCHEMA = {
     "properties": {
         **{
             key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
-            if key not in {"auto_effort_by_stage", "codex_enabled", "sidebar_default_view"}
+            if key not in {
+                "auto_effort_by_stage",
+                "codex_enabled",
+                "sidebar_default_view",
+                "quota_guard_5h_min_remaining_percent",
+                "tibo_monitor_enabled",
+                "account_rotation_enabled",
+                "codex_accounts",
+            }
         },
         "auto_effort_by_tier": {
             "type": "object",
@@ -120,6 +203,7 @@ _SCHEMA_TYPES = {
     "integer": (int,),
     "number": (int, float),
     "object": (dict,),
+    "array": (list,),
 }
 
 
@@ -130,11 +214,20 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
     if kind == "object":
         current = {} if current is None else current
         properties = schema["properties"]
+        for req in schema.get("required", ()):
+            if req not in updates and req not in current:
+                raise ValueError(f"{field}.{req} is required.")
         for key, value in updates.items():
             if key not in properties:
                 raise ValueError(f"Unknown preference: {field}.{key}")
             current[key] = _merge(current.get(key), value, properties[key], f"{field}.{key}")
         return current
+    if kind == "array":
+        max_items = schema.get("maxItems")
+        if max_items is not None and len(updates) > max_items:
+            raise ValueError(f"{field} cannot contain more than {max_items} items.")
+        item_schema = schema["items"]
+        return [_merge(None, item, item_schema, f"{field}[{idx}]") for idx, item in enumerate(updates)]
     if "enum" in schema and updates not in schema["enum"]:
         raise ValueError(f"{field} must be one of {', '.join(schema['enum'])}.")
     if (

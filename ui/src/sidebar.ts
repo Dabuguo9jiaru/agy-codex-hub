@@ -5,25 +5,40 @@ import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
   copyWithFeedback,
+  defaultConditionForMetric,
   escapeHtml,
   extractStructuredPayload,
+  extractToolError,
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
+  isQuotaFailureRecovered,
+  normalizeResetCreditPolicy,
+  openExternalLink,
   openFileInAuxPane,
+  renderAccountPoolPanel,
   renderFileChips,
+  renderGithubButton,
   renderLangButton,
+  renderResetScenarioBuilder,
+  renderTiboInsightsCard,
+  renderTiboSaysBadge,
   shortCwd,
   showToast,
+  syncResetScenariosFromDom,
   triggerButtonSpin,
+  type AccountPoolPayload,
   type ConsumeResetCreditPayload,
   type ModelListPayload,
   type QuotaPayload,
   type QuotaWindow,
+  type ResetCreditMetric,
   type TelemetryRecord,
   type TelemetrySnapshot,
+  type TiboMonitorPayload,
   type UserPrefsPayload,
 } from "./shared.js";
 
@@ -43,29 +58,89 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     review: "medium",
   },
   block_high_cost_models: true,
+  quota_guard_5h_min_remaining_percent: 5,
+  tibo_monitor_enabled: true,
+  account_rotation_enabled: true,
   orchestration_note: "",
-  reset_credit_policy: {
+  reset_credit_policy: normalizeResetCreditPolicy({
     allow_model_auto_use: false,
     min_5h_remaining_percent: 10,
     min_weekly_remaining_percent: 20,
     max_hours_to_weekly_reset: 24,
     min_reset_credits_reserve: 0,
-  },
+    scenarios: [],
+  }),
 };
 
 const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
-html, body { width: 100%; max-width: 100%; overflow-x: hidden; }
-body { padding: 10px; box-sizing: border-box; }
+html, body {
+  width: 100%; max-width: 100%;
+  height: 100%; min-height: 100%;
+  margin: 0; padding: 0;
+  overflow: hidden;
+  box-sizing: border-box;
+}
+body {
+  padding: 8px;
+  display: flex; flex-direction: column;
+}
+#app {
+  flex: 1 1 auto; min-height: 0; height: 100%;
+  display: flex; flex-direction: column;
+}
 .sb-card {
-  display: grid; grid-template-columns: minmax(0, 1fr); gap: 11px; padding: 13px 14px;
+  flex: 1 1 auto; min-height: 0; height: 100%;
+  display: flex; flex-direction: column; gap: 10px; padding: 12px 13px;
   width: 100%; max-width: 100%; box-sizing: border-box; overflow: hidden;
 }
 .sb-card > * { min-width: 0; }
 .sb-head {
+  flex: none;
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
   gap: 8px 10px; padding-bottom: 9px; border-bottom: 1px solid var(--fg-border);
 }
+.sb-scroll-body {
+  flex: 1 1 auto; min-height: 0;
+  display: flex; flex-direction: column; gap: 10px;
+  overflow-y: auto; overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding-right: 2px;
+}
+.sb-scroll-body > * { flex-shrink: 0; min-width: 0; }
+.sb-scroll-body::-webkit-scrollbar { width: 5px; }
+.sb-scroll-body::-webkit-scrollbar-track { background: transparent; }
+.sb-scroll-body::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--fg-muted) 28%, transparent);
+  border-radius: 999px;
+}
+.sb-scroll-body::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--fg-muted) 48%, transparent);
+}
+#sb-tibo-alert-host:empty, #sb-quota-guard-host:empty, #sb-drawer-host:empty,
+#sb-view-banner-host:empty, #sb-progress:empty, #sb-steps:empty, #sb-files:empty, #sb-err:empty {
+  display: none;
+}
+.sb-tibo-alert {
+  display: grid; gap: 7px; padding: 9px 10px; border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface));
+}
+.sb-tibo-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+}
+.sb-tibo-tag {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: 11px; font-weight: 700; color: var(--fg-accent);
+}
+.sb-tibo-age { font-size: 10.5px; color: var(--fg-subtle); }
+.sb-tibo-text {
+  font-size: 11.5px; line-height: 1.45; color: var(--fg-text);
+  overflow-wrap: anywhere; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.sb-tibo-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.sb-tibo-actions .btn { height: 23px; padding: 0 8px; font-size: 11px; }
 .sb-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .sb-head-right {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
@@ -126,6 +201,7 @@ body { padding: 10px; box-sizing: border-box; }
   min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
   font-size: 11px; font-weight: 600; background: var(--fg-surface-2); color: var(--fg-muted);
 }
+.sb-badge[hidden], .phase-pill[hidden], [hidden] { display: none !important; }
 .phase-pill {
   display: inline-flex; align-items: center; gap: 4px;
   height: 22px; padding: 0 8px; border-radius: 999px;
@@ -349,7 +425,7 @@ body { padding: 10px; box-sizing: border-box; }
   white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word;
 }
 
-.dot-progress { display: flex; align-items: center; gap: 6px; padding: 2px 0; min-width: 0; }
+.dot-progress { display: flex; align-items: center; gap: 8px; padding: 2px 0; min-width: 0; }
 .dot-pill {
   height: 6px; border-radius: 999px; background: var(--fg-text); opacity: 0.78;
   transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
@@ -358,6 +434,27 @@ body { padding: 10px; box-sizing: border-box; }
 .dot-pill.is-failed { background: var(--fg-err); opacity: 0.86; }
 .dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
 .dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
+.dot-progress-num {
+  flex: none; font-size: 10.5px; font-weight: 650; color: var(--fg-muted); white-space: nowrap;
+}
+.sb-exec-panel {
+  flex: 1 1 auto; display: flex; flex-direction: column; gap: 9px;
+  padding: 10px 11px; border-radius: 10px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  min-width: 0;
+}
+.sb-exec-head {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 6px 8px; padding-bottom: 8px; border-bottom: 1px solid var(--fg-border);
+}
+.sb-exec-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.sb-exec-head-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.sb-exec-head .btn {
+  height: 22px; padding: 0 8px; border-radius: 999px; font-size: 10.5px; font-weight: 600;
+}
+.sb-exec-title { font-size: 12px; font-weight: 650; color: var(--fg-text); }
+.sb-task-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.sb-task-tags:empty { display: none; }
 
 .step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
 .step-item {
@@ -384,6 +481,7 @@ body { padding: 10px; box-sizing: border-box; }
   color: var(--fg-err); font-size: 11.5px; overflow-wrap: anywhere;
 }
 .sb-foot {
+  margin-top: auto;
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
   padding-top: 9px; border-top: 1px solid var(--fg-border);
   font-size: 11.5px; color: var(--fg-subtle); min-width: 0;
@@ -397,19 +495,91 @@ body { padding: 10px; box-sizing: border-box; }
 .sb-scope-select:focus { outline: none; border-color: var(--fg-accent); }
 `;
 
-const style = document.createElement("style");
+const existingStyle = document.getElementById("sb-bundle-style") as HTMLStyleElement | null;
+const style = existingStyle ?? document.createElement("style");
+style.id = "sb-bundle-style";
 style.textContent = SIDEBAR_CSS;
-document.head.append(style);
+if (!existingStyle) document.head.append(style);
+
+type HotSidebarState = {
+  app: App;
+  hostContext: ReturnType<App["getHostContext"]>;
+  sessionKey: string | null;
+  activeDrawer: "accounts" | "quota" | "model" | null;
+  telemetryViewMode: "session" | "all";
+  hasUserToggledView: boolean;
+  reloaded?: boolean;
+};
+
+const hotWin = window as unknown as {
+  __CODEX_SIDEBAR_HOT__?: HotSidebarState;
+  __CODEX_SIDEBAR_HASH__?: string;
+};
+const hotState = hotWin.__CODEX_SIDEBAR_HOT__;
+if (hotState) {
+  delete hotWin.__CODEX_SIDEBAR_HOT__;
+}
+const currentBuildHash =
+  hotWin.__CODEX_SIDEBAR_HASH__ ||
+  document.querySelector('meta[name="codex-ui-hash"]')?.getAttribute("content") ||
+  "";
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = new App({ name: "Codex Status", version: "2.3.0" }, {});
+const app = hotState?.app ?? new App({ name: "Codex Status", version: "2.4.0" }, {}, { autoResize: false });
+const lifecycleTimers: number[] = [];
+const lifecycleAbort = new AbortController();
+
+function cleanupSidebarLifecycle(): void {
+  for (const id of lifecycleTimers) {
+    window.clearInterval(id);
+  }
+  lifecycleTimers.length = 0;
+  if (loginPollTimer !== null) {
+    window.clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+  lifecycleAbort.abort();
+  orb?.destroy();
+  orb = null;
+}
 
 let snapshot: TelemetrySnapshot | null = null;
 let quotaData: QuotaPayload | null = null;
+let accountPoolData: AccountPoolPayload | null = null;
+let accountPoolError: string | null = null;
+let accountPoolLoading = false;
+let accountBusy = false;
+let loginPollTimer: number | null = null;
+let lastNotifiedLoginTs: number | null = null;
+let tiboData: TiboMonitorPayload | null = null;
+let tiboChecking = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
+let lastRedeemError: string | null = null;
+let selectedCreditId = "";
+let lastQuotaGuardKey = "";
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
+const SIDEBAR_SESSION_STORAGE = "codex_mcp_sidebar_session_key";
+const SIDEBAR_TEMP_OVERRIDE_STORAGE = "codex_mcp_sidebar_temp_override_key";
+
+function loadSessionStorageKey(storageKey: string): string | null {
+  try {
+    const val = window.sessionStorage.getItem(storageKey);
+    return val && val.trim() ? val.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function saveSessionStorageKey(storageKey: string, val: string | null): void {
+  try {
+    if (val && val.trim()) window.sessionStorage.setItem(storageKey, val.trim());
+    else window.sessionStorage.removeItem(storageKey);
+  } catch {
+    // Ignore storage errors in sandboxed frames.
+  }
+}
 
 function loadPendingRedeemKey(): string | null {
   try {
@@ -430,7 +600,7 @@ function savePendingRedeemKey(key: string | null): void {
   }
 }
 
-let activeDrawer: "quota" | "model" | null = null;
+let activeDrawer: "accounts" | "quota" | "model" | null = hotState?.activeDrawer ?? null;
 let confirmResetOpen = false;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
@@ -454,13 +624,14 @@ let inFlightSessionSave: {
   targetKey: string | null;
 } | null = null;
 type TelemetryViewMode = "session" | "all";
-let telemetryViewMode: TelemetryViewMode = "all";
-let hasUserToggledView = false;
-let hasAppliedDefaultView = false;
+let telemetryViewMode: TelemetryViewMode = hotState?.telemetryViewMode ?? "all";
+let hasUserToggledView = Boolean(hotState?.hasUserToggledView);
+let hasAppliedDefaultView = Boolean(hotState?.hasUserToggledView);
 let runningTipIndex = Math.floor(Math.random() * 9);
 let lastBannerSig = "";
 let displayedRecord: TelemetryRecord | null = null;
-let currentSessionKey: string | null = null;
+let dismissedRecordId: string | null = loadSessionStorageKey("codex_mcp_dismissed_record_id");
+let currentSessionKey: string | null = hotState?.sessionKey ?? loadSessionStorageKey(SIDEBAR_SESSION_STORAGE);
 
 function generateSessionKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -488,6 +659,11 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
       `This conversation has disabled Codex. Do NOT call any Codex execution tools; complete all tasks locally on Antigravity. If you call codex_list_models or codex_open_status, pass session_key="${key}".`,
     ].join("\n");
   }
+  const guard = quotaData?.quota_guard;
+  const guardLine =
+    guard?.paused
+      ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${guard.resets_at_iso || guard.resets_at || "unknown"}) | Do NOT call Codex execution tools until 5h quota resets; complete tasks locally on Antigravity. Re-check via codex_list_models after resets_at to resume.`
+      : "";
   const strat = p.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
   const modelSummary =
     p.mode === "manual"
@@ -496,7 +672,7 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
   const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
   return [
     `[Codex Session Config | session_key=${key}]`,
-    `codex_enabled=true | strategy=${strat} | ${trackClause} | ${modelSummary}${noteLine}`,
+    `codex_enabled=true | strategy=${strat} | ${trackClause} | ${modelSummary}${guardLine}${noteLine}`,
     `Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
   ].join("\n");
 }
@@ -537,14 +713,11 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     },
     block_high_cost_models: src.block_high_cost_models ?? true,
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
+    quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
+    tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
+    account_rotation_enabled: src.account_rotation_enabled !== false,
     orchestration_note: src.orchestration_note ?? "",
-    reset_credit_policy: {
-      allow_model_auto_use: Boolean(src.reset_credit_policy?.allow_model_auto_use),
-      min_5h_remaining_percent: Number(src.reset_credit_policy?.min_5h_remaining_percent ?? 10),
-      min_weekly_remaining_percent: Number(src.reset_credit_policy?.min_weekly_remaining_percent ?? 20),
-      max_hours_to_weekly_reset: Number(src.reset_credit_policy?.max_hours_to_weekly_reset ?? 24),
-      min_reset_credits_reserve: Number(src.reset_credit_policy?.min_reset_credits_reserve ?? 0),
-    },
+    reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
     routing_policy: src.routing_policy ?? prefsData?.routing_policy,
     prefs_scope: src.prefs_scope === "session" ? "session" : "global",
     session_key: src.session_key ?? null,
@@ -702,28 +875,21 @@ function renderEffectiveStatusBar(): void {
   if (!host) return;
   const isCustom = Boolean(prefsData.has_session_override);
   const isEnabled = prefsData.codex_enabled !== false;
-  const scopeLabel = isCustom ? t("sbSessionScopeCustom") : t("sbSessionScopeGlobal");
   const switchChip = isEnabled
     ? `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOn"))}</span>`
     : `<span class="sb-chip is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
+  const customScopeChip = isCustom
+    ? `<span class="sb-chip is-custom">${escapeHtml(t("sbSessionScopeCustom"))}</span>`
+    : "";
 
   let detailChips = "";
   if (isEnabled) {
     const stratLabel =
       prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
-    const reasoningLabel =
-      prefsData.mode === "manual"
-        ? t("sbStatusReasoningManual", {
-            model: shortModelName(prefsData.manual_model),
-            effort: prefsData.manual_reasoning_effort || "medium",
-          })
-        : t("sbStatusReasoningAuto", {
-            model: shortModelName(prefsData.auto_primary_model),
-            efforts: `${prefsData.auto_effort_by_stage.plan}/${prefsData.auto_effort_by_stage.execute}/${prefsData.auto_effort_by_stage.review}`,
-          });
+    const modeLabel = prefsData.mode === "manual" ? t("sbModeManual") : t("sbModeAuto");
     detailChips = `
-      <span class="sb-chip">${escapeHtml(t("sbStatusStrategy", { strategy: stratLabel }))}</span>
-      <span class="sb-chip">${escapeHtml(reasoningLabel)}</span>`;
+      <span class="sb-chip">${escapeHtml(stratLabel)}</span>
+      <span class="sb-chip">${escapeHtml(modeLabel)}</span>`;
   }
   const dirtyChip =
     activeDrawer === "model" && hasUnsavedModelChanges()
@@ -735,7 +901,7 @@ function renderEffectiveStatusBar(): void {
     <span class="sb-group-main">
       <span class="sb-group-label">${escapeHtml(t("sbStatusPrefix"))}</span>
       ${switchChip}
-      <span class="sb-chip ${isCustom ? "is-custom" : "is-muted"}">${escapeHtml(scopeLabel)}</span>
+      ${customScopeChip}
       ${detailChips}
       ${dirtyChip}
     </span>
@@ -743,7 +909,32 @@ function renderEffectiveStatusBar(): void {
   </button>`;
 }
 
+function renderAccountTopBar(): void {
+  const host = document.getElementById("sb-account-bar-host");
+  if (!host) return;
+  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || accountPoolData?.accounts?.[0];
+  const label =
+    (activeAcc?.id === "default" && activeAcc?.email) ||
+    activeAcc?.label ||
+    accountPoolData?.active_account_label ||
+    "Default (~/.codex)";
+  const plan = (quotaData?.plan_type || activeAcc?.plan_type || "").toUpperCase();
+  const total = accountPoolData?.total_accounts ?? 1;
+  const healthy = accountPoolData?.healthy_accounts ?? (activeAcc?.paused ? 0 : 1);
+  const actionLabel = activeDrawer === "accounts" ? t("sbGroupActionClose") : t("sbGroupActionManage");
+  host.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "accounts" ? "is-open" : ""}" data-drawer="accounts" title="${escapeHtml(t("sbAccountDrawerTitle"))}">
+    <span class="sb-group-main">
+      <span class="sb-group-label">${escapeHtml(t("sbAccountGroupLabel"))}</span>
+      <span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(label)}</span>
+      ${plan ? `<span class="sb-chip is-custom">${escapeHtml(plan)}</span>` : ""}
+      ${total >= 2 ? `<span class="sb-chip mono tabular">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
+    </span>
+    <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
+  </button>`;
+}
+
 function renderHeaderPills(): void {
+  renderAccountTopBar();
   const el = document.getElementById("sb-quota-bar-host");
   if (!el) return;
   const parts: string[] = [];
@@ -775,6 +966,13 @@ function renderHeaderPills(): void {
         <span>${escapeHtml(t("sbPillCredits", { n: credits }))}</span>
       </span>`,
     );
+    if (prefsData.codex_enabled && quotaData.quota_guard?.paused) {
+      parts.push(
+        `<span class="sb-quota-chip is-err" title="${escapeHtml(quotaData.quota_guard.message || "")}">
+          <span>${escapeHtml(t("sbQuotaGuardPausedChip"))}</span>
+        </span>`,
+      );
+    }
   } else {
     parts.push(
       `<span class="sb-quota-chip">
@@ -792,6 +990,56 @@ function renderHeaderPills(): void {
     <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
   </button>`;
   renderEffectiveStatusBar();
+  renderQuotaGuardBanner();
+}
+
+function renderQuotaGuardBanner(): void {
+  const host = document.getElementById("sb-quota-guard-host");
+  if (!host) return;
+  const g = quotaData?.quota_guard;
+  if (!prefsData.codex_enabled || !g || !g.active) {
+    host.innerHTML = "";
+    return;
+  }
+  if (g.paused) {
+    const resetLabel = formatResetTime(g.resets_at, true) || g.resets_at_iso || "—";
+    const text = g.can_rotate && g.next_available_account
+      ? t("sbQuotaGuardRotateReady", { pct: g.threshold_percent ?? 5, next: g.next_available_account })
+      : t("sbQuotaGuardPausedBanner", {
+          rem: g.primary_remaining_percent ?? 0,
+          pct: g.threshold_percent ?? 5,
+          reset: resetLabel,
+        });
+    host.innerHTML = `<div class="guard-banner is-paused" role="status">
+      <span class="sb-chip-dot" style="margin-top:5px;color:var(--fg-err);"></span>
+      <span>${escapeHtml(text)}</span>
+    </div>`;
+    return;
+  }
+  host.innerHTML = "";
+}
+
+function renderTiboAlertBanner(): void {
+  const host = document.getElementById("sb-tibo-alert-host");
+  if (!host) return;
+  if (!tiboData?.enabled || !tiboData.has_alert || !tiboData.latest_reset_post) {
+    host.innerHTML = "";
+    return;
+  }
+  const post = tiboData.latest_reset_post;
+  const age = formatRelativeAge(post.published_at);
+  host.innerHTML = `<div class="sb-tibo-alert" role="status">
+    <div class="sb-tibo-head">
+      <span class="sb-tibo-tag">${ICONS.bell}<span>${escapeHtml(t("tiboAlertTag"))}</span></span>
+      ${age ? `<span class="sb-tibo-age mono tabular">${escapeHtml(age)}</span>` : ""}
+    </div>
+    <div class="sb-tibo-text">${escapeHtml(post.text)}</div>
+    <div class="sb-tibo-actions">
+      <button type="button" class="btn btn-primary" data-open-url="${escapeHtml(post.url)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>
+      <button type="button" class="btn btn-subtle" id="sb-tibo-refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("tiboRefreshQuota"))}</span></button>
+      <button type="button" class="btn btn-subtle" data-tibo-dismiss="${escapeHtml(post.id)}">${escapeHtml(t("tiboDismiss"))}</button>
+    </div>
+  </div>`;
 }
 
 function renderQuotaWindowBox(label: string, win: QuotaWindow, isShort: boolean): string {
@@ -817,6 +1065,17 @@ function renderDrawer(): void {
     return;
   }
 
+  if (activeDrawer === "accounts") {
+    host.innerHTML = `<div class="sb-drawer">
+      ${renderAccountPoolPanel(accountPoolData, draftPrefs.account_rotation_enabled !== false, accountBusy, "sb", {
+        activeQuota: quotaData,
+        error: accountPoolError,
+        loading: accountPoolLoading,
+      })}
+    </div>`;
+    return;
+  }
+
   if (activeDrawer === "quota") {
     const q = quotaData;
     const credits = q?.reset_credits_available ?? 0;
@@ -832,17 +1091,61 @@ function renderDrawer(): void {
       if (q.primary) boxes.push(renderQuotaWindowBox(t("quota5h"), q.primary, true));
       if (q.secondary) boxes.push(renderQuotaWindowBox(t("quotaWeekly"), q.secondary, false));
       const planBadge = q.plan_type ? `<span class="sb-badge">${escapeHtml(String(q.plan_type).toUpperCase())}</span>` : "";
+      const availCards = (q.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown");
+      const cardSelectHtml = availCards.length >= 2
+        ? `<div class="sb-field">
+            <label for="sb-credit-select">${escapeHtml(t("sbCreditSelectCard"))}</label>
+            <select id="sb-credit-select" class="sb-select">
+              <option value="" ${!selectedCreditId ? "selected" : ""}>${escapeHtml(t("sbCreditAutoSelect"))}</option>
+              ${availCards
+                .map((c, idx) => `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`)}</option>`)
+                .join("")}
+            </select>
+          </div>`
+        : "";
+      const notExhaustedHtml = q.reset_eligible_hint === false
+        ? `<div class="credit-hint-box">${escapeHtml(t("sbCreditNotExhaustedHint"))}</div>`
+        : "";
+      const pendingKeyHtml = pendingRedeemKey && !redeemingCredit
+        ? `<div class="credit-hint-box" style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+            <span>${escapeHtml(t("sbCreditRetryPendingHint"))}</span>
+            <button type="button" class="btn btn-subtle" id="sb-clear-pending-redeem" style="height:22px;padding:0 7px;font-size:10.5px;flex:none;">${escapeHtml(t("sbCreditClearPending"))}</button>
+          </div>`
+        : "";
+      const errorHtml = lastRedeemError
+        ? `<div class="credit-error-box">${escapeHtml(lastRedeemError)}</div>`
+        : "";
+      const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
+      const tiboOn = draftPrefs.tibo_monitor_enabled !== false;
+      const tiboStatusLine = !tiboOn
+        ? ""
+        : tiboData?.checked_at
+          ? `${t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" })} · ${
+              tiboData.ok
+                ? tiboData.has_alert
+                  ? t("tiboAlertTag")
+                  : tiboData.scanned_recent_count
+                    ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
+                    : t("tiboNoAlert")
+                : t("tiboFetchFailed")
+            }`
+          : t("tiboNoAlert");
       bodyHtml = `
         <div class="sb-q-grid">${boxes.join("")}</div>
         <div class="sb-credit-row">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${planBadge}
             <span class="mono tabular" style="font-size:12px;font-weight:600;">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+            ${renderTiboSaysBadge(tiboData)}
           </div>
           <button type="button" class="btn btn-subtle" id="sb-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
             <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
           </button>
         </div>
+        ${cardSelectHtml}
+        ${notExhaustedHtml}
+        ${pendingKeyHtml}
+        ${errorHtml}
         ${
           confirmResetOpen
             ? `<div class="sb-confirm-bar">
@@ -855,30 +1158,44 @@ function renderDrawer(): void {
             : ""
         }
         <div class="sb-divider"></div>
+        <div class="sb-drawer-title">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
+        <div class="sb-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</div>
+        <div class="sb-field">
+          <label for="sb-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
+          <input id="sb-guard-5h-pct" class="sb-input mono tabular" type="number" min="0" max="50" step="1" value="${guardPct}" />
+        </div>
+        <div class="sb-divider"></div>
         <div class="sb-drawer-title">${escapeHtml(t("sbAutoCreditTitle"))}</div>
         <label class="sb-check">
           <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
           <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
         </label>
-        <div class="sb-desc">${escapeHtml(t("sbAutoCreditAndHint"))}</div>
-        <div class="sb-form-grid">
-          <div class="sb-field">
-            <label for="sb-cond-5h">${escapeHtml(t("sbCond5hRem"))}</label>
-            <input id="sb-cond-5h" class="sb-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_5h_remaining_percent}" />
-          </div>
-          <div class="sb-field">
-            <label for="sb-cond-7d">${escapeHtml(t("sbCondWeeklyRem"))}</label>
-            <input id="sb-cond-7d" class="sb-input mono tabular" type="number" min="0" max="100" step="1" value="${pol.min_weekly_remaining_percent}" />
-          </div>
-          <div class="sb-field">
-            <label for="sb-cond-hours">${escapeHtml(t("sbCondWeeklyHours"))}</label>
-            <input id="sb-cond-hours" class="sb-input mono tabular" type="number" min="0" max="168" step="0.5" value="${pol.max_hours_to_weekly_reset}" />
-          </div>
-          <div class="sb-field">
-            <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-            <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-          </div>
-        </div>
+        ${
+          pol.allow_model_auto_use
+            ? `<div class="sb-field">
+                <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+              </div>
+              <div class="sb-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</div>
+              ${renderResetScenarioBuilder(pol.scenarios, "sb")}`
+            : ""
+        }
+        <div class="sb-divider"></div>
+        <div class="sb-drawer-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></div>
+        <label class="sb-check">
+          <input type="checkbox" id="sb-tibo-enable-chk" ${tiboOn ? "checked" : ""} />
+          <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
+        </label>
+        ${
+          tiboOn
+            ? `${renderTiboInsightsCard(tiboData)}
+              ${tiboStatusLine ? `<div class="sb-desc">${escapeHtml(tiboStatusLine)}</div>` : ""}
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" class="btn btn-subtle" id="sb-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+              </div>`
+            : ""
+        }
         <div class="sb-form-foot">
           <button type="button" class="btn btn-primary" id="sb-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
         </div>
@@ -890,7 +1207,6 @@ function renderDrawer(): void {
         <span class="sb-drawer-title">${ICONS.gauge}<span>${escapeHtml(t("sbQuotaDrawerTitle"))}</span></span>
         <div class="sb-drawer-actions">
           <button type="button" class="btn btn-subtle" id="sb-refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("refresh"))}</span></button>
-          <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
         </div>
       </div>
       ${bodyHtml}
@@ -1008,10 +1324,7 @@ function renderDrawer(): void {
     <div class="sb-drawer-head">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
-        <span class="sb-chip ${isCustomSession ? "is-custom" : "is-muted"}" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(scopeBadge)}</span>
-      </div>
-      <div class="sb-drawer-actions">
-        <button type="button" class="btn btn-subtle" data-close-drawer>${escapeHtml(t("sbClose"))}</button>
+        ${isCustomSession ? `<span class="sb-chip is-custom" style="font-size:10.5px;padding:1px 7px;">${escapeHtml(t("sbSessionScopeCustom"))}</span>` : ""}
       </div>
     </div>
     <div class="sb-desc">${escapeHtml(scopeHint)}</div>
@@ -1022,8 +1335,8 @@ function renderDrawer(): void {
     </div>
     ${strategyAndModelHtml}
     <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
-      ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${prefsLoading || prefsLoadFailed || Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
-      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${prefsLoading || prefsLoadFailed || Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
+      ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
+      <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
     </div>
   </div>`;
   renderEffectiveStatusBar();
@@ -1038,43 +1351,59 @@ function mountShell(): void {
     <section class="fg-shell sb-card" id="sb-card">
       <div class="sb-head">
         <div class="sb-head-left">
-          <span class="sb-head-title">${escapeHtml(t("sidebarHeader"))}</span>
-          <span class="sb-badge mono tabular" id="sb-count">0</span>
-          <span class="phase-pill" id="sb-phase"></span>
+          <span class="sb-head-title">${escapeHtml(t("sbConsoleTitle"))}</span>
         </div>
         <div class="sb-head-right">
-          <div class="sb-view-toggle" role="group" aria-label="Telemetry scope">
-            <button type="button" class="sb-view-btn ${telemetryViewMode === "session" ? "is-active" : ""}" data-view-mode="session" aria-pressed="${telemetryViewMode === "session"}" title="${escapeHtml(t("sbViewSessionTitle"))}">${escapeHtml(t("sbViewSession"))}</button>
-            <button type="button" class="sb-view-btn ${telemetryViewMode === "all" ? "is-active" : ""}" data-view-mode="all" aria-pressed="${telemetryViewMode === "all"}" title="${escapeHtml(t("sbViewAllTitle"))}">${escapeHtml(t("sbViewAll"))}</button>
-          </div>
-          <span class="sb-head-divider" aria-hidden="true"></span>
           <div class="controls" aria-label="${escapeHtml(t("sbToolsGroupLabel"))}">
-            <button type="button" class="btn btn-subtle" id="sb-copy-thread" title="${escapeHtml(t("sbCopyThreadTitle"))}" hidden>${ICONS.copy}<span>${escapeHtml(t("sbCopyThreadShort"))}</span></button>
+            <button type="button" class="btn btn-subtle btn-icon-only" id="sb-reload-panel" title="${escapeHtml(t("sbReloadPanelTitle"))}" aria-label="${escapeHtml(t("sbReloadPanelTitle"))}">${ICONS.refresh}</button>
+            ${renderGithubButton()}
             ${renderLangButton()}
           </div>
         </div>
       </div>
-      <div class="sb-meta-groups">
-        <div id="sb-quota-bar-host"></div>
-        <div id="sb-status-bar-host"></div>
-      </div>
-      <div id="sb-drawer-host"></div>
-      <div id="sb-view-banner-host"></div>
-      <div class="sb-hero">
-        <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
-        <div class="sb-info">
-          <div class="sb-title-row">
-            <span class="sb-title" id="sb-title">${escapeHtml(t("orbIdle"))}</span>
-            <span class="sb-meta mono tabular" id="sb-meta"></span>
+      <div class="sb-scroll-body" id="sb-scroll-body">
+        <div class="sb-meta-groups">
+          <div id="sb-account-bar-host"></div>
+          <div id="sb-quota-bar-host"></div>
+          <div id="sb-status-bar-host"></div>
+        </div>
+        <div id="sb-tibo-alert-host"></div>
+        <div id="sb-quota-guard-host"></div>
+        <div id="sb-drawer-host"></div>
+        <div class="sb-exec-panel" id="sb-exec-panel">
+          <div class="sb-exec-head">
+            <div class="sb-exec-head-left">
+              <span class="sb-exec-title">${escapeHtml(t("sidebarHeader"))}</span>
+              <span class="phase-pill" id="sb-phase"></span>
+              <span class="sb-badge mono tabular" id="sb-count" hidden></span>
+            </div>
+            <div class="sb-exec-head-right">
+              <div class="sb-view-toggle" role="group" aria-label="Telemetry scope">
+                <button type="button" class="sb-view-btn ${telemetryViewMode === "session" ? "is-active" : ""}" data-view-mode="session" aria-pressed="${telemetryViewMode === "session"}" title="${escapeHtml(t("sbViewSessionTitle"))}">${escapeHtml(t("sbViewSession"))}</button>
+                <button type="button" class="sb-view-btn ${telemetryViewMode === "all" ? "is-active" : ""}" data-view-mode="all" aria-pressed="${telemetryViewMode === "all"}" title="${escapeHtml(t("sbViewAllTitle"))}">${escapeHtml(t("sbViewAll"))}</button>
+              </div>
+              <button type="button" class="btn btn-subtle" id="sb-copy-thread" title="${escapeHtml(t("sbCopyThreadTitle"))}" hidden>${ICONS.copy}<span>${escapeHtml(t("sbCopyThreadShort"))}</span></button>
+            </div>
           </div>
-          <div class="sb-prompt" id="sb-prompt">${escapeHtml(t("orbIdleSub"))}</div>
+          <div id="sb-view-banner-host"></div>
+          <div class="sb-task-tags" id="sb-task-tags"></div>
+          <div class="sb-hero">
+            <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
+            <div class="sb-info">
+              <div class="sb-title-row">
+                <span class="sb-title" id="sb-title">${escapeHtml(t("orbIdle"))}</span>
+                <span class="sb-meta mono tabular" id="sb-meta"></span>
+              </div>
+              <div class="sb-prompt" id="sb-prompt">${escapeHtml(t("orbIdleSub"))}</div>
+            </div>
+          </div>
+          <div id="sb-progress"></div>
+          <div id="sb-steps"></div>
+          <div id="sb-files"></div>
+          <div id="sb-err"></div>
+          <div class="sb-foot mono tabular" id="sb-foot"></div>
         </div>
       </div>
-      <div id="sb-progress"></div>
-      <div id="sb-steps"></div>
-      <div id="sb-files"></div>
-      <div id="sb-err"></div>
-      <div class="sb-foot mono tabular" id="sb-foot"></div>
     </section>`;
 
   const canvas = document.getElementById("sb-orb-canvas") as HTMLCanvasElement | null;
@@ -1086,6 +1415,7 @@ function mountShell(): void {
     }
   }
   renderHeaderPills();
+  renderTiboAlertBanner();
   renderDrawer();
   renderState(true);
 }
@@ -1105,9 +1435,10 @@ const RUNNING_TIP_KEYS = [
 function renderStatusBanner(isRunning: boolean): void {
   const bannerHost = document.getElementById("sb-view-banner-host");
   if (!bannerHost) return;
+  const isTempOverride = Boolean(currentSessionKey?.startsWith("conv-") && prefsData.has_session_override);
   const sig = isRunning
     ? `run:${runningTipIndex}`
-    : `idle:${telemetryViewMode}:${Boolean(currentSessionKey)}`;
+    : `idle:${telemetryViewMode}:${Boolean(currentSessionKey)}:${isTempOverride}:${Boolean(prefsData.codex_enabled)}`;
   if (sig === lastBannerSig) return;
   lastBannerSig = sig;
 
@@ -1125,12 +1456,10 @@ function renderStatusBanner(isRunning: boolean): void {
     return;
   }
 
-  if (telemetryViewMode === "all") {
-    bannerHost.innerHTML = `<div class="sb-view-banner"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbAllLiveBanner"))}</span></span></div>`;
-  } else if (currentSessionKey) {
-    bannerHost.innerHTML = `<div class="sb-view-banner is-session-bound"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbSessionBoundBanner"))}</span></span></div>`;
-  } else {
+  if (telemetryViewMode === "session" && !currentSessionKey) {
     bannerHost.innerHTML = `<div class="sb-view-banner is-session-unbound"><span class="sb-view-banner-main"><span class="sb-chip-dot"></span><span>${escapeHtml(t("sbSessionUnboundBanner"))}</span></span></div>`;
+  } else {
+    bannerHost.innerHTML = "";
   }
 }
 
@@ -1144,7 +1473,11 @@ function renderViewControls(isRunning = Boolean(liveCallId)): void {
   renderStatusBanner(isRunning);
 }
 
-function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = false): void {
+function isSidebarQuotaFailureRecovered(rec: TelemetryRecord | null): boolean {
+  return isQuotaFailureRecovered(rec, quotaData, Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5));
+}
+
+function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = false, recoveredQuota = false): void {
   renderStatusBanner(isRunning);
   const canMessage = Boolean(app.getHostCapabilities()?.message);
   const isOwnedByCurrentSession = Boolean(rec && currentSessionKey && rec.session_key === currentSessionKey);
@@ -1157,6 +1490,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.call_id,
         rec.status,
         rec.model,
+        rec.reasoning_effort,
         rec.duration_ms,
         rec.progress_note,
         rec.error,
@@ -1170,6 +1504,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         currentSessionKey || "",
         Boolean(prefsData.codex_enabled),
         canMessage,
+        recoveredQuota ? (quotaData?.primary?.remaining_percent ?? "r") : "",
       ]);
   if (!force && sig === lastRenderSig) {
     if (isRunning && rec) {
@@ -1179,10 +1514,11 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   }
   lastRenderSig = sig;
 
-  const cardEl = document.getElementById("sb-card");
+  const cardEl = document.getElementById("sb-exec-panel") || document.getElementById("sb-card");
   const countEl = document.getElementById("sb-count");
   const phaseEl = document.getElementById("sb-phase");
   const copyBtn = document.getElementById("sb-copy-thread") as HTMLButtonElement | null;
+  const tagsEl = document.getElementById("sb-task-tags");
   const titleEl = document.getElementById("sb-title");
   const metaEl = document.getElementById("sb-meta");
   const promptEl = document.getElementById("sb-prompt");
@@ -1202,27 +1538,52 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     currentCwd = "";
     currentThreadId = "";
     if (copyBtn) copyBtn.hidden = true;
-    if (countEl) countEl.textContent = "0";
+    if (countEl) {
+      countEl.hidden = true;
+      countEl.textContent = "";
+    }
+    const isGuardPaused = Boolean(prefsData.codex_enabled && quotaData?.quota_guard?.paused);
     if (phaseEl) {
       phaseEl.hidden = false;
-      phaseEl.textContent = t("phaseIdle");
-      phaseEl.style.color = "var(--fg-muted)";
-      phaseEl.style.background = "var(--fg-surface-2)";
+      if (!prefsData.codex_enabled) {
+        phaseEl.textContent = t("phaseDisabled");
+        phaseEl.style.color = "var(--fg-warn)";
+        phaseEl.style.background = "color-mix(in srgb, var(--fg-warn) 14%, transparent)";
+      } else if (isGuardPaused) {
+        phaseEl.textContent = t("phasePaused");
+        phaseEl.style.color = "var(--fg-err)";
+        phaseEl.style.background = "color-mix(in srgb, var(--fg-err) 14%, transparent)";
+      } else {
+        phaseEl.textContent = t("phaseIdle");
+        phaseEl.style.color = "var(--fg-ok)";
+        phaseEl.style.background = "color-mix(in srgb, var(--fg-ok) 13%, transparent)";
+      }
     }
-    if (titleEl) titleEl.textContent = t("orbIdle");
+    if (titleEl) {
+      titleEl.textContent = !prefsData.codex_enabled
+        ? t("orbDisabledTitle")
+        : isGuardPaused
+          ? t("orbGuardPausedTitle")
+          : t("orbIdle");
+    }
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
       promptEl.title = "";
-      if (telemetryViewMode === "all") {
-        promptEl.textContent = t("sbAllIdleNoCall");
-      } else if (!prefsData.codex_enabled) {
+      if (!prefsData.codex_enabled) {
         promptEl.textContent = t("sbCodexDisabledDesc");
+      } else if (isGuardPaused) {
+        promptEl.textContent = t("orbGuardPausedSub");
+      } else if (recoveredQuota && typeof quotaData?.primary?.remaining_percent === "number") {
+        promptEl.textContent = t("sbQuotaRecoveredIdle", { pct: quotaData.primary.remaining_percent });
+      } else if (telemetryViewMode === "all") {
+        promptEl.textContent = t("sbAllIdleNoCall");
       } else if (currentSessionKey) {
         promptEl.textContent = t("sbSessionIdleNoCall");
       } else {
         promptEl.textContent = canMessage ? t("sbSessionUnboundHint") : t("sbSessionUnboundHostHint");
       }
     }
+    if (tagsEl) tagsEl.innerHTML = "";
     if (progEl) progEl.innerHTML = "";
     if (stepsEl) stepsEl.innerHTML = "";
     if (filesEl) filesEl.innerHTML = "";
@@ -1248,16 +1609,15 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   orb?.setState(phase);
   cardEl?.classList.toggle("fg-live-glow", isRunning);
 
-  if (countEl) countEl.textContent = String(steps.length || (isRunning ? 1 : 0));
+  if (countEl) {
+    countEl.hidden = !isRunning;
+    countEl.textContent = isRunning ? t("sbStepsCount", { n: steps.length || 1 }) : "";
+  }
   if (phaseEl) {
-    if (isRunning) {
-      phaseEl.hidden = false;
-      phaseEl.textContent = phaseBadgeLabel(phase);
-      phaseEl.style.color = tone;
-      phaseEl.style.background = `color-mix(in srgb, ${tone} 12%, transparent)`;
-    } else {
-      phaseEl.hidden = true;
-    }
+    phaseEl.hidden = false;
+    phaseEl.textContent = phaseBadgeLabel(phase);
+    phaseEl.style.color = tone;
+    phaseEl.style.background = `color-mix(in srgb, ${tone} 13%, transparent)`;
   }
 
   const trackLabel =
@@ -1269,41 +1629,68 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
           ? t("trackDirect")
           : "";
 
-  const sourceLabel =
-    telemetryViewMode === "all"
-      ? !rec.session_key
-        ? t("sbSourceUnbound")
-        : isOwnedByCurrentSession
-          ? t("sbSourceThisChat")
-          : t("sbSourceOtherChat")
-      : "";
+  if (tagsEl) {
+    const tagParts: string[] = [];
+    if (isOwnedByCurrentSession || telemetryViewMode === "session") {
+      tagParts.push(`<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbSourceThisChatTag"))}</span>`);
+    } else if (!rec.session_key) {
+      tagParts.push(`<span class="sb-chip is-muted">${escapeHtml(t("sbSourceUnbound"))}</span>`);
+    } else {
+      tagParts.push(`<span class="sb-chip is-muted">${escapeHtml(t("sbSourceOtherChatTag"))}</span>`);
+    }
+    if (trackLabel) {
+      tagParts.push(`<span class="sb-chip">${escapeHtml(trackLabel)}</span>`);
+    }
+    if (rec.model) {
+      tagParts.push(`<span class="sb-chip is-custom mono">${escapeHtml(rec.model)}</span>`);
+    }
+    if (rec.reasoning_effort) {
+      tagParts.push(`<span class="sb-chip mono">${escapeHtml(t("sbTaskEffortBadge", { effort: rec.reasoning_effort }))}</span>`);
+    }
+    tagsEl.innerHTML = tagParts.join("");
+  }
 
   if (isRunning) {
     liveCallId = rec.call_id;
     liveStartMono = performance.now() - (rec.elapsed_ms || 0);
     const elapsed = formatDuration(rec.elapsed_ms || 0);
-    const pct = Math.min(92, 16 + steps.length * 14);
+    const ticks = 12;
+    const rawPct = Math.min(92, 16 + steps.length * 14);
+    const done = Math.max(1, Math.min(ticks - 1, Math.round((rawPct / 100) * ticks)));
+    const pct = Math.round((done / ticks) * 100);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
-    if (metaEl) metaEl.textContent = [sourceLabel, trackLabel, rec.model || "codex", `${pct}%`].filter(Boolean).join(" · ");
+    if (metaEl) metaEl.textContent = "";
     if (progEl) {
-      const ticks = 12;
-      const done = Math.max(1, Math.round((pct / 100) * ticks));
       progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill shimmer-bar" style="width:${Math.max(18, Math.round(pct * 0.52))}%;background:${tone};opacity:0.94;"></div>
+        <div class="dot-pill shimmer-bar" style="width:${Math.max(16, Math.round(pct * 0.45))}%;background:${tone};opacity:0.94;"></div>
         <div class="dot-ticks">${Array.from(
           { length: ticks },
-          (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tone};opacity:0.7;` : ""}"></span>`,
+          (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tone};opacity:0.78;` : ""}"></span>`,
         ).join("")}</div>
+        <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
       </div>`;
     }
   } else {
     liveStartMono = null;
     liveCallId = null;
+    const ticks = 12;
+    const isDone = phase === "completed";
+    const done = isDone ? ticks : Math.max(1, Math.min(ticks - 1, steps.length));
+    const pct = isDone ? 100 : Math.round((done / ticks) * 100);
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
-    if (metaEl) metaEl.textContent = [sourceLabel, trackLabel, rec.model || "codex", formatDuration(rec.duration_ms)].filter(Boolean).join(" · ");
+    if (metaEl) metaEl.textContent = formatDuration(rec.duration_ms);
     if (progEl) {
       progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill ${phase === "completed" ? "is-done" : "is-failed"}" style="width:100%"></div>
+        <div class="dot-pill ${isDone ? "is-done" : "is-failed"}" style="width:${isDone ? 100 : Math.max(18, pct)}%"></div>
+        ${
+          isDone
+            ? ""
+            : `<div class="dot-ticks">${Array.from(
+                { length: ticks },
+                (_, i) => `<span class="dot-tick" style="${i < done ? `background:var(--fg-err);opacity:0.65;` : ""}"></span>`,
+              ).join("")}</div>`
+        }
+        <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
       </div>`;
     }
   }
@@ -1349,7 +1736,12 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     const right =
       telemetryViewMode === "session" && isRunning && rec.job_id && isOwnedByCurrentSession
         ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
-        : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
+        : !isRunning
+          ? `<div style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;">
+              <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
+              <button type="button" class="btn btn-subtle" data-dismiss-record="${escapeHtml(rec.call_id)}" title="${escapeHtml(t("sbDismissRecordTitle"))}" style="height:22px;padding:0 8px;font-size:10.5px;">${escapeHtml(t("sbDismissRecordBtn"))}</button>
+            </div>`
+          : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
     footEl.innerHTML = `<span>${escapeHtml(left || rec.tool)}</span>${right}`;
   }
 }
@@ -1379,6 +1771,10 @@ function renderState(force = false): void {
       return;
     }
     const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
+    if (scopedLatest && (scopedLatest.call_id === dismissedRecordId || isSidebarQuotaFailureRecovered(scopedLatest))) {
+      renderRecord(null, false, force, isSidebarQuotaFailureRecovered(scopedLatest));
+      return;
+    }
     renderRecord(scopedLatest, false, force);
     return;
   }
@@ -1397,7 +1793,12 @@ function renderState(force = false): void {
     renderRecord(activeCalls[0], true, force);
     return;
   }
-  renderRecord(historyCalls[0] || null, false, force);
+  const latest = historyCalls[0] || null;
+  if (latest && (latest.call_id === dismissedRecordId || isSidebarQuotaFailureRecovered(latest))) {
+    renderRecord(null, false, force, isSidebarQuotaFailureRecovered(latest));
+    return;
+  }
+  renderRecord(latest, false, force);
 }
 
 async function fetchTelemetry(): Promise<void> {
@@ -1430,25 +1831,27 @@ async function fetchTelemetry(): Promise<void> {
 }
 
 function syncDraftFromDom(): void {
-  if (activeDrawer === "quota") {
+  if (activeDrawer === "accounts") {
+    const rotChk = document.getElementById("sb-acc-rotation-chk") as HTMLInputElement | null;
+    if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
+  } else if (activeDrawer === "quota") {
     const chk = document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null;
     if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
-    const v5 = (document.getElementById("sb-cond-5h") as HTMLInputElement | null)?.value;
-    if (v5 !== undefined && v5 !== "" && Number.isFinite(Number(v5))) {
-      draftPrefs.reset_credit_policy.min_5h_remaining_percent = Number(v5);
-    }
-    const v7 = (document.getElementById("sb-cond-7d") as HTMLInputElement | null)?.value;
-    if (v7 !== undefined && v7 !== "" && Number.isFinite(Number(v7))) {
-      draftPrefs.reset_credit_policy.min_weekly_remaining_percent = Number(v7);
-    }
-    const vh = (document.getElementById("sb-cond-hours") as HTMLInputElement | null)?.value;
-    if (vh !== undefined && vh !== "" && Number.isFinite(Number(vh))) {
-      draftPrefs.reset_credit_policy.max_hours_to_weekly_reset = Number(vh);
-    }
     const vr = (document.getElementById("sb-cond-reserve") as HTMLInputElement | null)?.value;
     if (vr !== undefined && vr !== "" && Number.isFinite(Number(vr))) {
       draftPrefs.reset_credit_policy.min_reset_credits_reserve = Number(vr);
     }
+    const vg = (document.getElementById("sb-guard-5h-pct") as HTMLInputElement | null)?.value;
+    if (vg !== undefined && vg !== "" && Number.isFinite(Number(vg))) {
+      draftPrefs.quota_guard_5h_min_remaining_percent = Number(vg);
+    }
+    const tiboChk = document.getElementById("sb-tibo-enable-chk") as HTMLInputElement | null;
+    if (tiboChk) draftPrefs.tibo_monitor_enabled = tiboChk.checked;
+    const rotChk = document.getElementById("sb-acc-rotation-chk") as HTMLInputElement | null;
+    if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
+    const cardSel = document.getElementById("sb-credit-select") as HTMLSelectElement | null;
+    if (cardSel) selectedCreditId = cardSel.value;
+    syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "sb");
   } else if (activeDrawer === "model") {
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value;
@@ -1491,14 +1894,95 @@ async function fetchQuota(force = false): Promise<void> {
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
       quotaData = data;
+      const g = data.quota_guard;
+      const nextGuardKey = `${Boolean(g?.paused)}|${g?.strategy_tier || ""}|${g?.resets_at ?? ""}`;
+      if (nextGuardKey !== lastQuotaGuardKey) {
+        lastQuotaGuardKey = nextGuardKey;
+        if (currentSessionKey && prefsData.has_session_override && prefsData.codex_enabled) {
+          void syncConversationContext(prefsData);
+        }
+      }
       renderHeaderPills();
-      if (activeDrawer === "quota" && (force || !isEditingDrawer())) {
+      renderState(true);
+      if ((activeDrawer === "quota" || activeDrawer === "accounts") && (force || !isEditingDrawer())) {
         syncDraftFromDom();
         renderDrawer();
       }
     }
   } catch {
     // Ignore transient quota read failures.
+  }
+}
+
+function syncLoginPollingFromPool(pool: AccountPoolPayload | null): void {
+  const pl = pool?.pending_login;
+  if (pl?.active) {
+    if (loginPollTimer === null) {
+      loginPollTimer = window.setInterval(() => {
+        if (!document.hidden) void fetchAccountPool();
+      }, 1500);
+    }
+    return;
+  }
+  if (loginPollTimer !== null) {
+    window.clearInterval(loginPollTimer);
+    loginPollTimer = null;
+  }
+  if (pl && pl.started_at && pl.started_at !== lastNotifiedLoginTs) {
+    if (pl.status === "completed" && pl.completed_account_label) {
+      lastNotifiedLoginTs = pl.started_at;
+      showToast(
+        pl.updated_existing
+          ? t("accLoginUpdatedToast", { label: pl.completed_account_label })
+          : t("accLoginSuccessToast", { label: pl.completed_account_label }),
+      );
+    } else if (pl.status === "failed" && pl.error) {
+      lastNotifiedLoginTs = pl.started_at;
+      showToast(t("accLoginFailedToast", { reason: pl.error }), true);
+    }
+  }
+}
+
+async function fetchAccountPool(): Promise<void> {
+  accountPoolLoading = true;
+  try {
+    const res = await app.callServerTool({ name: "codex_app_accounts_status", arguments: {} });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      accountPoolError = toolErr;
+    } else {
+      const data = extractStructuredPayload<AccountPoolPayload>(res);
+      if (data) {
+        accountPoolData = data;
+        accountPoolError = null;
+        syncLoginPollingFromPool(data);
+      }
+    }
+  } catch (err) {
+    accountPoolError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    accountPoolLoading = false;
+    renderHeaderPills();
+    if ((activeDrawer === "accounts" || activeDrawer === "quota") && !isEditingDrawer()) renderDrawer();
+  }
+}
+
+async function fetchTiboStatus(force = false): Promise<void> {
+  if (tiboChecking) return;
+  tiboChecking = true;
+  if (activeDrawer === "quota") renderDrawer();
+  try {
+    const res = await app.callServerTool({ name: "codex_app_tibo_status", arguments: { force } });
+    const data = extractStructuredPayload<TiboMonitorPayload>(res);
+    if (data) {
+      tiboData = data;
+      renderTiboAlertBanner();
+    }
+  } catch {
+    // Ignore transient monitor failures.
+  } finally {
+    tiboChecking = false;
+    if (activeDrawer === "quota" && !isEditingDrawer()) renderDrawer();
   }
 }
 
@@ -1635,11 +2119,29 @@ async function savePrefs(
       if (options.accountOnly) {
         prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+        prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+        draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+        prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+        draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+        prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
+        draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
+        void fetchQuota(false);
+        void fetchTiboStatus(false);
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
         if (normalized.session_key) {
           currentSessionKey = normalized.session_key;
+          saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, currentSessionKey);
+        }
+        if (normalized.has_session_override && currentSessionKey?.startsWith("conv-")) {
+          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, currentSessionKey);
+        } else if (!normalized.has_session_override) {
+          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
+          if (currentSessionKey?.startsWith("conv-")) {
+            currentSessionKey = null;
+            saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, null);
+          }
         }
         draftPrefs = structuredClone(prefsData);
         contextSynced = await syncConversationContext(prefsData);
@@ -1692,16 +2194,29 @@ function makeIdempotencyKey(): string {
 
 async function redeemResetCredit(): Promise<void> {
   if (redeemingCredit) return;
+  syncDraftFromDom();
   if (!pendingRedeemKey) {
     savePendingRedeemKey(makeIdempotencyKey());
   }
+  lastRedeemError = null;
   redeemingCredit = true;
   renderDrawer();
   try {
+    const args: Record<string, unknown> = { idempotency_key: pendingRedeemKey };
+    if (selectedCreditId) args.credit_id = selectedCreditId;
     const res = await app.callServerTool({
       name: "codex_app_consume_reset_credit",
-      arguments: { idempotency_key: pendingRedeemKey },
+      arguments: args,
     });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      lastRedeemError = t("sbCreditRedeemError", { reason: toolErr });
+      if (/approval|denied|permission|unknown tool|invalid/i.test(toolErr)) {
+        savePendingRedeemKey(null);
+      }
+      showToast(lastRedeemError, true);
+      return;
+    }
     const data = extractStructuredPayload<ConsumeResetCreditPayload>(res);
     if (data?.quota) {
       quotaData = data.quota;
@@ -1711,21 +2226,31 @@ async function redeemResetCredit(): Promise<void> {
     const outcome = data?.outcome || "";
     if (outcome === "reset") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeReset"));
     } else if (outcome === "nothingToReset") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeNothing"));
     } else if (outcome === "noCredit") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeNone"));
     } else if (outcome === "alreadyRedeemed") {
       savePendingRedeemKey(null);
+      lastRedeemError = null;
       showToast(t("sbCreditOutcomeAlready"));
     } else {
-      showToast(t("refreshFailed"));
+      lastRedeemError = t("sbCreditRedeemError", { reason: outcome || "Unexpected empty response" });
+      showToast(lastRedeemError, true);
     }
-  } catch {
-    showToast(t("refreshFailed"));
+  } catch (err) {
+    const reason = extractToolError(null, err) || t("refreshFailed");
+    lastRedeemError = t("sbCreditRedeemError", { reason });
+    if (/approval|denied|permission|unknown tool|not found|rejected/i.test(reason)) {
+      savePendingRedeemKey(null);
+    }
+    showToast(lastRedeemError, true);
   } finally {
     redeemingCredit = false;
     confirmResetOpen = false;
@@ -1739,12 +2264,60 @@ root.addEventListener("input", () => {
     syncDraftFromDom();
     if (activeDrawer === "model") renderEffectiveStatusBar();
   }
-});
+}, { signal: lifecycleAbort.signal });
 
 root.addEventListener("change", (event) => {
   const target = event.target as HTMLInputElement | HTMLSelectElement | null;
   if (!target) return;
   syncDraftFromDom();
+  if (target.dataset.accRotChk === "sb") {
+    void savePrefs({ account_rotation_enabled: (target as HTMLInputElement).checked }, { accountOnly: true });
+    return;
+  }
+  if (target.dataset.accPri === "sb") {
+    const accId = target.dataset.accId;
+    const pri = Math.max(1, Math.min(99, Math.round(Number(target.value)) || 1));
+    if (accId) {
+      accountBusy = true;
+      renderDrawer();
+      void (async () => {
+        try {
+          const res = await app.callServerTool({
+            name: "codex_app_accounts_remove",
+            arguments: { account_id: accId, priority: pri },
+          });
+          const err = extractToolError(res);
+          if (err) showToast(err, true);
+          else {
+            const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+            if (data?.pool) accountPoolData = data.pool;
+            showToast(t("accRemovedToast"));
+          }
+        } catch (err) {
+          showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+        } finally {
+          accountBusy = false;
+          renderHeaderPills();
+          renderDrawer();
+        }
+      })();
+    }
+    return;
+  }
+  if (target.id === "sb-auto-credit-chk" || target.id === "sb-tibo-enable-chk") {
+    renderDrawer();
+    return;
+  }
+  if (target.dataset.rcMetric === "sb") {
+    const sIdx = Number(target.dataset.scIdx);
+    const cIdx = Number(target.dataset.condIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions[cIdx]) {
+      sc.conditions[cIdx] = defaultConditionForMetric(target.value as ResetCreditMetric, sc.conditions[cIdx].priority);
+      renderDrawer();
+    }
+    return;
+  }
   if (target.id === "sb-manual-model") {
     const supported = getSupportedEfforts(target.value);
     if (draftPrefs.manual_reasoning_effort && !supported.includes(draftPrefs.manual_reasoning_effort)) {
@@ -1767,7 +2340,7 @@ root.addEventListener("change", (event) => {
   } else if (activeDrawer === "model") {
     renderEffectiveStatusBar();
   }
-});
+}, { signal: lifecycleAbort.signal });
 
 root.addEventListener("click", async (event) => {
   const button = (event.target as HTMLElement).closest("button");
@@ -1775,6 +2348,342 @@ root.addEventListener("click", async (event) => {
 
   if (button.hasAttribute("data-toggle-lang")) {
     toggleLang();
+    return;
+  }
+  if (button.id === "sb-reload-panel") {
+    triggerButtonSpin(button);
+    let uiReloadStatus: "hot" | "up_to_date" | "unsupported" = "unsupported";
+    try {
+      type BundleChunk = {
+        ok?: boolean;
+        build_hash?: string;
+        chunk_index?: number;
+        total_chunks?: number;
+        chunk?: string;
+      };
+      const firstRes = await app.callServerTool({
+        name: "codex_app_health",
+        arguments: { ui_bundle: "sidebar", chunk_index: 0 },
+      });
+      if (!firstRes?.isError) {
+        const first = extractStructuredPayload<BundleChunk>(firstRes);
+        if (first?.ok && typeof first.chunk === "string" && first.build_hash) {
+          const loadedHash = hotWin.__CODEX_SIDEBAR_HASH__ || currentBuildHash;
+          if (loadedHash && first.build_hash === loadedHash) {
+            uiReloadStatus = "up_to_date";
+          } else {
+            const totalChunks = Math.max(1, Number(first.total_chunks || 1));
+            const parts: string[] = [first.chunk];
+            if (totalChunks > 1) {
+              const rest = await Promise.all(
+                Array.from({ length: totalChunks - 1 }, (_, i) =>
+                  app.callServerTool({
+                    name: "codex_app_health",
+                    arguments: { ui_bundle: "sidebar", chunk_index: i + 1 },
+                  }),
+                ),
+              );
+              for (const r of rest) {
+                const payload = extractStructuredPayload<BundleChunk>(r);
+                if (!payload?.ok || typeof payload.chunk !== "string") {
+                  throw new Error("Incomplete UI bundle chunk");
+                }
+                parts.push(payload.chunk);
+              }
+            }
+            const freshJs = parts.join("");
+            if (freshJs.length > 1000) {
+              cleanupSidebarLifecycle();
+              hotWin.__CODEX_SIDEBAR_HASH__ = first.build_hash;
+              hotWin.__CODEX_SIDEBAR_HOT__ = {
+                app,
+                hostContext: app.getHostContext(),
+                sessionKey: currentSessionKey,
+                activeDrawer,
+                telemetryViewMode,
+                hasUserToggledView,
+                reloaded: true,
+              };
+              document.querySelectorAll('script[data-sb-hot="1"]').forEach((el) => el.remove());
+              const script = document.createElement("script");
+              script.type = "module";
+              script.dataset.sbHot = "1";
+              script.textContent = freshJs;
+              document.body.appendChild(script);
+              return;
+            }
+          }
+        }
+      }
+    } catch {
+      uiReloadStatus = "unsupported";
+    }
+    mountShell();
+    await Promise.allSettled([
+      fetchPrefs(false),
+      fetchTelemetry(),
+      fetchQuota(true),
+      fetchAccountPool(),
+      fetchTiboStatus(true),
+    ]);
+    renderHeaderPills();
+    renderTiboAlertBanner();
+    renderDrawer();
+    renderState(true);
+    showToast(uiReloadStatus === "up_to_date" ? t("sbReloadDataOnlyToast") : t("sbReloadNeedReopenToast"));
+    return;
+  }
+  if (button.dataset.openUrl) {
+    await openExternalLink(app, button.dataset.openUrl);
+    return;
+  }
+  if (button.dataset.accCopyUrl) {
+    await copyWithFeedback(button.dataset.accCopyUrl, t("accLoginCopyUrl"));
+    flashCopyButton(button);
+    return;
+  }
+  if (button.dataset.accBrowserLogin === "sb") {
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts_import",
+        arguments: { browser_login: true },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) {
+          accountPoolData = data.pool;
+          syncLoginPollingFromPool(data.pool);
+        }
+        showToast(t("accLoginStartedToast"));
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.accLoginCancel === "sb") {
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_accounts_import",
+        arguments: { cancel_login: true },
+      });
+      const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+      if (data?.pool) {
+        accountPoolData = data.pool;
+        syncLoginPollingFromPool(data.pool);
+      }
+      showToast(t("accLoginCancelledToast"));
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.accRefresh === "sb") {
+    triggerButtonSpin(button);
+    await Promise.allSettled([fetchQuota(true), fetchAccountPool()]);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.dataset.accBest === "sb") {
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: "__best__" } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accSwitchedBestToast", { label: data?.active_account?.label || "" }));
+        await fetchQuota(true);
+        await fetchAccountPool();
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("refreshFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.accSwitch === "sb") {
+    const accId = button.dataset.accId;
+    if (!accId) return;
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: accId } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accSwitchedToast", { label: data?.active_account?.label || accId }));
+        await fetchQuota(true);
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("refreshFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.accRemove === "sb") {
+    const accId = button.dataset.accId;
+    if (!accId) return;
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({ name: "codex_app_accounts_remove", arguments: { account_id: accId } });
+      const err = extractToolError(res);
+      if (err) showToast(err, true);
+      else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) accountPoolData = data.pool;
+        showToast(t("accRemovedToast"));
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.id === "sb-tibo-refresh-quota") {
+    triggerButtonSpin(button);
+    await fetchQuota(true);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.id === "sb-tibo-check-now") {
+    triggerButtonSpin(button);
+    await fetchTiboStatus(true);
+    showToast(t("updated"));
+    return;
+  }
+  if (button.dataset.tiboDismiss) {
+    const postId = button.dataset.tiboDismiss;
+    try {
+      const res = await app.callServerTool({ name: "codex_app_tibo_dismiss", arguments: { post_id: postId } });
+      const data = extractStructuredPayload<TiboMonitorPayload>(res);
+      if (data) tiboData = data;
+      renderTiboAlertBanner();
+      if (activeDrawer === "quota") renderDrawer();
+    } catch {
+      showToast(t("refreshFailed"));
+    }
+    return;
+  }
+  if (button.id === "sb-clear-pending-redeem") {
+    savePendingRedeemKey(null);
+    lastRedeemError = null;
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.rcAddSc === "sb") {
+    syncDraftFromDom();
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length < 12) {
+      list.push({
+        id: `sc-${Date.now().toString(36)}`,
+        name: "",
+        enabled: true,
+        priority: 1,
+        conditions: [defaultConditionForMetric("primary_remaining_percent", 1)],
+      });
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.rcPreset && button.dataset.rcPrefix === "sb") {
+    syncDraftFromDom();
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length < 12) {
+      if (button.dataset.rcPreset === "5h") {
+        list.push({
+          id: `sc-5h-${Date.now().toString(36)}`,
+          name: "5h",
+          enabled: true,
+          priority: 1,
+          conditions: [{ metric: "primary_remaining_percent", op: "lte", value: 0, priority: 1 }],
+        });
+      } else {
+        list.push({
+          id: `sc-7d-${Date.now().toString(36)}`,
+          name: "7d",
+          enabled: true,
+          priority: 1,
+          conditions: [
+            { metric: "secondary_remaining_percent", op: "lte", value: 10, priority: 1 },
+            { metric: "hours_to_weekly_reset", op: "lte", value: 24, priority: 2 },
+          ],
+        });
+      }
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.rcDelSc === "sb") {
+    syncDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const list = draftPrefs.reset_credit_policy.scenarios;
+    if (list.length > 1 && sIdx >= 0 && sIdx < list.length) {
+      list.splice(sIdx, 1);
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.rcAddCond === "sb") {
+    syncDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions.length < 8) {
+      const used = new Set(sc.conditions.map((c) => c.metric));
+      const order: ResetCreditMetric[] = [
+        "primary_remaining_percent",
+        "secondary_remaining_percent",
+        "hours_to_weekly_reset",
+        "hours_to_5h_reset",
+        "ordinary_usage_blocked",
+        "reset_credits_available",
+      ];
+      const nextMetric = order.find((m) => !used.has(m)) || "primary_remaining_percent";
+      sc.conditions.push(defaultConditionForMetric(nextMetric));
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.rcDelCond === "sb") {
+    syncDraftFromDom();
+    const sIdx = Number(button.dataset.scIdx);
+    const cIdx = Number(button.dataset.condIdx);
+    const sc = draftPrefs.reset_credit_policy.scenarios[sIdx];
+    if (sc && sc.conditions.length > 1 && cIdx >= 0 && cIdx < sc.conditions.length) {
+      sc.conditions.splice(cIdx, 1);
+      renderDrawer();
+    }
     return;
   }
   if (button.dataset.viewMode) {
@@ -1794,15 +2703,22 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.drawer) {
-    const next = button.dataset.drawer as "quota" | "model";
+    const next = button.dataset.drawer as "accounts" | "quota" | "model";
     activeDrawer = activeDrawer === next ? null : next;
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
     renderHeaderPills();
     renderDrawer();
-    if (activeDrawer === "quota") void fetchQuota(false);
+    if (activeDrawer === "accounts") {
+      void fetchAccountPool();
+      if (prefsData.codex_enabled) void fetchQuota(false);
+    }
+    if (activeDrawer === "quota") {
+      void fetchQuota(false);
+      void fetchAccountPool();
+    }
     if (activeDrawer === "model") {
-      void fetchPrefs(true).then(() => {
+      void fetchPrefs(false).then(() => {
         if (prefsData.codex_enabled && !modelList.length) void fetchModels(false);
       });
     }
@@ -1810,9 +2726,28 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.setEnabled !== undefined) {
     syncDraftFromDom();
-    draftPrefs.codex_enabled = button.dataset.setEnabled !== "false";
+    const nextEnabled = button.dataset.setEnabled !== "false";
+    // Invalidate any stale background fetchPrefs so it cannot clobber the user's immediate toggle.
+    ++prefsReqSeq;
+    prefsLoading = false;
+    prefsLoadFailed = false;
+    draftPrefs.codex_enabled = nextEnabled;
+    prefsData.codex_enabled = nextEnabled;
+    prefsData.has_session_override = true;
+    // Unify panel scope to Current Chat ("跟随对话") so disable/enable state is consistent top-to-bottom.
+    telemetryViewMode = "session";
+    hasUserToggledView = true;
+    hasAppliedDefaultView = true;
+    renderHeaderPills();
     renderDrawer();
-    if (draftPrefs.codex_enabled && !modelList.length) void fetchModels(true);
+    renderViewControls();
+    renderState(true);
+    const sessionKey = currentSessionKey || generateSessionKey();
+    await savePrefs(
+      { session_key: sessionKey, codex_enabled: nextEnabled },
+      { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
+    );
+    if (nextEnabled && !modelList.length) void fetchModels(true);
     return;
   }
   if (button.hasAttribute("data-close-drawer")) {
@@ -1855,36 +2790,46 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "sb-save-credit-policy") {
-    const allow = (document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null)?.checked ?? false;
-    const raw5h = (document.getElementById("sb-cond-5h") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const raw7d = (document.getElementById("sb-cond-7d") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const rawHours = (document.getElementById("sb-cond-hours") as HTMLInputElement | null)?.value?.trim() ?? "";
-    const rawReserve = (document.getElementById("sb-cond-reserve") as HTMLInputElement | null)?.value?.trim() ?? "";
-    if (!raw5h || !raw7d || !rawHours || !rawReserve) {
-      showToast(t("sbSaveFailed"));
-      return;
-    }
-    const min5h = Number(raw5h);
-    const min7d = Number(raw7d);
-    const maxHours = Number(rawHours);
-    const reserve = Number(rawReserve);
+    syncDraftFromDom();
+    const pol = draftPrefs.reset_credit_policy;
+    const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
+    const reserve = Number(pol.min_reset_credits_reserve);
+    const scenarios = pol.scenarios.map((sc, idx) => ({
+      id: sc.id || `sc-${idx + 1}`,
+      name: (sc.name || "").trim(),
+      enabled: sc.enabled !== false,
+      priority: Math.max(1, Math.min(99, Math.round(Number(sc.priority ?? 1)) || 1)),
+      conditions: sc.conditions.map((c) => ({
+        metric: c.metric,
+        op: c.op,
+        value: Number(c.value),
+        priority: Math.max(1, Math.min(99, Math.round(Number(c.priority ?? 1)) || 1)),
+      })),
+    }));
+    const validScenarios =
+      scenarios.length > 0 &&
+      scenarios.every(
+        (sc) =>
+          sc.conditions.length > 0 &&
+          sc.conditions.every((c) => Number.isFinite(c.value) && c.value >= 0 && c.value <= 1000),
+      );
     if (
-      !Number.isFinite(min5h) || min5h < 0 || min5h > 100 ||
-      !Number.isFinite(min7d) || min7d < 0 || min7d > 100 ||
-      !Number.isFinite(maxHours) || maxHours < 0 || maxHours > 168 ||
-      !Number.isFinite(reserve) || reserve < 0 || reserve > 20
+      !validScenarios ||
+      !Number.isFinite(reserve) || reserve < 0 || reserve > 20 ||
+      !Number.isFinite(guardPct) || guardPct < 0 || guardPct > 50
     ) {
-      showToast(t("sbSaveFailed"));
+      showToast(t("sbScenarioEmptyErr"));
       return;
     }
     await savePrefs(
       {
+        quota_guard_5h_min_remaining_percent: Math.round(guardPct),
+        tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
+        account_rotation_enabled: draftPrefs.account_rotation_enabled !== false,
         reset_credit_policy: {
-          allow_model_auto_use: allow,
-          min_5h_remaining_percent: Math.round(min5h),
-          min_weekly_remaining_percent: Math.round(min7d),
-          max_hours_to_weekly_reset: maxHours,
+          allow_model_auto_use: Boolean(pol.allow_model_auto_use),
           min_reset_credits_reserve: Math.round(reserve),
+          scenarios,
         },
       },
       { accountOnly: true },
@@ -1909,7 +2854,14 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "sb-save-model-prefs") {
-    if (prefsLoading || prefsLoadFailed) return;
+    if (inFlightSessionSave) return;
+    ++prefsReqSeq;
+    prefsLoading = false;
+    prefsLoadFailed = false;
+    telemetryViewMode = "session";
+    hasUserToggledView = true;
+    hasAppliedDefaultView = true;
+    renderViewControls();
     const sessionKey = currentSessionKey || generateSessionKey();
     if (!draftPrefs.codex_enabled) {
       await savePrefs({
@@ -1993,6 +2945,12 @@ root.addEventListener("click", async (event) => {
     renderStatusBanner(true);
     return;
   }
+  if (button.dataset.dismissRecord) {
+    dismissedRecordId = button.dataset.dismissRecord;
+    saveSessionStorageKey("codex_mcp_dismissed_record_id", dismissedRecordId);
+    renderState(true);
+    return;
+  }
   if (button.dataset.cancel) {
     const cancelJobId = button.dataset.cancel;
     if (
@@ -2010,49 +2968,98 @@ root.addEventListener("click", async (event) => {
     showToast(t("cancelledToast"));
     await fetchTelemetry();
   }
-});
+}, { signal: lifecycleAbort.signal });
 
 onLangChange(() => mountShell());
 
-window.setInterval(() => {
-  if (document.hidden || liveStartMono === null || !liveCallId) return;
-  const titleEl = document.getElementById("sb-title");
-  if (!titleEl) return;
-  const elapsed = formatDuration(performance.now() - liveStartMono);
-  titleEl.textContent = phaseTitle(livePhase, elapsed);
-}, 250);
-
-window.setInterval(() => {
-  if (document.hidden || !liveCallId) return;
-  runningTipIndex = (runningTipIndex + 1) % RUNNING_TIP_KEYS.length;
-  renderStatusBanner(true);
-}, 6000);
-
-window.setInterval(() => {
-  if (!document.hidden) void fetchTelemetry();
-}, 2500);
-
-window.setInterval(() => {
-  if (!document.hidden && prefsData.codex_enabled) void fetchQuota(false);
-}, 60000);
-
-window.setInterval(() => {
-  if (!document.hidden && !activeDrawer) void fetchPrefs(false);
-}, 15000);
+lifecycleTimers.push(
+  window.setInterval(() => {
+    if (document.hidden || liveStartMono === null || !liveCallId) return;
+    const titleEl = document.getElementById("sb-title");
+    if (!titleEl) return;
+    const elapsed = formatDuration(performance.now() - liveStartMono);
+    titleEl.textContent = phaseTitle(livePhase, elapsed);
+  }, 250),
+  window.setInterval(() => {
+    if (document.hidden || !liveCallId) return;
+    runningTipIndex = (runningTipIndex + 1) % RUNNING_TIP_KEYS.length;
+    renderStatusBanner(true);
+  }, 6000),
+  window.setInterval(() => {
+    if (!document.hidden) void fetchTelemetry();
+  }, 2500),
+  window.setInterval(() => {
+    if (!document.hidden && prefsData.codex_enabled) {
+      const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
+      const forceAfterReset = Boolean(resetsAt && Date.now() / 1000 >= resetsAt);
+      void fetchQuota(forceAfterReset);
+    }
+  }, 60000),
+  window.setInterval(() => {
+    if (!document.hidden && prefsData.tibo_monitor_enabled !== false) {
+      void fetchTiboStatus(false);
+    }
+  }, 3 * 60 * 60 * 1000),
+  window.setInterval(() => {
+    if (!document.hidden && !activeDrawer) void fetchPrefs(false);
+  }, 15000),
+);
 
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     void fetchTelemetry();
-    if (prefsData.codex_enabled) void fetchQuota(false);
+    if (prefsData.codex_enabled) {
+      const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
+      void fetchQuota(Boolean(resetsAt && Date.now() / 1000 >= resetsAt));
+    }
+    if (prefsData.tibo_monitor_enabled !== false) void fetchTiboStatus(false);
     if (!activeDrawer) void fetchPrefs(false);
   }
-});
+}, { signal: lifecycleAbort.signal });
+
+async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: string): Promise<void> {
+  const seq = ++prefsReqSeq;
+  try {
+    const res = await app.callServerTool({
+      name: "codex_app_adopt_session",
+      arguments: { session_key: permanentKey, adopt_session_key: tempKey },
+    });
+    if (seq !== prefsReqSeq) return;
+    const data = extractStructuredPayload<UserPrefsPayload>(res);
+    if (data && !res?.isError) {
+      const normalized = normalizePrefs(data);
+      prefsData = normalized;
+      draftPrefs = structuredClone(normalized);
+      currentSessionKey = permanentKey;
+      saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, permanentKey);
+      saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
+      await syncConversationContext(prefsData);
+      renderHeaderPills();
+      renderDrawer();
+      renderState(true);
+      showToast(t("sbSessionAdoptedToast"));
+    }
+  } catch {
+    // Fall back to keeping local state visible until next save.
+  }
+}
 
 app.ontoolresult = (result) => {
   const data = extractStructuredPayload<
-    TelemetrySnapshot & { session_key?: string | null; prefs?: Partial<UserPrefsPayload> }
+    TelemetrySnapshot & {
+      session_key?: string | null;
+      prefs?: Partial<UserPrefsPayload>;
+      account_pool?: AccountPoolPayload | null;
+    }
   >(result);
   if (!data) return;
+  if (data.account_pool) {
+    accountPoolData = data.account_pool;
+    accountPoolError = null;
+    syncLoginPollingFromPool(data.account_pool);
+    renderHeaderPills();
+    if (activeDrawer === "accounts") renderDrawer();
+  }
 
   const incomingKey =
     typeof data.session_key === "string" && data.session_key.trim()
@@ -2089,6 +3096,15 @@ app.ontoolresult = (result) => {
   }
 
   const prevKey = currentSessionKey;
+  const prevHadOverride = Boolean(prefsData.has_session_override);
+  const storedTempKey = loadSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE);
+  const candidateTempKey =
+    prevKey && prevKey.startsWith("conv-") && prevHadOverride
+      ? prevKey
+      : storedTempKey && storedTempKey.startsWith("conv-")
+        ? storedTempKey
+        : null;
+
   let shouldRepollAll = false;
   if (incomingKey) {
     // Always invalidate in-flight polling requests so stale polls cannot overwrite a fresher tool result.
@@ -2099,6 +3115,7 @@ app.ontoolresult = (result) => {
     }
     if (incomingKey !== prevKey) {
       currentSessionKey = incomingKey;
+      saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, incomingKey);
       if (telemetryViewMode === "session") {
         snapshot = null;
         displayedRecord = null;
@@ -2115,6 +3132,24 @@ app.ontoolresult = (result) => {
     }
   }
 
+  // Self-heal Bug 3: if a permanent conversation key arrives with no override yet, while this sidebar
+  // holds a pending temporary `conv-*` override (e.g. codex_enabled=false), adopt it atomically instead
+  // of overwriting the UI with global defaults!
+  if (
+    incomingKey &&
+    !incomingKey.startsWith("conv-") &&
+    candidateTempKey &&
+    candidateTempKey !== incomingKey &&
+    data.prefs &&
+    data.prefs.has_session_override === false &&
+    !inFlightSessionSave
+  ) {
+    void adoptTempOverrideOntoPermanent(candidateTempKey, incomingKey);
+    renderState(true);
+    if (shouldRepollAll) void fetchTelemetry();
+    return;
+  }
+
   if ("session_key" in data || data.prefs) {
     const wasLoading = prefsLoading;
     const hasPendingUserSave = Boolean(inFlightSessionSave);
@@ -2123,6 +3158,9 @@ app.ontoolresult = (result) => {
     prefsLoadFailed = false;
     if (data.prefs) {
       prefsData = normalizePrefs(data.prefs);
+      if (incomingKey && !incomingKey.startsWith("conv-") && prefsData.has_session_override) {
+        saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
+      }
       if (!hasPendingUserSave && (!activeDrawer || wasLoading || currentSessionKey !== prevKey)) {
         draftPrefs = structuredClone(prefsData);
       }
@@ -2147,8 +3185,10 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 mountShell();
-await app.connect();
-applyThemeFromContext(app.getHostContext());
+if (!hotState) {
+  await app.connect();
+}
+applyThemeFromContext(hotState?.hostContext ?? app.getHostContext());
 orb?.redraw();
 renderState(true);
 void fetchTelemetry();
@@ -2156,4 +3196,11 @@ void fetchPrefs().then(() => {
   if (prefsData.codex_enabled) {
     void fetchQuota(false);
   }
+  void fetchAccountPool();
+  if (prefsData.tibo_monitor_enabled !== false) {
+    void fetchTiboStatus(false);
+  }
 });
+if (hotState?.reloaded) {
+  showToast(t("sbReloadedToast"));
+}

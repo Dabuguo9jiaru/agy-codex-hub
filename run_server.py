@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 from pathlib import Path
+import re
 import sys
 import threading
 from typing import Any
@@ -406,10 +408,13 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_app_health",
-        "description": "App-only tool: inspect official local Codex protocol health, auth mode, binary path, and UI bundle status.",
+        "description": "App-only tool: inspect official local Codex protocol health, auth mode, binary path, and UI bundle status (or read chunked UI script for live hot-reload).",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "ui_bundle": {"type": "string", "enum": ["sidebar", "dashboard"]},
+                "chunk_index": {"type": "integer", "minimum": 0, "maximum": 64},
+            },
             "additionalProperties": False,
         },
         "annotations": {
@@ -448,6 +453,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "dry_run": {"type": "boolean", "default": False},
                 "reason": {"type": "string"},
+                "session_key": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -511,6 +517,104 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {"destructiveHint": False, "idempotentHint": True},
         "_meta": {"ui": {"visibility": ["app"]}},
     },
+    {
+        "name": "codex_app_tibo_status",
+        "description": "App-only tool: check Tibo (@thsottiaux) X posts for Codex rate-limit reset announcements.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "force": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_tibo_dismiss",
+        "description": "App-only tool: dismiss a specific Tibo (@thsottiaux) reset announcement alert.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "post_id": {"type": "string"},
+            },
+            "required": ["post_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_adopt_session",
+        "description": "App-only tool: migrate a temporary conv-* sidebar session override onto a permanent conversation key.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_key": {"type": "string"},
+                "adopt_session_key": {"type": "string"},
+            },
+            "required": ["session_key", "adopt_session_key"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_accounts_status",
+        "description": "App-only tool: inspect multi-account Codex rotation pool status and per-account 5h reset timers.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_accounts_import",
+        "description": "App-only tool: add a Codex account via browser OAuth (`codex login`), or import from CODEX_HOME, auth.json, or current login.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "label": {"type": "string"},
+                "auth_json_path": {"type": "string"},
+                "codex_home": {"type": "string"},
+                "capture_current": {"type": "boolean", "default": False},
+                "browser_login": {"type": "boolean", "default": False},
+                "cancel_login": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_accounts_switch",
+        "description": "App-only tool: switch the active Codex account profile or rotate to next healthy account (pass account_id='__next__').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string"},
+                "force": {"type": "boolean", "default": False},
+            },
+            "required": ["account_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
+    {
+        "name": "codex_app_accounts_remove",
+        "description": "App-only tool: remove, enable/disable, or update priority of a Codex account profile in the rotation pool.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "account_id": {"type": "string"},
+                "enabled": {"type": "boolean"},
+                "priority": {"type": "integer", "minimum": 1, "maximum": 99},
+            },
+            "required": ["account_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": True},
+        "_meta": {"ui": {"visibility": ["app"]}},
+    },
 ]
 
 for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
@@ -557,10 +661,14 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         enabled = prefs.get("codex_enabled")
         enabled_str = str(enabled).lower() if isinstance(enabled, bool) else "unknown"
         mode = prefs.get("effective_mode") or prefs.get("mode") or "unknown"
+        guard = (data.get("quota") or {}).get("quota_guard") or {}
+        guard_suffix = ""
+        if guard.get("paused"):
+            guard_suffix = f" | QuotaGuard: PAUSED(5h<={guard.get('threshold_percent', 5)}%, resets_at={guard.get('resets_at_iso') or guard.get('resets_at')})"
         return (
             f"[Codex Status | Session: {session_key} | Enabled: {enabled_str} | Mode: {mode} | "
             f"Active: {len(active)} | Today: {stats.get('today_calls', 0)} | "
-            f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}]"
+            f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}{guard_suffix}]"
         )
     elif tool_name == "codex_open_monitor":
         stats = data.get("stats") or {}
@@ -581,6 +689,12 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     elif tool_name == "codex_clear_telemetry":
         header = "[Codex Telemetry Cleared]"
     elif tool_name == "codex_app_health":
+        if data.get("ui_bundle"):
+            return (
+                f"[Codex UI Bundle: {data.get('ui_bundle')} | "
+                f"hash={data.get('build_hash') or ''} | "
+                f"chunk {data.get('chunk_index', 0) + 1}/{data.get('total_chunks', 1)}]"
+            )
         status = "OK" if data.get("ok") else "DEGRADED"
         header = f"[Codex Health: {status} | Protocol: {data.get('protocol') or 'official'} | Auth: {data.get('auth_mode') or 'unknown'}]"
     elif tool_name == "codex_app_quota":
@@ -590,7 +704,13 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     elif tool_name in {"codex_use_reset_credit", "codex_app_consume_reset_credit"}:
         status = data.get("outcome") or ("eligible" if data.get("eligible") else "ineligible")
         header = f"[Codex Reset Credit: {status}]"
-    elif tool_name in {"codex_app_get_prefs", "codex_app_set_prefs"}:
+    elif tool_name in {"codex_app_tibo_status", "codex_app_tibo_dismiss"}:
+        alert = "ALERT" if data.get("has_alert") else "CLEAR"
+        header = f"[Tibo Reset Monitor: {alert} | Handle: @{data.get('handle') or 'thsottiaux'}]"
+    elif tool_name in {"codex_app_accounts_status", "codex_app_accounts_import", "codex_app_accounts_switch", "codex_app_accounts_remove"}:
+        pool = data.get("pool") if isinstance(data.get("pool"), dict) else data
+        header = f"[Codex Accounts | Active: {pool.get('active_account_id') or 'default'} | Healthy: {pool.get('healthy_accounts', 0)}/{pool.get('total_accounts', 1)}]"
+    elif tool_name in {"codex_app_get_prefs", "codex_app_set_prefs", "codex_app_adopt_session"}:
         header = f"[Codex Preferences | Mode: {data.get('effective_mode')} | Model: {data.get('primary_model')}]"
     elif tool_name == "codex_review":
         verdict = str(data.get("verdict") or "unknown").upper()
@@ -627,6 +747,34 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
 
     compact = {k: v for k, v in data.items() if k != "steps"}
     return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
+
+
+_UI_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
+_UI_BUNDLE_CHUNK_CHARS = 180_000
+
+
+def _read_ui_bundle_chunk(bundle_name: str, chunk_index: int = 0) -> dict[str, Any]:
+    uri = SIDEBAR_URI if bundle_name == "sidebar" else DASHBOARD_URI if bundle_name == "dashboard" else ""
+    if not uri:
+        raise ValueError(f"Unknown ui_bundle: {bundle_name!r}")
+    html = _read_ui_resource(uri)
+    m = _UI_SCRIPT_RE.search(html)
+    if not m:
+        raise RuntimeError(f"UI bundle {bundle_name!r} contains no <script> block.")
+    js_code = m.group(1).strip()
+    build_hash = hashlib.sha256(js_code.encode("utf-8")).hexdigest()[:12]
+    total_chunks = max(1, (len(js_code) + _UI_BUNDLE_CHUNK_CHARS - 1) // _UI_BUNDLE_CHUNK_CHARS)
+    if chunk_index < 0 or chunk_index >= total_chunks:
+        raise ValueError(f"chunk_index {chunk_index} out of range 0..{total_chunks - 1}")
+    start = chunk_index * _UI_BUNDLE_CHUNK_CHARS
+    return {
+        "ok": True,
+        "ui_bundle": bundle_name,
+        "build_hash": build_hash,
+        "chunk_index": chunk_index,
+        "total_chunks": total_chunks,
+        "chunk": js_code[start : start + _UI_BUNDLE_CHUNK_CHARS],
+    }
 
 
 def _read_ui_resource(uri: str) -> str:
@@ -782,15 +930,26 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             else:
                 prefs = client.get_prefs(session_key=session_key)
             snapshot = client.get_telemetry(limit=limit, session_key=session_key, session_only=True)
-            return {**snapshot, "session_key": session_key, "prefs": {**prefs, "routing_policy": get_routing_policy()}}
+            return {
+                **snapshot,
+                "session_key": session_key,
+                "prefs": {**prefs, "routing_policy": get_routing_policy()},
+                "account_pool": client.get_accounts_status(),
+            }
         if name == "codex_get_telemetry":
             return client.get_telemetry(
                 limit=limit, session_key=_optional_session_key(args), session_only=_optional_bool(args, "session_only")
             )
-        return client.get_telemetry(limit=limit)
+        return {**client.get_telemetry(limit=limit), "account_pool": client.get_accounts_status()}
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()
     if name == "codex_app_health":
+        ui_bundle = args.get("ui_bundle")
+        if ui_bundle is not None:
+            raw_idx = args.get("chunk_index", 0)
+            if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 0:
+                raise ValueError("Parameter 'chunk_index' must be a non-negative integer.")
+            return _read_ui_bundle_chunk(str(ui_bundle), raw_idx)
         return client.run_doctor()
     if name == "codex_app_quota":
         return client.get_rate_limits(
@@ -798,11 +957,58 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             session_key=_optional_session_key(args),
         )
     if name == "codex_use_reset_credit":
-        return client.use_reset_credit(dry_run=_optional_bool(args, "dry_run"), reason=args.get("reason"))
+        session_key = _optional_session_key(args)
+        kwargs: dict[str, Any] = {"dry_run": _optional_bool(args, "dry_run"), "reason": args.get("reason")}
+        if session_key is not None:
+            kwargs["session_key"] = session_key
+        return client.use_reset_credit(**kwargs)
     if name == "codex_app_consume_reset_credit":
         return client.consume_reset_credit(
             credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
         )
+    if name == "codex_app_tibo_status":
+        return client.get_tibo_reset_status(force=_optional_bool(args, "force"))
+    if name == "codex_app_tibo_dismiss":
+        return client.dismiss_tibo_reset_alert(str(args.get("post_id") or ""))
+    if name == "codex_app_adopt_session":
+        session_key = _optional_session_key(args)
+        adopt_key = _optional_session_key(args, "adopt_session_key")
+        if session_key is None or adopt_key is None:
+            raise ValueError("codex_app_adopt_session requires both session_key and adopt_session_key.")
+        prefs = client.adopt_session_override(adopt_key, session_key)
+        return {**prefs, "routing_policy": get_routing_policy()}
+    if name == "codex_app_accounts_status":
+        return client.get_accounts_status()
+    if name == "codex_app_accounts_import":
+        if bool(_optional_bool(args, "cancel_login")):
+            return client.cancel_browser_account_login()
+        if bool(_optional_bool(args, "browser_login")):
+            return client.start_browser_account_login(label=str(args.get("label") or "").strip() or None)
+        return client.import_account(
+            label=str(args.get("label") or ""),
+            auth_json_path=args.get("auth_json_path"),
+            codex_home=args.get("codex_home"),
+            capture_current=bool(_optional_bool(args, "capture_current")),
+        )
+    if name == "codex_app_accounts_switch":
+        acc_id = str(args.get("account_id") or "")
+        force_flag = bool(_optional_bool(args, "force"))
+        if acc_id == "__next__":
+            return client.rotate_next_account(force=force_flag)
+        if acc_id == "__best__":
+            return client.switch_to_best_account(force=force_flag)
+        return client.switch_account(acc_id, force=force_flag)
+    if name == "codex_app_accounts_remove":
+        acc_id = str(args.get("account_id") or "")
+        has_enabled = "enabled" in args and args["enabled"] is not None
+        has_priority = "priority" in args and args["priority"] is not None
+        if has_enabled or has_priority:
+            return client.update_account_config(
+                acc_id,
+                enabled=bool(_optional_bool(args, "enabled")) if has_enabled else None,
+                priority=args.get("priority") if has_priority else None,
+            )
+        return client.remove_account(acc_id)
     if name == "codex_app_get_prefs":
         return {**client.get_prefs(session_key=_optional_session_key(args)), "routing_policy": get_routing_policy()}
     if name == "codex_app_set_prefs":

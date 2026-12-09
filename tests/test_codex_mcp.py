@@ -373,6 +373,7 @@ class TestAppServerClient(unittest.TestCase):
                         **telemetry,
                         "session_key": key,
                         "prefs": {**self.client.get_prefs(key), "routing_policy": run_server.get_routing_policy()},
+                        "account_pool": self.client.get_accounts_status(),
                     })
                     self.assertEqual(result["prefs"]["prefs_scope"], scope)
                     self.assertIs(result["prefs"]["codex_enabled"], enabled)
@@ -762,6 +763,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_set_prefs",
                 "codex_app_check_update",
                 "codex_app_apply_update",
+                "codex_app_tibo_status",
+                "codex_app_tibo_dismiss",
+                "codex_app_adopt_session",
+                "codex_app_accounts_status",
+                "codex_app_accounts_import",
+                "codex_app_accounts_switch",
+                "codex_app_accounts_remove",
                 "codex_app_models",
                 "codex_app_threads",
             ],
@@ -790,6 +798,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "codex_app_set_prefs",
             "codex_app_check_update",
             "codex_app_apply_update",
+            "codex_app_tibo_status",
+            "codex_app_tibo_dismiss",
+            "codex_app_adopt_session",
+            "codex_app_accounts_status",
+            "codex_app_accounts_import",
+            "codex_app_accounts_switch",
+            "codex_app_accounts_remove",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
@@ -798,7 +813,9 @@ class TestMcpFramingAndApps(unittest.TestCase):
             {
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
-                "auto_check_update", "sidebar_default_view", "orchestration_note", "reset_credit_policy",
+                "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
+                "tibo_monitor_enabled", "account_rotation_enabled", "codex_accounts",
+                "orchestration_note", "reset_credit_policy",
                 "codex_enabled", "session_key", "reset_session_override",
             },
         )

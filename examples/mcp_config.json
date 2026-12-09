@@ -32,6 +32,13 @@
         "codex_app_get_prefs": { "approval_mode": "approve" },
         "codex_app_set_prefs": { "approval_mode": "approve" },
         "codex_app_consume_reset_credit": { "approval_mode": "approve" },
+        "codex_app_tibo_status": { "approval_mode": "approve" },
+        "codex_app_tibo_dismiss": { "approval_mode": "approve" },
+        "codex_app_adopt_session": { "approval_mode": "approve" },
+        "codex_app_accounts_status": { "approval_mode": "approve" },
+        "codex_app_accounts_import": { "approval_mode": "approve" },
+        "codex_app_accounts_switch": { "approval_mode": "approve" },
+        "codex_app_accounts_remove": { "approval_mode": "approve" },
         "codex_app_check_update": { "approval_mode": "approve" },
         "codex_app_apply_update": { "approval_mode": "approve" }
       }

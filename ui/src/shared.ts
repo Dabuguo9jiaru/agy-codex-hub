@@ -159,16 +159,133 @@ export interface QuotaWindow {
   resets_at?: number | null;
 }
 
+export interface ResetCreditItem {
+  id: string;
+  status: string;
+  reset_type: string;
+  granted_at?: number | null;
+  expires_at?: number | null;
+  title?: string | null;
+  description?: string | null;
+}
+
+export interface QuotaGuardPayload {
+  active: boolean;
+  paused: boolean;
+  strategy_tier: "disabled" | "api_key" | "unknown" | "normal" | "paused_antigravity_only" | string;
+  threshold_percent: number;
+  primary_remaining_percent?: number | null;
+  primary_used_percent?: number | null;
+  resets_at?: number | null;
+  resets_at_iso?: string | null;
+  seconds_until_reset?: number | null;
+  triggered_at?: number | null;
+  auto_resumed?: boolean;
+  reason?: string | null;
+  message?: string | null;
+  active_account_id?: string | null;
+  active_account_label?: string | null;
+  can_rotate?: boolean;
+  next_available_account?: string | null;
+  in_flight_turns?: number;
+}
+
+export interface CodexAccountEntry {
+  id: string;
+  label: string;
+  email?: string | null;
+  codex_home: string;
+  enabled: boolean;
+  priority?: number;
+  is_active: boolean;
+  has_auth: boolean;
+  plan_type?: string | null;
+  primary_remaining_percent?: number | null;
+  primary_used_percent?: number | null;
+  secondary_remaining_percent?: number | null;
+  secondary_used_percent?: number | null;
+  secondary_resets_at?: number | null;
+  secondary_resets_at_iso?: string | null;
+  reset_credits_available?: number | null;
+  primary_estimated_reset?: boolean;
+  secondary_estimated_reset?: boolean;
+  effective_primary_remaining?: number | null;
+  effective_secondary_remaining?: number | null;
+  weekly_exhausted?: boolean;
+  paused: boolean;
+  resets_at?: number | null;
+  resets_at_iso?: string | null;
+  seconds_until_reset?: number | null;
+  reason?: string | null;
+  last_checked_at?: number | null;
+}
+
+export interface PendingBrowserLoginPayload {
+  active: boolean;
+  status: "idle" | "waiting" | "completed" | "failed" | "cancelled" | string;
+  auth_url?: string | null;
+  started_at?: number | null;
+  completed_account_id?: string | null;
+  completed_account_label?: string | null;
+  updated_existing?: boolean;
+  error?: string | null;
+}
+
+export interface AccountPoolPayload {
+  rotation_enabled: boolean;
+  active_account_id: string;
+  active_account_label: string;
+  best_account_id?: string | null;
+  best_account_label?: string | null;
+  total_accounts: number;
+  enabled_accounts: number;
+  healthy_accounts: number;
+  in_flight_turns: number;
+  earliest_resets_at?: number | null;
+  earliest_resets_at_iso?: string | null;
+  earliest_reset_account_id?: string | null;
+  pending_login?: PendingBrowserLoginPayload | null;
+  accounts: CodexAccountEntry[];
+}
+
 export interface QuotaPayload {
   available: boolean;
   mode: "chatgpt_official" | "api_key" | "unavailable";
   ordinary_usage_allowed?: boolean;
+  reset_eligible_hint?: boolean;
   plan_type?: string | null;
   primary?: QuotaWindow | null;
   secondary?: QuotaWindow | null;
   reset_credits_available?: number;
+  reset_credits?: ResetCreditItem[];
+  quota_guard?: QuotaGuardPayload | null;
   fetched_at?: number;
   reason?: string;
+}
+
+export type ResetCreditMetric =
+  | "primary_remaining_percent"
+  | "secondary_remaining_percent"
+  | "hours_to_5h_reset"
+  | "hours_to_weekly_reset"
+  | "reset_credits_available"
+  | "ordinary_usage_blocked";
+
+export type ResetCreditOp = "lte" | "lt" | "gte" | "gt" | "eq";
+
+export interface ResetCreditCondition {
+  metric: ResetCreditMetric;
+  op: ResetCreditOp;
+  value: number;
+  priority: number;
+}
+
+export interface ResetCreditScenario {
+  id: string;
+  name: string;
+  enabled: boolean;
+  priority: number;
+  conditions: ResetCreditCondition[];
 }
 
 export interface ResetCreditPolicy {
@@ -177,6 +294,49 @@ export interface ResetCreditPolicy {
   min_weekly_remaining_percent: number;
   max_hours_to_weekly_reset: number;
   min_reset_credits_reserve: number;
+  scenarios: ResetCreditScenario[];
+}
+
+export interface TiboResetPost {
+  id: string;
+  url: string;
+  text: string;
+  published_at?: number | null;
+  published_iso?: string | null;
+  matched_keywords?: string[];
+  is_recent?: boolean;
+  dismissed?: boolean;
+}
+
+export interface TiboMonitorPayload {
+  enabled: boolean;
+  handle: string;
+  display_name: string;
+  profile_url: string;
+  ok: boolean;
+  source?: string | null;
+  checked_at?: number | null;
+  next_check_at?: number | null;
+  lookback_hours?: number;
+  poll_interval_hours?: number;
+  scanned_recent_count?: number;
+  has_alert: boolean;
+  has_recent_reset?: boolean;
+  tibo_says?: "reset_now" | "quiet" | "offline" | string;
+  latest_reset_post?: TiboResetPost | null;
+  recent_reset_posts?: TiboResetPost[];
+  last_reset_at?: number | null;
+  last_reset_iso?: string | null;
+  last_reset_text?: string | null;
+  last_reset_url?: string | null;
+  avg_interval_days?: number;
+  predicted_next_reset_at?: number | null;
+  predicted_next_reset_iso?: string | null;
+  prediction_basis?: "observed_history" | "cadence_estimate" | "no_history" | string;
+  prediction_overdue?: boolean;
+  reset_explanation_zh?: string;
+  reset_explanation_en?: string;
+  error?: string | null;
 }
 
 export interface RoutingPolicyPayload {
@@ -218,6 +378,10 @@ export interface UserPrefsPayload {
   block_high_cost_models: boolean;
   auto_check_update?: boolean;
   sidebar_default_view?: "all" | "session";
+  quota_guard_5h_min_remaining_percent?: number;
+  tibo_monitor_enabled?: boolean;
+  account_rotation_enabled?: boolean;
+  codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
   routing_policy?: RoutingPolicyPayload;
@@ -363,9 +527,593 @@ export function extractStructuredPayload<T = Record<string, any>>(toolResult: an
   }
 }
 
+export const GITHUB_REPO_URL = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp";
+
+function normalizeToolErrorMessage(raw: string): string {
+  const text = raw.trim();
+  const notFound = text.match(/tool\s+[\\"]?([a-zA-Z0-9_:-]+)[\\"]?\s+not found on mcp server/i);
+  if (notFound) {
+    return getLang() === "zh"
+      ? `后端尚未加载新工具「${notFound[1]}」，请先在桌面端 Antigravity 的 MCP Servers 中 Refresh / 重启 codex-dev 后再试。`
+      : `MCP server has not loaded "${notFound[1]}" yet. Refresh/restart "codex-dev" in Desktop Antigravity MCP Servers and retry.`;
+  }
+  return text;
+}
+
+export function extractToolError(toolResult: any, caught?: unknown): string | null {
+  if (toolResult && toolResult.isError) {
+    const textBlock = Array.isArray(toolResult.content)
+      ? toolResult.content.find((item: any) => item?.type === "text" && typeof item.text === "string")
+      : null;
+    if (textBlock?.text?.trim()) return normalizeToolErrorMessage(textBlock.text);
+    return "Tool execution failed";
+  }
+  if (caught !== undefined) {
+    if (caught instanceof Error && caught.message) return normalizeToolErrorMessage(caught.message);
+    const text = String(caught || "").trim();
+    if (text) return normalizeToolErrorMessage(text);
+  }
+  return null;
+}
+
 export function renderLangButton(): string {
   const lang = getLang();
   return `<button type="button" class="btn btn-subtle" data-toggle-lang aria-label="Switch language">${ICONS.globe}<span>${lang === "zh" ? "EN" : "中文"}</span></button>`;
+}
+
+export function renderGithubButton(): string {
+  return `<button type="button" class="btn btn-subtle btn-icon-only" data-open-url="${escapeHtml(GITHUB_REPO_URL)}" title="${escapeHtml(t("githubEntryTitle"))}" aria-label="GitHub">${ICONS.github}</button>`;
+}
+
+export async function openExternalLink(app: App, url: string): Promise<void> {
+  const target = (url || "").trim();
+  if (!target) return;
+  try {
+    const caps = app.getHostCapabilities();
+    if (caps?.openLinks) {
+      const res = await app.openLink({ url: target });
+      if (!res?.isError) return;
+    }
+  } catch {
+    // Fall through to window.open / clipboard copy.
+  }
+  try {
+    const opened = window.open(target, "_blank", "noopener,noreferrer");
+    if (opened) return;
+  } catch {
+    // Sandboxed iframe may block window.open.
+  }
+  await copyWithFeedback(target, "URL");
+}
+
+const VALID_METRICS: ResetCreditMetric[] = [
+  "primary_remaining_percent",
+  "secondary_remaining_percent",
+  "hours_to_5h_reset",
+  "hours_to_weekly_reset",
+  "reset_credits_available",
+  "ordinary_usage_blocked",
+];
+const VALID_OPS: ResetCreditOp[] = ["lte", "lt", "gte", "gt", "eq"];
+
+export function defaultConditionForMetric(metric: ResetCreditMetric, priority = 1): ResetCreditCondition {
+  switch (metric) {
+    case "primary_remaining_percent":
+      return { metric, op: "lte", value: 5, priority };
+    case "secondary_remaining_percent":
+      return { metric, op: "lte", value: 15, priority };
+    case "hours_to_5h_reset":
+      return { metric, op: "lte", value: 1, priority };
+    case "hours_to_weekly_reset":
+      return { metric, op: "lte", value: 24, priority };
+    case "reset_credits_available":
+      return { metric, op: "gte", value: 1, priority };
+    case "ordinary_usage_blocked":
+      return { metric, op: "eq", value: 1, priority };
+  }
+}
+
+export function buildLegacyScenarioFromPolicy(pol: Partial<ResetCreditPolicy>): ResetCreditScenario {
+  const conds: ResetCreditCondition[] = [
+    { metric: "primary_remaining_percent", op: "lte", value: Number(pol.min_5h_remaining_percent ?? 10), priority: 1 },
+    { metric: "secondary_remaining_percent", op: "lte", value: Number(pol.min_weekly_remaining_percent ?? 20), priority: 1 },
+  ];
+  const hours = Number(pol.max_hours_to_weekly_reset ?? 24);
+  if (hours > 0) {
+    conds.push({ metric: "hours_to_weekly_reset", op: "lte", value: hours, priority: 2 });
+  }
+  return {
+    id: "sc-1",
+    name: "",
+    enabled: true,
+    priority: 1,
+    conditions: conds,
+  };
+}
+
+function normalizePriority(raw: unknown): number {
+  const n = Math.round(Number(raw));
+  return Number.isFinite(n) && n >= 1 && n <= 99 ? n : 1;
+}
+
+export function normalizeResetCreditPolicy(raw: Partial<ResetCreditPolicy> | null | undefined): ResetCreditPolicy {
+  const src = raw || {};
+  const min5h = Number(src.min_5h_remaining_percent ?? 10);
+  const min7d = Number(src.min_weekly_remaining_percent ?? 20);
+  const maxHours = Number(src.max_hours_to_weekly_reset ?? 24);
+  const reserve = Number(src.min_reset_credits_reserve ?? 0);
+  const rawScenarios = Array.isArray(src.scenarios) ? src.scenarios : [];
+  const scenarios: ResetCreditScenario[] = rawScenarios.map((sc, idx) => ({
+    id: typeof sc?.id === "string" && sc.id.trim() ? sc.id.trim() : `sc-${idx + 1}`,
+    name: typeof sc?.name === "string" ? sc.name : "",
+    enabled: sc?.enabled !== false,
+    priority: normalizePriority((sc as Partial<ResetCreditScenario>)?.priority ?? 1),
+    conditions: Array.isArray(sc?.conditions)
+      ? sc.conditions
+          .filter((c): c is ResetCreditCondition => Boolean(c && VALID_METRICS.includes(c.metric)))
+          .map((c) => ({
+            metric: c.metric,
+            op: VALID_OPS.includes(c.op) ? c.op : "lte",
+            value: Number.isFinite(Number(c.value)) ? Number(c.value) : 0,
+            priority: normalizePriority((c as Partial<ResetCreditCondition>)?.priority ?? 1),
+          }))
+      : [],
+  }));
+  return {
+    allow_model_auto_use: Boolean(src.allow_model_auto_use),
+    min_5h_remaining_percent: Number.isFinite(min5h) ? min5h : 10,
+    min_weekly_remaining_percent: Number.isFinite(min7d) ? min7d : 20,
+    max_hours_to_weekly_reset: Number.isFinite(maxHours) ? maxHours : 24,
+    min_reset_credits_reserve: Number.isFinite(reserve) ? reserve : 0,
+    scenarios: scenarios.length > 0 ? scenarios : [buildLegacyScenarioFromPolicy({
+      min_5h_remaining_percent: min5h,
+      min_weekly_remaining_percent: min7d,
+      max_hours_to_weekly_reset: maxHours,
+    })],
+  };
+}
+
+function renderPriorityOptions(selected: number): string {
+  const levels = [1, 2, 3, 4, 5, 6, 7, 8, 9];
+  if (!levels.includes(selected) && selected >= 1 && selected <= 99) {
+    levels.push(selected);
+    levels.sort((a, b) => a - b);
+  }
+  return levels.map((p) => `<option value="${p}" ${selected === p ? "selected" : ""}>P${p}</option>`).join("");
+}
+
+export function renderResetScenarioBuilder(
+  scenarios: ResetCreditScenario[],
+  prefix: "sb" | "d",
+): string {
+  const metricOptions: [ResetCreditMetric, string][] = [
+    ["primary_remaining_percent", t("sbMetric5hRem")],
+    ["secondary_remaining_percent", t("sbMetric7dRem")],
+    ["hours_to_5h_reset", t("sbMetric5hHours")],
+    ["hours_to_weekly_reset", t("sbMetric7dHours")],
+    ["reset_credits_available", t("sbMetricCredits")],
+    ["ordinary_usage_blocked", t("sbMetricBlocked")],
+  ];
+  const opOptions: [ResetCreditOp, string][] = [
+    ["lte", "≤"],
+    ["lt", "<"],
+    ["gte", "≥"],
+    ["gt", ">"],
+    ["eq", "="],
+  ];
+
+  const cards = scenarios
+    .map((sc, sIdx) => {
+      const scPri = normalizePriority(sc.priority);
+      const condRows = sc.conditions
+        .map((c, cIdx) => {
+          const cPri = normalizePriority(c.priority);
+          const maxVal = c.metric === "hours_to_weekly_reset" ? 168
+            : c.metric === "hours_to_5h_reset" ? 5
+            : c.metric === "ordinary_usage_blocked" ? 1
+            : 100;
+          const stepVal = c.metric.startsWith("hours_") ? "0.5" : "1";
+          return `<div class="rc-cond-row" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}">
+            <select class="rc-select rc-pri mono" data-rc-cond-pri="${prefix}" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}" title="${escapeHtml(t("sbPriorityTitle"))}">
+              ${renderPriorityOptions(cPri)}
+            </select>
+            <select class="rc-select" data-rc-metric="${prefix}" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}">
+              ${metricOptions
+                .map(([val, label]) => `<option value="${val}" ${c.metric === val ? "selected" : ""}>${escapeHtml(label)}</option>`)
+                .join("")}
+            </select>
+            <select class="rc-select rc-op" data-rc-op="${prefix}" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}">
+              ${opOptions
+                .map(([val, sym]) => `<option value="${val}" ${c.op === val ? "selected" : ""}>${sym}</option>`)
+                .join("")}
+            </select>
+            <input class="rc-input mono tabular" type="number" min="0" max="${maxVal}" step="${stepVal}" value="${c.value}" data-rc-val="${prefix}" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}" />
+            <button type="button" class="btn btn-subtle rc-icon-btn" data-rc-del-cond="${prefix}" data-sc-idx="${sIdx}" data-cond-idx="${cIdx}" title="${escapeHtml(t("sbDelCondition"))}" ${sc.conditions.length <= 1 ? "disabled" : ""}>×</button>
+          </div>`;
+        })
+        .join("");
+
+      const divider = sIdx > 0
+        ? `<div class="rc-or-divider"><span>${escapeHtml(t("sbScenarioOrDivider"))}</span></div>`
+        : "";
+
+      return `${divider}
+      <div class="rc-scenario-card ${sc.enabled ? "" : "is-disabled"}" data-sc-card="${sIdx}">
+        <div class="rc-scenario-head">
+          <label class="rc-scenario-toggle">
+            <input type="checkbox" data-rc-enabled="${prefix}" data-sc-idx="${sIdx}" ${sc.enabled ? "checked" : ""} />
+            <span class="rc-scenario-badge">${escapeHtml(t("sbScenarioTitle", { n: sIdx + 1 }))}</span>
+          </label>
+          <select class="rc-select rc-pri mono" data-rc-sc-pri="${prefix}" data-sc-idx="${sIdx}" title="${escapeHtml(t("sbPriorityTitle"))}">
+            ${renderPriorityOptions(scPri)}
+          </select>
+          <input type="text" class="rc-name-input" data-rc-name="${prefix}" data-sc-idx="${sIdx}" value="${escapeHtml(sc.name)}" placeholder="${escapeHtml(t("sbScenarioNamePh"))}" />
+          <button type="button" class="btn btn-subtle rc-del-sc" data-rc-del-sc="${prefix}" data-sc-idx="${sIdx}" ${scenarios.length <= 1 ? "disabled" : ""}>${escapeHtml(t("sbDelScenario"))}</button>
+        </div>
+        <div class="rc-cond-list">${condRows}</div>
+        <div class="rc-scenario-foot">
+          <button type="button" class="btn btn-subtle" data-rc-add-cond="${prefix}" data-sc-idx="${sIdx}" ${sc.conditions.length >= 8 ? "disabled" : ""}>${escapeHtml(t("sbAddCondition"))}</button>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  return `<div class="rc-builder" data-rc-builder="${prefix}">
+    ${cards}
+    <div class="rc-builder-actions">
+      <button type="button" class="btn btn-subtle" data-rc-add-sc="${prefix}" ${scenarios.length >= 12 ? "disabled" : ""}>${escapeHtml(t("sbAddScenario"))}</button>
+      <button type="button" class="btn btn-subtle" data-rc-preset="5h" data-rc-prefix="${prefix}" ${scenarios.length >= 12 ? "disabled" : ""}>${escapeHtml(t("sbPreset5hLow"))}</button>
+      <button type="button" class="btn btn-subtle" data-rc-preset="7d" data-rc-prefix="${prefix}" ${scenarios.length >= 12 ? "disabled" : ""}>${escapeHtml(t("sbPresetWeeklyLow"))}</button>
+    </div>
+  </div>`;
+}
+
+export function syncResetScenariosFromDom(
+  scenarios: ResetCreditScenario[],
+  prefix: "sb" | "d",
+): void {
+  const rootEl = document.querySelector(`[data-rc-builder="${prefix}"]`);
+  if (!rootEl) return;
+  scenarios.forEach((sc, sIdx) => {
+    const enEl = rootEl.querySelector(`input[data-rc-enabled="${prefix}"][data-sc-idx="${sIdx}"]`) as HTMLInputElement | null;
+    if (enEl) sc.enabled = enEl.checked;
+    const scPriEl = rootEl.querySelector(`select[data-rc-sc-pri="${prefix}"][data-sc-idx="${sIdx}"]`) as HTMLSelectElement | null;
+    if (scPriEl) sc.priority = normalizePriority(scPriEl.value);
+    const nameEl = rootEl.querySelector(`input[data-rc-name="${prefix}"][data-sc-idx="${sIdx}"]`) as HTMLInputElement | null;
+    if (nameEl) sc.name = nameEl.value;
+    sc.conditions.forEach((cond, cIdx) => {
+      const cPriEl = rootEl.querySelector(`select[data-rc-cond-pri="${prefix}"][data-sc-idx="${sIdx}"][data-cond-idx="${cIdx}"]`) as HTMLSelectElement | null;
+      const mEl = rootEl.querySelector(`select[data-rc-metric="${prefix}"][data-sc-idx="${sIdx}"][data-cond-idx="${cIdx}"]`) as HTMLSelectElement | null;
+      const oEl = rootEl.querySelector(`select[data-rc-op="${prefix}"][data-sc-idx="${sIdx}"][data-cond-idx="${cIdx}"]`) as HTMLSelectElement | null;
+      const vEl = rootEl.querySelector(`input[data-rc-val="${prefix}"][data-sc-idx="${sIdx}"][data-cond-idx="${cIdx}"]`) as HTMLInputElement | null;
+      if (cPriEl) cond.priority = normalizePriority(cPriEl.value);
+      if (mEl && VALID_METRICS.includes(mEl.value as ResetCreditMetric)) {
+        cond.metric = mEl.value as ResetCreditMetric;
+      }
+      if (oEl && VALID_OPS.includes(oEl.value as ResetCreditOp)) {
+        cond.op = oEl.value as ResetCreditOp;
+      }
+      if (vEl && vEl.value.trim() !== "" && Number.isFinite(Number(vEl.value))) {
+        cond.value = Number(vEl.value);
+      }
+    });
+  });
+}
+
+function formatCompactCountdown(resetsAt?: number | null): string {
+  if (!resetsAt || !Number.isFinite(resetsAt)) return "";
+  const diff = Math.max(0, Math.floor(resetsAt - Date.now() / 1000));
+  if (diff <= 0) return "";
+  const d = Math.floor(diff / 86400);
+  const h = Math.floor((diff % 86400) / 3600);
+  const m = Math.floor((diff % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${Math.max(1, m)}m`;
+}
+
+function accQuotaBarTone(rem: number | null): "ok" | "warn" | "err" {
+  if (rem === null) return "ok";
+  if (rem <= 15) return "err";
+  if (rem <= 35) return "warn";
+  return "ok";
+}
+
+function renderAccQuotaMiniBox(
+  title: string,
+  rem: number | null | undefined,
+  resetsAt: number | null | undefined,
+  estimatedReset: boolean,
+): string {
+  if (estimatedReset) {
+    return `<div class="acc-q-box is-reset">
+      <div class="acc-q-head">
+        <span class="acc-q-title"><span class="acc-q-dot is-ok"></span>${escapeHtml(title)}</span>
+        <span class="acc-q-reset-tag">${escapeHtml(t("accEstResetTag"))}</span>
+      </div>
+      <div class="acc-q-bar"><div class="acc-q-fill is-ok" style="width:100%"></div></div>
+      <div class="acc-q-foot mono tabular"><span>100%</span><span>${escapeHtml(t("accSnapshotPending"))}</span></div>
+    </div>`;
+  }
+  const hasVal = typeof rem === "number" && Number.isFinite(rem);
+  const clamped = hasVal ? Math.max(0, Math.min(100, Math.round(rem))) : null;
+  const tone = accQuotaBarTone(clamped);
+  const countdown = formatCompactCountdown(resetsAt);
+  return `<div class="acc-q-box">
+    <div class="acc-q-head">
+      <span class="acc-q-title"><span class="acc-q-dot is-${tone}"></span>${escapeHtml(title)}</span>
+      <span class="acc-q-meta mono tabular">
+        ${countdown ? `<span class="acc-q-cd">${escapeHtml(countdown)}</span>` : ""}
+        <span class="acc-q-pct is-${tone}">${clamped !== null ? `${clamped}%` : "—"}</span>
+      </span>
+    </div>
+    <div class="acc-q-bar"><div class="acc-q-fill is-${tone}" style="width:${clamped !== null ? clamped : 0}%"></div></div>
+  </div>`;
+}
+
+export function renderAccountPoolPanel(
+  pool: AccountPoolPayload | null,
+  rotationEnabled: boolean,
+  busy: boolean,
+  prefix: "sb" | "d",
+  opts: { activeQuota?: QuotaPayload | null; error?: string | null; loading?: boolean } = {},
+): string {
+  const accounts = pool?.accounts || [];
+  const total = pool?.total_accounts ?? accounts.length;
+  const healthy = pool?.healthy_accounts ?? 0;
+  const multi = accounts.length >= 2;
+  const canSwitchBest =
+    Boolean(pool?.best_account_id) ||
+    accounts.filter((a) => a.enabled && !a.is_active && !a.paused && !a.weekly_exhausted).length > 0;
+  const liveQ = opts.activeQuota?.available ? opts.activeQuota : null;
+
+  const cards = accounts
+    .map((acc) => {
+      const pri = normalizePriority(acc.priority ?? 1);
+      const isActive = acc.is_active;
+      const pRem = isActive && liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
+      const pResets = isActive && liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
+      const sRem = isActive && liveQ?.secondary ? liveQ.secondary.remaining_percent : acc.secondary_remaining_percent;
+      const sResets = isActive && liveQ?.secondary ? liveQ.secondary.resets_at : acc.secondary_resets_at;
+      const pEstReset = isActive && liveQ?.primary ? false : Boolean(acc.primary_estimated_reset);
+      const sEstReset = isActive && liveQ?.secondary ? false : Boolean(acc.secondary_estimated_reset);
+      const credits = isActive && liveQ ? liveQ.reset_credits_available : acc.reset_credits_available;
+      const plan = (isActive && liveQ?.plan_type ? liveQ.plan_type : acc.plan_type || "").toUpperCase();
+      const email = acc.email || "";
+      const primaryTitle = email && acc.id === "default" ? email : acc.label;
+      const subEmail = email && primaryTitle !== email ? email : "";
+      const initial = (primaryTitle || "C").trim().charAt(0).toUpperCase() || "C";
+
+      const syncAge = isActive && liveQ?.fetched_at
+        ? formatRelativeAge(liveQ.fetched_at) || "0s"
+        : acc.last_checked_at
+          ? formatRelativeAge(acc.last_checked_at) || "0s"
+          : "";
+      const syncLabel = isActive
+        ? syncAge
+          ? t("accActiveJustNow", { time: syncAge })
+          : t("accActiveTag")
+        : syncAge
+          ? t("accPassiveHint", { time: syncAge })
+          : t("accNeverSynced");
+
+      const statusPill = acc.paused && !pEstReset
+        ? `<span class="pill pill-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
+        : acc.weekly_exhausted && !sEstReset
+          ? `<span class="pill pill-err">7d 0%</span>`
+          : !acc.has_auth
+            ? `<span class="pill pill-run">${escapeHtml(t("accNoAuthTag"))}</span>`
+            : "";
+
+      return `<div class="acc-card ${isActive ? "is-active" : ""}">
+        <div class="acc-card-top">
+          <div class="acc-ident-wrap">
+            <span class="acc-avatar ${isActive ? "is-active" : ""}" aria-hidden="true">${escapeHtml(initial)}</span>
+            <div class="acc-ident">
+              <div class="acc-title-line">
+                <span class="acc-name">${escapeHtml(primaryTitle)}</span>
+                ${subEmail ? `<span class="acc-email mono">${escapeHtml(subEmail)}</span>` : ""}
+              </div>
+              <div class="acc-tags">
+                ${isActive ? `<span class="pill pill-ok">${escapeHtml(t("accActiveTag"))}</span>` : ""}
+                ${plan ? `<span class="pill pill-official">${escapeHtml(plan)}</span>` : ""}
+                ${
+                  multi
+                    ? `<select class="rc-select rc-pri mono" data-acc-pri="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(t("accPriorityTitle"))}" ${busy ? "disabled" : ""}>
+                        ${renderPriorityOptions(pri)}
+                      </select>`
+                    : ""
+                }
+                ${typeof credits === "number" ? `<span class="pill">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+                ${statusPill}
+              </div>
+            </div>
+          </div>
+          <div class="acc-actions">
+            ${
+              isActive
+                ? `<span class="acc-active-check" title="${escapeHtml(t("accActiveTag"))}">${ICONS.check}</span>`
+                : `<button type="button" class="btn btn-subtle" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""} style="height:24px;padding:0 8px;font-size:11px;">⇄ ${escapeHtml(t("accSwitchBtn"))}</button>`
+            }
+            ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""} style="height:24px;padding:0 7px;font-size:10.5px;">${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
+          </div>
+        </div>
+        <div class="acc-quota-grid">
+          ${renderAccQuotaMiniBox(t("accWindow5h"), pRem, pResets, pEstReset)}
+          ${renderAccQuotaMiniBox(t("accWindow7d"), sRem, sResets, sEstReset)}
+        </div>
+        <div class="acc-card-foot">
+          <span class="acc-sync-meta">${escapeHtml(syncLabel)}</span>
+        </div>
+      </div>`;
+    })
+    .join("");
+
+  const pendingLogin = pool?.pending_login;
+  const loginActive = Boolean(pendingLogin?.active);
+  const loginUrl = pendingLogin?.auth_url || "";
+  const loginBannerHtml = loginActive
+    ? `<div class="acc-login-banner" role="status">
+        <div class="acc-login-top">
+          <span class="acc-login-title">
+            <span class="acc-spinner" aria-hidden="true"></span>
+            <span>${escapeHtml(t("accLoginWaitingTitle"))}</span>
+          </span>
+          <button type="button" class="btn btn-subtle" data-acc-login-cancel="${prefix}" style="height:24px;padding:0 10px;font-size:11px;">${escapeHtml(t("accLoginCancel"))}</button>
+        </div>
+        <div class="acc-login-foot">
+          <span class="acc-login-hint">${escapeHtml(t("accLoginWaitingHint"))}</span>
+          ${
+            loginUrl
+              ? `<div class="acc-login-actions">
+                  <button type="button" class="btn btn-subtle" data-acc-copy-url="${escapeHtml(loginUrl)}" style="height:24px;padding:0 8px;font-size:11px;">${ICONS.copy}<span>${escapeHtml(t("accLoginCopyUrl"))}</span></button>
+                  <button type="button" class="btn btn-subtle" data-open-url="${escapeHtml(loginUrl)}" style="height:24px;padding:0 8px;font-size:11px;">${ICONS.externalLink}<span>${escapeHtml(t("accLoginReopenUrl"))}</span></button>
+                </div>`
+              : ""
+          }
+        </div>
+      </div>`
+    : pendingLogin?.status === "failed" && pendingLogin.error
+      ? `<div class="credit-error-box">${escapeHtml(t("accLoginFailedToast", { reason: pendingLogin.error }))}</div>`
+      : "";
+
+  const listBodyHtml = opts.error
+    ? `<div class="credit-error-box">${escapeHtml(t("accLoadErrHint", { reason: opts.error }))}</div>`
+    : !pool && opts.loading
+      ? `<div class="credit-hint-box">${escapeHtml(t("accLoadingText"))}</div>`
+      : cards
+        ? `<div class="acc-list">${cards}</div>`
+        : "";
+
+  const rotationRowHtml = multi
+    ? `<label class="${prefix === "sb" ? "sb-check" : "orch-check"}" style="margin-top:2px;">
+        <input type="checkbox" id="${prefix}-acc-rotation-chk" data-acc-rot-chk="${prefix}" ${rotationEnabled ? "checked" : ""} />
+        <span>${escapeHtml(t("accPoolEnableShort"))}</span>
+      </label>`
+    : "";
+
+  return `<div class="acc-pool-box" data-acc-pool="${prefix}">
+    <div class="acc-head-bar">
+      <div class="acc-head-title-row">
+        <span class="acc-head-title">${escapeHtml(t("accManagerTitle"))}</span>
+        ${pool ? `<span class="acc-count mono tabular">${total}</span>` : ""}
+        ${multi ? `<span class="pill pill-ok mono tabular" style="font-size:10.5px;">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
+      </div>
+      <div class="acc-toolbar">
+        <button type="button" class="btn btn-primary" data-acc-browser-login="${prefix}" ${busy || loginActive ? "disabled" : ""} title="${escapeHtml(t("accAddBrowserTitle"))}"><span>+ ${escapeHtml(t("accAddBtn"))}</span></button>
+        ${multi ? `<button type="button" class="btn acc-btn-best" data-acc-best="${prefix}" ${busy || !canSwitchBest ? "disabled" : ""} title="${escapeHtml(t("accSwitchBestTitle"))}"><span>⚡ ${escapeHtml(t("accSwitchBestBtn"))}</span></button>` : ""}
+        <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("accRefreshActiveBtn"))}</span></button>
+      </div>
+    </div>
+    ${listBodyHtml}
+    ${loginBannerHtml}
+    ${rotationRowHtml}
+  </div>`;
+}
+
+export function isQuotaFailureRecovered(
+  rec: TelemetryRecord | null | undefined,
+  quota: QuotaPayload | null | undefined,
+  thresholdPercent = 5,
+): boolean {
+  if (!rec || rec.status !== "failed") return false;
+  const err = String(rec.error || "");
+  if (!/usageLimitExceeded|hit your usage limit|usage limit exceeded|rate limit exceeded|CODEX_QUOTA_PAUSED|CODEX_QUOTA_HANDBACK/i.test(err)) {
+    return false;
+  }
+  if (!quota?.available || quota.ordinary_usage_allowed === false || quota.quota_guard?.paused) {
+    return false;
+  }
+  const rem = quota.primary?.remaining_percent;
+  if (typeof rem !== "number" || rem <= thresholdPercent) {
+    return false;
+  }
+  const iso = rec.ended_at || rec.started_at;
+  const ms = iso ? Date.parse(iso) : NaN;
+  const recTs = Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+  if (recTs === null) return true;
+  if (typeof quota.fetched_at === "number" && quota.fetched_at >= recTs) return true;
+  const ageSec = Date.now() / 1000 - recTs;
+  return rem >= 50 && ageSec > 300;
+}
+
+export function formatRelativeAge(tsSec?: number | null): string {
+  if (!tsSec || !Number.isFinite(tsSec)) return "";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000 - tsSec));
+  if (diff < 60) return `${diff}s`;
+  if (diff < 3600) return `${Math.floor(diff / 60)}m`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}h`;
+  return `${Math.floor(diff / 86400)}d`;
+}
+
+export function formatShortDateTime(tsSec?: number | null): string {
+  if (!tsSec || !Number.isFinite(tsSec)) return "";
+  const d = new Date(tsSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined): string {
+  const mode = tibo?.tibo_says || (tibo?.has_recent_reset ? "reset_now" : tibo?.ok ? "quiet" : "offline");
+  const isReset = mode === "reset_now";
+  const isQuiet = mode === "quiet";
+  const label = isReset ? t("tiboSaysResetNow") : isQuiet ? t("tiboSaysQuiet") : t("tiboSaysOffline");
+  const tip = isReset ? t("tiboSaysResetTip") : isQuiet ? t("tiboSaysQuietTip") : t("tiboSaysOfflineTip");
+  const url = (isReset && tibo?.latest_reset_post?.url) || tibo?.last_reset_url || tibo?.profile_url || "https://x.com/thsottiaux";
+  const cls = isReset ? "tibo-says-pill is-live" : isQuiet ? "tibo-says-pill is-quiet" : "tibo-says-pill";
+  return `<button type="button" class="${cls}" data-open-url="${escapeHtml(url)}" title="${escapeHtml(tip)}">
+    ${ICONS.tiboSays}
+    <span>${escapeHtml(label)}</span>
+    ${isReset ? `<span class="tibo-says-dot" aria-hidden="true"></span>` : ""}
+  </button>`;
+}
+
+export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefined): string {
+  const lang = getLang();
+  const explain =
+    lang === "zh"
+      ? tibo?.reset_explanation_zh || "Tibo (@thsottiaux) 是 OpenAI Codex 负责人，常在高负载或版本更新后宣布全量重置或送卡。官方手动重置卡仅在额度限流耗尽时才扣卡生效。"
+      : tibo?.reset_explanation_en || "Tibo (@thsottiaux) leads OpenAI Codex and announces global resets/credits on X. Banked reset credits redeem only when a quota window is exhausted.";
+
+  const lastAt = tibo?.last_reset_at;
+  const lastText = lastAt
+    ? `${formatShortDateTime(lastAt)} (${formatRelativeAge(lastAt)})`
+    : t("tiboNoHistoryYet");
+
+  let nextText = t("tiboPredictWaiting");
+  let basisText = "";
+  if (tibo?.predicted_next_reset_at) {
+    if (tibo.prediction_overdue) {
+      nextText = `${t("tiboPredictOverdue")} (${formatShortDateTime(tibo.predicted_next_reset_at)})`;
+    } else {
+      const diffHours = Math.max(1, Math.round((tibo.predicted_next_reset_at - Date.now() / 1000) / 3600));
+      const eta = diffHours >= 24 ? `~${(diffHours / 24).toFixed(1)}d` : `~${diffHours}h`;
+      nextText = `${formatShortDateTime(tibo.predicted_next_reset_at)} (${eta})`;
+    }
+    const days = tibo.avg_interval_days ?? 7;
+    basisText = tibo.prediction_basis === "observed_history"
+      ? t("tiboBasisObserved", { days })
+      : t("tiboBasisCadence", { days });
+  }
+
+  return `<div class="tibo-insight-card">
+    <div class="tibo-insight-row">
+      <span class="tibo-insight-k">${escapeHtml(t("tiboExplainLabel"))}</span>
+      <span class="tibo-insight-v">${escapeHtml(explain)}</span>
+    </div>
+    <div class="tibo-insight-grid">
+      <div class="tibo-insight-stat">
+        <span class="tibo-insight-k">${escapeHtml(t("tiboLastResetLabel"))}</span>
+        <span class="tibo-insight-val mono tabular">${escapeHtml(lastText)}</span>
+        ${tibo?.last_reset_url ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(tibo.last_reset_url)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>` : ""}
+      </div>
+      <div class="tibo-insight-stat">
+        <span class="tibo-insight-k">${escapeHtml(t("tiboNextPredictLabel"))}</span>
+        <span class="tibo-insight-val mono tabular">${escapeHtml(nextText)}</span>
+        ${basisText ? `<span class="tibo-insight-sub">${escapeHtml(basisText)}</span>` : ""}
+      </div>
+    </div>
+  </div>`;
 }
 
 export function triggerButtonSpin(button: HTMLElement | null): void {
@@ -891,9 +1639,245 @@ html, body {
 .tokens b { color: var(--fg-text); font-weight: 600; }
 
 #fg-toast {
-  position: fixed; right: 14px; bottom: 14px; z-index: 50;
-  padding: 7px 12px; border-radius: 10px;
+  position: fixed; right: 12px; bottom: 12px; z-index: 50;
+  max-width: min(360px, calc(100vw - 24px)); box-sizing: border-box;
+  padding: 8px 12px; border-radius: 10px;
   background: var(--fg-text); color: var(--fg-bg);
-  font-size: 12px; font-weight: 550; box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+  font-size: 12px; line-height: 1.45; font-weight: 550;
+  overflow-wrap: anywhere; word-break: break-word;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.22);
 }
+.btn-icon-only {
+  width: 26px; padding: 0 !important; justify-content: center;
+}
+.rc-builder { display: grid; gap: 7px; }
+.rc-or-divider {
+  display: flex; align-items: center; gap: 8px; font-size: 10.5px; font-weight: 700;
+  color: var(--fg-accent); letter-spacing: 0.04em;
+}
+.rc-or-divider::before, .rc-or-divider::after {
+  content: ""; flex: 1; height: 1px; background: color-mix(in srgb, var(--fg-accent) 30%, var(--fg-border));
+}
+.rc-scenario-card {
+  display: grid; gap: 7px; padding: 8px 9px; border-radius: 9px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+}
+.rc-scenario-card.is-disabled { opacity: 0.62; }
+.rc-scenario-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rc-scenario-toggle { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; flex: none; }
+.rc-scenario-toggle input { accent-color: var(--fg-accent); margin: 0; }
+.rc-scenario-badge {
+  font-size: 11px; font-weight: 650; color: var(--fg-text); white-space: nowrap;
+}
+.rc-name-input {
+  flex: 1; min-width: 90px; height: 24px; padding: 0 7px; border-radius: 6px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-text);
+  font-family: var(--fg-sans); font-size: 11px; box-sizing: border-box;
+}
+.rc-del-sc { height: 22px; padding: 0 7px; font-size: 10.5px; }
+.rc-cond-list { display: grid; gap: 5px; }
+.rc-cond-row {
+  display: grid; grid-template-columns: 52px minmax(0, 1fr) 48px 62px 24px; gap: 5px; align-items: center;
+}
+.rc-pri {
+  width: 52px !important; flex: none; text-align: center; padding: 0 2px !important;
+  font-weight: 650; color: var(--fg-accent) !important;
+}
+.acc-pool-box { display: grid; gap: 8px; }
+.acc-pool-box {
+  display: grid; gap: 9px;
+}
+.acc-head-bar {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.acc-head-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.acc-head-title { font-size: 13px; font-weight: 700; color: var(--fg-text); letter-spacing: -0.01em; }
+.acc-count {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+  font-size: 11px; font-weight: 650; background: var(--fg-surface-2); border: 1px solid var(--fg-border); color: var(--fg-muted);
+}
+.acc-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.acc-toolbar .btn { height: 25px; padding: 0 10px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+.acc-btn-best {
+  border-color: color-mix(in srgb, var(--fg-ok) 45%, var(--fg-border)) !important;
+  background: color-mix(in srgb, var(--fg-ok) 12%, var(--fg-surface)) !important;
+  color: var(--fg-ok) !important;
+}
+.acc-btn-best:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--fg-ok) 18%, var(--fg-surface)) !important;
+}
+.acc-list { display: grid; gap: 8px; }
+.acc-card {
+  display: grid; gap: 8px; padding: 9px 10px; border-radius: 10px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.acc-card.is-active {
+  border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 4%, var(--fg-surface));
+}
+.acc-card.is-disabled { opacity: 0.56; }
+.acc-card-top {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.acc-ident-wrap { display: flex; align-items: flex-start; gap: 8px; min-width: 0; flex: 1; }
+.acc-avatar {
+  width: 28px; height: 28px; border-radius: 50%; flex: none;
+  display: grid; place-items: center; font-size: 12px; font-weight: 700;
+  background: color-mix(in srgb, var(--fg-muted) 18%, var(--fg-surface-2));
+  color: var(--fg-muted);
+}
+.acc-avatar.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 85%, #1d4ed8);
+  color: #fff;
+}
+.acc-ident { display: grid; gap: 4px; min-width: 0; flex: 1; }
+.acc-title-line { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.acc-name { font-size: 12px; font-weight: 700; color: var(--fg-text); overflow-wrap: anywhere; }
+.acc-email { font-size: 10.5px; color: var(--fg-subtle); overflow-wrap: anywhere; }
+.acc-tags { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.acc-tags .rc-pri { height: 21px; font-size: 10.5px; padding: 0 3px; width: 44px; }
+.acc-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; flex: none; }
+.acc-active-check {
+  width: 24px; height: 24px; border-radius: 7px; display: grid; place-items: center;
+  background: color-mix(in srgb, var(--fg-ok) 14%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--fg-ok) 40%, var(--fg-border));
+  color: var(--fg-ok);
+}
+.acc-quota-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px;
+}
+@media (max-width: 340px) {
+  .acc-quota-grid { grid-template-columns: minmax(0, 1fr); }
+}
+.acc-q-box {
+  display: grid; gap: 4px; padding: 7px 8px; border-radius: 8px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); min-width: 0;
+}
+.acc-q-box.is-reset {
+  border: 1px dashed color-mix(in srgb, var(--fg-ok) 58%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 9%, var(--fg-surface));
+}
+.acc-q-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: 11px; }
+.acc-q-title { display: inline-flex; align-items: center; gap: 5px; font-weight: 650; color: var(--fg-text); min-width: 0; white-space: nowrap; }
+.acc-q-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--fg-ok); }
+.acc-q-dot.is-warn { background: var(--fg-warn); }
+.acc-q-dot.is-err { background: var(--fg-err); }
+.acc-q-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: 10.5px; }
+.acc-q-cd { color: var(--fg-subtle); }
+.acc-q-pct { font-weight: 700; color: var(--fg-ok); }
+.acc-q-pct.is-warn { color: var(--fg-warn); }
+.acc-q-pct.is-err { color: var(--fg-err); }
+.acc-q-reset-tag { font-size: 10.5px; font-weight: 700; color: var(--fg-ok); white-space: nowrap; }
+.acc-q-bar { height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--fg-muted) 16%, transparent); overflow: hidden; }
+.acc-q-fill { height: 100%; border-radius: inherit; background: var(--fg-ok); transition: width 240ms ease; }
+.acc-q-fill.is-warn { background: var(--fg-warn); }
+.acc-q-fill.is-err { background: var(--fg-err); }
+.acc-q-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: 10px; color: var(--fg-subtle); }
+.acc-card-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  font-size: 10.5px; color: var(--fg-subtle);
+}
+.acc-login-banner {
+  display: grid; gap: 8px; padding: 10px 11px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg-accent) 32%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 6%, var(--fg-surface));
+}
+.acc-login-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.acc-login-title {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: 12px; font-weight: 650; color: var(--fg-text);
+}
+.acc-spinner {
+  width: 13px; height: 13px; border-radius: 50%; flex: none;
+  border: 2px solid color-mix(in srgb, var(--fg-accent) 25%, transparent);
+  border-top-color: var(--fg-accent);
+  animation: acc-spin 0.8s linear infinite;
+}
+@keyframes acc-spin { to { transform: rotate(360deg); } }
+.acc-login-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.acc-login-hint { font-size: 11px; color: var(--fg-muted); line-height: 1.4; }
+.acc-login-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.rc-select, .rc-input {
+  width: 100%; height: 26px; padding: 0 6px; border-radius: 6px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-text);
+  font-family: var(--fg-sans); font-size: 11px; box-sizing: border-box;
+}
+.rc-op { text-align: center; padding: 0 2px; }
+.rc-icon-btn { width: 24px; height: 26px; padding: 0; justify-content: center; font-size: 13px; }
+.rc-scenario-foot { display: flex; justify-content: flex-start; }
+.rc-scenario-foot .btn { height: 23px; padding: 0 8px; font-size: 11px; }
+.rc-builder-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.rc-builder-actions .btn { height: 24px; padding: 0 8px; font-size: 11px; }
+.guard-banner {
+  display: flex; align-items: flex-start; gap: 7px; padding: 7px 9px; border-radius: 8px;
+  font-size: 11.5px; line-height: 1.45;
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 42%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
+  color: var(--fg-text);
+}
+.guard-banner.is-paused {
+  border-color: color-mix(in srgb, var(--fg-err) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-err) 10%, var(--fg-surface));
+}
+.credit-error-box {
+  padding: 7px 9px; border-radius: 8px; font-size: 11.5px; line-height: 1.45;
+  border: 1px solid color-mix(in srgb, var(--fg-err) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-err) 8%, var(--fg-surface));
+  color: var(--fg-err); overflow-wrap: anywhere;
+}
+.credit-hint-box {
+  padding: 6px 8px; border-radius: 7px; font-size: 11px; line-height: 1.45;
+  border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-muted);
+}
+.tibo-says-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  height: 24px; padding: 0 9px; border-radius: 999px;
+  border: 1px dashed var(--fg-border-strong); background: var(--fg-surface-2);
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: 11px; font-weight: 600;
+  cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+  white-space: nowrap;
+}
+.tibo-says-pill:hover { border-color: var(--fg-accent); color: var(--fg-text); }
+.tibo-says-pill.is-live {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--fg-ok) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 13%, var(--fg-surface));
+  color: var(--fg-ok);
+}
+.tibo-says-pill.is-quiet {
+  border-style: solid;
+  border-color: var(--fg-border);
+  background: var(--fg-surface);
+  color: var(--fg-muted);
+}
+.tibo-says-dot {
+  width: 6px; height: 6px; border-radius: 50%; background: currentColor;
+  animation: fg-pulse 1.5s ease-in-out infinite;
+}
+.tibo-insight-card {
+  display: grid; gap: 8px; padding: 9px 10px; border-radius: 9px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+}
+.tibo-insight-row { display: grid; gap: 3px; }
+.tibo-insight-k { font-size: 10.5px; font-weight: 650; color: var(--fg-subtle); }
+.tibo-insight-v { font-size: 11.5px; line-height: 1.48; color: var(--fg-muted); }
+.tibo-insight-grid {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  padding-top: 7px; border-top: 1px solid var(--fg-border);
+}
+.tibo-insight-stat { display: grid; align-content: start; gap: 3px; min-width: 0; }
+.tibo-insight-val { font-size: 11.5px; font-weight: 600; color: var(--fg-text); overflow-wrap: anywhere; }
+.tibo-insight-sub { font-size: 10.5px; color: var(--fg-subtle); line-height: 1.35; }
+.tibo-link-btn {
+  display: inline-flex; align-items: center; gap: 4px; width: fit-content;
+  padding: 0; border: 0; background: transparent; color: var(--fg-accent);
+  font-family: var(--fg-sans); font-size: 11px; font-weight: 600; cursor: pointer;
+}
+.tibo-link-btn:hover { text-decoration: underline; }
 `;

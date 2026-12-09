@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,12 +18,14 @@ async function buildSingleHtml(entryFile, title, outFile) {
     target: ["es2022"],
   });
 
-  const jsCode = res.outputFiles[0].text.replaceAll("</script>", "<\\/script>");
+  const jsCode = res.outputFiles[0].text.replaceAll("</script>", "<\\/script>").trim();
+  const buildHash = crypto.createHash("sha256").update(jsCode, "utf8").digest("hex").slice(0, 12);
   const html = `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<meta name="codex-ui-hash" content="${buildHash}" />
 <title>${title}</title>
 </head>
 <body>

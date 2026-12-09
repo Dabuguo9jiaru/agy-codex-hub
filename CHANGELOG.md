@@ -4,6 +4,26 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.4.0] - 2026-12-09
+
+### Added
+- **Multi-Account Pool & Official Browser OAuth (`codex_mcp/account_pool.py`, `codex_mcp/client.py`)**:
+  - Top-mounted minimalist **Account Manager** in both **Codex Status** and **Codex Monitor**, displaying per-account 5h/7d quota bars, read-only JWT email/plan badges (zero token exposure), and passive `≈ 已重置` estimation without background polling of inactive accounts.
+  - One-click **Add Account** via official `codex login` browser OAuth flow with email deduplication, live authorization status, and clean cancel/timeout handling.
+  - Custom `P1..P9` account priority (ties allowed), smart `__best__` picker, and automatic account rotation (60s anti-flap cooldown) when an active account hits the 5h quota guardrail.
+- **5h Quota Dynamic Guardrail**: Automatically pauses new Codex invocations when 5h remaining quota reaches `≤ 5%` (configurable), records the official 5h reset timestamp, withdraws queued arrangements back to Antigravity, and resumes automatically once the 5h window resets.
+- **Multi-Scenario / Custom-Priority Auto-Use Reset Credit Builder**: Upgraded reset-credit automation to support multiple OR scenarios with multiple AND conditions, custom `P1..P9` priorities (ties allowed), and moved `min_credits_keep` into the auto-use policy section.
+- **Tibo (`@thsottiaux`) Reset Monitor (`codex_mcp/tibo_monitor.py`)**: Scans the past 24h of `@thsottiaux` posts every 3 hours for official Codex reset announcements, surfaces a playful `Tibo 说` status pill in the reset-credit bar, and displays last-reset / next-reset insights in the quota drawer.
+- **True Live Inline-Module Hot-Reload (`codex_app_health` + `ui/build.mjs`)**: Top-right reload button fetches updated `sidebar.html` chunks via MCP tool calls with `<meta name="codex-ui-hash">` verification and hot-swaps the sidebar in place under Antigravity CSP.
+- **Sidebar Console + Execution Sub-Panel Refactor**: Separated top-level `Codex 控制台` header and compact summary bars (`账号` / `额度` / `配置`) from the dedicated **Codex 状态** execution sub-panel with explicit `本对话任务` / `来自其他对话` badges, per-task model & reasoning-effort pills, 12-step numeric progress (`X/12 · Y%`), refined phase copy (`深度推理` / `编辑文件` / `执行命令`), and automatic recovery + manual `复位` for stale `usageLimitExceeded` failures.
+- **GitHub Direct Entry**: Added a GitHub icon shortcut in the sidebar header.
+
+### Fixed
+- Fixed official `account/rateLimitResetCredit/consume` credit-selection and error-reporting issues.
+- Fixed per-conversation `codex_enabled=false` override display and immediate sync via `updateModelContext` + `codex_app_adopt_session`.
+- Fixed sidebar full-height layout to eliminate bottom whitespace and double scrollbars.
+- Expanded unit test suite to 149 tests (`tests/test_codex_mcp.py`, `tests/test_prefs_and_reset_credit.py`, `tests/test_routing.py`, `tests/test_updater.py`).
+
 ## [2.3.1] - 2026-12-04
 
 ### Added

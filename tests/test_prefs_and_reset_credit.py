@@ -975,3 +975,686 @@ class TestResetCredits(ClientTestCase):
             mock.call(READ_RPC, {}, timeout_sec=15.0),
         ])
         self.assertEqual(self.refresh.call_args_list, [mock.call(force=True), mock.call(force=True)])
+
+    def test_consume_reset_credit_rejects_unexpected_payload_without_keyerror(self) -> None:
+        self.rpc.side_effect = None
+        self.rpc.return_value = {"unexpected": True}
+        with self.assertRaisesRegex(RuntimeError, "unexpected payload"):
+            self.client.consume_reset_credit(idempotency_key="key-bad")
+
+    def test_live_quota_parses_credit_details_and_reset_eligible_hint(self) -> None:
+        self.refresh.side_effect = self.live_quota
+        self.rpc.side_effect = None
+        self.rpc.return_value = {
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {
+                "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": NOW + 7200},
+                "secondary": {"usedPercent": 94, "windowDurationMins": 10080, "resetsAt": NOW + 86400},
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 2,
+                "credits": [
+                    {"id": "crd-1", "status": "available", "resetType": "codexRateLimits", "grantedAt": NOW - 100, "title": "Bonus Card"},
+                ],
+            },
+        }
+        quota = self.client.get_rate_limits(force=True)
+        self.assertIs(quota["reset_eligible_hint"], False)
+        self.assertEqual(len(quota["reset_credits"]), 1)
+        self.assertEqual(quota["reset_credits"][0]["id"], "crd-1")
+        self.assertEqual(quota["reset_credits"][0]["title"], "Bonus Card")
+
+    def test_multi_scenario_or_and_multi_condition_and_evaluation(self) -> None:
+        scenarios = [
+            {
+                "id": "sc-5h",
+                "name": "5h exhausted",
+                "enabled": True,
+                "conditions": [
+                    {"metric": "primary_remaining_percent", "op": "lte", "value": 0},
+                ],
+            },
+            {
+                "id": "sc-7d",
+                "name": "Weekly low near reset",
+                "enabled": True,
+                "conditions": [
+                    {"metric": "secondary_remaining_percent", "op": "lte", "value": 10},
+                    {"metric": "hours_to_weekly_reset", "op": "lte", "value": 24},
+                ],
+            },
+        ]
+        self.client.set_prefs({
+            "reset_credit_policy": {
+                "allow_model_auto_use": True,
+                "min_reset_credits_reserve": 1,
+                "scenarios": scenarios,
+            }
+        })
+        # Scenario 1 fails (5h=90%), Scenario 2 passes (weekly=6% <= 10% AND hours=12 <= 24) -> OR triggers!
+        self.refresh.return_value = {
+            "available": True,
+            "ordinary_usage_allowed": True,
+            "reset_credits_available": 2,
+            "primary": {"remaining_percent": 90, "resets_at": NOW + 3600},
+            "secondary": {"remaining_percent": 6, "resets_at": NOW + 12 * 3600},
+        }
+        dry = self.client.use_reset_credit(dry_run=True)
+        self.assertTrue(dry["eligible"])
+        self.assertEqual(dry["matched_scenario"]["id"], "sc-7d")
+        self.assertEqual(len(dry["scenario_results"]), 2)
+        self.assertFalse(dry["scenario_results"][0]["matched"])
+        self.assertTrue(dry["scenario_results"][1]["matched"])
+
+        # Neither scenario matches when weekly reset is 48h away -> ineligible.
+        self.refresh.return_value["secondary"]["resets_at"] = NOW + 48 * 3600
+        blocked = self.client.use_reset_credit(dry_run=True)
+        self.assertFalse(blocked["eligible"])
+        self.assertIn("no_matching_scenario", blocked["failed_checks"])
+
+        # Disabled scenario or empty conditions fail closed.
+        self.client.set_prefs({
+            "reset_credit_policy": {
+                "allow_model_auto_use": True,
+                "scenarios": [
+                    {"id": "sc-off", "name": "off", "enabled": False, "conditions": [{"metric": "primary_remaining_percent", "op": "lte", "value": 100}]},
+                    {"id": "sc-empty", "name": "empty", "enabled": True, "conditions": []},
+                ],
+            }
+        })
+        closed = self.client.use_reset_credit(dry_run=True)
+        self.assertFalse(closed["eligible"])
+        self.assertIn("no_matching_scenario", closed["failed_checks"])
+        self.rpc.assert_not_called()
+
+    def test_condition_and_scenario_priorities_with_ties(self) -> None:
+        # Scenario P2 is listed first, P1 second -> P1 must be evaluated and matched first.
+        scenarios = [
+            {
+                "id": "sc-low",
+                "name": "Low priority match",
+                "enabled": True,
+                "priority": 2,
+                "conditions": [
+                    {"metric": "primary_remaining_percent", "op": "lte", "value": 50, "priority": 1},
+                ],
+            },
+            {
+                "id": "sc-high",
+                "name": "High priority with tied P1 conditions + P2 condition",
+                "enabled": True,
+                "priority": 1,
+                "conditions": [
+                    {"metric": "hours_to_weekly_reset", "op": "lte", "value": 24, "priority": 2},
+                    {"metric": "primary_remaining_percent", "op": "lte", "value": 10, "priority": 1},
+                    {"metric": "secondary_remaining_percent", "op": "lte", "value": 20, "priority": 1},
+                ],
+            },
+        ]
+        self.client.set_prefs({
+            "reset_credit_policy": {
+                "allow_model_auto_use": True,
+                "min_reset_credits_reserve": 0,
+                "scenarios": scenarios,
+            }
+        })
+        self.refresh.return_value = {
+            "available": True,
+            "ordinary_usage_allowed": True,
+            "reset_credits_available": 2,
+            "primary": {"remaining_percent": 5, "resets_at": NOW + 3600},
+            "secondary": {"remaining_percent": 15, "resets_at": NOW + 12 * 3600},
+        }
+        res = self.client.use_reset_credit(dry_run=True)
+        self.assertTrue(res["eligible"])
+        self.assertEqual(res["matched_scenario"]["id"], "sc-high")
+        self.assertEqual(res["matched_scenario"]["priority"], 1)
+        self.assertEqual([s["id"] for s in res["scenario_results"]], ["sc-high", "sc-low"])
+        groups = res["scenario_results"][0]["priority_groups"]
+        self.assertEqual([g["priority"] for g in groups], [1, 2])
+        self.assertEqual(groups[0]["condition_count"], 2)
+        self.assertEqual(groups[0]["failed_conditions"], [])
+        self.assertTrue(groups[0]["passed"])
+        self.assertTrue(groups[1]["passed"])
+        self.assertIsNone(res["scenario_results"][0]["blocking_priority"])
+
+        # Make P1 pass and P2 fail in sc-high -> blocking_priority == 2, falls through to sc-low (P2).
+        self.refresh.return_value["secondary"]["resets_at"] = NOW + 48 * 3600
+        res2 = self.client.use_reset_credit(dry_run=True)
+        self.assertTrue(res2["eligible"])
+        self.assertEqual(res2["matched_scenario"]["id"], "sc-low")
+        self.assertFalse(res2["scenario_results"][0]["matched"])
+        self.assertEqual(res2["scenario_results"][0]["blocking_priority"], 2)
+
+        # Make one of the tied P1 conditions fail -> blocking_priority == 1.
+        self.refresh.return_value["secondary"]["remaining_percent"] = 80
+        res3 = self.client.use_reset_credit(dry_run=True)
+        self.assertEqual(res3["scenario_results"][0]["blocking_priority"], 1)
+
+        # Invalid priorities are rejected by prefs validation.
+        for bad_pri in (0, 100, "high"):
+            with self.assertRaises(ValueError):
+                self.client.set_prefs({
+                    "reset_credit_policy": {
+                        "scenarios": [{
+                            "id": "sc-bad",
+                            "enabled": True,
+                            "conditions": [{"metric": "primary_remaining_percent", "op": "lte", "value": 5, "priority": bad_pri}],
+                        }]
+                    }
+                })
+
+    def test_5h_quota_guard_pauses_at_5_percent_records_reset_and_auto_resumes(self) -> None:
+        reset_ts = NOW + 7200
+        self.client._quota_cache = (
+            0.0,
+            {
+                "available": True,
+                "mode": "chatgpt_official",
+                "ordinary_usage_allowed": True,
+                "primary": {"used_percent": 95, "remaining_percent": 5, "window_minutes": 300, "resets_at": reset_ts},
+                "secondary": {"used_percent": 40, "remaining_percent": 60, "window_minutes": 10080, "resets_at": NOW + 86400},
+                "reset_credits_available": 2,
+                "fetched_at": NOW,
+            },
+        )
+        guard = self.client.evaluate_quota_guard()
+        self.assertTrue(guard["paused"])
+        self.assertEqual(guard["strategy_tier"], "paused_antigravity_only")
+        self.assertEqual(guard["resets_at"], reset_ts)
+        self.assertTrue(self.client._quota_guard_path.is_file())
+
+        # Blocks execution while paused before resets_at.
+        with self.assertRaisesRegex(RuntimeError, "CODEX_QUOTA_PAUSED"):
+            self.client._ensure_codex_enabled(self.client.get_prefs())
+
+        # After resets_at passes, live refresh reports restored quota -> auto-resumes!
+        self.rpc.side_effect = None
+        self.rpc.return_value = {
+            "ordinaryUsageAllowed": True,
+            "rateLimits": {
+                "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": reset_ts + 18000},
+                "secondary": {"usedPercent": 40, "windowDurationMins": 10080, "resetsAt": NOW + 86400},
+            },
+            "rateLimitResetCredits": {"availableCount": 2},
+        }
+        with mock.patch("codex_mcp.client.time.time", return_value=reset_ts + 10):
+            resumed = self.client.evaluate_quota_guard(allow_live_refresh=True)
+            self.assertFalse(resumed["paused"])
+            self.assertTrue(resumed["auto_resumed"])
+            self.assertEqual(resumed["strategy_tier"], "normal")
+            self.assertFalse(self.client._quota_guard_path.is_file())
+            self.client._ensure_codex_enabled(self.client.get_prefs())
+
+
+class TestTiboResetMonitor(unittest.TestCase):
+    def test_syndication_rss_classification_and_dismiss(self) -> None:
+        from codex_mcp.tibo_monitor import TiboResetMonitor, classify_reset_post
+
+        self.assertTrue(classify_reset_post("We just rolled out a global Codex rate limit reset for Plus users!"))
+        self.assertTrue(classify_reset_post("Granting banked reset credits for weekly usage limits."))
+        self.assertFalse(classify_reset_post("Shipping a small UI typography tweak today."))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "tibo-cache.json"
+            rss_body = f"""<?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0"><channel>
+              <item>
+                <title>Global Codex rate limit reset is live now for all Plus and Pro accounts!</title>
+                <link>https://xcancel.com/thsottiaux/status/1999999999999</link>
+                <guid>1999999999999</guid>
+                <pubDate>Tue, 08 Dec 2026 18:00:00 GMT</pubDate>
+              </item>
+              <item>
+                <title>Great coffee this morning</title>
+                <link>https://xcancel.com/thsottiaux/status/1999999999998</link>
+                <guid>1999999999998</guid>
+                <pubDate>Tue, 08 Dec 2026 17:00:00 GMT</pubDate>
+              </item>
+            </channel></rss>"""
+
+            def fake_fetch(_url: str, _timeout: float) -> str:
+                return rss_body
+
+            with mock.patch("codex_mcp.tibo_monitor.time.time", return_value=1796754000):
+                mon = TiboResetMonitor(cache_path, fetcher=fake_fetch)
+                status = mon.get_status(enabled=True, force=True)
+                self.assertTrue(status["ok"])
+                self.assertTrue(status["has_alert"])
+                self.assertEqual(status["latest_reset_post"]["id"], "1999999999999")
+                self.assertEqual(status["latest_reset_post"]["url"], "https://x.com/thsottiaux/status/1999999999999")
+                self.assertEqual(status["tibo_says"], "reset_now")
+                self.assertIsNotNone(status["last_reset_at"])
+                self.assertIsNotNone(status["predicted_next_reset_at"])
+                self.assertEqual(status["prediction_basis"], "cadence_estimate")
+                self.assertGreater(status["predicted_next_reset_at"], status["last_reset_at"])
+                self.assertTrue(status["reset_explanation_zh"])
+                self.assertEqual(status["lookback_hours"], 24)
+                self.assertEqual(status["poll_interval_hours"], 3.0)
+                self.assertEqual(status["scanned_recent_count"], 2)
+
+                # Verify r.jina.ai Markdown timeline parser works when RSS/syndication fail.
+                from codex_mcp.tibo_monitor import parse_feed_payload
+
+                md_body = (
+                    "Posts\n[2h](https://x.com/thsottiaux/status/2000000000001) "
+                    "Rolling out a Codex weekly rate limit reset right now!\n"
+                    "[5h](https://x.com/thsottiaux/status/2000000000002) Nice weekend.\n"
+                )
+                parsed_md = parse_feed_payload(md_body)
+                self.assertEqual(len(parsed_md), 2)
+                self.assertEqual(parsed_md[0]["id"], "2000000000001")
+                self.assertTrue(classify_reset_post(parsed_md[0]["text"]))
+
+                # Dismissing hides the alert and persists across reloads.
+                after = mon.dismiss("1999999999999", enabled=True)
+                self.assertFalse(after["has_alert"])
+                mon2 = TiboResetMonitor(cache_path, fetcher=fake_fetch)
+                reloaded = mon2.get_status(enabled=True, force=False)
+                self.assertFalse(reloaded["has_alert"])
+
+
+class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.enterContext(mock.patch("codex_mcp.client.time.time", return_value=NOW))
+        self.enterContext(mock.patch("codex_mcp.account_pool.time.time", return_value=NOW))
+
+    def test_5_percent_keeps_running_turn_and_withdraws_queued_job_to_antigravity(self) -> None:
+        reset_ts = NOW + 7200
+        self.client._jobs["job-running"] = {
+            "job_id": "job-running",
+            "status": "running",
+            "turn_started": True,
+            "cwd": str(self.root),
+            "prompt": "Already running",
+            "allowed_paths": ["a.py"],
+            "steps": [],
+            "started_at": 0.0,
+        }
+        self.client._jobs["job-queued"] = {
+            "job_id": "job-queued",
+            "status": "running",
+            "turn_started": False,
+            "cwd": str(self.root),
+            "prompt": "Scheduled next",
+            "allowed_paths": ["b.py"],
+            "steps": [],
+            "started_at": 0.0,
+        }
+        self.client._in_flight_turns = 1
+        self.client._quota_cache = (
+            0.0,
+            {
+                "available": True,
+                "mode": "chatgpt_official",
+                "ordinary_usage_allowed": True,
+                "primary": {"used_percent": 95, "remaining_percent": 5, "window_minutes": 300, "resets_at": reset_ts},
+                "secondary": {"used_percent": 20, "remaining_percent": 80, "window_minutes": 10080, "resets_at": NOW + 86400},
+                "reset_credits_available": 1,
+                "fetched_at": NOW,
+            },
+        )
+        guard = self.client.evaluate_quota_guard()
+        self.assertTrue(guard["paused"])
+        # Running job stays running; queued job is withdrawn and handed back to Antigravity!
+        self.assertEqual(self.client._jobs["job-running"]["status"], "running")
+        self.assertEqual(self.client._jobs["job-queued"]["status"], "withdrawn_to_antigravity")
+        self.assertTrue(self.client._jobs["job-queued"]["handback_to_antigravity"])
+        self.assertEqual(self.client._jobs["job-queued"]["resets_at"], reset_ts)
+
+    def test_usage_limit_error_parses_reset_time_and_builds_handback(self) -> None:
+        from codex_mcp.account_pool import is_usage_limit_error, parse_usage_limit_reset_hint
+
+        err = {
+            "message": "You've hit your usage limit. Upgrade to Pro or try again at 5:21 AM.",
+            "codexErrorInfo": "usageLimitExceeded",
+        }
+        self.assertTrue(is_usage_limit_error(err))
+        parsed = parse_usage_limit_reset_hint(err["message"], now_ts=NOW)
+        self.assertIsNotNone(parsed)
+        self.assertGreater(parsed, NOW)
+
+        self.client._jobs["job-q"] = {
+            "job_id": "job-q",
+            "status": "running",
+            "turn_started": False,
+            "cwd": str(self.root),
+            "prompt": "Queued work",
+            "allowed_paths": [],
+            "steps": [],
+            "started_at": 0.0,
+        }
+        exc = self.client._handle_usage_limit_error(err, partial_output="partial step done")
+        self.assertIn("CODEX_QUOTA_HANDBACK", str(exc))
+        self.assertIn("Partial output preserved", str(exc))
+        self.assertEqual(self.client._jobs["job-q"]["status"], "withdrawn_to_antigravity")
+
+    def test_multi_account_import_rotation_and_env_isolation(self) -> None:
+        # Prepare two isolated CODEX_HOME dirs with dummy auth.json files.
+        acc1_dir = self.root / "codex-acc1"
+        acc2_dir = self.root / "codex-acc2"
+        acc1_dir.mkdir()
+        acc2_dir.mkdir()
+        (acc1_dir / "auth.json").write_text('{"tokens":{"access_token":"dummy1"}}', encoding="utf-8")
+        (acc2_dir / "auth.json").write_text('{"tokens":{"access_token":"dummy2"}}', encoding="utf-8")
+
+        self.client.set_prefs({
+            "account_rotation_enabled": True,
+            "codex_accounts": [
+                {"id": "acc-1", "label": "Primary Plus", "codex_home": str(acc1_dir), "enabled": True},
+                {"id": "acc-2", "label": "Backup Plus", "codex_home": str(acc2_dir), "enabled": True},
+            ],
+        })
+        self.client.switch_account("acc-1")
+        self.assertEqual(self.client._build_env().get("CODEX_HOME"), str(acc1_dir))
+
+        # Trigger 5% on acc-1 -> guard marks acc-1 paused & ready to rotate to acc-2!
+        reset_ts = NOW + 7200
+        self.client._quota_cache = (
+            0.0,
+            {
+                "available": True,
+                "mode": "chatgpt_official",
+                "ordinary_usage_allowed": True,
+                "primary": {"used_percent": 96, "remaining_percent": 4, "window_minutes": 300, "resets_at": reset_ts},
+                "secondary": {"used_percent": 10, "remaining_percent": 90, "window_minutes": 10080, "resets_at": NOW + 86400},
+                "reset_credits_available": 1,
+                "fetched_at": NOW,
+            },
+        )
+        guard = self.client.evaluate_quota_guard()
+        self.assertTrue(guard["paused"])
+        self.assertTrue(guard["can_rotate"])
+        self.assertEqual(guard["next_available_account"], "acc-2")
+
+        # When _ensure_codex_enabled runs with 0 in-flight turns, it auto-rotates to acc-2 instead of blocking!
+        self.client._ensure_codex_enabled(self.client.get_prefs())
+        pool = self.client.get_accounts_status()
+        self.assertEqual(pool["active_account_id"], "acc-2")
+        self.assertEqual(self.client._build_env().get("CODEX_HOME"), str(acc2_dir))
+        acc1_state = next(a for a in pool["accounts"] if a["id"] == "acc-1")
+        self.assertTrue(acc1_state["paused"])
+        self.assertEqual(acc1_state["resets_at"], reset_ts)
+
+        # Switching is blocked while a turn is in-flight to protect running work.
+        self.client._in_flight_turns = 1
+        with self.assertRaisesRegex(RuntimeError, "still running"):
+            self.client.switch_account("acc-1")
+        self.client._in_flight_turns = 0
+
+    def test_app_adopt_session_migrates_temp_disable_override(self) -> None:
+        import run_server
+
+        self.client.set_prefs({"codex_enabled": False}, session_key="conv-temp123456")
+        adopted = run_server._call_tool(
+            self.client,
+            "codex_app_adopt_session",
+            {"session_key": "perm-chat-uuid-001", "adopt_session_key": "conv-temp123456"},
+        )
+        self.assertIs(adopted["codex_enabled"], False)
+        self.assertTrue(adopted["has_session_override"])
+        self.assertEqual(adopted["prefs_scope"], "session")
+        # Temp key is cleaned up and permanent key retains codex_enabled=False.
+        self.assertFalse(self.client.get_prefs(session_key="conv-temp123456")["has_session_override"])
+        self.assertIs(self.client.get_prefs(session_key="perm-chat-uuid-001")["codex_enabled"], False)
+
+    def test_multi_account_priority_rotation_and_rotate_next_tool(self) -> None:
+        import run_server
+
+        dirs = {}
+        for acc_id in ("acc-a", "acc-b", "acc-c"):
+            d = self.root / f"codex-{acc_id}"
+            d.mkdir()
+            (d / "auth.json").write_text(f'{{"tokens":{{"access_token":"tok-{acc_id}"}}}}', encoding="utf-8")
+            dirs[acc_id] = d
+
+        self.client.set_prefs({
+            "account_rotation_enabled": True,
+            "codex_accounts": [
+                {"id": "acc-a", "label": "Backup P2", "codex_home": str(dirs["acc-a"]), "enabled": True, "priority": 2},
+                {"id": "acc-b", "label": "Main P1-A", "codex_home": str(dirs["acc-b"]), "enabled": True, "priority": 1},
+                {"id": "acc-c", "label": "Main P1-B", "codex_home": str(dirs["acc-c"]), "enabled": True, "priority": 1},
+            ],
+        })
+        self.client.switch_account("acc-a")
+
+        # Rotating from P2 acc-a prefers P1 peer acc-b first.
+        r1 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        self.assertEqual(r1["active_account"]["id"], "acc-b")
+
+        # Rotating from P1 acc-b rotates round-robin to tied P1 peer acc-c (not P2 acc-a).
+        r2 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        self.assertEqual(r2["active_account"]["id"], "acc-c")
+
+        # Promote acc-a to P1 via codex_app_accounts_remove(priority=1) without deleting it.
+        upd = run_server._call_tool(self.client, "codex_app_accounts_remove", {"account_id": "acc-a", "priority": 1})
+        acc_a = next(a for a in upd["pool"]["accounts"] if a["id"] == "acc-a")
+        self.assertEqual(acc_a["priority"], 1)
+        self.assertEqual(upd["pool"]["total_accounts"], 3)
+
+        # Now acc-a is also P1, so rotating next from acc-c wraps round-robin to acc-a!
+        r3 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        self.assertEqual(r3["active_account"]["id"], "acc-a")
+
+    def test_passive_reset_estimation_jwt_identity_best_picker_and_cooldown(self) -> None:
+        import base64
+        import json
+        import run_server
+
+        def make_jwt(claims: dict) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"{hdr}.{body}.sig-secret-token"
+
+        d1 = self.root / "codex-p1"
+        d2 = self.root / "codex-p2"
+        d3 = self.root / "codex-p3"
+        for d in (d1, d2, d3):
+            d.mkdir()
+        (d1 / "auth.json").write_text(
+            json.dumps({
+                "tokens": {
+                    "access_token": "SECRET-DO-NOT-EXPOSE-1",
+                    "id_token": make_jwt({"email": "main@example.com", "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"}}),
+                }
+            }),
+            encoding="utf-8",
+        )
+        (d2 / "auth.json").write_text(
+            json.dumps({
+                "tokens": {
+                    "access_token": "SECRET-DO-NOT-EXPOSE-2",
+                    "id_token": make_jwt({"email": "backup@example.com", "https://api.openai.com/auth": {"chatgpt_plan_type": "pro"}}),
+                }
+            }),
+            encoding="utf-8",
+        )
+        (d3 / "auth.json").write_text(
+            json.dumps({"tokens": {"access_token": "SECRET-DO-NOT-EXPOSE-3"}}),
+            encoding="utf-8",
+        )
+
+        self.client.set_prefs({
+            "account_rotation_enabled": True,
+            "codex_accounts": [
+                {"id": "acc-1", "label": "Main", "codex_home": str(d1), "enabled": True, "priority": 1},
+                {"id": "acc-2", "label": "Backup", "codex_home": str(d2), "enabled": True, "priority": 2},
+                {"id": "acc-3", "label": "WeeklyZero", "codex_home": str(d3), "enabled": True, "priority": 1},
+            ],
+        })
+        self.client.switch_account("acc-1")
+
+        # acc-2 was exhausted earlier, but its resets_at is in the past -> passively estimated as reset (100%)!
+        self.client.account_pool.record_account_quota(
+            "acc-2",
+            primary_remaining=0,
+            primary_used=100,
+            secondary_remaining=75,
+            secondary_used=25,
+            secondary_resets_at=NOW + 3 * 86400,
+            reset_credits_available=2,
+            resets_at=NOW - 120,
+            plan_type="pro",
+            paused=True,
+            reason="5h_quota_low",
+            triggered_at=NOW - 7200,
+        )
+        # acc-3 has 5h=90% but 7d=0% (weekly exhausted before reset) -> must be skipped!
+        self.client.account_pool.record_account_quota(
+            "acc-3",
+            primary_remaining=90,
+            primary_used=10,
+            secondary_remaining=0,
+            secondary_used=100,
+            secondary_resets_at=NOW + 2 * 86400,
+            reset_credits_available=0,
+            resets_at=NOW + 3600,
+            plan_type="plus",
+            paused=False,
+            reason=None,
+        )
+
+        status = self.client.get_accounts_status()
+        raw_dump = json.dumps(status)
+        self.assertNotIn("SECRET-DO-NOT-EXPOSE", raw_dump)
+        self.assertNotIn("sig-secret-token", raw_dump)
+
+        acc1 = next(a for a in status["accounts"] if a["id"] == "acc-1")
+        acc2 = next(a for a in status["accounts"] if a["id"] == "acc-2")
+        acc3 = next(a for a in status["accounts"] if a["id"] == "acc-3")
+        self.assertEqual(acc1["email"], "main@example.com")
+        self.assertEqual(acc1["plan_type"], "plus")
+        self.assertEqual(acc2["email"], "backup@example.com")
+        self.assertTrue(acc2["primary_estimated_reset"])
+        self.assertEqual(acc2["effective_primary_remaining"], 100.0)
+        self.assertFalse(acc2["paused"])
+        self.assertTrue(acc3["weekly_exhausted"])
+        self.assertEqual(status["best_account_id"], "acc-2")
+
+        # __best__ switches straight to acc-2 (estimated reset 100%), skipping weekly-exhausted acc-3!
+        best_res = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__best__"})
+        self.assertEqual(best_res["active_account"]["id"], "acc-2")
+
+        # Anti-flap cooldown blocks a second immediate auto-rotation within 60s.
+        self.client.account_pool.mark_auto_rotated(now_ts=NOW)
+        self.assertFalse(self.client.account_pool.can_auto_rotate(now_ts=NOW + 10))
+        self.assertTrue(self.client.account_pool.can_auto_rotate(now_ts=NOW + 61))
+
+    def test_browser_oauth_login_auto_registers_deduplicates_and_cancels(self) -> None:
+        import base64
+        import io
+        import json
+        import threading
+        import time as _time
+        import run_server
+
+        def make_jwt(claims: dict) -> str:
+            hdr = base64.urlsafe_b64encode(b'{"alg":"RS256"}').decode().rstrip("=")
+            body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+            return f"{hdr}.{body}.sig"
+
+        # Redirect profiles_root inside temp workspace so tests never touch ~/.codex-mcp-accounts.
+        self.client.account_pool._profiles_root = self.root / "profiles"
+        fake_exe = self.root / "fake-codex.exe"
+        fake_exe.write_text("", encoding="utf-8")
+        self.client._resolved_exe = str(fake_exe)
+
+        class FakeLoginProc:
+            def __init__(self, env: dict[str, str], finish_event: threading.Event | None = None) -> None:
+                self._env = env
+                self._finish = finish_event
+                self._terminated = False
+                self.stdout = io.StringIO(
+                    "Starting local login server on http://localhost:1455\n"
+                    "Navigate to: https://auth.openai.com/oauth/authorize?client_id=app_test&state=xyz\n"
+                )
+
+            def wait(self, timeout: float | None = None) -> int:
+                if self._finish is not None:
+                    self._finish.wait(timeout=timeout or 5.0)
+                    return -15 if self._terminated else 0
+                codex_home = Path(self._env["CODEX_HOME"])
+                (codex_home / "auth.json").write_text(
+                    json.dumps({
+                        "tokens": {
+                            "access_token": "fresh-tok",
+                            "id_token": make_jwt({
+                                "email": "oauth-user@gmail.com",
+                                "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+                            }),
+                        }
+                    }),
+                    encoding="utf-8",
+                )
+                return 0
+
+            def terminate(self) -> None:
+                self._terminated = True
+                if self._finish is not None:
+                    self._finish.set()
+
+            def kill(self) -> None:
+                self.terminate()
+
+        # 1. Start browser login -> extracts auth_url & auto-registers new account by email.
+        with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"])):
+            started = run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+        self.assertTrue(started["ok"])
+        deadline = _time.monotonic() + 3.0
+        while _time.monotonic() < deadline:
+            st = self.client.get_accounts_status()
+            if not st["pending_login"]["active"]:
+                break
+            _time.sleep(0.02)
+        st = self.client.get_accounts_status()
+        self.assertEqual(st["pending_login"]["status"], "completed")
+        self.assertEqual(st["pending_login"]["completed_account_label"], "oauth-user@gmail.com")
+        self.assertFalse(st["pending_login"]["updated_existing"])
+        added = next(a for a in st["accounts"] if a.get("email") == "oauth-user@gmail.com")
+        self.assertEqual(added["plan_type"], "plus")
+        count_after_first = st["total_accounts"]
+
+        # 2. Re-login with the same email updates existing profile in-place (no duplicate).
+        with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"])):
+            run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+        deadline = _time.monotonic() + 3.0
+        while _time.monotonic() < deadline:
+            st2 = self.client.get_accounts_status()
+            if not st2["pending_login"]["active"]:
+                break
+            _time.sleep(0.02)
+        st2 = self.client.get_accounts_status()
+        self.assertEqual(st2["total_accounts"], count_after_first)
+        self.assertTrue(st2["pending_login"]["updated_existing"])
+
+        # 3. Cancel an in-progress login cleanly terminates subprocess and cleans staging dir.
+        gate = threading.Event()
+        with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"], gate)):
+            live = run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+            self.assertTrue(live["login"]["active"])
+            self.assertIn("https://auth.openai.com/oauth/authorize", live["login"]["auth_url"])
+            cancelled = run_server._call_tool(self.client, "codex_app_accounts_import", {"cancel_login": True})
+            self.assertFalse(cancelled["login"]["active"])
+            self.assertEqual(cancelled["login"]["status"], "cancelled")
+
+    def test_ui_bundle_chunk_reload_matches_meta_hash(self) -> None:
+        import re as _re
+        import run_server
+
+        first = run_server._call_tool(self.client, "codex_app_health", {"ui_bundle": "sidebar", "chunk_index": 0})
+        self.assertTrue(first["ok"])
+        self.assertEqual(first["ui_bundle"], "sidebar")
+        self.assertGreaterEqual(first["total_chunks"], 1)
+        chunks = [first["chunk"]]
+        for idx in range(1, first["total_chunks"]):
+            nxt = run_server._call_tool(self.client, "codex_app_health", {"ui_bundle": "sidebar", "chunk_index": idx})
+            self.assertEqual(nxt["build_hash"], first["build_hash"])
+            chunks.append(nxt["chunk"])
+        joined = "".join(chunks)
+        self.assertGreater(len(joined), 10000)
+
+        html = (run_server.UI_DIST_DIR / "sidebar.html").read_text(encoding="utf-8")
+        meta = _re.search(r'name="codex-ui-hash"\s+content="([0-9a-f]{12})"', html)
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta.group(1), first["build_hash"])

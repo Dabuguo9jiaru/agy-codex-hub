@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 from queue import Empty, Queue
+import re
 import shutil
 import stat
 import subprocess
@@ -23,6 +24,12 @@ from typing import Any, Literal
 import uuid
 
 from codex_mcp.__version__ import __version__
+from codex_mcp.account_pool import (
+    DEFAULT_ACCOUNT_ID,
+    AccountPoolStore,
+    is_usage_limit_error,
+    parse_usage_limit_reset_hint,
+)
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.git_audit import (
     _git_root,
@@ -41,8 +48,14 @@ from codex_mcp.prefs import (
     read_prefs,
     write_prefs,
 )
-from codex_mcp.routing import EXECUTION_TRACKS, audit_track_compliance, get_routing_policy, validate_direct_scope
+from codex_mcp.routing import (
+    EXECUTION_TRACKS,
+    audit_track_compliance,
+    get_routing_policy,
+    validate_direct_scope,
+)
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+from codex_mcp.tibo_monitor import TiboResetMonitor
 
 
 DEFAULT_HIGH_COST_MODEL_TOKENS = ("astra",)
@@ -109,10 +122,30 @@ class CodexAppServerClient:
         self._ask_cwd: str | None = None
         self._quota_cache: tuple[float, dict[str, Any]] | None = None
         self._quota_refreshing = False
+        self._quota_guard_state: dict[str, Any] | None = None
+        self._in_flight_turns = 0
+        self._pending_rotation_after_drain = False
+        self._browser_login_lock = threading.RLock()
+        self._browser_login_proc: subprocess.Popen[str] | None = None
+        self._browser_login_staging: Path | None = None
+        self._browser_login_state: dict[str, Any] = {
+            "active": False,
+            "status": "idle",
+            "auth_url": None,
+            "started_at": None,
+            "completed_account_id": None,
+            "completed_account_label": None,
+            "updated_existing": False,
+            "error": None,
+        }
         self._reset_credit_lock = threading.RLock()
         self.telemetry = TelemetryStore()
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
+        self._quota_guard_path = self.telemetry.path.parent / "codex-mcp-quota-guard.json"
+        self.account_pool = AccountPoolStore(self.telemetry.path.parent / "codex-mcp-account-pool.json")
+        self.tibo_monitor = TiboResetMonitor(self.telemetry.path.parent / "codex-mcp-tibo-cache.json")
         self._load_quota_disk_cache()
+        self._load_quota_guard_disk_state()
         atexit.register(self.shutdown)
 
     @property
@@ -159,10 +192,42 @@ class CodexAppServerClient:
             self._prefs_path, updates, session_key=session_key, reset_session_override=reset_session_override
         ))
 
-    @staticmethod
-    def _ensure_codex_enabled(prefs: dict[str, Any], session_key: str | None = None) -> None:
+    def _ensure_codex_enabled(
+        self,
+        prefs: dict[str, Any],
+        session_key: str | None = None,
+        *,
+        allow_rotate: bool = True,
+    ) -> None:
         if prefs["codex_enabled"] is False:
             raise RuntimeError("CODEX_DISABLED: Codex is disabled for this session/global configuration.")
+        guard = self.evaluate_quota_guard(prefs=prefs, session_key=session_key, allow_live_refresh=True)
+        if guard.get("paused"):
+            if allow_rotate and guard.get("can_rotate"):
+                with self._state_lock:
+                    in_flight = self._in_flight_turns
+                if in_flight == 0:
+                    rotated = self._try_rotate_to_next_healthy_account(prefs=prefs)
+                    if rotated is not None:
+                        return
+                else:
+                    with self._state_lock:
+                        self._pending_rotation_after_drain = True
+            withdrawn = self.withdraw_queued_jobs(
+                reason="5h_quota_low",
+                resets_at=guard.get("resets_at"),
+                resets_at_iso=guard.get("resets_at_iso"),
+            )
+            rem = guard.get("primary_remaining_percent")
+            threshold = guard.get("threshold_percent")
+            resets_at = guard.get("resets_at")
+            resets_iso = guard.get("resets_at_iso") or "unknown"
+            withdrawn_note = f" Withdrawn queued jobs: {len(withdrawn)}." if withdrawn else ""
+            raise RuntimeError(
+                f"CODEX_QUOTA_PAUSED: Codex 5h quota remaining {rem}% (<= {threshold}%). "
+                "In-flight Codex tasks will finish; queued/new tasks are handed back to Antigravity to execute locally "
+                f"until 5h reset at {resets_iso} (resets_at={resets_at}).{withdrawn_note}"
+            )
 
     def _high_cost_tokens(self) -> tuple[str, ...]:
         raw = os.environ.get("CODEX_HIGH_COST_MODELS", "").strip()
@@ -347,12 +412,21 @@ class CodexAppServerClient:
 
     def _build_env(self) -> dict[str, str]:
         if self._allow_api_key():
-            return dict(os.environ)
-        return {
-            k: v
-            for k, v in os.environ.items()
-            if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
-        }
+            env = dict(os.environ)
+        else:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
+            }
+        try:
+            active = self.account_pool.get_active_account(self.get_prefs().get("codex_accounts"))
+            codex_home = str(active.get("codex_home") or "").strip()
+            if codex_home:
+                env["CODEX_HOME"] = codex_home
+        except (OSError, ValueError):
+            pass
+        return env
 
     def _send_json(self, payload: dict[str, Any]) -> None:
         line = json.dumps(payload, ensure_ascii=True)
@@ -546,6 +620,10 @@ class CodexAppServerClient:
                         pass
 
     def shutdown(self) -> None:
+        try:
+            self.cancel_browser_account_login()
+        except Exception:
+            pass
         with self._lifecycle_lock:
             self._terminate_proc_locked()
             with self._state_lock:
@@ -563,6 +641,7 @@ class CodexAppServerClient:
             "user_prefs": prefs,
             "routing_policy": get_routing_policy(),
             "codex_enabled": prefs["codex_enabled"],
+            "quota_guard": self.evaluate_quota_guard(prefs=prefs, session_key=session_key, allow_live_refresh=True),
         }
         if prefs["codex_enabled"] is False:
             return {
@@ -864,6 +943,9 @@ class CodexAppServerClient:
 
         turn_id: str | None = None
         token_usage: dict[str, int] | None = None
+        turn_entered = False
+        final_messages: list[str] = []
+        all_messages: list[str] = []
         try:
             if progress_cb:
                 progress_cb(tid, None, effective_model, effective_effort, "inProgress", "thread ready")
@@ -878,13 +960,14 @@ class CodexAppServerClient:
 
             if before_turn is not None:
                 before_turn()
+            with self._state_lock:
+                self._in_flight_turns += 1
+                turn_entered = True
             turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
             turn_id = (turn_res.get("turn") or {}).get("id")
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
 
-            final_messages: list[str] = []
-            all_messages: list[str] = []
             idle_timeout = max(10.0, float(timeout_sec))
             hard_cap = max(idle_timeout * 3.0, 3600.0)
             turn_started = time.monotonic()
@@ -958,6 +1041,9 @@ class CodexAppServerClient:
                     status = turn.get("status")
                     if status != "completed":
                         err = turn.get("error") or status
+                        if is_usage_limit_error(err):
+                            partial = "\n\n".join(final_messages or all_messages).strip()
+                            raise self._handle_usage_limit_error(err, partial_output=partial)
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
 
                     output_text = "\n\n".join(final_messages or all_messages).strip()
@@ -984,9 +1070,20 @@ class CodexAppServerClient:
                         "text": output_text,
                     }
         finally:
+            should_rotate = False
             with self._state_lock:
                 if self._thread_queues.get(tid) is event_queue:
                     self._thread_queues.pop(tid)
+                if turn_entered:
+                    self._in_flight_turns = max(0, self._in_flight_turns - 1)
+                    if self._in_flight_turns == 0 and self._pending_rotation_after_drain:
+                        self._pending_rotation_after_drain = False
+                        should_rotate = True
+            if should_rotate:
+                try:
+                    self._try_rotate_to_next_healthy_account()
+                except Exception:
+                    pass
 
     def _try_interrupt(self, thread_id: str, turn_id: str | None) -> None:
         if not turn_id:
@@ -1145,6 +1242,14 @@ class CodexAppServerClient:
                 milestone_cb(kind, label)
 
         def _recheck_enabled() -> None:
+            if _job_id is not None:
+                with self._state_lock:
+                    job_rec = self._jobs.get(_job_id)
+                    if job_rec and job_rec.get("status") == "withdrawn_to_antigravity":
+                        raise RuntimeError(
+                            f"CODEX_QUOTA_HANDBACK: Queued job {_job_id} was withdrawn due to 5h quota guard; "
+                            "execute locally on Antigravity."
+                        )
             self._ensure_codex_enabled(self.get_prefs(session_key=session_key), session_key)
 
         before_map = None
@@ -1274,12 +1379,15 @@ class CodexAppServerClient:
         job: dict[str, Any] = {
             "job_id": job_id,
             "status": "running",
+            "turn_started": False,
+            "handback_to_antigravity": False,
             "cwd": cwd,
             "sandbox": sandbox,
             "model": expected_model,
             "reasoning_effort": expected_effort,
             "thread_id": thread_id,
             "turn_id": None,
+            "prompt": prompt,
             "allowed_paths": list(allowed_paths or []),
             "forbidden_paths": list(forbidden_paths or []),
             "started_at": time.monotonic(),
@@ -1299,6 +1407,7 @@ class CodexAppServerClient:
                 j["thread_id"] = tid
                 if turn_id:
                     j["turn_id"] = turn_id
+                    j["turn_started"] = True
                 if m:
                     j["model"] = m
                 if e:
@@ -1345,11 +1454,18 @@ class CodexAppServerClient:
                         j["turn_id"] = res.get("turn_id")
                         j["result"] = res
             except Exception as exc:
+                msg = str(exc)
+                is_handback = "CODEX_QUOTA_HANDBACK" in msg or "CODEX_QUOTA_PAUSED" in msg
                 with self._state_lock:
                     j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "failed"
-                        j["error"] = str(exc)
+                    if j and j["status"] not in {"cancelled", "withdrawn_to_antigravity"}:
+                        if is_handback:
+                            j["status"] = "withdrawn_to_antigravity"
+                            j["handback_to_antigravity"] = True
+                            j["progress_note"] = "handed back to Antigravity (5h quota guard)"
+                        else:
+                            j["status"] = "failed"
+                        j["error"] = msg
 
         threading.Thread(target=_worker, daemon=True).start()
         response: dict[str, Any] = {
@@ -1696,11 +1812,794 @@ class CodexAppServerClient:
         )
         cached_quota = self.get_cached_rate_limits()
         if cached_quota is not None:
+            cached_quota["quota_guard"] = self.evaluate_quota_guard(
+                quota=cached_quota, session_key=session_key, allow_live_refresh=False
+            )
             snap["quota"] = cached_quota
         return snap
 
+    def get_tibo_reset_status(self, *, force: bool = False) -> dict[str, Any]:
+        enabled = bool(self.get_prefs().get("tibo_monitor_enabled", True))
+        return self.tibo_monitor.get_status(enabled=enabled, force=force)
+
+    def dismiss_tibo_reset_alert(self, post_id: str) -> dict[str, Any]:
+        enabled = bool(self.get_prefs().get("tibo_monitor_enabled", True))
+        return self.tibo_monitor.dismiss(post_id, enabled=enabled)
+
     def clear_telemetry(self) -> dict[str, Any]:
         return self.telemetry.clear()
+
+    @staticmethod
+    def _parse_reset_timestamp(resets_at: Any) -> float | None:
+        if isinstance(resets_at, str):
+            try:
+                reset_time = datetime.fromisoformat(resets_at.replace("Z", "+00:00"))
+                if reset_time.tzinfo is None:
+                    reset_time = reset_time.replace(tzinfo=timezone.utc)
+                return reset_time.timestamp()
+            except (ValueError, OSError, OverflowError):
+                return None
+        if type(resets_at) in (int, float) and (type(resets_at) is int or math.isfinite(resets_at)):
+            return float(resets_at)
+        return None
+
+    def _load_quota_guard_disk_state(self) -> None:
+        try:
+            if not self._quota_guard_path.is_file():
+                return
+            data = json.loads(self._quota_guard_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("paused") is True:
+                self._quota_guard_state = data
+        except (OSError, ValueError):
+            pass
+
+    def _save_quota_guard_disk_state(self, state: dict[str, Any] | None) -> None:
+        try:
+            if state is None:
+                self._quota_guard_path.unlink(missing_ok=True)
+                return
+            self._quota_guard_path.parent.mkdir(parents=True, exist_ok=True)
+            self._quota_guard_path.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        except OSError:
+            pass
+
+    def withdraw_queued_jobs(
+        self,
+        *,
+        reason: str = "5h_quota_low",
+        resets_at: int | None = None,
+        resets_at_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Recall scheduled/queued jobs that have not started turning yet so Antigravity can execute them locally."""
+        withdrawn: list[dict[str, Any]] = []
+        with self._state_lock:
+            for jid, job in self._jobs.items():
+                if job.get("status") == "running" and not job.get("turn_started"):
+                    job["status"] = "withdrawn_to_antigravity"
+                    job["handback_to_antigravity"] = True
+                    job["resets_at"] = resets_at
+                    job["resets_at_iso"] = resets_at_iso
+                    job["progress_note"] = f"withdrawn ({reason}) — execute locally on Antigravity"
+                    job["error"] = (
+                        f"CODEX_QUOTA_HANDBACK: Job {jid} withdrawn before execution ({reason}); "
+                        f"complete locally on Antigravity (5h resets_at={resets_at_iso or resets_at})."
+                    )
+                    withdrawn.append(
+                        {
+                            "job_id": jid,
+                            "cwd": job.get("cwd"),
+                            "allowed_paths": list(job.get("allowed_paths") or []),
+                            "prompt_preview": str(job.get("prompt") or "")[:240],
+                        }
+                    )
+        return withdrawn
+
+    def _handle_usage_limit_error(self, err: Any, *, partial_output: str = "") -> RuntimeError:
+        """Record 5h reset time, withdraw queued jobs, schedule rotation if another account is healthy, and build handback error."""
+        now = time.time()
+        err_text = str(err)
+        prefs = self.get_prefs()
+        configured = prefs.get("codex_accounts")
+        active = self.account_pool.get_active_account(configured)
+
+        resets_at = parse_usage_limit_reset_hint(err_text, now_ts=now)
+        try:
+            live_quota = self._fetch_rate_limits_live()
+            if live_quota.get("available"):
+                live_resets = self._parse_reset_timestamp((live_quota.get("primary") or {}).get("resets_at"))
+                if live_resets is not None and live_resets > now:
+                    resets_at = int(live_resets)
+        except Exception:
+            pass
+        if resets_at is None:
+            resets_at = int(now + 5 * 3600)
+        resets_iso = datetime.fromtimestamp(resets_at, tz=timezone.utc).isoformat()
+
+        self.account_pool.record_account_quota(
+            active["id"],
+            primary_remaining=0,
+            primary_used=100,
+            secondary_remaining=None,
+            resets_at=resets_at,
+            plan_type=self._account.get("planType"),
+            paused=True,
+            reason="usage_limit_exceeded",
+            triggered_at=int(now),
+        )
+        new_state = {
+            "paused": True,
+            "account_id": active["id"],
+            "threshold_percent": float(prefs.get("quota_guard_5h_min_remaining_percent", 5)),
+            "triggered_at": int(now),
+            "resets_at": resets_at,
+            "resets_at_iso": resets_iso,
+            "primary_remaining_percent": 0,
+            "primary_used_percent": 100,
+            "reason": "usage_limit_exceeded",
+        }
+        with self._state_lock:
+            self._quota_guard_state = new_state
+        self._save_quota_guard_disk_state(new_state)
+
+        withdrawn = self.withdraw_queued_jobs(
+            reason="usage_limit_exceeded", resets_at=resets_at, resets_at_iso=resets_iso
+        )
+        rotation_enabled = bool(prefs.get("account_rotation_enabled", True))
+        next_acc = (
+            self.account_pool.pick_next_available_account(configured, exclude_ids={active["id"]}, now_ts=now)
+            if rotation_enabled
+            else None
+        )
+        if next_acc is not None:
+            with self._state_lock:
+                self._pending_rotation_after_drain = True
+            rotate_note = (
+                f" Auto-rotating to next healthy Codex account '{next_acc['label']}' ({next_acc['id']}) once in-flight work clears."
+            )
+        else:
+            rotate_note = (
+                f" No alternative healthy Codex account available; Antigravity should take over and complete the task locally until {resets_iso}."
+            )
+        withdrawn_note = f" Withdrawn queued jobs: {len(withdrawn)}." if withdrawn else ""
+        partial_note = f" Partial output preserved ({len(partial_output)} chars)." if partial_output else ""
+        return RuntimeError(
+            f"CODEX_QUOTA_HANDBACK: Codex account '{active['label']}' hit usage limit ({err_text}). "
+            f"Recorded 5h reset at {resets_iso} (resets_at={resets_at}).{rotate_note}{withdrawn_note}{partial_note}"
+        )
+
+    def _try_rotate_to_next_healthy_account(self, *, prefs: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        """Switch to the next non-paused enabled account in the pool when no turns are in-flight."""
+        eff_prefs = prefs if prefs is not None else self.get_prefs()
+        if not eff_prefs.get("account_rotation_enabled", True):
+            return None
+        if not self.account_pool.can_auto_rotate():
+            return None
+        configured = eff_prefs.get("codex_accounts")
+        threshold = float(eff_prefs.get("quota_guard_5h_min_remaining_percent", 5))
+        active = self.account_pool.get_active_account(configured)
+        next_acc = self.account_pool.pick_next_available_account(
+            configured,
+            exclude_ids={active["id"]},
+            min_remaining_percent=threshold,
+        )
+        if next_acc is None or next_acc["id"] == active["id"]:
+            return None
+        with self._state_lock:
+            if self._in_flight_turns > 0:
+                self._pending_rotation_after_drain = True
+                return None
+        self.account_pool.set_active_account(next_acc["id"], configured)
+        self.account_pool.mark_auto_rotated()
+        with self._lifecycle_lock:
+            self._terminate_proc_locked()
+        with self._state_lock:
+            self._quota_cache = None
+            self._quota_guard_state = None
+            self._pending_rotation_after_drain = False
+        self._save_quota_guard_disk_state(None)
+        return {
+            "rotated": True,
+            "from_account_id": active["id"],
+            "to_account_id": next_acc["id"],
+            "to_account_label": next_acc["label"],
+        }
+
+    def get_pending_login_status(self) -> dict[str, Any]:
+        with self._browser_login_lock:
+            return dict(self._browser_login_state)
+
+    def cancel_browser_account_login(self) -> dict[str, Any]:
+        proc: subprocess.Popen[str] | None = None
+        staging: Path | None = None
+        with self._browser_login_lock:
+            proc = self._browser_login_proc
+            staging = self._browser_login_staging
+            self._browser_login_proc = None
+            self._browser_login_staging = None
+            was_active = bool(self._browser_login_state.get("active"))
+            self._browser_login_state = {
+                "active": False,
+                "status": "cancelled" if was_active else "idle",
+                "auth_url": None,
+                "started_at": None,
+                "completed_account_id": None,
+                "completed_account_label": None,
+                "updated_existing": False,
+                "error": None,
+            }
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if staging is not None and staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        return {
+            "ok": True,
+            "login": self.get_pending_login_status(),
+            "pool": self.get_accounts_status(),
+        }
+
+    def start_browser_account_login(self, *, label: str | None = None, timeout_sec: int = 300) -> dict[str, Any]:
+        """Launch official `codex login` in an isolated CODEX_HOME so the user signs in via browser OAuth."""
+        self.cancel_browser_account_login()
+        flow_id = uuid.uuid4().hex[:10]
+        staging = self.account_pool.create_login_staging_dir(flow_id)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
+        }
+        env["CODEX_HOME"] = str(staging)
+        exe = self.codex_exe
+        popen_kwargs: dict[str, Any] = {
+            "cwd": str(staging),
+            "env": env,
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.STDOUT,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+            "bufsize": 1,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen([exe, "login"], **popen_kwargs)
+        except OSError as exc:
+            shutil.rmtree(staging, ignore_errors=True)
+            raise RuntimeError(f"Failed to start official `codex login`: {exc}") from exc
+
+        url_ready = threading.Event()
+        started_ts = int(time.time())
+        with self._browser_login_lock:
+            self._browser_login_proc = proc
+            self._browser_login_staging = staging
+            self._browser_login_state = {
+                "active": True,
+                "status": "waiting",
+                "auth_url": None,
+                "started_at": started_ts,
+                "completed_account_id": None,
+                "completed_account_label": None,
+                "updated_existing": False,
+                "error": None,
+            }
+
+        url_re = re.compile(r"https://[^\s\"'<>`)\]]+")
+
+        def _watchdog() -> None:
+            with self._browser_login_lock:
+                if self._browser_login_proc is not proc:
+                    return
+                self._browser_login_state["error"] = "Browser login timed out (5m)."
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+
+        timer = threading.Timer(max(15, int(timeout_sec)), _watchdog)
+        timer.daemon = True
+        timer.start()
+
+        def _watch() -> None:
+            output_tail: deque[str] = deque(maxlen=25)
+            try:
+                if proc.stdout is not None:
+                    with proc.stdout:
+                        for raw_line in proc.stdout:
+                            line = raw_line.strip()
+                            if line:
+                                output_tail.append(line)
+                            m = url_re.search(line)
+                            if m:
+                                found_url = m.group(0).rstrip(".,;:")
+                                with self._browser_login_lock:
+                                    if self._browser_login_proc is proc and not self._browser_login_state.get("auth_url"):
+                                        self._browser_login_state["auth_url"] = found_url
+                                url_ready.set()
+                rc = proc.wait()
+            except Exception as exc:
+                rc = -1
+                output_tail.append(str(exc))
+            finally:
+                timer.cancel()
+                url_ready.set()
+
+            with self._browser_login_lock:
+                if self._browser_login_proc is not proc:
+                    # Cancelled or superseded by a newer login flow.
+                    return
+
+            if rc == 0:
+                try:
+                    prefs = self.get_prefs()
+                    existing = self.account_pool.normalize_accounts(prefs.get("codex_accounts"))
+                    entry, updated_existing, ident = self.account_pool.finalize_browser_login(
+                        staging_dir=staging,
+                        configured=existing,
+                        label=label,
+                    )
+                    if not updated_existing:
+                        self.set_prefs({"codex_accounts": [*existing, entry]})
+                    if ident.get("plan_type"):
+                        self.account_pool.update_runtime(entry["id"], {"plan_type": ident["plan_type"]})
+                    with self._browser_login_lock:
+                        if self._browser_login_proc is proc:
+                            self._browser_login_proc = None
+                            self._browser_login_staging = None
+                            self._browser_login_state = {
+                                "active": False,
+                                "status": "completed",
+                                "auth_url": None,
+                                "started_at": started_ts,
+                                "completed_account_id": entry["id"],
+                                "completed_account_label": entry["label"],
+                                "updated_existing": updated_existing,
+                                "error": None,
+                            }
+                    return
+                except Exception as exc:
+                    err_msg = str(exc)
+            else:
+                with self._browser_login_lock:
+                    preset_err = self._browser_login_state.get("error")
+                err_msg = preset_err or ("\n".join(output_tail) or f"`codex login` exited with status {rc}.")
+
+            shutil.rmtree(staging, ignore_errors=True)
+            with self._browser_login_lock:
+                if self._browser_login_proc is proc:
+                    self._browser_login_proc = None
+                    self._browser_login_staging = None
+                    self._browser_login_state = {
+                        "active": False,
+                        "status": "failed",
+                        "auth_url": None,
+                        "started_at": started_ts,
+                        "completed_account_id": None,
+                        "completed_account_label": None,
+                        "updated_existing": False,
+                        "error": err_msg[:300],
+                    }
+
+        threading.Thread(target=_watch, daemon=True, name=f"codex-login-{flow_id}").start()
+        url_ready.wait(timeout=3.5)
+        return {
+            "ok": True,
+            "login": self.get_pending_login_status(),
+            "pool": self.get_accounts_status(),
+        }
+
+    def get_accounts_status(self) -> dict[str, Any]:
+        prefs = self.get_prefs()
+        with self._state_lock:
+            in_flight = self._in_flight_turns
+        status = self.account_pool.build_status(
+            prefs.get("codex_accounts"),
+            rotation_enabled=bool(prefs.get("account_rotation_enabled", True)),
+            in_flight_turns=in_flight,
+        )
+        status["pending_login"] = self.get_pending_login_status()
+        return status
+
+    def import_account(
+        self,
+        *,
+        label: str,
+        auth_json_path: str | None = None,
+        codex_home: str | None = None,
+        capture_current: bool = False,
+    ) -> dict[str, Any]:
+        prefs = self.get_prefs()
+        existing = self.account_pool.normalize_accounts(prefs.get("codex_accounts"))
+        new_entry = self.account_pool.prepare_imported_profile(
+            label=label,
+            configured=existing,
+            auth_json_path=auth_json_path,
+            codex_home=codex_home,
+            capture_current=capture_current,
+        )
+        updated_accounts = [*existing, new_entry]
+        self.set_prefs({"codex_accounts": updated_accounts})
+        return {
+            "ok": True,
+            "account": new_entry,
+            "pool": self.get_accounts_status(),
+        }
+
+    def switch_account(self, account_id: str, *, force: bool = False) -> dict[str, Any]:
+        with self._state_lock:
+            if self._in_flight_turns > 0 and not force:
+                raise RuntimeError(
+                    f"Cannot switch Codex account while {self._in_flight_turns} turn(s) are still running; wait for completion."
+                )
+        prefs = self.get_prefs()
+        target = self.account_pool.set_active_account(account_id, prefs.get("codex_accounts"))
+        with self._lifecycle_lock:
+            self._terminate_proc_locked()
+        with self._state_lock:
+            self._quota_cache = None
+            self._quota_guard_state = None
+            self._pending_rotation_after_drain = False
+        self._save_quota_guard_disk_state(None)
+        return {
+            "ok": True,
+            "active_account": target,
+            "pool": self.get_accounts_status(),
+        }
+
+    def remove_account(self, account_id: str) -> dict[str, Any]:
+        prefs = self.get_prefs()
+        existing = self.account_pool.normalize_accounts(prefs.get("codex_accounts"))
+        if len(existing) <= 1:
+            raise ValueError("Cannot remove the last remaining Codex account.")
+        remaining = [a for a in existing if a["id"] != account_id]
+        if len(remaining) == len(existing):
+            raise ValueError(f"Unknown Codex account id: {account_id!r}")
+        active = self.account_pool.get_active_account(existing)
+        self.set_prefs({"codex_accounts": remaining})
+        if active["id"] == account_id:
+            self.account_pool.set_active_account(remaining[0]["id"], remaining)
+            with self._lifecycle_lock:
+                self._terminate_proc_locked()
+            with self._state_lock:
+                self._quota_cache = None
+                self._quota_guard_state = None
+        return {"ok": True, "removed_id": account_id, "pool": self.get_accounts_status()}
+
+    def update_account_config(
+        self,
+        account_id: str,
+        *,
+        enabled: bool | None = None,
+        priority: int | None = None,
+    ) -> dict[str, Any]:
+        prefs = self.get_prefs()
+        existing = self.account_pool.normalize_accounts(prefs.get("codex_accounts"))
+        found = False
+        updated = []
+        for acc in existing:
+            if acc["id"] == account_id:
+                found = True
+                next_acc = dict(acc)
+                if enabled is not None:
+                    next_acc["enabled"] = bool(enabled)
+                if priority is not None:
+                    if type(priority) is not int or not 1 <= priority <= 99:
+                        raise ValueError("priority must be an integer between 1 and 99.")
+                    next_acc["priority"] = priority
+                updated.append(next_acc)
+            else:
+                updated.append(acc)
+        if not found:
+            raise ValueError(f"Unknown Codex account id: {account_id!r}")
+        if not any(a["enabled"] for a in updated):
+            raise ValueError("At least one Codex account must remain enabled.")
+        self.set_prefs({"codex_accounts": updated})
+        return {"ok": True, "pool": self.get_accounts_status()}
+
+    def set_account_enabled(self, account_id: str, enabled: bool) -> dict[str, Any]:
+        return self.update_account_config(account_id, enabled=enabled)
+
+    def rotate_next_account(self, *, force: bool = False, prefer_highest_quota: bool = False) -> dict[str, Any]:
+        with self._state_lock:
+            if self._in_flight_turns > 0 and not force:
+                raise RuntimeError(
+                    f"Cannot rotate Codex account while {self._in_flight_turns} turn(s) are still running; wait for completion."
+                )
+        prefs = self.get_prefs()
+        configured = prefs.get("codex_accounts")
+        threshold = float(prefs.get("quota_guard_5h_min_remaining_percent", 5))
+        active = self.account_pool.get_active_account(configured)
+        next_acc = self.account_pool.pick_next_available_account(
+            configured,
+            exclude_ids={active["id"]},
+            prefer_highest_quota=prefer_highest_quota,
+            min_remaining_percent=threshold,
+        )
+        if next_acc is None:
+            raise RuntimeError("No other healthy enabled Codex account is currently available to rotate to.")
+        return self.switch_account(next_acc["id"], force=force)
+
+    def switch_to_best_account(self, *, force: bool = False) -> dict[str, Any]:
+        return self.rotate_next_account(force=force, prefer_highest_quota=True)
+
+    def evaluate_quota_guard(
+        self,
+        *,
+        prefs: dict[str, Any] | None = None,
+        quota: dict[str, Any] | None = None,
+        session_key: str | None = None,
+        allow_live_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Dynamically evaluate 5h quota boundary; keep running turns finishing, withdraw queued, rotate or pause until 5h reset."""
+        eff_prefs = prefs if prefs is not None else self.get_prefs(session_key=session_key)
+        threshold = float(eff_prefs.get("quota_guard_5h_min_remaining_percent", 5))
+        configured_accounts = eff_prefs.get("codex_accounts")
+        rotation_enabled = bool(eff_prefs.get("account_rotation_enabled", True))
+        active_account = self.account_pool.get_active_account(configured_accounts)
+        with self._state_lock:
+            in_flight = self._in_flight_turns
+        base: dict[str, Any] = {
+            "active": False,
+            "paused": False,
+            "strategy_tier": "disabled",
+            "threshold_percent": threshold,
+            "primary_remaining_percent": None,
+            "primary_used_percent": None,
+            "resets_at": None,
+            "resets_at_iso": None,
+            "seconds_until_reset": None,
+            "triggered_at": None,
+            "auto_resumed": False,
+            "reason": None,
+            "message": None,
+            "active_account_id": active_account["id"],
+            "active_account_label": active_account["label"],
+            "can_rotate": False,
+            "next_available_account": None,
+            "in_flight_turns": in_flight,
+        }
+        if eff_prefs.get("codex_enabled") is False:
+            base["reason"] = "codex_disabled"
+            return base
+        if self._allow_api_key():
+            base["strategy_tier"] = "api_key"
+            base["reason"] = "api_key"
+            return base
+
+        base["active"] = True
+        now = time.time()
+        auto_resumed = False
+
+        with self._state_lock:
+            persisted = dict(self._quota_guard_state) if isinstance(self._quota_guard_state, dict) else None
+
+        current_quota = quota if quota is not None else self.get_cached_rate_limits()
+
+        # Check whether a previously recorded 5h pause has elapsed or been cleared by fresh quota.
+        if persisted and persisted.get("paused"):
+            rec_resets = self._parse_reset_timestamp(persisted.get("resets_at"))
+            triggered_at = float(persisted.get("triggered_at") or 0)
+            fresh_quota = (
+                isinstance(current_quota, dict)
+                and current_quota.get("available") is True
+                and float(current_quota.get("fetched_at") or 0) > triggered_at
+            )
+            if fresh_quota:
+                p_win = current_quota.get("primary") or {}
+                p_rem = p_win.get("remaining_percent")
+                if (
+                    type(p_rem) in (int, float)
+                    and p_rem > threshold
+                    and current_quota.get("ordinary_usage_allowed") is not False
+                ):
+                    with self._state_lock:
+                        self._quota_guard_state = None
+                    self._save_quota_guard_disk_state(None)
+                    persisted = None
+                    auto_resumed = True
+
+            if persisted is not None and rec_resets is not None and now >= rec_resets:
+                if allow_live_refresh:
+                    refreshed = self._fetch_rate_limits_live()
+                    if refreshed.get("available"):
+                        current_quota = refreshed
+                p_win = (current_quota or {}).get("primary") or {}
+                p_rem = p_win.get("remaining_percent")
+                if (
+                    isinstance(current_quota, dict)
+                    and current_quota.get("available") is True
+                    and type(p_rem) in (int, float)
+                    and p_rem > threshold
+                    and current_quota.get("ordinary_usage_allowed") is not False
+                ):
+                    with self._state_lock:
+                        self._quota_guard_state = None
+                    self._save_quota_guard_disk_state(None)
+                    persisted = None
+                    auto_resumed = True
+                elif not allow_live_refresh:
+                    # Reset timestamp already passed while reading cached state: release lock so next live check refreshes.
+                    with self._state_lock:
+                        self._quota_guard_state = None
+                    self._save_quota_guard_disk_state(None)
+                    persisted = None
+                    auto_resumed = True
+
+        # Evaluate current quota snapshot against threshold.
+        if isinstance(current_quota, dict) and current_quota.get("available") is True:
+            primary = current_quota.get("primary") or {}
+            rem = primary.get("remaining_percent")
+            used = primary.get("used_percent")
+            resets_ts = self._parse_reset_timestamp(primary.get("resets_at"))
+            ordinary_blocked = current_quota.get("ordinary_usage_allowed") is False
+            base["primary_remaining_percent"] = rem if type(rem) in (int, float) else None
+            base["primary_used_percent"] = used if type(used) in (int, float) else None
+
+            low_5h = (type(rem) in (int, float) and rem <= threshold) or ordinary_blocked
+            if low_5h:
+                effective_resets = int(resets_ts) if resets_ts is not None else int(now + 5 * 3600)
+                if persisted and persisted.get("resets_at") and (resets_ts is None or resets_ts <= now):
+                    rec_ts = self._parse_reset_timestamp(persisted.get("resets_at"))
+                    if rec_ts is not None and rec_ts > now:
+                        effective_resets = int(rec_ts)
+                resets_iso = datetime.fromtimestamp(effective_resets, tz=timezone.utc).isoformat()
+                triggered_ts = int(persisted.get("triggered_at") or now) if persisted else int(now)
+                reason = "ordinary_usage_blocked" if ordinary_blocked and not (type(rem) in (int, float) and rem <= threshold) else "5h_quota_low"
+                new_state = {
+                    "paused": True,
+                    "account_id": active_account["id"],
+                    "threshold_percent": threshold,
+                    "triggered_at": triggered_ts,
+                    "resets_at": effective_resets,
+                    "resets_at_iso": resets_iso,
+                    "primary_remaining_percent": base["primary_remaining_percent"],
+                    "primary_used_percent": base["primary_used_percent"],
+                    "reason": reason,
+                }
+                with self._state_lock:
+                    self._quota_guard_state = new_state
+                    if in_flight > 0:
+                        self._pending_rotation_after_drain = True
+                self._save_quota_guard_disk_state(new_state)
+                sec_win = current_quota.get("secondary") or {}
+                sec_rem = sec_win.get("remaining_percent")
+                sec_used = sec_win.get("used_percent")
+                sec_resets = self._parse_reset_timestamp(sec_win.get("resets_at"))
+                self.account_pool.record_account_quota(
+                    active_account["id"],
+                    primary_remaining=base["primary_remaining_percent"],
+                    primary_used=base["primary_used_percent"],
+                    secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
+                    secondary_used=sec_used if type(sec_used) in (int, float) else None,
+                    secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
+                    reset_credits_available=current_quota.get("reset_credits_available"),
+                    resets_at=effective_resets,
+                    plan_type=current_quota.get("plan_type"),
+                    paused=True,
+                    reason=reason,
+                    triggered_at=triggered_ts,
+                )
+                next_acc = (
+                    self.account_pool.pick_next_available_account(
+                        configured_accounts,
+                        exclude_ids={active_account["id"]},
+                        now_ts=now,
+                        min_remaining_percent=threshold,
+                    )
+                    if rotation_enabled
+                    else None
+                )
+                self.withdraw_queued_jobs(reason=reason, resets_at=effective_resets, resets_at_iso=resets_iso)
+                base.update(
+                    {
+                        "paused": True,
+                        "strategy_tier": "paused_antigravity_only",
+                        "resets_at": effective_resets,
+                        "resets_at_iso": resets_iso,
+                        "seconds_until_reset": max(0, int(effective_resets - now)),
+                        "triggered_at": triggered_ts,
+                        "reason": reason,
+                        "can_rotate": next_acc is not None,
+                        "next_available_account": next_acc["id"] if next_acc else None,
+                        "message": (
+                            f"Codex 5h quota remaining {base['primary_remaining_percent']}% (<= {threshold:g}%). "
+                            + (
+                                f"Next healthy account '{next_acc['label']}' ready for rotation after in-flight tasks complete."
+                                if next_acc
+                                else f"Codex calls paused; Antigravity handles tasks locally until 5h reset ({resets_iso})."
+                            )
+                        ),
+                    }
+                )
+                return base
+
+            # Not low: if there is still an unexpired persisted pause (e.g., stale quota), honor it only if quota wasn't fresher.
+            if persisted and persisted.get("paused"):
+                rec_resets = self._parse_reset_timestamp(persisted.get("resets_at"))
+                if rec_resets is not None and now < rec_resets:
+                    resets_int = int(rec_resets)
+                    resets_iso = datetime.fromtimestamp(resets_int, tz=timezone.utc).isoformat()
+                    base.update(
+                        {
+                            "paused": True,
+                            "strategy_tier": "paused_antigravity_only",
+                            "primary_remaining_percent": persisted.get("primary_remaining_percent", base["primary_remaining_percent"]),
+                            "primary_used_percent": persisted.get("primary_used_percent", base["primary_used_percent"]),
+                            "resets_at": resets_int,
+                            "resets_at_iso": resets_iso,
+                            "seconds_until_reset": max(0, int(resets_int - now)),
+                            "triggered_at": persisted.get("triggered_at"),
+                            "reason": persisted.get("reason") or "5h_quota_low",
+                            "message": (
+                                f"Codex 5h quota paused until {resets_iso}; Antigravity handles tasks locally."
+                            ),
+                        }
+                    )
+                    return base
+
+            # Active and above stop threshold.
+            resets_int = int(resets_ts) if resets_ts is not None else None
+            resets_iso = datetime.fromtimestamp(resets_int, tz=timezone.utc).isoformat() if resets_int is not None else None
+            sec_win = current_quota.get("secondary") or {}
+            sec_rem = sec_win.get("remaining_percent")
+            sec_used = sec_win.get("used_percent")
+            sec_resets = self._parse_reset_timestamp(sec_win.get("resets_at"))
+            self.account_pool.record_account_quota(
+                active_account["id"],
+                primary_remaining=base["primary_remaining_percent"],
+                primary_used=base["primary_used_percent"],
+                secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
+                secondary_used=sec_used if type(sec_used) in (int, float) else None,
+                secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
+                reset_credits_available=current_quota.get("reset_credits_available"),
+                resets_at=resets_int,
+                plan_type=current_quota.get("plan_type"),
+                paused=False,
+                reason=None,
+            )
+            base.update(
+                {
+                    "strategy_tier": "normal",
+                    "resets_at": resets_int,
+                    "resets_at_iso": resets_iso,
+                    "seconds_until_reset": max(0, int(resets_int - now)) if resets_int is not None else None,
+                    "auto_resumed": auto_resumed,
+                }
+            )
+            return base
+
+        # No cached quota available, but persisted pause is still active before resets_at.
+        if persisted and persisted.get("paused"):
+            rec_resets = self._parse_reset_timestamp(persisted.get("resets_at"))
+            if rec_resets is not None and now < rec_resets:
+                resets_int = int(rec_resets)
+                resets_iso = datetime.fromtimestamp(resets_int, tz=timezone.utc).isoformat()
+                base.update(
+                    {
+                        "paused": True,
+                        "strategy_tier": "paused_antigravity_only",
+                        "primary_remaining_percent": persisted.get("primary_remaining_percent"),
+                        "primary_used_percent": persisted.get("primary_used_percent"),
+                        "resets_at": resets_int,
+                        "resets_at_iso": resets_iso,
+                        "seconds_until_reset": max(0, int(resets_int - now)),
+                        "triggered_at": persisted.get("triggered_at"),
+                        "reason": persisted.get("reason") or "5h_quota_low",
+                        "message": f"Codex 5h quota paused until {resets_iso}; Antigravity handles tasks locally.",
+                    }
+                )
+                return base
+
+        base["strategy_tier"] = "unknown"
+        base["auto_resumed"] = auto_resumed
+        return base
 
     def _load_quota_disk_cache(self) -> None:
         try:
@@ -1746,6 +2645,22 @@ class CodexAppServerClient:
             primary = rl.get("primary")
             secondary = rl.get("secondary")
             reset_credits = raw.get("rateLimitResetCredits") or {}
+            raw_credit_rows = reset_credits.get("credits")
+            credit_details: list[dict[str, Any]] = []
+            if isinstance(raw_credit_rows, list):
+                for item in raw_credit_rows:
+                    if isinstance(item, dict) and item.get("id"):
+                        credit_details.append(
+                            {
+                                "id": str(item["id"]),
+                                "status": str(item.get("status") or "unknown"),
+                                "reset_type": str(item.get("resetType") or "unknown"),
+                                "granted_at": item.get("grantedAt"),
+                                "expires_at": item.get("expiresAt"),
+                                "title": item.get("title"),
+                                "description": item.get("description"),
+                            }
+                        )
 
             def _fmt_window(win: dict[str, Any] | None) -> dict[str, Any] | None:
                 if not isinstance(win, dict):
@@ -1759,14 +2674,26 @@ class CodexAppServerClient:
                     "resets_at": win.get("resetsAt"),
                 }
 
+            fmt_primary = _fmt_window(primary)
+            fmt_secondary = _fmt_window(secondary)
+            ordinary_allowed = raw.get("ordinaryUsageAllowed")
+            ordinary_allowed_bool = True if ordinary_allowed is None else bool(ordinary_allowed)
+            reset_eligible_hint = (
+                (ordinary_allowed is False)
+                or (fmt_primary is not None and fmt_primary.get("used_percent") == 100)
+                or (fmt_secondary is not None and fmt_secondary.get("used_percent") == 100)
+            )
+
             payload: dict[str, Any] = {
                 "available": bool(primary or secondary),
                 "mode": "chatgpt_official",
-                "ordinary_usage_allowed": bool(raw.get("ordinaryUsageAllowed", True)),
+                "ordinary_usage_allowed": ordinary_allowed_bool,
+                "reset_eligible_hint": reset_eligible_hint,
                 "plan_type": rl.get("planType") or self._account.get("planType"),
-                "primary": _fmt_window(primary),
-                "secondary": _fmt_window(secondary),
+                "primary": fmt_primary,
+                "secondary": fmt_secondary,
                 "reset_credits_available": int(reset_credits.get("availableCount") or 0),
+                "reset_credits": credit_details,
                 "fetched_at": int(time.time()),
             }
         except (OSError, RuntimeError) as exc:
@@ -1778,13 +2705,16 @@ class CodexAppServerClient:
                 "secondary": None,
                 "plan_type": self._account.get("planType"),
                 "reset_credits_available": 0,
+                "reset_credits": [],
             }
 
         with self._state_lock:
             if payload.get("available") or self._quota_cache is None:
                 self._quota_cache = (now, payload)
         self._save_quota_disk_cache(payload)
-        return dict(payload)
+        result_payload = dict(payload)
+        result_payload["quota_guard"] = self.evaluate_quota_guard(quota=payload, allow_live_refresh=False)
+        return result_payload
 
     def get_rate_limits(self, *, force: bool = False, session_key: str | None = None) -> dict[str, Any]:
         """Read official 5h/weekly rate limits with disk-backed SWR cache (60s fresh TTL)."""
@@ -1812,8 +2742,12 @@ class CodexAppServerClient:
 
         if not force and cached is not None:
             age = now - cached[0]
+            cached_payload = dict(cached[1])
+            cached_payload["quota_guard"] = self.evaluate_quota_guard(
+                quota=cached_payload, session_key=session_key, allow_live_refresh=False
+            )
             if age < 60.0:
-                return dict(cached[1])
+                return cached_payload
             # Stale-While-Revalidate: return cached immediately and refresh asynchronously
             if not refreshing:
                 with self._state_lock:
@@ -1827,7 +2761,7 @@ class CodexAppServerClient:
                             self._quota_refreshing = False
 
                 threading.Thread(target=_bg_refresh, daemon=True).start()
-            return dict(cached[1])
+            return cached_payload
 
         return self._fetch_rate_limits_live()
 
@@ -1842,6 +2776,10 @@ class CodexAppServerClient:
         with self._reset_credit_lock:
             self.ensure_started()
             result = self._request("account/rateLimitResetCredit/consume", params, timeout_sec=15.0)
+            if not isinstance(result, dict) or not isinstance(result.get("outcome"), str):
+                raise RuntimeError(
+                    f"Codex account/rateLimitResetCredit/consume returned unexpected payload: {result!r}"
+                )
             outcome = result["outcome"]
             quota = self.get_rate_limits(force=True)
         return {
@@ -1851,17 +2789,76 @@ class CodexAppServerClient:
             "quota": quota,
         }
 
-    def use_reset_credit(self, *, dry_run: bool = False, reason: str | None = None) -> dict[str, Any]:
-        """Check the user's policy against live quota before model-initiated redemption."""
+    @classmethod
+    def _eval_reset_condition(cls, cond: dict[str, Any], quota: dict[str, Any], now: float) -> tuple[bool, str]:
+        metric = cond["metric"]
+        op = cond["op"]
+        target = cond["value"]
+
+        actual: float | None = None
+        if metric == "primary_remaining_percent":
+            val = (quota.get("primary") or {}).get("remaining_percent")
+            if type(val) in (int, float) and math.isfinite(val):
+                actual = float(val)
+        elif metric == "secondary_remaining_percent":
+            val = (quota.get("secondary") or {}).get("remaining_percent")
+            if type(val) in (int, float) and math.isfinite(val):
+                actual = float(val)
+        elif metric == "hours_to_5h_reset":
+            ts = cls._parse_reset_timestamp((quota.get("primary") or {}).get("resets_at"))
+            if ts is not None:
+                actual = max(0.0, (ts - now) / 3600.0)
+        elif metric == "hours_to_weekly_reset":
+            ts = cls._parse_reset_timestamp((quota.get("secondary") or {}).get("resets_at"))
+            if ts is not None:
+                actual = max(0.0, (ts - now) / 3600.0)
+        elif metric == "reset_credits_available":
+            val = quota.get("reset_credits_available")
+            if type(val) is int:
+                actual = float(val)
+        elif metric == "ordinary_usage_blocked":
+            allowed = quota.get("ordinary_usage_allowed")
+            if type(allowed) is bool:
+                actual = 1.0 if allowed is False else 0.0
+
+        if actual is None:
+            return False, f"{metric}:unavailable"
+
+        if op == "lte":
+            passed = actual <= target
+        elif op == "lt":
+            passed = actual < target
+        elif op == "gte":
+            passed = actual >= target
+        elif op == "gt":
+            passed = actual > target
+        elif op == "eq":
+            passed = actual == target
+        else:
+            passed = False
+        return passed, f"{metric}({actual:g} {op} {target:g})"
+
+    def use_reset_credit(
+        self,
+        *,
+        dry_run: bool = False,
+        reason: str | None = None,
+        session_key: str | None = None,
+    ) -> dict[str, Any]:
+        """Check the user's policy (multi-scenario OR / multi-condition AND, or legacy flat) before redemption."""
         if type(dry_run) is not bool:
             raise ValueError("dry_run must be a boolean.")
         if reason is not None and not isinstance(reason, str):
             raise ValueError("reason must be a string.")
 
         with self._reset_credit_lock:
-            policy = self.get_prefs()["reset_credit_policy"]
-            quota = self.get_rate_limits(force=True)
-            failed_checks = []
+            policy = self.get_prefs(session_key=session_key)["reset_credit_policy"]
+            quota = (
+                self.get_rate_limits(force=True)
+                if session_key is None
+                else self.get_rate_limits(force=True, session_key=session_key)
+            )
+            failed_checks: list[str] = []
             if not policy["allow_model_auto_use"]:
                 failed_checks.append("allow_model_auto_use")
             if quota.get("available") is not True:
@@ -1870,37 +2867,130 @@ class CodexAppServerClient:
             if type(credits) is not int or credits <= policy["min_reset_credits_reserve"]:
                 failed_checks.append("reset_credits_available")
 
-            primary = quota.get("primary")
-            secondary = quota.get("secondary")
-            for name, window, limit in (
-                ("primary", primary, policy["min_5h_remaining_percent"]),
-                ("secondary", secondary, policy["min_weekly_remaining_percent"]),
-            ):
-                remaining = (window or {}).get("remaining_percent")
-                if type(remaining) not in (int, float) or not 0 <= remaining <= limit:
-                    failed_checks.append(f"{name}.remaining_percent")
+            scenarios = policy.get("scenarios") or []
+            matched_scenario: dict[str, Any] | None = None
+            scenario_results: list[dict[str, Any]] | None = None
 
-            max_hours = policy["max_hours_to_weekly_reset"]
-            resets_at = (secondary or {}).get("resets_at")
-            if max_hours > 0:
-                if isinstance(resets_at, str):
-                    try:
-                        reset_time = datetime.fromisoformat(resets_at)
-                        if reset_time.tzinfo is None:
-                            reset_time = reset_time.replace(tzinfo=timezone.utc)
-                        resets_at = reset_time.timestamp()
-                    except (ValueError, OSError, OverflowError):
-                        resets_at = None
-                if (
-                    type(resets_at) not in (int, float)
-                    or (type(resets_at) is float and not math.isfinite(resets_at))
-                    or max(0, (resets_at - time.time()) / 3600) > max_hours
+            if scenarios:
+                now = time.time()
+                scenario_results = []
+                indexed = sorted(
+                    enumerate(scenarios),
+                    key=lambda pair: (
+                        int(pair[1].get("priority", 1))
+                        if isinstance(pair[1].get("priority", 1), int) and not isinstance(pair[1].get("priority", 1), bool)
+                        else 1,
+                        pair[0],
+                    ),
+                )
+                for idx, sc in indexed:
+                    sc_id = sc.get("id") or f"scenario-{idx + 1}"
+                    sc_name = sc.get("name") or f"Scenario {idx + 1}"
+                    sc_priority = (
+                        int(sc.get("priority", 1))
+                        if isinstance(sc.get("priority", 1), int) and not isinstance(sc.get("priority", 1), bool)
+                        else 1
+                    )
+                    enabled = sc.get("enabled", True) is not False
+                    conditions = sc.get("conditions") or []
+                    if not enabled:
+                        scenario_results.append(
+                            {
+                                "id": sc_id,
+                                "name": sc_name,
+                                "priority": sc_priority,
+                                "enabled": False,
+                                "matched": False,
+                                "failed_conditions": ["disabled"],
+                            }
+                        )
+                        continue
+                    if not conditions:
+                        scenario_results.append(
+                            {
+                                "id": sc_id,
+                                "name": sc_name,
+                                "priority": sc_priority,
+                                "enabled": True,
+                                "matched": False,
+                                "failed_conditions": ["empty_conditions"],
+                            }
+                        )
+                        continue
+                    # Group conditions by ascending priority (smaller number = higher priority; same priority = parallel peer group).
+                    groups_map: dict[int, list[dict[str, Any]]] = {}
+                    for cond in conditions:
+                        c_pri = (
+                            int(cond.get("priority", 1))
+                            if isinstance(cond.get("priority", 1), int) and not isinstance(cond.get("priority", 1), bool)
+                            else 1
+                        )
+                        groups_map.setdefault(c_pri, []).append(cond)
+                    sc_failed: list[str] = []
+                    priority_groups: list[dict[str, Any]] = []
+                    blocking_priority: int | None = None
+                    for pri_level in sorted(groups_map):
+                        grp_failed: list[str] = []
+                        for cond in groups_map[pri_level]:
+                            ok_cond, desc = self._eval_reset_condition(cond, quota, now)
+                            if not ok_cond:
+                                grp_failed.append(f"P{pri_level}:{desc}")
+                                sc_failed.append(f"P{pri_level}:{desc}")
+                        grp_passed = not grp_failed
+                        if not grp_passed and blocking_priority is None:
+                            blocking_priority = pri_level
+                        priority_groups.append(
+                            {
+                                "priority": pri_level,
+                                "condition_count": len(groups_map[pri_level]),
+                                "passed": grp_passed,
+                                "failed_conditions": grp_failed,
+                            }
+                        )
+                    sc_matched = not sc_failed
+                    entry = {
+                        "id": sc_id,
+                        "name": sc_name,
+                        "priority": sc_priority,
+                        "enabled": True,
+                        "matched": sc_matched,
+                        "blocking_priority": blocking_priority,
+                        "priority_groups": priority_groups,
+                        "failed_conditions": sc_failed,
+                    }
+                    scenario_results.append(entry)
+                    if sc_matched and matched_scenario is None:
+                        matched_scenario = entry
+                if matched_scenario is None:
+                    failed_checks.append("no_matching_scenario")
+            else:
+                primary = quota.get("primary")
+                secondary = quota.get("secondary")
+                for name, window, limit in (
+                    ("primary", primary, policy["min_5h_remaining_percent"]),
+                    ("secondary", secondary, policy["min_weekly_remaining_percent"]),
                 ):
-                    failed_checks.append("max_hours_to_weekly_reset")
+                    remaining = (window or {}).get("remaining_percent")
+                    if type(remaining) not in (int, float) or not 0 <= remaining <= limit:
+                        failed_checks.append(f"{name}.remaining_percent")
+
+                max_hours = policy["max_hours_to_weekly_reset"]
+                resets_at = (secondary or {}).get("resets_at")
+                if max_hours > 0:
+                    parsed_resets = self._parse_reset_timestamp(resets_at)
+                    if (
+                        parsed_resets is None
+                        or max(0, (parsed_resets - time.time()) / 3600) > max_hours
+                    ):
+                        failed_checks.append("max_hours_to_weekly_reset")
 
             eligible = not failed_checks
+            extra: dict[str, Any] = {}
+            if scenario_results is not None:
+                extra["scenario_results"] = scenario_results
+                extra["matched_scenario"] = matched_scenario
             if eligible and not dry_run:
-                return {**self.consume_reset_credit(), "eligible": True, "policy": policy}
+                return {**self.consume_reset_credit(), "eligible": True, "policy": policy, **extra}
             return {
                 "ok": False,
                 "eligible": eligible,
@@ -1908,4 +2998,5 @@ class CodexAppServerClient:
                 "failed_checks": failed_checks,
                 "policy": policy,
                 "quota": quota,
+                **extra,
             }

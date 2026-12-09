@@ -15,6 +15,9 @@ venv/
 *.lock
 codex-mcp-*-prefs.json
 codex-mcp-quota-cache.json
+codex-mcp-quota-guard.json
+codex-mcp-tibo-cache.json
+codex-mcp-account-pool.json
 
 # Local dev backups & acceptance sandboxes
 .backup-global-config/

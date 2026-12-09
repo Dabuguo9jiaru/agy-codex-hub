@@ -21,6 +21,12 @@ class TestRoutingPolicy(unittest.TestCase):
         expected = {
             "policy_version": "v1",
             "simple_owner": "antigravity",
+            "quota_guard": {
+                "window": "5h",
+                "pause_below_or_equal_percent": 5,
+                "auto_resume_after_reset": True,
+                "fallback_owner": "antigravity",
+            },
             "track_s": {
                 "mode": "all_required",
                 "max_files": 2,
@@ -428,8 +434,8 @@ class TestExecutionTrack(unittest.TestCase):
     def test_set_prefs_transport_includes_policy_and_runtime_version(self):
         result = run_server._call_tool(self.client, "codex_app_set_prefs", {"mode": "manual"})
         self.assertEqual(result, {**self.client.get_prefs(), "routing_policy": get_routing_policy()})
-        self.assertEqual(__version__, "2.3.1")
-        self.assertEqual(run_server.__version__, "2.3.1")
+        self.assertEqual(__version__, "2.4.0")
+        self.assertEqual(run_server.__version__, "2.4.0")
 
     def test_read_only_direct_still_preflights_both_entry_points(self):
         (Path(self.cwd) / "folder").mkdir()

@@ -10,11 +10,18 @@ from codex_mcp.git_audit import _git_root, _has_glob, _path_for_comparison, norm
 ROUTING_POLICY_VERSION = "v1"
 TRACK_S_MAX_FILES = 2
 TRACK_S_MAX_CHANGED_LINES = 80
+QUOTA_GUARD_5H_PAUSE_PERCENT = 5
 EXECUTION_TRACKS = ("direct", "dual_plan")
 
 _ROUTING_POLICY = {
     "policy_version": ROUTING_POLICY_VERSION,
     "simple_owner": "antigravity",
+    "quota_guard": {
+        "window": "5h",
+        "pause_below_or_equal_percent": QUOTA_GUARD_5H_PAUSE_PERCENT,
+        "auto_resume_after_reset": True,
+        "fallback_owner": "antigravity",
+    },
     "track_s": {
         "mode": "all_required",
         "max_files": TRACK_S_MAX_FILES,

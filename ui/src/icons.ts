@@ -86,6 +86,20 @@ export const ICONS = {
     <path d="M8 2.4 13.6 5.6 8 8.8 2.4 5.6 8 2.4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
     <path d="M2.4 8.2 8 11.4l5.6-3.2M2.4 10.8 8 14l5.6-3.2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
   </svg>`,
+  github: `<svg class="icon-xs" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path fill-rule="evenodd" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/>
+  </svg>`,
+  bell: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M8 2a4 4 0 0 0-4 4v2.6L2.6 10.6a.6.6 0 0 0 .5.9h9.8a.6.6 0 0 0 .5-.9L12 8.6V6a4 4 0 0 0-4-4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+    <path d="M6.4 13.1a1.7 1.7 0 0 0 3.2 0" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+  </svg>`,
+  externalLink: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M9.5 2.5h4v4M13.5 2.5 7.5 8.5M12 9v3.5a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1H7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`,
+  tiboSays: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M2.5 3.6A1.8 1.8 0 0 1 4.3 1.8h7.4a1.8 1.8 0 0 1 1.8 1.8v5.2a1.8 1.8 0 0 1-1.8 1.8H7.2L4.1 13.4v-2.8H4.3a1.8 1.8 0 0 1-1.8-1.8V3.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+    <path d="M8.5 3.8 6.4 6.6h1.7l-.5 2.2 2.2-2.9H8.1l.4-2.1Z" fill="currentColor"/>
+  </svg>`,
 } as const;
 
 export function stepKindIcon(kind?: string): string {
