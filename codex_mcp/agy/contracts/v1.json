@@ -1,0 +1,356 @@
+{
+  "schemaVersion": 1,
+  "plugin": {
+    "name": "agy-remote-switcher",
+    "displayName": "AGY 账号切换",
+    "serverKey": "switcher"
+  },
+  "resource": {
+    "uri": "ui://agy-remote-switcher/panel.html",
+    "name": "AGY Account Switcher",
+    "mimeType": "text/html;profile=mcp-app",
+    "meta": {
+      "ui": {
+        "prefersBorder": false
+      }
+    }
+  },
+  "definitions": {
+    "quotaWindow": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["remainingPct", "resetAtMs", "isResetPassed"],
+      "properties": {
+        "remainingPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+        "resetAtMs": { "type": ["number", "null"] },
+        "isResetPassed": { "type": "boolean" }
+      }
+    },
+    "quotaPool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["poolKey", "label", "fiveHour", "weekly"],
+      "properties": {
+        "poolKey": { "type": "string", "minLength": 1 },
+        "label": { "type": "string", "minLength": 1 },
+        "fiveHour": { "$ref": "#/definitions/quotaWindow" },
+        "weekly": { "$ref": "#/definitions/quotaWindow" }
+      }
+    },
+    "account": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "accountId",
+        "email",
+        "name",
+        "tierLabel",
+        "isActive",
+        "switchable",
+        "switchBlockReason",
+        "quotaUpdatedAtMs",
+        "pools"
+      ],
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1 },
+        "email": { "type": "string", "minLength": 1 },
+        "name": { "type": ["string", "null"] },
+        "tierLabel": { "type": ["string", "null"] },
+        "isActive": { "type": "boolean" },
+        "switchable": { "type": "boolean" },
+        "switchBlockReason": {
+          "type": ["string", "null"],
+          "enum": ["already_active", "suspended", "auth_invalid", "missing_refresh_token", null]
+        },
+        "quotaUpdatedAtMs": { "type": ["number", "null"] },
+        "pools": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/quotaPool" }
+        }
+      }
+    },
+    "autoSwitchCandidate": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["accountId", "email", "weeklyResetAtMs", "fiveHourResetAtMs", "selectionReason"],
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1 },
+        "email": { "type": "string", "minLength": 1 },
+        "weeklyResetAtMs": { "type": ["number", "null"] },
+        "fiveHourResetAtMs": { "type": ["number", "null"] },
+        "selectionReason": {
+          "type": "string",
+          "enum": [
+            "earliest_weekly_reset",
+            "earliest_five_hour_reset",
+            "highest_weekly_balance",
+            "highest_five_hour_balance",
+            "only_candidate"
+          ]
+        }
+      }
+    },
+    "autoSwitchLastEvent": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["trigger", "atMs", "targetEmail", "outcome", "reasonCode"],
+      "properties": {
+        "trigger": {
+          "type": "string",
+          "enum": ["quota_blocked", "proactive_earliest_reset"]
+        },
+        "atMs": { "type": "number" },
+        "targetEmail": { "type": ["string", "null"] },
+        "outcome": {
+          "type": "string",
+          "enum": ["restart_scheduled", "verified", "blocked", "failed"]
+        },
+        "reasonCode": { "type": ["string", "null"] }
+      }
+    },
+    "autoSwitchState": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "enabled",
+        "proactiveEarliestReset",
+        "status",
+        "reasonCode",
+        "cooldownUntilMs",
+        "nextCandidate",
+        "lastEvent"
+      ],
+      "properties": {
+        "enabled": { "type": "boolean" },
+        "proactiveEarliestReset": { "type": "boolean" },
+        "status": {
+          "type": "string",
+          "enum": [
+            "disabled",
+            "watching",
+            "blocked_no_candidates",
+            "cooldown",
+            "switching",
+            "waiting_idle",
+            "error"
+          ]
+        },
+        "reasonCode": { "type": ["string", "null"] },
+        "cooldownUntilMs": { "type": ["number", "null"] },
+        "nextCandidate": { "$ref": "#/definitions/autoSwitchCandidate" },
+        "lastEvent": { "$ref": "#/definitions/autoSwitchLastEvent" }
+      }
+    }
+  },
+  "tools": {
+    "open_switcher": {
+      "title": "账号切换",
+      "description": "Open the AGY Account Switcher panel to view saved Antigravity accounts, quota remaining, and switch the local desktop account remotely.",
+      "meta": {
+        "ui": {
+          "resourceUri": "ui://agy-remote-switcher/panel.html"
+        },
+        "com.google.antigravity/ui": {
+          "entrypoints": [
+            { "type": "aux_pane", "title": "账号切换" },
+            { "type": "global", "title": "账号切换" }
+          ]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "status"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "status": { "type": "string", "enum": ["ready"] }
+        }
+      }
+    },
+    "get_overview": {
+      "title": "Get Accounts Overview",
+      "description": "Return current active desktop account, sanitized saved account quotas, switch status, and optional auto-switch state for the MCP App UI.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "includeAutoSwitch": { "type": "boolean" }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "viewerAvailable",
+          "viewerError",
+          "directBackupQueryEnabled",
+          "active",
+          "accounts",
+          "switchState"
+        ],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "viewerAvailable": { "type": "boolean" },
+          "viewerError": { "type": ["string", "null"] },
+          "directBackupQueryEnabled": { "type": "boolean" },
+          "active": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["email", "source"],
+            "properties": {
+              "email": { "type": ["string", "null"] },
+              "source": {
+                "type": "string",
+                "enum": ["host_live", "os_credential", "desktop_db", "cli", "store_cached", "none"]
+              }
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": { "$ref": "#/definitions/account" }
+          },
+          "switchState": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "targetEmail", "rollback", "messageCode"],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["idle", "restart_pending", "verified", "failed"]
+              },
+              "targetEmail": { "type": ["string", "null"] },
+              "rollback": {
+                "type": "string",
+                "enum": ["not_needed", "reported_restored", "unconfirmed"]
+              },
+              "messageCode": { "type": ["string", "null"] }
+            }
+          },
+          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" }
+        }
+      }
+    },
+    "refresh_quota": {
+      "title": "Refresh Account Quota",
+      "description": "Refresh quota for a single saved account using antigravity-context-viewer while respecting direct-query policy and backoff.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId"],
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "accountId", "status", "reason", "retryAtMs", "account"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "accountId": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["updated", "unchanged", "blocked", "backoff", "skipped", "failed"]
+          },
+          "reason": { "type": ["string", "null"] },
+          "retryAtMs": { "type": ["number", "null"] },
+          "account": {
+            "anyOf": [
+              { "$ref": "#/definitions/account" },
+              { "type": "null" }
+            ]
+          }
+        }
+      }
+    },
+    "switch_account": {
+      "title": "Switch Desktop Account",
+      "description": "Switch the local Antigravity Desktop credentials to the target saved account and schedule a detached restart after delivering the response.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId"],
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "confirmationId": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "status",
+          "reason",
+          "targetEmail",
+          "handoffUrl",
+          "confirmationId",
+          "rollback"
+        ],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["restart_scheduled", "already_active", "confirmation_required", "blocked", "failed"]
+          },
+          "reason": { "type": ["string", "null"] },
+          "targetEmail": { "type": ["string", "null"] },
+          "handoffUrl": { "type": ["string", "null"] },
+          "confirmationId": { "type": ["string", "null"] },
+          "rollback": {
+            "type": "string",
+            "enum": ["not_needed", "reported_restored", "unconfirmed"]
+          }
+        }
+      }
+    },
+    "set_auto_switch": {
+      "title": "Configure Auto Switch",
+      "description": "Enable or disable automatic account switching and proactive earliest-reset switching.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "enabled": { "type": "boolean" },
+          "proactiveEarliestReset": { "type": "boolean" }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "autoSwitch"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" }
+        }
+      }
+    }
+  }
+}

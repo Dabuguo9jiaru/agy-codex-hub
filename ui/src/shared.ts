@@ -231,6 +231,42 @@ export interface PendingBrowserLoginPayload {
   error?: string | null;
 }
 
+export interface CodexAutoSwitchCandidate {
+  account_id: string;
+  label: string;
+  email?: string | null;
+  weekly_resets_at?: number | null;
+  five_hour_resets_at?: number | null;
+  selection_reason:
+    | "earliest_weekly_reset"
+    | "earliest_five_hour_reset"
+    | "highest_weekly_balance"
+    | "highest_five_hour_balance"
+    | "priority"
+    | "only_candidate"
+    | string;
+}
+
+export interface CodexAutoSwitchLastEvent {
+  trigger: "quota_blocked" | "proactive_earliest_reset" | string;
+  at: number;
+  target_account_id?: string | null;
+  target_label?: string | null;
+  target_email?: string | null;
+  outcome: "switched" | "blocked" | "failed" | string;
+  reason_code?: string | null;
+}
+
+export interface CodexAutoSwitchState {
+  enabled: boolean;
+  proactive_earliest_reset: boolean;
+  status: "disabled" | "watching" | "blocked_no_candidates" | "cooldown" | "switching" | "waiting_idle" | string;
+  reason_code?: string | null;
+  cooldown_until?: number | null;
+  next_candidate?: CodexAutoSwitchCandidate | null;
+  last_event?: CodexAutoSwitchLastEvent | null;
+}
+
 export interface AccountPoolPayload {
   rotation_enabled: boolean;
   active_account_id: string;
@@ -245,11 +281,13 @@ export interface AccountPoolPayload {
   earliest_resets_at_iso?: string | null;
   earliest_reset_account_id?: string | null;
   pending_login?: PendingBrowserLoginPayload | null;
+  auto_switch?: CodexAutoSwitchState | null;
   accounts: CodexAccountEntry[];
 }
 
 export interface QuotaPayload {
   available: boolean;
+  account_id?: string | null;
   mode: "chatgpt_official" | "api_key" | "unavailable";
   ordinary_usage_allowed?: boolean;
   reset_eligible_hint?: boolean;
@@ -381,6 +419,7 @@ export interface UserPrefsPayload {
   quota_guard_5h_min_remaining_percent?: number;
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
+  account_proactive_earliest_reset?: boolean;
   codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
@@ -450,6 +489,7 @@ export interface HealthPayload {
   configured_default_reasoning_effort?: string | null;
   model_count?: number;
   ui_bundles?: Record<string, { path: string; exists: boolean; size_bytes: number }>;
+  warnings?: string[];
   errors?: string[];
 }
 
@@ -978,13 +1018,116 @@ function renderAccQuotaMiniBox(
   </div>`;
 }
 
+export function shortenTierBadge(raw: string | null | undefined): string {
+  const s = (raw || "").trim();
+  if (!s) return "";
+  if (/google\s+ai\s+ultra/i.test(s)) return "ULTRA";
+  if (/google\s+ai\s+pro/i.test(s)) return "AI PRO";
+  if (/google\s+one/i.test(s)) return "ONE";
+  return s.length <= 12 ? s.toUpperCase() : s.slice(0, 12).toUpperCase();
+}
+
+export interface AccountSummaryBarOptions {
+  drawerId: "agy" | "accounts";
+  isOpen: boolean;
+  title: string;
+  groupLabel: string;
+  available: boolean;
+  unavailableText: string;
+  emptyText: string;
+  accountLabel: string | null;
+  planBadge: string | null;
+  pct5h: number | null;
+  pct7d: number | null;
+  autoBadge?: { label: string; cls: string } | null;
+  actionLabel: string;
+}
+
+export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string {
+  let chips = "";
+  if (!opts.available) {
+    chips = `<span class="sb-chip">${escapeHtml(opts.unavailableText)}</span>`;
+  } else if (opts.accountLabel) {
+    const plan = shortenTierBadge(opts.planBadge);
+    const planChip = plan ? `<span class="sb-chip is-custom">${escapeHtml(plan)}</span>` : "";
+    const fmtPct = (label: string, val: number | null): string => {
+      if (val === null || !Number.isFinite(val)) {
+        return `<span class="sb-chip mono tabular">${escapeHtml(label)} —</span>`;
+      }
+      const n = Math.max(0, Math.min(100, Math.round(val)));
+      const toneCls = n <= 0 ? "is-err" : n <= 20 ? "is-warn" : "";
+      return `<span class="sb-chip mono tabular ${toneCls}">${escapeHtml(label)} ${n}%</span>`;
+    };
+    const autoChip = opts.autoBadge
+      ? `<span class="sb-chip ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : ""}">${escapeHtml(opts.autoBadge.label)}</span>`
+      : "";
+    chips = `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(opts.accountLabel)}</span>${planChip}${fmtPct("5H", opts.pct5h)}${fmtPct("7D", opts.pct7d)}${autoChip}`;
+  } else {
+    chips = `<span class="sb-chip">${escapeHtml(opts.emptyText)}</span>`;
+  }
+  return `<button type="button" class="sb-group-bar ${opts.isOpen ? "is-open" : ""}" data-drawer="${opts.drawerId}" title="${escapeHtml(opts.title)}">
+    <span class="sb-group-main">
+      <span class="sb-group-label">${escapeHtml(opts.groupLabel)}</span>
+      ${chips}
+    </span>
+    <span class="sb-group-action">${escapeHtml(opts.actionLabel)}</span>
+  </button>`;
+}
+
+function codexAutoStatusMeta(auto: CodexAutoSwitchState): { label: string; cls: string } {
+  switch (auto.status) {
+    case "watching": return { label: t("agyAutoStatusWatching"), cls: "is-ok" };
+    case "blocked_no_candidates": return { label: t("agyAutoStatusNoCandidates"), cls: "" };
+    case "cooldown": return { label: t("agyAutoStatusCooldown"), cls: "is-warn" };
+    case "switching": return { label: t("agyAutoStatusSwitching"), cls: "is-accent" };
+    case "waiting_idle": return { label: t("agyAutoStatusWaitingIdle"), cls: "is-accent" };
+    default: return { label: t("agyAutoStatusDisabled"), cls: "" };
+  }
+}
+
+function codexSelectionReasonText(reason: string): string {
+  switch (reason) {
+    case "earliest_weekly_reset": return t("agyReasonEarliestWeekly");
+    case "earliest_five_hour_reset": return t("agyReasonEarliest5h");
+    case "highest_weekly_balance": return t("agyReasonHighestWeekly");
+    case "highest_five_hour_balance": return t("agyReasonHighest5h");
+    case "priority": return t("codexReasonPriority");
+    case "pool_order": return t("codexReasonPoolOrder");
+    default: return t("agyReasonOnlyCandidate");
+  }
+}
+
+function codexEventOutcomeText(outcome: string): string {
+  switch (outcome) {
+    case "switched": return t("codexOutcomeSwitched");
+    case "blocked": return t("agyOutcomeBlocked");
+    default: return t("agyOutcomeFailed");
+  }
+}
+
+function formatCodexResetLine(resetsAt: number | null | undefined, estReset: boolean): string {
+  if (estReset) return t("agyResetPassed");
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return t("agyResetUnknown");
+  const diffSec = resetsAt - Date.now() / 1000;
+  if (diffSec <= 0) return t("agyResetPassed");
+  const compact = formatCompactCountdown(resetsAt);
+  return compact ? t("agyResetIn", { time: compact }) : t("agyResetUnknown");
+}
+
 export function renderAccountPoolPanel(
   pool: AccountPoolPayload | null,
   rotationEnabled: boolean,
   busy: boolean,
   prefix: "sb" | "d",
-  opts: { activeQuota?: QuotaPayload | null; error?: string | null; loading?: boolean } = {},
+  opts: {
+    activeQuota?: QuotaPayload | null;
+    proactiveEarliestReset?: boolean;
+    autoSwitchSaving?: boolean;
+    error?: string | null;
+    loading?: boolean;
+  } = {},
 ): string {
+  const isWide = prefix === "d";
   const accounts = pool?.accounts || [];
   const total = pool?.total_accounts ?? accounts.length;
   const healthy = pool?.healthy_accounts ?? 0;
@@ -992,24 +1135,102 @@ export function renderAccountPoolPanel(
   const canSwitchBest =
     Boolean(pool?.best_account_id) ||
     accounts.filter((a) => a.enabled && !a.is_active && !a.paused && !a.weekly_exhausted).length > 0;
-  const liveQ = opts.activeQuota?.available ? opts.activeQuota : null;
+  const rawLiveQ = opts.activeQuota?.available ? opts.activeQuota : null;
+  const liveQuotaAccountId =
+    typeof rawLiveQ?.account_id === "string" && rawLiveQ.account_id.trim()
+      ? rawLiveQ.account_id.trim()
+      : null;
+  const activeAcc = accounts.find((a) => a.is_active) || accounts[0] || null;
+  const activeHeaderLabel =
+    (activeAcc?.id === "default" && activeAcc?.email) ||
+    activeAcc?.email ||
+    activeAcc?.label ||
+    pool?.active_account_label ||
+    "Default (~/.codex)";
+
+  const autoState: CodexAutoSwitchState = pool?.auto_switch || {
+    enabled: rotationEnabled,
+    proactive_earliest_reset: Boolean(opts.proactiveEarliestReset),
+    status: !rotationEnabled ? "disabled" : multi ? "watching" : "blocked_no_candidates",
+    reason_code: null,
+    cooldown_until: null,
+    next_candidate: null,
+    last_event: null,
+  };
+  const effectiveEnabled = Boolean(rotationEnabled);
+  const effectiveProactive = Boolean(opts.proactiveEarliestReset ?? autoState.proactive_earliest_reset);
+  const effectiveAuto: CodexAutoSwitchState = {
+    ...autoState,
+    enabled: effectiveEnabled,
+    proactive_earliest_reset: effectiveProactive,
+    status: !effectiveEnabled ? "disabled" : autoState.status === "disabled" ? (multi ? "watching" : "blocked_no_candidates") : autoState.status,
+  };
+  const autoMeta = codexAutoStatusMeta(effectiveAuto);
+  const autoSaving = Boolean(opts.autoSwitchSaving || busy);
+
+  const autoMetaLines: string[] = [];
+  if (effectiveAuto.next_candidate) {
+    const candLabel = effectiveAuto.next_candidate.email || effectiveAuto.next_candidate.label;
+    autoMetaLines.push(
+      `<div>${escapeHtml(t("agyAutoNextCandidate", { email: candLabel, reason: codexSelectionReasonText(effectiveAuto.next_candidate.selection_reason) }))}</div>`,
+    );
+  } else if (effectiveEnabled) {
+    autoMetaLines.push(`<div>${escapeHtml(t("codexAutoNoCandidate"))}</div>`);
+  }
+  if (effectiveAuto.status === "cooldown" && typeof effectiveAuto.cooldown_until === "number") {
+    autoMetaLines.push(`<div>${escapeHtml(t("agyAutoCooldownUntil", { time: formatClockTime(effectiveAuto.cooldown_until) }))}</div>`);
+  }
+  if (effectiveAuto.last_event) {
+    const evTarget = effectiveAuto.last_event.target_email || effectiveAuto.last_event.target_label || "—";
+    const evAge = formatRelativeAge(effectiveAuto.last_event.at) || t("agyUpdatedJustNow");
+    autoMetaLines.push(
+      `<div>${escapeHtml(t("agyAutoLastEvent", { target: evTarget, outcome: codexEventOutcomeText(effectiveAuto.last_event.outcome), age: evAge }))}</div>`,
+    );
+  }
+
+  const autoCardHtml = `<section class="agy-auto-card">
+    <div class="agy-auto-head">
+      <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
+      <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
+    </div>
+    <div class="agy-toggle-row">
+      <div class="agy-toggle-text">
+        <span class="agy-toggle-label">${escapeHtml(t("codexAutoEnableLabel"))}</span>
+        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</span>
+      </div>
+      <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveEnabled}" aria-label="${escapeHtml(t("codexAutoEnableLabel"))}" data-codex-auto-toggle="${prefix}" ${autoSaving ? "disabled" : ""}>
+        <span class="agy-switch-thumb"></span>
+      </button>
+    </div>
+    <div class="agy-toggle-row ${effectiveEnabled ? "" : "is-disabled"}">
+      <div class="agy-toggle-text">
+        <span class="agy-toggle-label">${escapeHtml(t("codexAutoProactiveLabel"))}</span>
+        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoProactiveDesc"))}</span>
+      </div>
+      <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveProactive}" aria-label="${escapeHtml(t("codexAutoProactiveLabel"))}" data-codex-proactive-toggle="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>
+        <span class="agy-switch-thumb"></span>
+      </button>
+    </div>
+    ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
+  </section>`;
 
   const cards = accounts
     .map((acc) => {
       const pri = normalizePriority(acc.priority ?? 1);
       const isActive = acc.is_active;
-      const pRem = isActive && liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
-      const pResets = isActive && liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
-      const sRem = isActive && liveQ?.secondary ? liveQ.secondary.remaining_percent : acc.secondary_remaining_percent;
-      const sResets = isActive && liveQ?.secondary ? liveQ.secondary.resets_at : acc.secondary_resets_at;
-      const pEstReset = isActive && liveQ?.primary ? false : Boolean(acc.primary_estimated_reset);
-      const sEstReset = isActive && liveQ?.secondary ? false : Boolean(acc.secondary_estimated_reset);
-      const credits = isActive && liveQ ? liveQ.reset_credits_available : acc.reset_credits_available;
-      const plan = (isActive && liveQ?.plan_type ? liveQ.plan_type : acc.plan_type || "").toUpperCase();
+      const liveQ = isActive && rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
+      const pRem = liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
+      const pResets = liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
+      const sRem = liveQ?.secondary ? liveQ.secondary.remaining_percent : acc.secondary_remaining_percent;
+      const sResets = liveQ?.secondary ? liveQ.secondary.resets_at : acc.secondary_resets_at;
+      const pEstReset = liveQ?.primary ? false : Boolean(acc.primary_estimated_reset);
+      const sEstReset = liveQ?.secondary ? false : Boolean(acc.secondary_estimated_reset);
+      const credits = liveQ ? liveQ.reset_credits_available : acc.reset_credits_available;
+      const plan = (liveQ?.plan_type ? liveQ.plan_type : acc.plan_type || "").toUpperCase();
       const email = acc.email || "";
-      const primaryTitle = email && acc.id === "default" ? email : acc.label;
-      const subEmail = email && primaryTitle !== email ? email : "";
-      const initial = (primaryTitle || "C").trim().charAt(0).toUpperCase() || "C";
+      const primaryTitle = email && acc.id === "default" ? email.split("@")[0] || email : acc.label;
+      const subEmail = email || acc.id;
+      const initial = Array.from((primaryTitle || "C").trim())[0]?.toUpperCase() || "C";
 
       const syncAge = isActive && liveQ?.fetched_at
         ? formatRelativeAge(liveQ.fetched_at) || "0s"
@@ -1019,68 +1240,80 @@ export function renderAccountPoolPanel(
       const syncLabel = isActive
         ? syncAge
           ? t("accActiveJustNow", { time: syncAge })
-          : t("accActiveTag")
+          : t("agyUpdatedJustNow")
         : syncAge
           ? t("accPassiveHint", { time: syncAge })
           : t("accNeverSynced");
 
       const pWinLabel = formatQuotaWindowShort(
-        isActive ? liveQ?.primary?.window_minutes : null,
-        t("accWindow5h"),
+        liveQ?.primary?.window_minutes,
+        t("agyWin5h"),
       );
       const sWinLabel = formatQuotaWindowShort(
-        isActive ? liveQ?.secondary?.window_minutes : null,
-        t("accWindow7d"),
+        liveQ?.secondary?.window_minutes,
+        t("agyWinWeekly"),
       );
+      const renderBar = (label: string, rem: number | null | undefined, resets: number | null | undefined, estReset: boolean): string => {
+        const clamped = typeof rem === "number" && Number.isFinite(rem) ? Math.max(0, Math.min(100, Math.round(rem))) : null;
+        const tone = clamped === null ? "" : clamped <= 0 ? "is-err" : clamped <= 25 ? "is-warn" : "is-ok";
+        return `<div class="agy-win">
+          <div class="agy-win-top">
+            <span class="agy-win-name">${escapeHtml(label)}</span>
+            <span class="agy-win-pct ${tone} tabular">${clamped === null ? "—" : `${clamped}%`}</span>
+          </div>
+          <div class="agy-bar"><div class="agy-bar-fill ${tone}" style="width:${clamped === null ? 0 : clamped}%"></div></div>
+          <div class="agy-win-reset">${escapeHtml(formatCodexResetLine(resets, estReset))}</div>
+        </div>`;
+      };
+
       const statusPill = acc.paused && !pEstReset
-        ? `<span class="pill pill-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
+        ? `<span class="agy-pill is-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
         : acc.weekly_exhausted && !sEstReset
-          ? `<span class="pill pill-err">${escapeHtml(sWinLabel)} 0%</span>`
+          ? `<span class="agy-pill is-err">${escapeHtml(sWinLabel)} 0%</span>`
           : !acc.has_auth
-            ? `<span class="pill pill-run">${escapeHtml(t("accNoAuthTag"))}</span>`
+            ? `<span class="agy-pill is-warn">${escapeHtml(t("accNoAuthTag"))}</span>`
             : "";
 
-      return `<div class="acc-card ${isActive ? "is-active" : ""}">
-        <div class="acc-card-top">
-          <div class="acc-ident-wrap">
-            <span class="acc-avatar ${isActive ? "is-active" : ""}" aria-hidden="true">${escapeHtml(initial)}</span>
-            <div class="acc-ident">
-              <div class="acc-title-line">
-                <span class="acc-name">${escapeHtml(primaryTitle)}</span>
-                ${subEmail ? `<span class="acc-email mono">${escapeHtml(subEmail)}</span>` : ""}
-              </div>
-              <div class="acc-tags">
-                ${isActive ? `<span class="pill pill-ok">${escapeHtml(t("accActiveTag"))}</span>` : ""}
-                ${plan ? `<span class="pill pill-official">${escapeHtml(plan)}</span>` : ""}
-                ${
-                  multi
-                    ? `<select class="rc-select rc-pri mono" data-acc-pri="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(t("accPriorityTitle"))}" ${busy ? "disabled" : ""}>
-                        ${renderPriorityOptions(pri)}
-                      </select>`
-                    : ""
-                }
-                ${typeof credits === "number" ? `<span class="pill">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
-                ${statusPill}
-              </div>
+      return `<article class="agy-card ${isActive ? "is-active" : ""}" data-codex-account="${escapeHtml(acc.id)}">
+        <div class="agy-card-head">
+          <div class="agy-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
+          <div class="agy-card-ident">
+            <div class="agy-card-name-row">
+              <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
+              ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}
+              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : ""}
+              ${typeof credits === "number" ? `<span class="agy-pill">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+              ${statusPill}
             </div>
+            <div class="agy-card-email" title="${escapeHtml(subEmail)}">${escapeHtml(subEmail)}</div>
           </div>
-          <div class="acc-actions">
+        </div>
+        <div class="agy-quota-box">
+          <div class="agy-pool-label">${escapeHtml(t("codexPoolPrimary"))}</div>
+          <div class="agy-win-pair">
+            ${renderBar(pWinLabel, pRem, pResets, pEstReset)}
+            ${renderBar(sWinLabel, sRem, sResets, sEstReset)}
+          </div>
+        </div>
+        <div class="agy-card-foot">
+          <span class="agy-updated">${escapeHtml(syncLabel)}</span>
+          <div class="agy-card-actions">
+            ${
+              multi
+                ? `<select class="rc-select rc-pri mono" data-acc-pri="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(t("accPriorityTitle"))}" ${busy ? "disabled" : ""}>
+                    ${renderPriorityOptions(pri)}
+                  </select>`
+                : ""
+            }
             ${
               isActive
-                ? `<span class="acc-active-check" title="${escapeHtml(t("accActiveTag"))}">${ICONS.check}</span>`
-                : `<button type="button" class="btn btn-subtle" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""} style="height:24px;padding:0 8px;font-size:var(--fg-fs-xs);">⇄ ${escapeHtml(t("accSwitchBtn"))}</button>`
+                ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>`
+                : `<button type="button" class="btn btn-primary" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accSwitchBtn"))}</button>`
             }
-            ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""} style="height:24px;padding:0 7px;font-size:var(--fg-fs-xs);">${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
+            ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
           </div>
         </div>
-        <div class="acc-quota-grid">
-          ${renderAccQuotaMiniBox(pWinLabel, pRem, pResets, pEstReset)}
-          ${renderAccQuotaMiniBox(sWinLabel, sRem, sResets, sEstReset)}
-        </div>
-        <div class="acc-card-foot">
-          <span class="acc-sync-meta">${escapeHtml(syncLabel)}</span>
-        </div>
-      </div>`;
+      </article>`;
     })
     .join("");
 
@@ -1088,61 +1321,49 @@ export function renderAccountPoolPanel(
   const loginActive = Boolean(pendingLogin?.active);
   const loginUrl = pendingLogin?.auth_url || "";
   const loginBannerHtml = loginActive
-    ? `<div class="acc-login-banner" role="status">
-        <div class="acc-login-top">
-          <span class="acc-login-title">
-            <span class="acc-spinner" aria-hidden="true"></span>
-            <span>${escapeHtml(t("accLoginWaitingTitle"))}</span>
-          </span>
-          <button type="button" class="btn btn-subtle" data-acc-login-cancel="${prefix}" style="height:24px;padding:0 10px;font-size:var(--fg-fs-xs);">${escapeHtml(t("accLoginCancel"))}</button>
+    ? `<div class="agy-banner is-info" role="status">
+        <div class="agy-banner-title" style="display:flex;align-items:center;gap:6px;">
+          <span class="acc-spinner" aria-hidden="true"></span>
+          <span>${escapeHtml(t("accLoginWaitingTitle"))}</span>
         </div>
-        <div class="acc-login-foot">
-          <span class="acc-login-hint">${escapeHtml(t("accLoginWaitingHint"))}</span>
-          ${
-            loginUrl
-              ? `<div class="acc-login-actions">
-                  <button type="button" class="btn btn-subtle" data-acc-copy-url="${escapeHtml(loginUrl)}" style="height:24px;padding:0 8px;font-size:var(--fg-fs-xs);">${ICONS.copy}<span>${escapeHtml(t("accLoginCopyUrl"))}</span></button>
-                  <button type="button" class="btn btn-subtle" data-open-url="${escapeHtml(loginUrl)}" style="height:24px;padding:0 8px;font-size:var(--fg-fs-xs);">${ICONS.externalLink}<span>${escapeHtml(t("accLoginReopenUrl"))}</span></button>
-                </div>`
-              : ""
-          }
+        <div class="agy-banner-desc">${escapeHtml(t("accLoginWaitingHint"))}</div>
+        <div class="agy-banner-actions">
+          ${loginUrl ? `<button type="button" class="btn btn-primary" data-open-url="${escapeHtml(loginUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("accLoginReopenUrl"))}</span></button>` : ""}
+          ${loginUrl ? `<button type="button" class="btn btn-subtle" data-acc-copy-url="${escapeHtml(loginUrl)}">${ICONS.copy}<span>${escapeHtml(t("accLoginCopyUrl"))}</span></button>` : ""}
+          <button type="button" class="btn btn-subtle" data-acc-login-cancel="${prefix}">${escapeHtml(t("accLoginCancel"))}</button>
         </div>
       </div>`
     : pendingLogin?.status === "failed" && pendingLogin.error
-      ? `<div class="credit-error-box">${escapeHtml(t("accLoginFailedToast", { reason: pendingLogin.error }))}</div>`
+      ? `<div class="agy-banner is-err" role="status"><div class="agy-banner-desc">${escapeHtml(t("accLoginFailedToast", { reason: pendingLogin.error }))}</div></div>`
       : "";
 
   const listBodyHtml = opts.error
-    ? `<div class="credit-error-box">${escapeHtml(t("accLoadErrHint", { reason: opts.error }))}</div>`
+    ? `<div class="agy-banner is-err"><div class="agy-banner-desc">${escapeHtml(t("accLoadErrHint", { reason: opts.error }))}</div></div>`
     : !pool && opts.loading
-      ? `<div class="credit-hint-box">${escapeHtml(t("accLoadingText"))}</div>`
+      ? `<div class="agy-unavail-box"><span class="muted">${escapeHtml(t("accLoadingText"))}</span></div>`
       : cards
-        ? `<div class="acc-list">${cards}</div>`
+        ? `<div class="agy-grid">${cards}</div>`
         : "";
 
-  const rotationRowHtml = multi
-    ? `<label class="${prefix === "sb" ? "sb-check" : "orch-check"}" style="margin-top:2px;">
-        <input type="checkbox" id="${prefix}-acc-rotation-chk" data-acc-rot-chk="${prefix}" ${rotationEnabled ? "checked" : ""} />
-        <span>${escapeHtml(t("accPoolEnableShort"))}</span>
-      </label>`
-    : "";
-
-  return `<div class="acc-pool-box" data-acc-pool="${prefix}">
-    <div class="acc-head-bar">
-      <div class="acc-head-title-row">
-        <span class="acc-head-title">${escapeHtml(t("accManagerTitle"))}</span>
-        ${pool ? `<span class="acc-count mono tabular">${total}</span>` : ""}
-        ${multi ? `<span class="pill pill-ok mono tabular" style="font-size:var(--fg-fs-xs);">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
+  return `<div class="agy-root ${isWide ? "is-wide" : ""}" data-acc-pool="${prefix}">
+    <div class="agy-head">
+      <div class="agy-head-left">
+        <div class="agy-head-title-row">
+          <span class="agy-head-title">${escapeHtml(t("codexAccountsTitle"))}</span>
+          ${pool ? `<span class="agy-pill is-ok mono tabular">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
+        </div>
+        <div class="agy-head-sub">${escapeHtml(t("codexSubtitle", { label: activeHeaderLabel }))}</div>
       </div>
-      <div class="acc-toolbar">
+      <div class="agy-card-actions">
         <button type="button" class="btn btn-primary" data-acc-browser-login="${prefix}" ${busy || loginActive ? "disabled" : ""} title="${escapeHtml(t("accAddBrowserTitle"))}"><span>+ ${escapeHtml(t("accAddBtn"))}</span></button>
-        ${multi ? `<button type="button" class="btn acc-btn-best" data-acc-best="${prefix}" ${busy || !canSwitchBest ? "disabled" : ""} title="${escapeHtml(t("accSwitchBestTitle"))}"><span>⚡ ${escapeHtml(t("accSwitchBestBtn"))}</span></button>` : ""}
-        <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("accRefreshActiveBtn"))}</span></button>
+        ${multi ? `<button type="button" class="btn btn-subtle" data-acc-best="${prefix}" ${busy || !canSwitchBest ? "disabled" : ""} title="${escapeHtml(t("accSwitchBestTitle"))}"><span>⚡ ${escapeHtml(t("accSwitchBestBtn"))}</span></button>` : ""}
+        <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("agyRefreshOne"))}</span></button>
       </div>
     </div>
-    ${listBodyHtml}
+    <div class="agy-iso-hint">${escapeHtml(t("codexCrossIsolationHint"))}</div>
     ${loginBannerHtml}
-    ${rotationRowHtml}
+    ${autoCardHtml}
+    ${listBodyHtml}
   </div>`;
 }
 

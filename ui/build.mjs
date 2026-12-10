@@ -41,5 +41,5 @@ ${jsCode}
   console.log(`Built ${outFile} (${Buffer.byteLength(html, "utf-8")} bytes)`);
 }
 
-await buildSingleHtml("sidebar.ts", "Codex Status", "sidebar.html");
-await buildSingleHtml("dashboard.ts", "Codex Monitor", "dashboard.html");
+await buildSingleHtml("sidebar.ts", "AGY-Codex Status", "sidebar.html");
+await buildSingleHtml("dashboard.ts", "AGY-Codex Hub", "dashboard.html");

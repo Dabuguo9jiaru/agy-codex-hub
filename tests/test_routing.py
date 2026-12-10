@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 import time
+import tomllib
 import unittest
 from unittest import mock
 
@@ -434,8 +435,10 @@ class TestExecutionTrack(unittest.TestCase):
     def test_set_prefs_transport_includes_policy_and_runtime_version(self):
         result = run_server._call_tool(self.client, "codex_app_set_prefs", {"mode": "manual"})
         self.assertEqual(result, {**self.client.get_prefs(), "routing_policy": get_routing_policy()})
-        self.assertEqual(__version__, "2.4.1")
-        self.assertEqual(run_server.__version__, "2.4.1")
+        with (run_server.REPO_ROOT / "pyproject.toml").open("rb") as metadata:
+            project_version = tomllib.load(metadata)["project"]["version"]
+        self.assertEqual(__version__, project_version)
+        self.assertEqual(run_server.__version__, project_version)
 
     def test_read_only_direct_still_preflights_both_entry_points(self):
         (Path(self.cwd) / "folder").mkdir()

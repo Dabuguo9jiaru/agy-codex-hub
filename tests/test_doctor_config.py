@@ -1,0 +1,160 @@
+"""Tests for read-only Antigravity configuration diagnostics."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from codex_mcp import CodexAppServerClient
+from codex_mcp.doctor import collect_config_warnings
+
+
+CORE_TOOLS = [
+    "codex_list_models", "codex_ask", "codex_run_task", "codex_start_task",
+    "codex_review", "codex_task_status", "codex_open_status",
+]
+SECRET = "private-test-token"
+
+
+class TestDoctorConfig(unittest.TestCase):
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = self.root / ".gemini" / "config" / "mcp_config.json"
+        self.project_config = self.root / ".agents" / "mcp_config.json"
+        self.hooks = self.config.with_name("hooks.json")
+        self.enterContext(mock.patch.object(Path, "home", return_value=self.root))
+        self.enterContext(mock.patch.object(Path, "cwd", return_value=self.root))
+
+    def write_json(self, path: Path, data: object) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def write_hook(self, command: str, *, enabled: bool = True) -> None:
+        self.write_json(self.hooks, {
+            "session-key": {
+                "enabled": enabled,
+                "PreToolUse": [{"hooks": [{"type": "command", "command": command}]}],
+            },
+        })
+
+    def test_default_configs_warn_for_matching_servers_and_core_tools(self) -> None:
+        self.write_json(self.config, {"mcpServers": {
+            "codex": {"disabled": True, "env": {"TOKEN": SECRET}},
+            "codex-dev": {"enabled": False},
+            "codex-mcp": {"disabledTools": ["codex_ask", "unrelated_tool"]},
+            "unrelated": {"disabled": True, "args": ["other.py", "not_run_server.py"]},
+        }})
+        self.write_json(self.project_config, {"mcpServers": {
+            "codex_local": {"enabledTools": CORE_TOOLS[:-1]},
+            "custom-bridge": {"args": [r"C:\project dir\run_server.py"], "disabled": True},
+        }})
+        warnings = collect_config_warnings(cwd=self.root)
+        self.assertEqual(len(warnings), 5)
+        for fragments in [
+            ("'codex'", "disabled"),
+            ("'codex-dev'", "disabled"),
+            ("'codex-mcp'", "disabledTools", "codex_ask"),
+            ("'codex_local'", "enabledTools", "codex_open_status"),
+            ("'custom-bridge'", "disabled"),
+        ]:
+            self.assertTrue(any(all(part in warning for part in fragments) for warning in warnings), warnings)
+        self.assertNotIn(SECRET, " ".join(warnings))
+        self.assertNotIn("unrelated", " ".join(warnings))
+
+    def test_explicit_config_paths_are_deduplicated(self) -> None:
+        self.write_json(self.config, {"mcpServers": {"codex-local": {"disabled": True}}})
+        self.assertEqual(len(collect_config_warnings(config_paths=[self.config, str(self.config)])), 1)
+
+    def test_hook_path_with_spaces_is_checked_without_exposing_command(self) -> None:
+        script = self.root / "hook scripts" / "inject_session_key.py"
+        for quote in ('"', "'"):
+            with self.subTest(quote=quote):
+                self.write_hook(f"python {quote}{script}{quote} --token {SECRET}")
+                warnings = collect_config_warnings(hooks_path=self.hooks)
+                self.assertEqual(len(warnings), 1)
+                self.assertIn("inject_session_key.py", warnings[0])
+                self.assertNotIn(SECRET, warnings[0])
+        script.parent.mkdir()
+        script.touch()
+        self.assertEqual(collect_config_warnings(), [])
+
+    def test_unquoted_relative_hook_path_and_disabled_hook_group(self) -> None:
+        script = self.root / "hooks" / "inject_session_key.py"
+        command = "python hooks/inject_session_key.py"
+        self.write_hook(command, enabled=False)
+        self.assertEqual(collect_config_warnings(), [])
+        self.write_hook(command)
+        self.assertEqual(len(collect_config_warnings()), 1)
+        script.parent.mkdir()
+        script.touch()
+        self.assertEqual(collect_config_warnings(), [])
+
+    def test_missing_unreadable_and_clean_config_files(self) -> None:
+        self.assertEqual(collect_config_warnings(), [])
+        self.hooks.mkdir(parents=True)
+        self.config.write_bytes(b"invalid JSON")
+        self.assertEqual(collect_config_warnings(), [])
+        self.write_json(self.config, {"mcpServers": {
+            "codex": {"enabled": True, "enabledTools": CORE_TOOLS, "disabledTools": ["other_tool"]},
+        }})
+        self.assertEqual(collect_config_warnings(), [])
+
+    def test_client_doctor_attaches_warnings_without_changing_health(self) -> None:
+        dist = self.root / "ui" / "dist"
+        dist.mkdir(parents=True)
+        for name in ("dashboard.html", "sidebar.html"):
+            (dist / name).write_text("test bundle", encoding="utf-8")
+        client = CodexAppServerClient(sys.executable)
+        self.addCleanup(client.shutdown)
+        models = {
+            "user_agent": "codex/test", "account": {"type": "chatgpt"},
+            "configured_default_model": "test-model", "configured_default_reasoning_effort": "high",
+            "models": [],
+        }
+        with (
+            mock.patch("codex_mcp.client._PROJECT_ROOT", self.root),
+            mock.patch("codex_mcp.client.read_codex_defaults", return_value={}),
+            mock.patch.object(client, "ensure_started"),
+            mock.patch.object(client, "list_models", return_value=models),
+        ):
+            clean = client.run_doctor()
+            self.write_json(self.config, {"mcpServers": {
+                "codex": {"disabled": True, "env": {"TOKEN": SECRET}},
+            }})
+            self.write_hook("python inject_session_key.py")
+            report = client.run_doctor()
+        self.assertTrue(clean["ok"])
+        self.assertNotIn("warnings", clean)
+        self.assertTrue(report["ok"])
+        self.assertNotIn("errors", report)
+        self.assertEqual(report["warnings"], collect_config_warnings())
+        self.assertEqual(len(report["warnings"]), 2)
+
+    def test_hook_path_expands_env_vars_and_skips_unexpanded_vars(self) -> None:
+        script = self.root / "env_hooks" / "inject_session_key.py"
+        script.parent.mkdir(parents=True)
+        script.touch()
+        with mock.patch.dict("os.environ", {"TEST_HOOK_DIR": str(script.parent)}):
+            self.write_hook('python "$TEST_HOOK_DIR/inject_session_key.py"')
+            self.assertEqual(collect_config_warnings(), [])
+        self.write_hook('python "$UNDEFINED_HOOK_DIR_XYZ/inject_session_key.py"')
+        self.assertEqual(collect_config_warnings(), [])
+
+    def test_doctor_preserves_warnings_alongside_errors(self) -> None:
+        client = CodexAppServerClient(sys.executable)
+        self.addCleanup(client.shutdown)
+        self.write_json(self.config, {"mcpServers": {"codex": {"disabled": True}}})
+        with (
+            mock.patch("codex_mcp.client._PROJECT_ROOT", self.root),
+            mock.patch("codex_mcp.client.read_codex_defaults", return_value={}),
+            mock.patch.object(client, "ensure_started", side_effect=RuntimeError("boom")),
+        ):
+            report = client.run_doctor()
+        self.assertFalse(report["ok"])
+        self.assertTrue(report.get("errors"))
+        self.assertEqual(len(report.get("warnings") or []), 1)
+        self.assertNotIn(SECRET, json.dumps(report))

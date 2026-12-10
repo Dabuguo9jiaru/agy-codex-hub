@@ -1,4 +1,6 @@
+import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
+import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS, stepKindIcon } from "./icons.js";
 import { renderLightMarkdown } from "./markdown.js";
@@ -63,6 +65,7 @@ import {
 
 const DASHBOARD_CSS = `
 ${FROSTED_BASE_CSS}
+${AGY_ACCOUNTS_CSS}
 body { padding: clamp(10px, 2vw, 20px); }
 .dash-wrap { container-type: inline-size; max-width: 1080px; margin: 0 auto; }
 .dash { display: grid; gap: 12px; }
@@ -363,7 +366,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .btn.btn-primary:hover { background: color-mix(in srgb, var(--fg-accent, #2563eb) 90%, #000); color: var(--fg-accent-ink, #ffffff); border-color: transparent; }
 `;
 
-type Tab = "overview" | "orchestration" | "timeline" | "system";
+type Tab = "overview" | "accounts" | "orchestration" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
 type ChartMetric = "calls" | "tokens";
 
@@ -388,6 +391,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   quota_guard_5h_min_remaining_percent: 5,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
+  account_proactive_earliest_reset: false,
   codex_accounts: [],
   orchestration_note: "",
   reset_credit_policy: normalizeResetCreditPolicy({
@@ -441,6 +445,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
+    account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
     codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
@@ -474,6 +479,7 @@ let systemLoaded = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let confirmResetOpen = false;
+let confirmRedeemAccountId: string | null = null;
 let redeemingCredit = false;
 let lastRedeemError: string | null = null;
 let selectedCreditId = "";
@@ -500,7 +506,12 @@ const activeClocks = new Map<string, number>();
 let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
-const app = new App({ name: "Codex Monitor", version: "2.2.0" }, {});
+const app = new App({ name: "AGY-Codex Hub", version: "2.5.0" }, {});
+const agyCtrl = new AgyAccountsController({
+  app,
+  surface: "dashboard",
+  isVisible: () => activeTab === "accounts",
+});
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
 document.head.append(style);
@@ -627,6 +638,7 @@ function renderShell(): void {
   domSig.clear();
   const tabs: [Tab, string, string][] = [
     ["overview", t("tabOverview"), ICONS.overview],
+    ["accounts", t("tabAccounts"), ICONS.spark],
     ["orchestration", t("tabOrchestration"), ICONS.layers],
     ["timeline", t("tabTimeline"), ICONS.history],
     ["system", t("tabSystem"), ICONS.sliders],
@@ -712,6 +724,15 @@ function renderShell(): void {
           </div>
         </div>
 
+        <div class="dashboard-tab" id="tab-accounts" ${activeTab !== "accounts" ? "hidden" : ""}>
+          <section class="fg-shell section" id="dash-agy-section">
+            <div id="dash-agy-host"></div>
+          </section>
+          <section class="fg-shell section" id="dash-codex-accounts-section">
+            <div id="dash-codex-accounts-host"></div>
+          </section>
+        </div>
+
         <div class="dashboard-tab" id="tab-orchestration" ${activeTab !== "orchestration" ? "hidden" : ""}></div>
 
         <section class="dashboard-tab fg-shell section" id="tab-timeline" ${activeTab !== "timeline" ? "hidden" : ""}>
@@ -771,6 +792,7 @@ function renderShell(): void {
 
   mountOrb();
   bindInputEvents();
+  agyCtrl.mount(activeTab === "accounts" ? document.getElementById("dash-agy-host") : null);
   renderAllData();
 }
 
@@ -918,11 +940,20 @@ function syncOrchDraftFromDom(): void {
   if (vg !== undefined && vg !== "" && Number.isFinite(Number(vg))) draftPrefs.quota_guard_5h_min_remaining_percent = Number(vg);
   const tiboChk = document.getElementById("d-tibo-enable-chk") as HTMLInputElement | null;
   if (tiboChk) draftPrefs.tibo_monitor_enabled = tiboChk.checked;
-  const rotChk = document.getElementById("d-acc-rotation-chk") as HTMLInputElement | null;
-  if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
   const cardSel = document.getElementById("d-credit-select") as HTMLSelectElement | null;
   if (cardSel) selectedCreditId = cardSel.value;
   syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "d");
+}
+
+function renderDashboardCodexAccounts(): void {
+  const host = document.getElementById("dash-codex-accounts-host");
+  if (!host) return;
+  host.innerHTML = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
+    activeQuota: quotaData,
+    proactiveEarliestReset: Boolean(prefsData.account_proactive_earliest_reset),
+    error: accountPoolError,
+    loading: accountPoolLoading,
+  });
 }
 
 function renderOrchestration(): void {
@@ -1050,14 +1081,6 @@ function renderOrchestration(): void {
   </div>`;
 
   host.innerHTML = `<div class="orch-grid">
-    <section class="fg-shell section" style="grid-column: 1 / -1;">
-      ${renderAccountPoolPanel(accountPoolData, draftPrefs.account_rotation_enabled !== false, accountBusy, "d", {
-        activeQuota: quotaData,
-        error: accountPoolError,
-        loading: accountPoolLoading,
-      })}
-    </section>
-
     <section class="fg-shell section">
       <div class="section-head" style="flex-wrap:wrap;gap:8px;">
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
@@ -1240,6 +1263,14 @@ function renderHealthCard(compact: boolean): string {
           )
           .join("")}
       </div>
+      ${
+        h?.warnings?.length
+          ? `<div class="guard-banner" style="margin-top:8px;flex-direction:column;gap:4px;overflow-wrap:anywhere;">
+              <strong>${escapeHtml(t("healthWarningsTitle"))} (${h.warnings.length})</strong>
+              ${h.warnings.map((w) => `<span style="overflow-wrap:anywhere;">• ${escapeHtml(w)}</span>`).join("")}
+            </div>`
+          : ""
+      }
       ${h?.errors?.length ? `<div class="error" style="margin-top:8px;">${escapeHtml(h.errors.join(" | "))}</div>` : ""}
     </div>`;
 }
@@ -1901,6 +1932,7 @@ function renderSystem(): void {
 
 function renderAllData(): void {
   renderOverview();
+  if (activeTab === "accounts") renderDashboardCodexAccounts();
   if (activeTab === "orchestration") renderOrchestration();
   renderTimeline();
   renderSystem();
@@ -1947,6 +1979,7 @@ async function fetchQuota(force = false): Promise<void> {
     if (data) {
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+      if (activeTab === "accounts") renderDashboardCodexAccounts();
       if (snapshot) updateOrbHero(snapshot);
     }
   } catch {
@@ -2074,6 +2107,36 @@ root.addEventListener("click", async (event) => {
     toggleLang();
     return;
   }
+  if (button.dataset.agyAction) {
+    await agyCtrl.handleClick(button);
+    return;
+  }
+  if (button.dataset.codexAutoToggle === "d") {
+    if (accountBusy) return;
+    accountBusy = true;
+    renderDashboardCodexAccounts();
+    try {
+      const next = !(prefsData.account_rotation_enabled !== false);
+      await saveDashboardPrefs({ account_rotation_enabled: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+    } finally {
+      accountBusy = false;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexProactiveToggle === "d") {
+    if (accountBusy || prefsData.account_rotation_enabled === false) return;
+    accountBusy = true;
+    renderDashboardCodexAccounts();
+    try {
+      const next = !Boolean(prefsData.account_proactive_earliest_reset);
+      await saveDashboardPrefs({ account_proactive_earliest_reset: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+    } finally {
+      accountBusy = false;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
   if (button.dataset.openUrl) {
     await openExternalLink(app, button.dataset.openUrl);
     return;
@@ -2091,7 +2154,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.accBrowserLogin === "d") {
     accountBusy = true;
-    renderOrchestration();
+    renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({
         name: "codex_app_accounts_import",
@@ -2112,13 +2175,13 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
     } finally {
       accountBusy = false;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
     }
     return;
   }
   if (button.dataset.accLoginCancel === "d") {
     accountBusy = true;
-    renderOrchestration();
+    renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({
         name: "codex_app_accounts_import",
@@ -2134,7 +2197,7 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
     } finally {
       accountBusy = false;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
     }
     return;
   }
@@ -2146,7 +2209,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.accBest === "d") {
     accountBusy = true;
-    renderOrchestration();
+    renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: "__best__" } });
       const err = extractToolError(res);
@@ -2163,7 +2226,7 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("refreshFailed"), true);
     } finally {
       accountBusy = false;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
     }
     return;
   }
@@ -2171,7 +2234,7 @@ root.addEventListener("click", async (event) => {
     const accId = button.dataset.accId;
     if (!accId) return;
     accountBusy = true;
-    renderOrchestration();
+    renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: accId } });
       const err = extractToolError(res);
@@ -2187,7 +2250,7 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("refreshFailed"), true);
     } finally {
       accountBusy = false;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
     }
     return;
   }
@@ -2195,7 +2258,7 @@ root.addEventListener("click", async (event) => {
     const accId = button.dataset.accId;
     if (!accId) return;
     accountBusy = true;
-    renderOrchestration();
+    renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({ name: "codex_app_accounts_remove", arguments: { account_id: accId } });
       const err = extractToolError(res);
@@ -2209,7 +2272,7 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
     } finally {
       accountBusy = false;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
     }
     return;
   }
@@ -2306,6 +2369,11 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.tab) {
     activeTab = button.dataset.tab as Tab;
     renderShell();
+    if (activeTab === "accounts") {
+      void agyCtrl.fetchOverview(false);
+      void fetchDashboardAccountPool();
+      void fetchQuota(false);
+    }
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
     if (activeTab === "orchestration") {
       draftPrefs = structuredClone(prefsData);
@@ -2313,7 +2381,6 @@ root.addEventListener("click", async (event) => {
       if (!modelsData) void fetchSystem().then(() => renderOrchestration());
       void fetchPrefs();
       if (!tiboData) void fetchDashboardTiboStatus(false);
-      void fetchDashboardAccountPool();
     }
     return;
   }
@@ -2348,7 +2415,16 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "d-open-redeem") {
     syncOrchDraftFromDom();
+    const resolvedAccId =
+      typeof quotaData?.account_id === "string" && quotaData.account_id.trim()
+        ? quotaData.account_id.trim()
+        : null;
+    if (!resolvedAccId) {
+      showToast(t("quotaUnavailable"), true);
+      return;
+    }
     confirmResetOpen = true;
+    confirmRedeemAccountId = resolvedAccId;
     renderOrchestration();
     return;
   }
@@ -2398,7 +2474,6 @@ root.addEventListener("click", async (event) => {
       {
         quota_guard_5h_min_remaining_percent: Math.round(guardPct),
         tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
-        account_rotation_enabled: draftPrefs.account_rotation_enabled !== false,
         reset_credit_policy: {
           allow_model_auto_use: Boolean(pol.allow_model_auto_use),
           min_reset_credits_reserve: Math.round(reserve),
@@ -2477,16 +2552,19 @@ root.addEventListener("click", async (event) => {
     const targets =
       activeTab === "overview"
         ? ["orb-hero", "overview-quota", "overview-kpis", "overview-chart"]
-        : activeTab === "timeline"
-          ? ["tab-timeline"]
-          : activeTab === "orchestration"
-            ? ["tab-orchestration"]
-            : ["tab-system"];
+        : activeTab === "accounts"
+          ? ["tab-accounts"]
+          : activeTab === "timeline"
+            ? ["tab-timeline"]
+            : activeTab === "orchestration"
+              ? ["tab-orchestration"]
+              : ["tab-system"];
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
         fetchTelemetry(),
         fetchQuota(true),
         fetchDashboardAccountPool(),
+        activeTab === "accounts" ? agyCtrl.fetchOverview(true) : Promise.resolve(),
         activeTab === "system" ? fetchSystem() : Promise.resolve(),
       ]);
     });
@@ -2693,6 +2771,7 @@ function scheduleDashTelemetryPoll(): void {
 
 app.onteardown = async () => {
   dashTornDown = true;
+  agyCtrl.dispose();
   if (dashTelemetryPollTimer !== null) {
     window.clearTimeout(dashTelemetryPollTimer);
     dashTelemetryPollTimer = null;
@@ -2705,9 +2784,17 @@ scheduleDashTelemetryPoll();
 document.addEventListener("visibilitychange", () => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
     void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
-  } else if (dashTelemetryPollTimer !== null) {
-    window.clearTimeout(dashTelemetryPollTimer);
-    dashTelemetryPollTimer = null;
+    if (activeTab === "accounts") {
+      void agyCtrl.fetchOverview(true);
+      void fetchDashboardAccountPool();
+    }
+    agyCtrl.syncPolling();
+  } else {
+    agyCtrl.stopPolling();
+    if (dashTelemetryPollTimer !== null) {
+      window.clearTimeout(dashTelemetryPollTimer);
+      dashTelemetryPollTimer = null;
+    }
   }
 });
 
@@ -2719,7 +2806,7 @@ app.ontoolresult = (result) => {
       accountPoolData = data.account_pool;
       accountPoolError = null;
       syncDashboardLoginPolling(data.account_pool);
-      if (activeTab === "orchestration") renderOrchestration();
+      if (activeTab === "accounts") renderDashboardCodexAccounts();
     }
     renderOverview();
     renderTimeline();
@@ -2824,6 +2911,7 @@ async function fetchPrefs(): Promise<void> {
   } finally {
     if (seq === prefsReqSeq) {
       prefsLoading = false;
+      if (activeTab === "accounts") renderDashboardCodexAccounts();
       if (activeTab === "orchestration") renderOrchestration();
       renderSystem();
     }
@@ -2847,11 +2935,13 @@ async function saveDashboardPrefs(
         prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
         prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
         prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
+        prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         draftPrefs.auto_check_update = normalized.auto_check_update;
         draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
         draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
         draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
+        draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         void fetchQuota(false);
         void fetchDashboardTiboStatus(false);
         void fetchDashboardAccountPool();
@@ -2860,6 +2950,7 @@ async function saveDashboardPrefs(
         prefsData = normalized;
         draftPrefs = structuredClone(prefsData);
       }
+      if (activeTab === "accounts") renderDashboardCodexAccounts();
       if (activeTab === "orchestration") renderOrchestration();
       renderSystem();
       showToast(options.toastOnSuccess || t("sbSavedToast"));
@@ -2925,7 +3016,7 @@ async function fetchDashboardAccountPool(): Promise<void> {
     accountPoolError = extractToolError(null, err) || "Unavailable";
   } finally {
     accountPoolLoading = false;
-    if (activeTab === "orchestration") renderOrchestration();
+    if (activeTab === "accounts") renderDashboardCodexAccounts();
   }
 }
 
@@ -2958,7 +3049,16 @@ async function redeemDashboardResetCredit(): Promise<void> {
   redeemingCredit = true;
   renderOrchestration();
   try {
-    const args: Record<string, unknown> = { idempotency_key: pendingRedeemKey };
+    const expectedAccId = confirmRedeemAccountId;
+    if (!expectedAccId) {
+      lastRedeemError = t("sbCreditRedeemError", { reason: t("quotaUnavailable") });
+      showToast(lastRedeemError, true);
+      return;
+    }
+    const args: Record<string, unknown> = {
+      idempotency_key: pendingRedeemKey,
+      expected_account_id: expectedAccId,
+    };
     if (selectedCreditId) args.credit_id = selectedCreditId;
     const res = await app.callServerTool({
       name: "codex_app_consume_reset_credit",
@@ -2967,8 +3067,9 @@ async function redeemDashboardResetCredit(): Promise<void> {
     const toolErr = extractToolError(res);
     if (toolErr) {
       lastRedeemError = t("sbCreditRedeemError", { reason: toolErr });
-      if (/approval|denied|permission|unknown tool|invalid/i.test(toolErr)) {
+      if (/approval|denied|permission|unknown tool|invalid|account changed|mismatch/i.test(toolErr)) {
         savePendingRedeemKey(null);
+        confirmRedeemAccountId = null;
       }
       showToast(lastRedeemError, true);
       return;
@@ -3030,7 +3131,7 @@ root.addEventListener("change", (event) => {
     const pri = Math.max(1, Math.min(99, Math.round(Number(target.value)) || 1));
     if (accId) {
       accountBusy = true;
-      renderOrchestration();
+      renderDashboardCodexAccounts();
       void (async () => {
         try {
           const res = await app.callServerTool({
@@ -3048,7 +3149,7 @@ root.addEventListener("change", (event) => {
           showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
         } finally {
           accountBusy = false;
-          renderOrchestration();
+          renderDashboardCodexAccounts();
         }
       })();
     }

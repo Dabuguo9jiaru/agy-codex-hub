@@ -40,7 +40,11 @@
         "codex_app_accounts_switch": { "approval_mode": "approve" },
         "codex_app_accounts_remove": { "approval_mode": "approve" },
         "codex_app_check_update": { "approval_mode": "approve" },
-        "codex_app_apply_update": { "approval_mode": "approve" }
+        "codex_app_apply_update": { "approval_mode": "approve" },
+        "codex_app_agy_overview": { "approval_mode": "approve" },
+        "codex_app_agy_refresh_quota": { "approval_mode": "approve" },
+        "codex_app_agy_switch_account": { "approval_mode": "approve" },
+        "codex_app_agy_set_auto_switch": { "approval_mode": "approve" }
       }
     }
   }

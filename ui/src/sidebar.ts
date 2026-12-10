@@ -1,4 +1,6 @@
+import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
+import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS, stepKindIcon } from "./icons.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
@@ -23,6 +25,7 @@ import {
   openFileInAuxPane,
   projectBasename,
   renderAccountPoolPanel,
+  renderAccountSummaryBar,
   renderFileChips,
   renderGithubButton,
   renderLangButton,
@@ -66,6 +69,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   quota_guard_5h_min_remaining_percent: 5,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
+  account_proactive_earliest_reset: false,
   orchestration_note: "",
   reset_credit_policy: normalizeResetCreditPolicy({
     allow_model_auto_use: false,
@@ -79,6 +83,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
 
 const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
+${AGY_ACCOUNTS_CSS}
 html, body {
   width: 100%; max-width: 100%;
   height: 100%; min-height: 100%;
@@ -513,7 +518,7 @@ type HotSidebarState = {
   app: App;
   hostContext: ReturnType<App["getHostContext"]>;
   sessionKey: string | null;
-  activeDrawer: "accounts" | "quota" | "model" | null;
+  activeDrawer: "accounts" | "agy" | "quota" | "model" | null;
   telemetryViewMode: "session" | "all";
   hasUserToggledView: boolean;
   reloaded?: boolean;
@@ -533,11 +538,18 @@ const currentBuildHash =
   "";
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = hotState?.app ?? new App({ name: "Codex Status", version: "2.4.0" }, {}, { autoResize: false });
+const app = hotState?.app ?? new App({ name: "AGY-Codex Status", version: "2.5.0" }, {}, { autoResize: false });
+const agyCtrl = new AgyAccountsController({
+  app,
+  surface: "sidebar",
+  isVisible: () => activeDrawer === "agy",
+  onStateChange: () => renderAgyTopBar(),
+});
 const lifecycleTimers: number[] = [];
 const lifecycleAbort = new AbortController();
 
 function cleanupSidebarLifecycle(): void {
+  agyCtrl.dispose();
   for (const id of lifecycleTimers) {
     window.clearInterval(id);
   }
@@ -608,8 +620,9 @@ function savePendingRedeemKey(key: string | null): void {
   }
 }
 
-let activeDrawer: "accounts" | "quota" | "model" | null = hotState?.activeDrawer ?? null;
+let activeDrawer: "accounts" | "agy" | "quota" | "model" | null = hotState?.activeDrawer ?? null;
 let confirmResetOpen = false;
+let confirmRedeemAccountId: string | null = null;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
 let orb: ParticleOrb | null = null;
@@ -726,6 +739,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
+    account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
     routing_policy: src.routing_policy ?? prefsData?.routing_policy,
@@ -922,28 +936,75 @@ function renderEffectiveStatusBar(): void {
 function renderAccountTopBar(): void {
   const host = document.getElementById("sb-account-bar-host");
   if (!host) return;
-  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || accountPoolData?.accounts?.[0];
+  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || null;
+  const displayAcc = activeAcc || accountPoolData?.accounts?.[0] || null;
   const label =
-    (activeAcc?.id === "default" && activeAcc?.email) ||
-    activeAcc?.label ||
+    (displayAcc?.id === "default" && displayAcc?.email) ||
+    displayAcc?.email ||
+    displayAcc?.label ||
     accountPoolData?.active_account_label ||
     "Default (~/.codex)";
-  const plan = (quotaData?.plan_type || activeAcc?.plan_type || "").toUpperCase();
-  const total = accountPoolData?.total_accounts ?? 1;
-  const healthy = accountPoolData?.healthy_accounts ?? (activeAcc?.paused ? 0 : 1);
-  const actionLabel = activeDrawer === "accounts" ? t("sbGroupActionClose") : t("sbGroupActionManage");
-  host.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "accounts" ? "is-open" : ""}" data-drawer="accounts" title="${escapeHtml(t("sbAccountDrawerTitle"))}">
-    <span class="sb-group-main">
-      <span class="sb-group-label">${escapeHtml(t("sbAccountGroupLabel"))}</span>
-      <span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(label)}</span>
-      ${plan ? `<span class="sb-chip is-custom">${escapeHtml(plan)}</span>` : ""}
-      ${total >= 2 ? `<span class="sb-chip mono tabular">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
-    </span>
-    <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
-  </button>`;
+  const liveQ = quotaData?.available ? quotaData : null;
+  const liveQuotaAccId =
+    typeof liveQ?.account_id === "string" && liveQ.account_id.trim()
+      ? liveQ.account_id.trim()
+      : null;
+  const matchedLiveQ = liveQ && activeAcc && liveQuotaAccId && liveQuotaAccId === activeAcc.id ? liveQ : null;
+  const plan = matchedLiveQ?.plan_type || activeAcc?.plan_type || null;
+  const p5h = matchedLiveQ?.primary ? matchedLiveQ.primary.remaining_percent : (activeAcc?.primary_remaining_percent ?? null);
+  const p7d = matchedLiveQ?.secondary ? matchedLiveQ.secondary.remaining_percent : (activeAcc?.secondary_remaining_percent ?? null);
+  const autoOn = prefsData.account_rotation_enabled !== false;
+  const autoStatus = accountPoolData?.auto_switch?.status;
+  const autoBadge = autoOn
+    ? autoStatus === "cooldown"
+      ? { label: t("agyAutoStatusCooldown"), cls: "is-warn" }
+      : { label: t("codexAutoChipShort"), cls: "is-ok" }
+    : null;
+  host.innerHTML = renderAccountSummaryBar({
+    drawerId: "accounts",
+    isOpen: activeDrawer === "accounts",
+    title: t("sbAccountDrawerTitle"),
+    groupLabel: t("sbAccountGroupLabel"),
+    available: true,
+    unavailableText: t("sbAgyUnavailableShort"),
+    emptyText: t("sbAgyNoActive"),
+    accountLabel: label,
+    planBadge: plan,
+    pct5h: typeof p5h === "number" ? p5h : null,
+    pct7d: typeof p7d === "number" ? p7d : null,
+    autoBadge,
+    actionLabel: activeDrawer === "accounts" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
+  });
+}
+
+function renderAgyTopBar(): void {
+  const host = document.getElementById("sb-agy-bar-host");
+  if (!host) return;
+  const sum = agyCtrl.getTopBarSummary();
+  const autoChip = sum.autoBadge
+    ? sum.autoBadge.cls === "is-ok"
+      ? { label: t("codexAutoChipShort"), cls: "is-ok" }
+      : sum.autoBadge
+    : null;
+  host.innerHTML = renderAccountSummaryBar({
+    drawerId: "agy",
+    isOpen: activeDrawer === "agy",
+    title: t("sbAgyDrawerTitle"),
+    groupLabel: t("sbAgyGroupLabel"),
+    available: sum.available,
+    unavailableText: t("sbAgyUnavailableShort"),
+    emptyText: t("sbAgyNoActive"),
+    accountLabel: sum.activeEmail,
+    planBadge: sum.tierLabel,
+    pct5h: sum.gemini5hPct,
+    pct7d: sum.geminiWeeklyPct,
+    autoBadge: autoChip,
+    actionLabel: activeDrawer === "agy" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
+  });
 }
 
 function renderHeaderPills(): void {
+  renderAgyTopBar();
   renderAccountTopBar();
   const el = document.getElementById("sb-quota-bar-host");
   if (!el) return;
@@ -1074,15 +1135,25 @@ function renderQuotaWindowBox(label: string, win: QuotaWindow, isShort: boolean)
 function renderDrawer(): void {
   const host = document.getElementById("sb-drawer-host");
   if (!host) return;
+  if (activeDrawer !== "agy") {
+    agyCtrl.mount(null);
+  }
   if (!activeDrawer) {
     host.innerHTML = "";
     return;
   }
 
+  if (activeDrawer === "agy") {
+    host.innerHTML = `<div class="sb-drawer" id="sb-agy-drawer-host"></div>`;
+    agyCtrl.mount(document.getElementById("sb-agy-drawer-host"));
+    return;
+  }
+
   if (activeDrawer === "accounts") {
     host.innerHTML = `<div class="sb-drawer">
-      ${renderAccountPoolPanel(accountPoolData, draftPrefs.account_rotation_enabled !== false, accountBusy, "sb", {
+      ${renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "sb", {
         activeQuota: quotaData,
+        proactiveEarliestReset: Boolean(prefsData.account_proactive_earliest_reset),
         error: accountPoolError,
         loading: accountPoolLoading,
       })}
@@ -1377,6 +1448,7 @@ function mountShell(): void {
       </div>
       <div class="sb-scroll-body" id="sb-scroll-body">
         <div class="sb-meta-groups">
+          <div id="sb-agy-bar-host"></div>
           <div id="sb-account-bar-host"></div>
           <div id="sb-quota-bar-host"></div>
           <div id="sb-status-bar-host"></div>
@@ -1876,10 +1948,7 @@ async function fetchTelemetry(): Promise<void> {
 }
 
 function syncDraftFromDom(): void {
-  if (activeDrawer === "accounts") {
-    const rotChk = document.getElementById("sb-acc-rotation-chk") as HTMLInputElement | null;
-    if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
-  } else if (activeDrawer === "quota") {
+  if (activeDrawer === "quota") {
     const chk = document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null;
     if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
     const vr = (document.getElementById("sb-cond-reserve") as HTMLInputElement | null)?.value;
@@ -1892,8 +1961,6 @@ function syncDraftFromDom(): void {
     }
     const tiboChk = document.getElementById("sb-tibo-enable-chk") as HTMLInputElement | null;
     if (tiboChk) draftPrefs.tibo_monitor_enabled = tiboChk.checked;
-    const rotChk = document.getElementById("sb-acc-rotation-chk") as HTMLInputElement | null;
-    if (rotChk) draftPrefs.account_rotation_enabled = rotChk.checked;
     const cardSel = document.getElementById("sb-credit-select") as HTMLSelectElement | null;
     if (cardSel) selectedCreditId = cardSel.value;
     syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "sb");
@@ -2170,8 +2237,11 @@ async function savePrefs(
         draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
         prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
         draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
+        prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
+        draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         void fetchQuota(false);
         void fetchTiboStatus(false);
+        void fetchAccountPool();
       } else {
         prefsLoadFailed = false;
         prefsData = normalized;
@@ -2251,7 +2321,16 @@ async function redeemResetCredit(): Promise<void> {
   redeemingCredit = true;
   renderDrawer();
   try {
-    const args: Record<string, unknown> = { idempotency_key: pendingRedeemKey };
+    const expectedAccId = confirmRedeemAccountId;
+    if (!expectedAccId) {
+      lastRedeemError = t("sbCreditRedeemError", { reason: t("quotaUnavailable") });
+      showToast(lastRedeemError, true);
+      return;
+    }
+    const args: Record<string, unknown> = {
+      idempotency_key: pendingRedeemKey,
+      expected_account_id: expectedAccId,
+    };
     if (selectedCreditId) args.credit_id = selectedCreditId;
     const res = await app.callServerTool({
       name: "codex_app_consume_reset_credit",
@@ -2260,8 +2339,9 @@ async function redeemResetCredit(): Promise<void> {
     const toolErr = extractToolError(res);
     if (toolErr) {
       lastRedeemError = t("sbCreditRedeemError", { reason: toolErr });
-      if (/approval|denied|permission|unknown tool|invalid/i.test(toolErr)) {
+      if (/approval|denied|permission|unknown tool|invalid|account changed|mismatch/i.test(toolErr)) {
         savePendingRedeemKey(null);
+        confirmRedeemAccountId = null;
       }
       showToast(lastRedeemError, true);
       return;
@@ -2411,6 +2491,38 @@ root.addEventListener("click", async (event) => {
 
   if (button.hasAttribute("data-toggle-lang")) {
     toggleLang();
+    return;
+  }
+  if (button.dataset.agyAction) {
+    await agyCtrl.handleClick(button);
+    return;
+  }
+  if (button.dataset.codexAutoToggle === "sb") {
+    if (accountBusy) return;
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const next = !(prefsData.account_rotation_enabled !== false);
+      await savePrefs({ account_rotation_enabled: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexProactiveToggle === "sb") {
+    if (accountBusy || prefsData.account_rotation_enabled === false) return;
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const next = !Boolean(prefsData.account_proactive_earliest_reset);
+      await savePrefs({ account_proactive_earliest_reset: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
     return;
   }
   if (button.id === "sb-reload-panel") {
@@ -2766,12 +2878,15 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.drawer) {
-    const next = button.dataset.drawer as "accounts" | "quota" | "model";
+    const next = button.dataset.drawer as "accounts" | "agy" | "quota" | "model";
     activeDrawer = activeDrawer === next ? null : next;
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
     renderHeaderPills();
     renderDrawer();
+    if (activeDrawer === "agy") {
+      void agyCtrl.fetchOverview(false);
+    }
     if (activeDrawer === "accounts") {
       void fetchAccountPool();
       if (prefsData.codex_enabled) void fetchQuota(false);
@@ -2839,7 +2954,16 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "sb-open-redeem") {
+    const resolvedAccId =
+      typeof quotaData?.account_id === "string" && quotaData.account_id.trim()
+        ? quotaData.account_id.trim()
+        : null;
+    if (!resolvedAccId) {
+      showToast(t("quotaUnavailable"), true);
+      return;
+    }
     confirmResetOpen = true;
+    confirmRedeemAccountId = resolvedAccId;
     renderDrawer();
     return;
   }
@@ -2888,7 +3012,6 @@ root.addEventListener("click", async (event) => {
       {
         quota_guard_5h_min_remaining_percent: Math.round(guardPct),
         tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
-        account_rotation_enabled: draftPrefs.account_rotation_enabled !== false,
         reset_credit_policy: {
           allow_model_auto_use: Boolean(pol.allow_model_auto_use),
           min_reset_credits_reserve: Math.round(reserve),
@@ -3078,15 +3201,20 @@ lifecycleTimers.push(
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     void fetchTelemetry();
+    if (activeDrawer === "agy") void agyCtrl.fetchOverview(true);
+    agyCtrl.syncPolling();
     if (prefsData.codex_enabled) {
       const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
       void fetchQuota(Boolean(resetsAt && Date.now() / 1000 >= resetsAt));
     }
     if (prefsData.tibo_monitor_enabled !== false) void fetchTiboStatus(false);
     if (!activeDrawer) void fetchPrefs(false);
-  } else if (telemetryPollTimer !== null) {
-    window.clearTimeout(telemetryPollTimer);
-    telemetryPollTimer = null;
+  } else {
+    agyCtrl.stopPolling();
+    if (telemetryPollTimer !== null) {
+      window.clearTimeout(telemetryPollTimer);
+      telemetryPollTimer = null;
+    }
   }
 }, { signal: lifecycleAbort.signal });
 lifecycleAbort.signal.addEventListener("abort", () => {
@@ -3277,6 +3405,7 @@ applyThemeFromContext(hotState?.hostContext ?? app.getHostContext());
 orb?.redraw();
 renderState(true);
 void fetchTelemetry();
+void agyCtrl.fetchOverview(true);
 void fetchPrefs().then(() => {
   if (prefsData.codex_enabled) {
     void fetchQuota(false);

@@ -33,6 +33,7 @@ DEFAULT_PREFS = {
     "quota_guard_5h_min_remaining_percent": 5,
     "tibo_monitor_enabled": True,
     "account_rotation_enabled": True,
+    "account_proactive_earliest_reset": False,
     "codex_accounts": [],
     "orchestration_note": "",
     "reset_credit_policy": {
@@ -56,6 +57,7 @@ ACCOUNT_PREF_FIELDS = {
     "quota_guard_5h_min_remaining_percent",
     "tibo_monitor_enabled",
     "account_rotation_enabled",
+    "account_proactive_earliest_reset",
     "codex_accounts",
 }
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
@@ -134,6 +136,7 @@ PREFS_UPDATE_SCHEMA = {
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
         "tibo_monitor_enabled": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
+        "account_proactive_earliest_reset": {"type": "boolean"},
         "codex_accounts": {
             "type": "array",
             "maxItems": 16,
@@ -184,6 +187,7 @@ _V1_PREFS_SCHEMA = {
                 "quota_guard_5h_min_remaining_percent",
                 "tibo_monitor_enabled",
                 "account_rotation_enabled",
+                "account_proactive_earliest_reset",
                 "codex_accounts",
             }
         },

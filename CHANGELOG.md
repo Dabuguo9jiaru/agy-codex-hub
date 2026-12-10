@@ -4,6 +4,27 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.4.3] - 2026-12-11
+
+### 修复与新增
+- **全量 MCP 工具统一默认 `openWorldHint=False`（`run_server.py`）**：
+  - 通过统一注解规范化机制，使全部已注册 MCP 工具默认显式声明 `"openWorldHint": False`（保留 `CODEX_OPEN_WORLD_HINT=1` 环境变量按需为 5 个核心执行工具恢复 `True`），避免 Antigravity 默认/受限沙箱策略误拦截工具导致报 `not enabled`，同时杜绝未来新增工具遗漏注解。
+- **独立只读配置诊断模块与 Monitor 健康卡告警展示（`codex_mcp/doctor.py`、`codex_mcp/client.py`、`ui/src/dashboard.ts`）**：
+  - 新增纯只读、零密钥接触的 `collect_config_warnings()`，按 Server 名称或 `args` 中的 `run_server.py` 精准识别 `mcp_config.json` 中的 Codex 配置（兼容 `codex` / `codex-dev` / 自定义名），检测 `disabled: true`、`enabled: false`、`disabledTools` 屏蔽及 `enabledTools` 遗漏核心工具；同时校验 `hooks.json` 中 `inject_session_key.py` 路径是否存在（支持环境变量展开防误报）。
+  - 诊断告警写入 `run_doctor()["warnings"]`（不改变 `ok` 健康判定），并在 **Codex Monitor → 系统与线程** 健康卡片中直接可视化展示。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Fixes & Diagnostics
+- **Unified Default `openWorldHint=False` Across All MCP Tools (`run_server.py`)**:
+  - Normalized tool annotations centrally so every registered MCP tool explicitly declares `"openWorldHint": False` by default (with `CODEX_OPEN_WORLD_HINT=1` opt-in for the 5 execution tools), preventing Antigravity sandbox policies from blocking enabled tools while ensuring future tools cannot omit the annotation.
+- **Standalone Read-Only Config Diagnostics & Monitor Health Card Warnings (`codex_mcp/doctor.py`, `codex_mcp/client.py`, `ui/src/dashboard.ts`)**:
+  - Added zero-secret `collect_config_warnings()` to inspect global and workspace `mcp_config.json` (matching Codex servers by name or `run_server.py` in `args`) for `disabled: true`, `enabled: false`, `disabledTools` blocks, and `enabledTools` omissions, plus `hooks.json` verification for missing `inject_session_key.py` scripts (with environment variable expansion).
+  - Surfaced `warnings` directly inside the **Codex Monitor** Health card alongside CLI `--doctor` output.
+
+</details>
+
 ## [2.4.2] - 2026-12-10
 
 ### 新增与架构加固

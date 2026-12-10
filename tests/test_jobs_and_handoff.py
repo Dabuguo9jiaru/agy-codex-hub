@@ -111,6 +111,7 @@ class TestClientHandoff(unittest.TestCase):
         self.addCleanup(self.client.shutdown)
 
     def _configure_accounts(self):
+        (Path(self.cwd) / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
         self.client.set_prefs({
             "codex_accounts": [
                 {"id": account, "label": account.upper(), "codex_home": self.cwd, "enabled": True}
@@ -119,6 +120,7 @@ class TestClientHandoff(unittest.TestCase):
             "account_rotation_enabled": True,
         })
         self.client.switch_account("a")
+        self.client.account_pool.update_runtime("b", {"primary_remaining_percent": 50})
 
     @staticmethod
     def _low_quota():
@@ -297,6 +299,188 @@ class TestClientHandoff(unittest.TestCase):
             )
         self.assertEqual(result["text"], "ran on B")
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+        event = self.client.get_accounts_status()["auto_switch"]["last_event"]
+        self.assertEqual((event["trigger"], event["outcome"], event["target_account_id"]), ("quota_blocked", "switched", "b"))
+
+    def _configure_proactive(self, *, reset_gap=12 * 3600):
+        self._configure_accounts()
+        self.client.set_prefs({"account_proactive_earliest_reset": True})
+        self.client._account = {"type": "chatgpt"}
+        self.client._proc = mock.Mock(poll=mock.Mock(return_value=None))
+        candidate_reset = int(time.time()) + 3600
+        self.client.account_pool.update_runtime("b", {
+            "secondary_remaining_percent": 50, "secondary_resets_at": candidate_reset,
+        })
+        return {"rateLimits": {
+            "primary": {"usedPercent": 25, "resetsAt": candidate_reset},
+            "secondary": {"usedPercent": 30, "resetsAt": candidate_reset + reset_gap},
+        }}
+
+    def test_live_quota_refresh_switches_at_twelve_hour_boundary_and_identifies_sample(self):
+        raw = self._configure_proactive()
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
+            sample = self.client.get_rate_limits(force=True)
+            self.assertEqual(sample["account_id"], "a")
+            self.assertIsNone(self.client.get_cached_rate_limits())
+            status = self.client.get_accounts_status()
+            self.assertEqual(status["active_account_id"], "b")
+            self.assertEqual(status["auto_switch"]["status"], "cooldown")
+            event = status["auto_switch"]["last_event"]
+            self.assertEqual(
+                (event["trigger"], event["outcome"], event["target_account_id"], event["target_label"]),
+                ("proactive_earliest_reset", "switched", "b", "B"),
+            )
+            self.assertEqual(self.client.get_rate_limits(force=True)["account_id"], "b")
+            self.assertEqual(self.client.get_cached_rate_limits()["account_id"], "b")
+
+    def test_proactive_vetoes_short_gap_stale_identity_busy_cooldown_and_disabled(self):
+        for veto in (
+            "short_gap", "stale", "generation", "in_flight", "running", "queued", "cooldown",
+            "master_off", "proactive_off", "unknown_weekly", "api_key", "paused",
+        ):
+            with self.subTest(veto=veto):
+                raw = self._configure_proactive(reset_gap=12 * 3600 - (veto == "short_gap"))
+                with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
+                    self.client._fetch_rate_limits_live()
+                job = None
+                if veto == "stale":
+                    self.client._quota_cache = (time.monotonic() - 61, self.client._quota_cache[1])
+                elif veto == "generation":
+                    self.client._connection_generation += 1
+                elif veto == "in_flight":
+                    self.client._in_flight_turns = 1
+                elif veto in {"running", "queued"}:
+                    job = self.client.job_manager.create_job("codex_start_task")
+                    job["status"] = veto
+                elif veto in {"master_off", "proactive_off"}:
+                    pref = "account_rotation_enabled" if veto == "master_off" else "account_proactive_earliest_reset"
+                    self.client.set_prefs({pref: False})
+                elif veto == "unknown_weekly":
+                    self.client.account_pool.update_runtime("b", {"secondary_remaining_percent": None})
+                elif veto == "api_key":
+                    self.client._account = {"type": "apiKey"}
+                elif veto == "paused":
+                    self.client.account_pool.update_runtime("a", {"paused": True})
+                elif veto == "cooldown":
+                    self.client.account_pool.mark_auto_rotated()
+                self.assertIsNone(self.client._maybe_proactive_rotate_earliest_reset())
+                status = self.client.get_accounts_status()
+                self.assertEqual(status["active_account_id"], "a")
+                self.assertIsNone(status["auto_switch"]["last_event"])
+                if veto in {"in_flight", "running", "queued"}:
+                    self.assertEqual(status["auto_switch"]["status"], "waiting_idle")
+                self.client._in_flight_turns = 0
+                if job is not None:
+                    self.client._jobs.pop(job.job_id)
+
+    def test_last_worker_drains_before_proactive_switch(self):
+        raw = self._configure_proactive()
+        entered = threading.Event()
+        finish = threading.Event()
+        self.addCleanup(finish.set)
+        switched = threading.Event()
+        commit = self.client._commit_auto_switch_locked
+
+        def runner():
+            self.client._admit_job(self.client.get_prefs())
+            entered.set()
+            self.assertTrue(finish.wait(5))
+            return {"text": "completed"}
+
+        def observe_switch(*args):
+            self.assertFalse(self.client.has_active_codex_work())
+            result = commit(*args)
+            switched.set()
+            return result
+
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", return_value=raw),
+            mock.patch.object(self.client, "_commit_auto_switch_locked", side_effect=observe_switch),
+            ThreadPoolExecutor(max_workers=1) as executor,
+        ):
+            job = executor.submit(self.client.run_with_handoff, "codex_ask", runner, handoff_sec=0)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.client.get_rate_limits(force=True)
+                self.assertEqual(self.client.get_accounts_status()["auto_switch"]["status"], "waiting_idle")
+                self.assertFalse(switched.is_set())
+            finally:
+                finish.set()
+            self.assertEqual(job.result(timeout=2), {"text": "completed"})
+            self.assertTrue(switched.wait(2))
+            self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+    def test_proactive_rejects_live_snapshot_after_process_exit_and_restart(self):
+        raw = self._configure_proactive()
+        with mock.patch.object(self.client, "_request", return_value=raw):
+            self.client._fetch_rate_limits_live()
+        cached = self.client._quota_cache
+        generation = self.client._connection_generation
+        self.assertEqual(self.client._live_quota_identity, ("a", generation))
+
+        self.client._proc.poll.return_value = 0
+        self.assertIsNone(self.client._maybe_proactive_rotate_earliest_reset())
+        with self.client._state_lock:
+            self.client._notify_disconnected_locked()
+        self.assertGreater(self.client._connection_generation, generation)
+        self.assertIsNone(self.client._live_quota_identity)
+
+        exit_generation = self.client._connection_generation
+        replacement = mock.Mock(poll=mock.Mock(return_value=None))
+        with (
+            mock.patch.object(client_module.subprocess, "Popen", return_value=replacement),
+            mock.patch.object(client_module.threading, "Thread"),
+            mock.patch.object(client_module, "find_codex_exe", return_value=sys.executable),
+            mock.patch.object(self.client, "_send_json"),
+            mock.patch.object(self.client, "_request", side_effect=[{}, {"account": {"type": "chatgpt"}}]),
+        ):
+            self.client.ensure_started()
+        self.assertGreater(self.client._connection_generation, exit_generation)
+        self.assertIs(self.client._quota_cache, cached)
+        self.assertIsNone(self.client._maybe_proactive_rotate_earliest_reset())
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+
+        with mock.patch.object(self.client, "_request", return_value=raw):
+            self.client.get_rate_limits(force=True)
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+    def test_agy_restart_reservation_serializes_job_admission_until_release_or_expiry(self):
+        client = self.client
+        self.assertTrue(client.reserve_agy_restart_window("restart"))
+        self.assertFalse(client.reserve_agy_restart_window("other"))
+        client.release_agy_restart_window("other")
+        with self.assertRaisesRegex(RuntimeError, "AGY Desktop restart"):
+            client.run_with_handoff("codex_ask", lambda: {}, handoff_sec=0)
+        with self.assertRaisesRegex(RuntimeError, "AGY Desktop restart"):
+            client._admit_job(client.get_prefs())
+        client.release_agy_restart_window("restart")
+        client._admit_job(client.get_prefs())
+
+        def runner():
+            self.assertFalse(client.reserve_agy_restart_window("during-job"))
+            client._admit_job(client.get_prefs())
+            self.assertFalse(client.reserve_agy_restart_window("during-turn"))
+            return {"text": "completed"}
+
+        with mock.patch.object(client_module.time, "monotonic", return_value=100):
+            self.assertTrue(client.reserve_agy_restart_window("expiring", ttl_sec=2))
+        with mock.patch.object(client_module.time, "monotonic", return_value=102):
+            client._admit_job(client.get_prefs())
+        self.assertEqual(client.run_with_handoff("codex_ask", runner, handoff_sec=0)["text"], "completed")
+
+    def test_background_quota_refresh_can_switch_when_idle(self):
+        raw = self._configure_proactive()
+        self.client._quota_cache = (time.monotonic() - 61, {"available": False, "account_id": "a"})
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", return_value=raw),
+            mock.patch("codex_mcp.client.threading.Thread") as thread,
+        ):
+            self.assertEqual(self.client.get_rate_limits()["account_id"], "a")
+            self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+            thread.call_args.kwargs["target"]()
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
 
     def test_deferred_rotation_is_discarded_after_account_switch(self):
         self._configure_accounts()
@@ -307,6 +491,31 @@ class TestClientHandoff(unittest.TestCase):
         with mock.patch.object(self.client, "_try_rotate_to_next_healthy_account") as rotate:
             self.client._rotate_after_drain(drained_generation)
         rotate.assert_not_called()
+
+    def test_usage_limit_failover_waits_for_all_turns_and_honors_cooldown(self):
+        self._configure_accounts()
+        self.client._in_flight_turns = 2
+        usage_error = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": False}):
+            handback = self.client._handle_usage_limit_error(usage_error, admitted=True)
+        self.assertIn("once in-flight work clears", str(handback))
+        self.assertEqual(self.client.get_accounts_status()["auto_switch"]["status"], "waiting_idle")
+
+        self.client._rotate_after_drain(self.client._release_turn())
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+        self.client._rotate_after_drain(self.client._release_turn())
+        status = self.client.get_accounts_status()
+        self.assertEqual(status["active_account_id"], "b")
+        self.assertEqual(status["auto_switch"]["status"], "cooldown")
+        self.assertEqual(status["auto_switch"]["last_event"]["trigger"], "quota_blocked")
+
+        self.client.account_pool.update_runtime("a", {"paused": False, "primary_remaining_percent": 80})
+        guard = self.client.evaluate_quota_guard(quota=self._low_quota())
+        self.assertFalse(guard["can_rotate"])
+        status = self.client.get_accounts_status()
+        self.assertEqual(status["active_account_id"], "b")
+        event = status["auto_switch"]["last_event"]
+        self.assertEqual((event["outcome"], event["reason_code"], event["target_account_id"]), ("blocked", "cooldown_active", "a"))
 
     def test_cancelled_jobs_keep_capacity_until_their_workers_exit(self):
         self.client.job_manager = JobManager(max_jobs=2, completed_ttl_sec=0)
@@ -642,7 +851,8 @@ class TestServerDispatch(unittest.TestCase):
             yield json.dumps({**message, "id": "fast"}).encode("utf-8") + b"\n"
             self.assertTrue(fast_ready.wait(5))
 
-        client = SimpleNamespace(
+        client = mock.Mock(
+            spec=CodexAppServerClient,
             job_manager=manager,
             task_status=lambda job_id, wait_sec, request_received_at: manager.wait(job_id, wait_sec),
             run_with_handoff=lambda *args, **kwargs: {"text": "executed"},
@@ -682,7 +892,9 @@ class TestServerDispatch(unittest.TestCase):
             self.assertTrue(rejected.wait(2))
 
         with (
-            mock.patch.object(run_server, "CodexAppServerClient", return_value=SimpleNamespace(shutdown=release.set)),
+            mock.patch.object(
+                run_server, "CodexAppServerClient", return_value=mock.Mock(spec=CodexAppServerClient, shutdown=release.set),
+            ),
             mock.patch.object(run_server, "_dispatch_request", side_effect=dispatch),
             mock.patch.object(run_server, "_write_stdout", side_effect=write),
             mock.patch.object(run_server.sys, "stdin", SimpleNamespace(buffer=lines())),

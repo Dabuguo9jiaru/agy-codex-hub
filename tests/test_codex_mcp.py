@@ -738,7 +738,7 @@ class TestAppServerClient(unittest.TestCase):
 
     def test_quota_disk_cache_and_swr_instant_return(self) -> None:
         cache_path = Path(self.tmp) / "codex-mcp-quota-cache.json"
-        cached = {
+        legacy_cached = {
             "available": True,
             "mode": "chatgpt_official",
             "plan_type": "plus",
@@ -747,8 +747,14 @@ class TestAppServerClient(unittest.TestCase):
             "reset_credits_available": 1,
             "fetched_at": int(time.time()) - 10,
         }
-        cache_path.write_text(json.dumps(cached), encoding="utf-8")
+        cache_path.write_text(json.dumps(legacy_cached), encoding="utf-8")
         self.client._quota_cache_path = cache_path
+        self.client._quota_cache = None
+        self.client._load_quota_disk_cache()
+        self.assertIsNone(self.client._quota_cache)
+
+        cached = {**legacy_cached, "account_id": "default"}
+        cache_path.write_text(json.dumps(cached), encoding="utf-8")
         self.client._quota_cache = None
         self.client._load_quota_disk_cache()
 
@@ -765,6 +771,35 @@ class TestAppServerClient(unittest.TestCase):
 
 
 class TestMcpFramingAndApps(unittest.TestCase):
+    def test_all_tools_declare_open_world_hint(self) -> None:
+        execution_tools = {
+            "codex_ask", "codex_run_task", "codex_start_task",
+            "codex_review", "codex_generate_image",
+        }
+        env = os.environ.copy()
+        env.pop("CODEX_OPEN_WORLD_HINT", None)
+        for enabled in (False, True):
+            if enabled:
+                env["CODEX_OPEN_WORLD_HINT"] = "1"
+            with self.subTest(enabled=enabled):
+                output = subprocess.check_output(
+                    [
+                        sys.executable, "-c",
+                        "import json, run_server; print(json.dumps(run_server.TOOLS))",
+                    ],
+                    cwd=MCP_DIR, env=env, text=True,
+                )
+                tools = json.loads(output)
+                self.assertEqual(
+                    {tool["name"] for tool in tools}, {tool["name"] for tool in run_server.TOOLS},
+                )
+                for tool in tools:
+                    with self.subTest(tool=tool["name"]):
+                        self.assertIs(
+                            tool["annotations"]["openWorldHint"],
+                            enabled and tool["name"] in execution_tools,
+                        )
+
     def test_initialize_tools_and_resources(self) -> None:
         dummy_client = mock.MagicMock()
         init_res = run_server.handle_message(
@@ -813,6 +848,10 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_app_accounts_remove",
                 "codex_app_models",
                 "codex_app_threads",
+                "codex_app_agy_overview",
+                "codex_app_agy_refresh_quota",
+                "codex_app_agy_switch_account",
+                "codex_app_agy_set_auto_switch",
             ],
         )
         self.assertNotIn("_meta", by_name["codex_ask"])
@@ -821,13 +860,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertNotIn("_meta", by_name["codex_task_status"])
         self.assertEqual(by_name["codex_open_monitor"]["_meta"]["ui"]["resourceUri"], run_server.DASHBOARD_URI)
         self.assertEqual(
-            [ep["type"] for ep in by_name["codex_open_monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
-            ["global"],
+            by_name["codex_open_monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            [{"type": "global", "title": "AGY-Codex Hub"}],
         )
         self.assertEqual(by_name["codex_open_status"]["_meta"]["ui"]["resourceUri"], run_server.SIDEBAR_URI)
         self.assertEqual(
-            [ep["type"] for ep in by_name["codex_open_status"]["_meta"]["com.google.antigravity/ui"]["entrypoints"]],
-            ["aux_pane"],
+            by_name["codex_open_status"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            [{"type": "aux_pane", "title": "AGY-Codex Status"}],
         )
         self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
         self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
@@ -846,6 +885,10 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "codex_app_accounts_import",
             "codex_app_accounts_switch",
             "codex_app_accounts_remove",
+            "codex_app_agy_overview",
+            "codex_app_agy_refresh_quota",
+            "codex_app_agy_switch_account",
+            "codex_app_agy_set_auto_switch",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
@@ -855,7 +898,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
-                "tibo_monitor_enabled", "account_rotation_enabled", "codex_accounts",
+                "tibo_monitor_enabled", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
                 "orchestration_note", "reset_credit_policy",
                 "codex_enabled", "session_key", "reset_session_override",
             },
@@ -863,8 +906,12 @@ class TestMcpFramingAndApps(unittest.TestCase):
         set_prefs_schema = by_name["codex_app_set_prefs"]["inputSchema"]["properties"]
         self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
         self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
+        self.assertEqual(set_prefs_schema["account_proactive_earliest_reset"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
+        consume_schema = by_name["codex_app_consume_reset_credit"]["inputSchema"]
+        self.assertEqual(consume_schema["properties"]["expected_account_id"], {"type": "string"})
+        self.assertFalse(consume_schema["additionalProperties"])
         session_key_schema = {"type": "string"}
         self.assertEqual(by_name["codex_app_get_prefs"]["inputSchema"]["properties"], {
             "session_key": session_key_schema,
@@ -895,6 +942,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         )
         uris = [r["uri"] for r in res_list["resources"]]
         self.assertEqual(uris, [run_server.SIDEBAR_URI, run_server.DASHBOARD_URI])
+        self.assertEqual([r["name"] for r in res_list["resources"]], ["AGY-Codex Status", "AGY-Codex Hub"])
 
     def test_app_tools_dispatch_and_format_output(self) -> None:
         client = mock.Mock()
@@ -952,8 +1000,10 @@ class TestMcpFramingAndApps(unittest.TestCase):
             ),
             (
                 "codex_app_consume_reset_credit",
-                {"credit_id": "credit-1", "idempotency_key": "request-1"},
-                mock.call.consume_reset_credit(credit_id="credit-1", idempotency_key="request-1"),
+                {"credit_id": "credit-1", "idempotency_key": "request-1", "expected_account_id": "account-a"},
+                mock.call.consume_reset_credit(
+                    credit_id="credit-1", idempotency_key="request-1", expected_account_id="account-a",
+                ),
             ),
         ):
             with self.subTest(name=name):

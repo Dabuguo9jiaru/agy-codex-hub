@@ -5,6 +5,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import sys
@@ -13,6 +14,8 @@ import time
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
+from codex_mcp.agy_bridge import AgyBridge, RestartRelease
+from codex_mcp.agy_tools import METHODS as AGY_METHODS, TOOLS as AGY_TOOLS, call_tool as call_agy_tool
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, validate_session_key
 from codex_mcp.routing import EXECUTION_TRACKS, get_routing_policy
 from codex_mcp.updater import apply_update, check_for_updates
@@ -38,14 +41,14 @@ FAST_TOOLS = {
 RESOURCES: list[dict[str, Any]] = [
     {
         "uri": SIDEBAR_URI,
-        "name": "Codex Execution Status",
+        "name": "AGY-Codex Status",
         "description": "Minimalist right-pane execution monitor showing live 4-state morphing particle orb, progress, and step checklist.",
         "mimeType": MIME_MCP_APP,
         "_meta": {"ui": {"prefersBorder": False}},
     },
     {
         "uri": DASHBOARD_URI,
-        "name": "Codex Monitor",
+        "name": "AGY-Codex Hub",
         "description": "Full global dashboard for local official Codex quota (5h/weekly), token telemetry, 7-day trends, history, and threads.",
         "mimeType": MIME_MCP_APP,
         "_meta": {"ui": {"prefersBorder": False}},
@@ -67,7 +70,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
     },
     {
@@ -99,7 +101,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": True,
         },
     },
     {
@@ -153,7 +154,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "openWorldHint": True,
         },
     },
     {
@@ -205,7 +205,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "openWorldHint": True,
         },
     },
     {
@@ -243,7 +242,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": True,
         },
     },
     {
@@ -275,7 +273,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "openWorldHint": True,
         },
     },
     {
@@ -293,7 +290,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
     },
     {
@@ -310,7 +306,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": True,
-            "openWorldHint": False,
         },
     },
     {
@@ -328,7 +323,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
     },
     {
@@ -344,13 +338,12 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
         "_meta": {
             "ui": {"resourceUri": DASHBOARD_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "global", "title": "Codex Monitor"},
+                    {"type": "global", "title": "AGY-Codex Hub"},
                 ]
             },
         },
@@ -370,13 +363,12 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
         "_meta": {
             "ui": {"resourceUri": SIDEBAR_URI},
             "com.google.antigravity/ui": {
                 "entrypoints": [
-                    {"type": "aux_pane", "title": "Codex Status"},
+                    {"type": "aux_pane", "title": "AGY-Codex Status"},
                 ]
             },
         },
@@ -396,7 +388,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -411,7 +402,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": False,
             "destructiveHint": True,
-            "openWorldHint": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -429,7 +419,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -447,7 +436,6 @@ TOOLS: list[dict[str, Any]] = [
         "annotations": {
             "readOnlyHint": True,
             "destructiveHint": False,
-            "openWorldHint": False,
         },
         "_meta": {"ui": {"visibility": ["app"]}},
     },
@@ -476,6 +464,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "credit_id": {"type": "string"},
                 "idempotency_key": {"type": "string"},
+                "expected_account_id": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -629,6 +618,24 @@ TOOLS: list[dict[str, Any]] = [
 for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
     public_tool = next(tool for tool in TOOLS if tool["name"] == public_name)
     TOOLS.append({**public_tool, "name": app_name, "_meta": {"ui": {"visibility": ["app"]}}})
+TOOLS.extend(AGY_TOOLS)
+
+
+def _default_open_world_hint() -> bool:
+    return os.environ.get("CODEX_OPEN_WORLD_HINT", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _apply_default_tool_annotations(tools: list[dict[str, Any]]) -> None:
+    execution_tools = HANDOFF_TOOLS | {"codex_start_task"}
+    open_world = _default_open_world_hint()
+    for tool in tools:
+        tool["annotations"] = {
+            **tool.get("annotations", {}),
+            "openWorldHint": open_world and tool["name"] in execution_tools,
+        }
+
+
+_apply_default_tool_annotations(TOOLS)
 
 
 _STDOUT_LOCK = threading.Lock()
@@ -637,8 +644,14 @@ _STDOUT_LOCK = threading.Lock()
 def _write_stdout(message: dict[str, Any]) -> None:
     payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
     with _STDOUT_LOCK:
-        sys.stdout.buffer.write(payload)
-        sys.stdout.buffer.flush()
+        output = sys.stdout.buffer
+        remaining = memoryview(payload)
+        while remaining:
+            written = output.write(remaining)
+            if not written:
+                raise BrokenPipeError("MCP stdout write made no progress.")
+            remaining = remaining[written:]
+        output.flush()
 
 
 def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
@@ -1012,7 +1025,8 @@ def _call_tool(
         return client.use_reset_credit(**kwargs)
     if name == "codex_app_consume_reset_credit":
         return client.consume_reset_credit(
-            credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key")
+            credit_id=args.get("credit_id"), idempotency_key=args.get("idempotency_key"),
+            expected_account_id=args.get("expected_account_id"),
         )
     if name == "codex_app_tibo_status":
         return client.get_tibo_reset_status(force=_optional_bool(args, "force"))
@@ -1082,6 +1096,7 @@ def _call_tool(
 
 def handle_message(
     client: CodexAppServerClient, message: dict[str, Any], *, request_received_at: float | None = None,
+    agy_bridge: AgyBridge | None = None, restart_releases: list[RestartRelease] | None = None,
 ) -> dict[str, Any]:
     method = message.get("method")
     params = message.get("params") or {}
@@ -1115,6 +1130,21 @@ def handle_message(
         }
     if method == "tools/call":
         name = params.get("name")
+        if isinstance(name, str) and name in AGY_METHODS:
+            try:
+                result, release = call_agy_tool(
+                    name, params.get("arguments", {}), busy=client.has_active_codex_work(), bridge=agy_bridge,
+                )
+            except ValueError:
+                return {"isError": True, "content": [{"type": "text", "text": "Invalid AGY tool arguments."}]}
+            except Exception:
+                return {"isError": True, "content": [{"type": "text", "text": "AGY tool unavailable."}]}
+            if release is not None:
+                if restart_releases is None:
+                    agy_bridge.finish_restart(release, go=False)
+                    return {"isError": True, "content": [{"type": "text", "text": "AGY restart could not be delivered."}]}
+                restart_releases.append(release)
+            return result
         args = params.get("arguments") or {}
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
@@ -1151,17 +1181,28 @@ def handle_message(
 
 def _dispatch_request(
     client: CodexAppServerClient, message: dict[str, Any], request_received_at: float | None = None,
+    agy_bridge: AgyBridge | None = None,
 ) -> None:
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    releases: list[RestartRelease] = []
     try:
-        reply["result"] = handle_message(client, message, request_received_at=request_received_at)
+        reply["result"] = handle_message(
+            client, message, request_received_at=request_received_at,
+            agy_bridge=agy_bridge, restart_releases=releases,
+        )
     except LookupError as exc:
         reply["error"] = {"code": -32601, "message": str(exc)}
     except ValueError as exc:
         reply["error"] = {"code": -32602, "message": str(exc)}
     except Exception as exc:
         reply["error"] = {"code": -32603, "message": f"CodexMCP internal error: {exc}"}
-    _write_stdout(reply)
+    flushed = False
+    try:
+        _write_stdout(reply)
+        flushed = "result" in reply
+    finally:
+        for release in releases:
+            agy_bridge.finish_restart(release, go=flushed)
 
 
 def _uses_fast_lane(message: dict[str, Any]) -> bool:
@@ -1203,12 +1244,21 @@ def main(argv: list[str] | None = None) -> int:
 
     handoff_workers = 8
     handoff_slots = threading.BoundedSemaphore(handoff_workers)
+    agy_workers = 2
+    agy_slots = threading.BoundedSemaphore(agy_workers)
+    agy_bridge = AgyBridge(
+        client.has_active_codex_work,
+        reserve_restart=client.reserve_agy_restart_window,
+        release_restart=client.release_agy_restart_window,
+    )
     with (
         ThreadPoolExecutor(max_workers=6, thread_name_prefix="mcp-fast") as fast_pool,
         ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-work") as work_pool,
         ThreadPoolExecutor(max_workers=handoff_workers, thread_name_prefix="mcp-handoff") as handoff_pool,
+        ThreadPoolExecutor(max_workers=agy_workers, thread_name_prefix="mcp-agy") as agy_pool,
     ):
         try:
+            agy_bridge.start_background()
             for raw_line in sys.stdin.buffer:
                 request_received_at = time.monotonic()
                 line = raw_line.strip()
@@ -1232,7 +1282,18 @@ def main(argv: list[str] | None = None) -> int:
                 if message.get("method") == "tools/call":
                     params = message.get("params")
                     name = params.get("name") if isinstance(params, dict) else None
-                    if isinstance(name, str) and name in HANDOFF_TOOLS:
+                    if isinstance(name, str) and name in AGY_METHODS:
+                        if agy_slots.acquire(blocking=False):
+                            future = agy_pool.submit(_dispatch_request, client, message, request_received_at, agy_bridge)
+                            future.add_done_callback(lambda _: agy_slots.release())
+                        else:
+                            _write_stdout({
+                                "jsonrpc": "2.0", "id": message["id"],
+                                "result": {"isError": True, "content": [{
+                                    "type": "text", "text": "AGY lane is full. Retry shortly.",
+                                }]},
+                            })
+                    elif isinstance(name, str) and name in HANDOFF_TOOLS:
                         if not handoff_slots.acquire(blocking=False):
                             _write_stdout({
                                 "jsonrpc": "2.0", "id": message["id"],
@@ -1249,7 +1310,10 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     _dispatch_request(client, message, request_received_at)
         finally:
-            client.shutdown()
+            try:
+                agy_bridge.close()
+            finally:
+                client.shutdown()
     return 0
 
 

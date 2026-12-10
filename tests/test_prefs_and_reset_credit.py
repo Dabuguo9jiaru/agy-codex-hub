@@ -117,6 +117,23 @@ class TestPreferences(ClientTestCase):
                 self.assertEqual(self.client.get_prefs()["sidebar_default_view"], view)
                 self.assertEqual(self.client.get_prefs(session_key=key)["sidebar_default_view"], view)
 
+    def test_proactive_auto_switch_preference_is_global_and_survives_master_disable(self) -> None:
+        for version in (1, 2, 3):
+            with self.subTest(version=version):
+                self.prefs_path.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+                self.assertIs(self.client.get_prefs()["account_rotation_enabled"], True)
+                self.assertIs(self.client.get_prefs()["account_proactive_earliest_reset"], False)
+        self.client.set_prefs({"account_proactive_earliest_reset": True})
+        self.client.set_prefs({"account_rotation_enabled": False})
+        prefs = read_prefs(self.prefs_path, session_key="chat:one")
+        self.assertIs(prefs["account_rotation_enabled"], False)
+        self.assertIs(prefs["account_proactive_earliest_reset"], True)
+        with self.assertRaisesRegex(ValueError, "globally"):
+            self.client.set_prefs({"account_proactive_earliest_reset": False}, session_key="chat:one")
+        with self.assertRaises(ValueError):
+            self.client.set_prefs({"account_proactive_earliest_reset": 1})
+        self.assertIs(self.client.get_prefs()["account_proactive_earliest_reset"], True)
+
     def test_v1_preferences_migrate_in_memory_and_are_saved_as_v3(self) -> None:
         for version, tiers, expected in (
             ({}, {
@@ -814,6 +831,23 @@ class TestResetCredits(ClientTestCase):
                     mock.call.refresh(force=True),
                 ])
 
+    def test_manual_consume_rejects_switch_after_confirmation(self) -> None:
+        self.client.set_prefs({"codex_accounts": [
+            {"id": aid, "label": aid, "codex_home": str(self.root)} for aid in ("a", "b")
+        ]})
+        confirmed_account = self.client.switch_account("a")["active_account"]["id"]
+        self.client.switch_account("b")
+        with self.assertRaisesRegex(ValueError, "Active Codex account changed"):
+            self.client.consume_reset_credit(expected_account_id=confirmed_account)
+        self.client.ensure_started.assert_not_called()
+        self.rpc.assert_not_called()
+        self.refresh.assert_not_called()
+
+        self.rpc.side_effect = None
+        self.rpc.return_value = {"outcome": "reset"}
+        self.assertTrue(self.client.consume_reset_credit(expected_account_id="b")["ok"])
+        self.rpc.assert_called_once()
+
     def test_automatic_use_hard_checks_block_rpc(self) -> None:
         cases = (
             ("allow_model_auto_use", {"allow_model_auto_use": False}, {}),
@@ -1260,6 +1294,131 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.enterContext(mock.patch("codex_mcp.client.time.time", return_value=NOW))
         self.enterContext(mock.patch("codex_mcp.account_pool.time.time", return_value=NOW))
 
+    def test_auto_switch_ranks_resets_then_balances_priority_and_round_robin(self) -> None:
+        auth_home = self.root / "auth-home"
+        auth_home.mkdir()
+        (auth_home / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
+        accounts = [
+            {"id": aid, "label": aid, "codex_home": str(auth_home), "priority": priority}
+            for aid, priority in (("a", 1), ("b", 1), ("c", 2))
+        ]
+        self.client.set_prefs({"codex_accounts": accounts})
+        self.client.switch_account("a")
+        pool = self.client.account_pool
+        late = {
+            "primary_remaining_percent": 90, "secondary_remaining_percent": 90,
+            "resets_at": NOW + 600, "secondary_resets_at": NOW + 1800,
+        }
+        early = {
+            "primary_remaining_percent": 30, "secondary_remaining_percent": 30,
+            "resets_at": NOW + 1200, "secondary_resets_at": NOW + 1500,
+        }
+        pool.update_runtime("b", late)
+        pool.update_runtime("c", early)
+        for key, reason, selected_id in (
+            ("secondary_resets_at", "earliest_weekly_reset", "c"),
+            ("resets_at", "earliest_five_hour_reset", "b"),
+            ("secondary_remaining_percent", "highest_weekly_balance", "b"),
+            ("primary_remaining_percent", "highest_five_hour_balance", "b"),
+            (None, "priority", "b"),
+        ):
+            with self.subTest(reason=reason):
+                candidate = pool.pick_auto_switch_candidate(accounts)
+                self.assertEqual((candidate["id"], candidate["selection_reason"]), (selected_id, reason))
+                if key:
+                    pool.update_runtime("c", {key: late[key]})
+
+        pool.update_runtime("c", early)
+        self.assertEqual(self.client.rotate_next_account()["active_account"]["id"], "b")
+        self.client.switch_account("a")
+        self.assertEqual(self.client.switch_to_best_account()["active_account"]["id"], "b")
+        self.client.switch_account("a")
+        pool.update_runtime("c", late)
+        accounts[2]["priority"] = 1
+        tied = pool.pick_auto_switch_candidate(accounts)
+        self.assertEqual((tied["id"], tied["selection_reason"]), ("b", "pool_order"))
+        self.assertEqual(pool.pick_auto_switch_candidate(accounts, exclude_ids={"b"})["selection_reason"], "only_candidate")
+
+        # With both reset timestamps past or missing, the effective balances break ties.
+        pool.update_runtime("b", {
+            "primary_remaining_percent": 80, "secondary_remaining_percent": 80,
+            "resets_at": None, "secondary_resets_at": None,
+        })
+        pool.update_runtime("c", {
+            "primary_remaining_percent": 0, "secondary_remaining_percent": 80,
+            "resets_at": NOW - 1, "secondary_resets_at": None, "last_checked_at": NOW - 2,
+        })
+        candidate = pool.pick_auto_switch_candidate(accounts)
+        self.assertEqual((candidate["id"], candidate["selection_reason"]), ("c", "highest_five_hour_balance"))
+        pool.update_runtime("c", {
+            "secondary_remaining_percent": 20, "secondary_resets_at": NOW - 1,
+        })
+        candidate = pool.pick_auto_switch_candidate(accounts)
+        self.assertEqual((candidate["id"], candidate["selection_reason"]), ("c", "highest_weekly_balance"))
+
+    def test_auto_switch_preserves_weekly_exhaustion_and_requires_five_hour_evidence(self) -> None:
+        (self.root / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
+        accounts = [{"id": aid, "codex_home": str(self.root)} for aid in ("a", "b")]
+        pool = self.client.account_pool
+        pool.set_active_account("a", accounts)
+        primary = {
+            "primary_remaining": 90, "primary_used": 10, "resets_at": NOW + 300,
+            "plan_type": "plus", "paused": False, "reason": None,
+        }
+        pool.record_account_quota("b", **primary, secondary_remaining=0, secondary_resets_at=NOW + 600)
+        pool.record_account_quota("b", **primary, secondary_remaining=None)
+        self.assertEqual(pool.get_runtime("b")["secondary_remaining_percent"], 0)
+        self.assertIsNone(pool.pick_auto_switch_candidate(accounts))
+        self.assertIsNone(pool.pick_auto_switch_candidate(accounts, now_ts=NOW + 601))
+
+        pool.record_account_quota("b", **primary, secondary_remaining=30, secondary_resets_at=NOW + 1000)
+        self.assertEqual(pool.pick_auto_switch_candidate(accounts)["id"], "b")
+        pool.update_runtime("b", {"primary_remaining_percent": None, "resets_at": None})
+        self.assertIsNone(pool.pick_auto_switch_candidate(accounts))
+        pool.update_runtime("b", {"primary_remaining_percent": 5})
+        self.assertIsNone(pool.pick_auto_switch_candidate(accounts))
+        pool.update_runtime("b", {"primary_remaining_percent": None, "resets_at": NOW - 1, "paused": True})
+        self.assertEqual(pool.pick_auto_switch_candidate(accounts)["id"], "b")
+        pool.update_runtime("b", {"primary_reset_trusted": False})
+        self.assertIsNone(pool.pick_auto_switch_candidate(accounts))
+
+    def test_auto_switch_status_always_includes_settings_and_persists_last_event(self) -> None:
+        pool = self.client.account_pool
+        self.assertEqual(pool.build_status(None, rotation_enabled=True)["auto_switch"], {
+            "enabled": True, "proactive_earliest_reset": False, "status": "blocked_no_candidates",
+            "reason_code": "no_eligible_candidates", "cooldown_until": None, "next_candidate": None,
+            "last_event": None,
+        })
+        self.assertEqual(pool.build_status(None, rotation_enabled=False)["auto_switch"]["status"], "disabled")
+        (self.root / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
+        accounts = [{"id": aid, "codex_home": str(self.root)} for aid in ("a", "b")]
+        pool.set_active_account("a", accounts)
+        pool.update_runtime("b", {
+            "primary_remaining_percent": 90, "secondary_remaining_percent": 75,
+            "resets_at": NOW + 300, "secondary_resets_at": NOW + 600,
+        })
+        watching = pool.build_status(accounts, rotation_enabled=True)["auto_switch"]
+        self.assertEqual(watching["status"], "watching")
+        self.assertEqual(watching["next_candidate"], {
+            "account_id": "b", "label": "b", "email": None, "weekly_resets_at": NOW + 600,
+            "five_hour_resets_at": NOW + 300, "selection_reason": "only_candidate",
+        })
+        waiting = pool.build_status(accounts, rotation_enabled=True, pending_rotation=True, in_flight_turns=1)
+        self.assertEqual(waiting["auto_switch"]["status"], "waiting_idle")
+        pool.record_auto_switch_event("quota_blocked", "blocked", "no_eligible_candidates")
+        pool.mark_auto_rotated(now_ts=NOW)
+        reloaded_pool = type(pool)(pool._path)
+        cooldown = reloaded_pool.build_status(accounts, rotation_enabled=True)["auto_switch"]
+        self.assertEqual(cooldown["status"], "cooldown")
+        self.assertEqual(cooldown["cooldown_until"], NOW + 60)
+        self.assertEqual(cooldown["last_event"], {
+            "trigger": "quota_blocked", "at": NOW, "target_account_id": None, "target_label": None,
+            "target_email": None, "outcome": "blocked", "reason_code": "no_eligible_candidates",
+        })
+        recovered = reloaded_pool.build_status(accounts, rotation_enabled=True, now_ts=NOW + 60)["auto_switch"]
+        self.assertEqual(recovered["status"], "watching")
+        self.assertIsNone(recovered["cooldown_until"])
+
     def test_5_percent_keeps_running_turn_and_withdraws_queued_job_to_antigravity(self) -> None:
         reset_ts = NOW + 7200
         self.client._jobs["job-running"] = {
@@ -1348,6 +1507,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         })
         self.client.switch_account("acc-1")
         self.assertEqual(self.client._build_env().get("CODEX_HOME"), str(acc1_dir))
+        self.client.account_pool.update_runtime("acc-2", {"primary_remaining_percent": 50})
 
         # Trigger 5% on acc-1 -> guard marks acc-1 paused & ready to rotate to acc-2!
         reset_ts = NOW + 7200
