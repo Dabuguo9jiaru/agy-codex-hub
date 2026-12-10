@@ -180,6 +180,47 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
 
 
 class TestTelemetryStore(unittest.TestCase):
+    def test_active_calls_sort_by_latest_activity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            store = codex_client.TelemetryStore(path=Path(tmp) / "telemetry.jsonl")
+            call_fields = {
+                "tool": "codex_ask",
+                "model": "gpt-6.1-sol",
+                "reasoning_effort": "low",
+                "sandbox": "read-only",
+                "cwd": tmp,
+            }
+
+            def assert_order(*call_ids: str) -> None:
+                active_calls = store.get_snapshot()["active_calls"]
+                self.assertEqual([call["call_id"] for call in active_calls], list(call_ids))
+                for call in active_calls:
+                    self.assertNotIn("last_activity_mono", call)
+                    self.assertNotIn("started_mono", call)
+
+            with mock.patch("codex_mcp.telemetry.time.monotonic", return_value=10.0) as clock:
+                call_a = store.start_call(**call_fields, prompt="Call A")
+                clock.return_value = 11.0
+                call_b = store.start_call(**call_fields, prompt="Call B")
+                assert_order(call_b, call_a)
+
+                clock.return_value = 12.0
+                store.record_step(call_a, "thinking", "Thinking")
+                assert_order(call_a, call_b)
+
+                clock.return_value = 13.0
+                store.update_call(call_b, progress_note="Working")
+                assert_order(call_b, call_a)
+
+                clock.return_value = 14.0
+                store.record_step(call_a, "thinking", "Reviewing")
+                assert_order(call_a, call_b)
+
+                clock.return_value = 15.0
+                store.record_step(call_a, "thinking", "Tie step A")
+                store.record_step(call_b, "thinking", "Tie step B")
+                assert_order(call_b, call_a)
+
     def test_daily_trend_and_p95_use_all_history(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "telemetry.jsonl"
@@ -969,6 +1010,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             for value in ("false", 0, None, False, True):
                 with self.subTest(tool=tool, value=value):
                     client = mock.Mock()
+                    client.run_with_handoff = lambda _tool, runner, **_kwargs: runner()
                     operation = getattr(client, method)
                     operation.return_value = {}
                     result = run_server.handle_message(client, {
@@ -1000,6 +1042,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
 
     def test_resources_read_and_structured_content(self) -> None:
         dummy_client = mock.MagicMock()
+        dummy_client.run_with_handoff = lambda _tool, runner, **_kwargs: runner()
         dummy_client.ask.return_value = {
             "status": "completed",
             "thread_id": "th-9",

@@ -562,6 +562,98 @@ export function extractToolError(toolResult: any, caught?: unknown): string | nu
   return null;
 }
 
+export interface ConfirmDialogOptions {
+  title: string;
+  message: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  tone?: "danger" | "warn" | "primary";
+}
+
+let activeConfirmDialog: HTMLDialogElement | null = null;
+let confirmDialogSeq = 0;
+
+export function confirmDialog(options: ConfirmDialogOptions): Promise<boolean> {
+  if (activeConfirmDialog) return Promise.resolve(false);
+  const prevFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const seq = ++confirmDialogSeq;
+  const titleId = `fg-confirm-title-${seq}`;
+  const msgId = `fg-confirm-msg-${seq}`;
+  const dialog = document.createElement("dialog");
+  dialog.className = "fg-confirm-dialog";
+  dialog.setAttribute("aria-modal", "true");
+  dialog.setAttribute("aria-labelledby", titleId);
+  dialog.setAttribute("aria-describedby", msgId);
+  const confirmClass = options.tone === "primary" ? "btn btn-primary" : "btn btn-danger";
+  const confirmText = options.confirmLabel || t("sbConfirmYes");
+  const cancelText = options.cancelLabel || t("sbConfirmNo");
+
+  dialog.innerHTML = `<div class="fg-confirm-card">
+    <div class="fg-confirm-head">
+      <h3 class="fg-confirm-title" id="${titleId}">${escapeHtml(options.title)}</h3>
+      <button type="button" class="fg-confirm-close" data-dialog-action="cancel" aria-label="${escapeHtml(cancelText)}">×</button>
+    </div>
+    <p class="fg-confirm-msg" id="${msgId}">${escapeHtml(options.message)}</p>
+    <div class="fg-confirm-foot">
+      <button type="button" class="btn btn-subtle" data-dialog-action="cancel">${escapeHtml(cancelText)}</button>
+      <button type="button" class="${confirmClass}" data-dialog-action="confirm">${escapeHtml(confirmText)}</button>
+    </div>
+  </div>`;
+
+  activeConfirmDialog = dialog;
+  document.body.appendChild(dialog);
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const finish = (confirmed: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (activeConfirmDialog === dialog) activeConfirmDialog = null;
+      try {
+        if (dialog.open) dialog.close();
+      } catch {
+        // Ignore close errors in restricted frames.
+      }
+      dialog.remove();
+      if (prevFocus && prevFocus.isConnected && !prevFocus.hasAttribute("disabled")) {
+        try {
+          prevFocus.focus();
+        } catch {
+          // Ignore focus errors.
+        }
+      }
+      resolve(confirmed);
+    };
+
+    dialog.addEventListener("close", () => finish(false));
+    dialog.addEventListener("cancel", (ev) => {
+      ev.preventDefault();
+      finish(false);
+    });
+    dialog.addEventListener("click", (ev) => {
+      if (ev.target === dialog) {
+        finish(false);
+        return;
+      }
+      const target = ev.target instanceof HTMLElement ? ev.target.closest<HTMLElement>("[data-dialog-action]") : null;
+      if (!target) return;
+      finish(target.dataset.dialogAction === "confirm");
+    });
+
+    try {
+      if (typeof dialog.showModal === "function") {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute("open", "");
+      }
+    } catch {
+      dialog.setAttribute("open", "");
+    }
+    const cancelBtn = dialog.querySelector<HTMLButtonElement>('[data-dialog-action="cancel"]:not(.fg-confirm-close)');
+    cancelBtn?.focus();
+  });
+}
+
 export function renderLangButton(): string {
   const lang = getLang();
   return `<button type="button" class="btn btn-subtle" data-toggle-lang aria-label="Switch language">${ICONS.globe}<span>${lang === "zh" ? "EN" : "中文"}</span></button>`;
@@ -814,6 +906,27 @@ export function syncResetScenariosFromDom(
   });
 }
 
+export function formatQuotaWindowShort(windowMinutes?: number | null, fallback = ""): string {
+  if (typeof windowMinutes !== "number" || !Number.isFinite(windowMinutes) || windowMinutes <= 0) {
+    return fallback;
+  }
+  const mins = Math.round(windowMinutes);
+  if (mins >= 2880 && mins % 1440 === 0) return `${mins / 1440}d`;
+  if (mins % 60 === 0) return `${mins / 60}h`;
+  return `${mins}m`;
+}
+
+export function formatQuotaWindowTitle(windowMinutes?: number | null, fallbackLabel = ""): string {
+  if (typeof windowMinutes !== "number" || !Number.isFinite(windowMinutes) || windowMinutes <= 0) {
+    return fallbackLabel;
+  }
+  const mins = Math.round(windowMinutes);
+  if (mins === 300) return t("quota5h");
+  if (mins === 10080) return t("quotaWeekly");
+  const short = formatQuotaWindowShort(mins, "");
+  return getLang() === "zh" ? `${short} 额度窗口` : `${short} Quota Window`;
+}
+
 function formatCompactCountdown(resetsAt?: number | null): string {
   if (!resetsAt || !Number.isFinite(resetsAt)) return "";
   const diff = Math.max(0, Math.floor(resetsAt - Date.now() / 1000));
@@ -911,10 +1024,18 @@ export function renderAccountPoolPanel(
           ? t("accPassiveHint", { time: syncAge })
           : t("accNeverSynced");
 
+      const pWinLabel = formatQuotaWindowShort(
+        isActive ? liveQ?.primary?.window_minutes : null,
+        t("accWindow5h"),
+      );
+      const sWinLabel = formatQuotaWindowShort(
+        isActive ? liveQ?.secondary?.window_minutes : null,
+        t("accWindow7d"),
+      );
       const statusPill = acc.paused && !pEstReset
         ? `<span class="pill pill-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
         : acc.weekly_exhausted && !sEstReset
-          ? `<span class="pill pill-err">7d 0%</span>`
+          ? `<span class="pill pill-err">${escapeHtml(sWinLabel)} 0%</span>`
           : !acc.has_auth
             ? `<span class="pill pill-run">${escapeHtml(t("accNoAuthTag"))}</span>`
             : "";
@@ -953,8 +1074,8 @@ export function renderAccountPoolPanel(
           </div>
         </div>
         <div class="acc-quota-grid">
-          ${renderAccQuotaMiniBox(t("accWindow5h"), pRem, pResets, pEstReset)}
-          ${renderAccQuotaMiniBox(t("accWindow7d"), sRem, sResets, sEstReset)}
+          ${renderAccQuotaMiniBox(pWinLabel, pRem, pResets, pEstReset)}
+          ${renderAccQuotaMiniBox(sWinLabel, sRem, sResets, sEstReset)}
         </div>
         <div class="acc-card-foot">
           <span class="acc-sync-meta">${escapeHtml(syncLabel)}</span>
@@ -1910,4 +2031,29 @@ html, body {
   font-family: var(--fg-sans); font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); cursor: pointer;
 }
 .tibo-link-btn:hover { text-decoration: underline; }
+.fg-confirm-dialog {
+  padding: 0; border: 0; background: transparent; color: var(--fg-text);
+  max-width: min(380px, calc(100vw - 24px)); width: 100%;
+  margin: auto; overflow: visible;
+}
+.fg-confirm-dialog::backdrop {
+  background: rgba(15, 23, 42, 0.45);
+  backdrop-filter: blur(4px);
+}
+.fg-confirm-card {
+  display: grid; gap: 11px; padding: 15px 16px; border-radius: 13px;
+  background: var(--fg-surface); border: 1px solid var(--fg-border-strong);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
+  font-family: var(--fg-sans);
+}
+.fg-confirm-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.fg-confirm-title { margin: 0; font-size: 13.5px; font-weight: 650; color: var(--fg-text); }
+.fg-confirm-close {
+  width: 24px; height: 24px; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-subtle); font-size: 16px; line-height: 1;
+  cursor: pointer; display: grid; place-items: center;
+}
+.fg-confirm-close:hover { background: var(--fg-surface-2); color: var(--fg-text); }
+.fg-confirm-msg { margin: 0; font-size: 12px; line-height: 1.55; color: var(--fg-muted); overflow-wrap: anywhere; }
+.fg-confirm-foot { display: flex; justify-content: flex-end; gap: 7px; padding-top: 4px; }
 `;

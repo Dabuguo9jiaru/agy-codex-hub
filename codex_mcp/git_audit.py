@@ -13,6 +13,8 @@ import stat
 import subprocess
 from typing import Any
 
+from .proc import NON_INTERACTIVE_GIT_ENV, run_noninteractive
+
 
 _MAX_HASH_BYTES = 2 * 1024 * 1024
 _FileFingerprint = tuple[int, int, str | None]
@@ -21,14 +23,10 @@ _GitStatusMap = dict[str, tuple[str, _FileFingerprint | None]]
 
 def _run_git(cwd: str, args: list[str], timeout_sec: float = 10.0) -> subprocess.CompletedProcess[str] | None:
     try:
-        return subprocess.run(
-            ["git", "-C", cwd, *args],
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
+        return run_noninteractive(
+            ["git", "-c", "core.askPass=", "-C", cwd, *args],
             timeout=timeout_sec,
-            check=False,
+            extra_env=NON_INTERACTIVE_GIT_ENV,
         )
     except (OSError, subprocess.SubprocessError):
         return None

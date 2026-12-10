@@ -4,6 +4,42 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.4.2] - 2026-12-10
+
+### 新增与架构加固
+- **统一任务运行时与 140s MCP 软超时交接（`codex_mcp/jobs.py`、`codex_mcp/client.py`、`run_server.py`）**：
+  - 将 `codex_ask`、`codex_run_task`、`codex_review`、`codex_generate_image` 与 `codex_start_task` 全部收敛至有界 `JobManager`，同步调用超过 140s（支持 `CODEX_MCP_HANDOFF_SEC` 覆写）自动无损软交接为后台任务，彻底避免 Antigravity 宿主 180s 硬超时丢结果。
+  - `codex_task_status(job_id, wait_sec=0)` 支持事件驱动零忙等长轮询（上限 140s），并扩展 `_bound_structured_content` 对嵌套 `result.text` / `result.diff_stat` 进行体积裁剪。
+  - 修复 5h 额度守卫、账号自动轮换与迟到 `turn/start` 响应的并发竞态；`run_server.py` 拆分快通道 / 软交接通道 / 工作通道，防止长任务或长轮询饿死侧边栏与监控面板，stdin EOF 时优雅唤醒等待者。
+- **统一非交互子进程封装与静态门禁（`codex_mcp/proc.py`、`tests/test_proc_and_hygiene.py`）**：
+  - `git_audit.py`、`updater.py`、`discovery.py` 全量迁移至 `run_noninteractive()`（强制 `stdin=DEVNULL`、Windows `CREATE_NO_WINDOW`、Git 禁用终端/GCM/AskPass 交互提示、Windows PowerShell AppX 探测强制 UTF-8 输出），并通过静态 AST 门禁防止未来绕过。
+- **自动 GitHub Release 工作流（`.github/workflows/release.yml`）**：
+  - 推送 `v*` 标签或手动触发时，自动执行全量单测与 UI 产物一致性校验，从 `CHANGELOG.md` 提取对应版本说明（兼容双语及缺失回退）自动发布 GitHub Release。
+
+### 体验优化
+- **沙箱安全 `<dialog>` 确认弹窗（`ui/src/shared.ts`、`ui/src/dashboard.ts`）**：替换「清空历史」与「重置服务」两处原生 `window.confirm()`，补充跨重绘持久操作锁、取消后键盘焦点恢复、`aria-labelledby`/`aria-describedby` 无障碍属性，以及禁止原生浏览器弹窗的静态测试门禁。
+- **自适应轮询、活跃排序与多任务粘性跟随（`codex_mcp/telemetry.py`、`ui/src/sidebar.ts`、`ui/src/dashboard.ts`）**：活跃任务按最新步骤活动时间排序；侧栏与大盘运行中 `1000ms` 高刷、空闲 `3500ms` 节能、隐藏/卸载自动停表；侧栏多任务并发锁定当前视角防跳动，支持 `并行 i/n ⇄` 稳定循环切换。
+- **概览主卡直达中断、动态配额窗口标签与优先级自动排序**：Monitor 概览 Hero 卡片新增主任务直达「中断」按钮与子容器溢出防护；实时配额展示位按官方 `window_minutes` 动态推导窗口标签；修改自动用卡情况/条件优先级（`P1..P9`）时从上到下自动稳定排序。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Architecture & Reliability
+- **Unified `JobManager` & 140s MCP Soft Timeout Handoff (`codex_mcp/jobs.py`, `codex_mcp/client.py`, `run_server.py`)**:
+  - Unified all long-running tools (`codex_ask`, `codex_run_task`, `codex_review`, `codex_generate_image`, `codex_start_task`) under a bounded `JobManager`. Sync calls exceeding 140s (`CODEX_MCP_HANDOFF_SEC`) cleanly hand off to background polling instead of hitting the 180s host MCP timeout.
+  - Added event-driven long polling (`wait_sec`, clamped ≤ 140s) to `codex_task_status`, nested `result` size bounding in `_bound_structured_content`, atomic turn admission against 5h quota withdrawal / account rotation / late `turn/start` responses, and separated fast/handoff/work dispatch pools with clean stdin EOF wakeup.
+- **Unified Non-Interactive Subprocess Layer & Hygiene Guards (`codex_mcp/proc.py`, `tests/test_proc_and_hygiene.py`)**:
+  - Migrated `git_audit.py`, `updater.py`, and `discovery.py` to `run_noninteractive()` (`stdin=DEVNULL`, Windows `CREATE_NO_WINDOW`, non-interactive Git/AskPass env + `-c core.askPass=`, UTF-8 PowerShell AppX output) backed by static AST regression guards.
+- **Automated GitHub Release Workflow (`.github/workflows/release.yml`)**:
+  - Runs unit tests and UI bundle checks on `v*` tags or manual dispatch, then extracts matching `CHANGELOG.md` notes (with automatic fallback) to create or update the GitHub Release.
+
+### UX & UI Polish
+- **Sandboxed `<dialog>` Confirmations (`ui/src/shared.ts`, `ui/src/dashboard.ts`)**: Replaced native `window.confirm()` calls for Clear History and Reset Server with an accessible shared `<dialog>` modal, persistent re-render-safe locks, focus restoration, and a static ban on native modals.
+- **Adaptive Polling, Activity Sorting & Sticky Multi-Task Tracking (`codex_mcp/telemetry.py`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**: Sorted `active_calls` by latest activity (`last_activity_mono`), switched polling to adaptive `1000ms` active / `3500ms` idle with teardown/hidden pause, and added sticky tracking plus deterministic `Live i/n ⇄` cycling.
+- **Hero Cancel Button, Dynamic Quota Window Labels & Priority Auto-Sort**: Added direct Cancel + overflow hardening to the Monitor Overview hero card, dynamic `window_minutes` labels on live quota displays, and automatic top-to-bottom sorting when editing scenario/condition priorities.
+
+</details>
+
 ## [2.4.1] - 2026-12-10
 
 ### Improved

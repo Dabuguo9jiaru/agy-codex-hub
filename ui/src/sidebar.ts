@@ -12,6 +12,8 @@ import {
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatQuotaWindowShort,
+  formatQuotaWindowTitle,
   formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
@@ -613,6 +615,8 @@ let pendingRedeemKey: string | null = loadPendingRedeemKey();
 let orb: ParticleOrb | null = null;
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
+let stickyLiveCallId: string | null = null;
+let telemetryPollTimer: number | null = null;
 let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
@@ -950,9 +954,11 @@ function renderHeaderPills(): void {
       const used = quotaData.primary.used_percent;
       const rem = quotaData.primary.remaining_percent;
       const tone = quotaTone(used);
+      const pShort = formatQuotaWindowShort(quotaData.primary.window_minutes, "5h");
+      const pTitle = formatQuotaWindowTitle(quotaData.primary.window_minutes, t("quota5h"));
       parts.push(
-        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(t("quota5h"))}">
-          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">5h</span>
+        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(pTitle)}">
+          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">${escapeHtml(pShort)}</span>
         </span>`,
       );
     }
@@ -960,9 +966,11 @@ function renderHeaderPills(): void {
       const used = quotaData.secondary.used_percent;
       const rem = quotaData.secondary.remaining_percent;
       const tone = quotaTone(used);
+      const sShort = formatQuotaWindowShort(quotaData.secondary.window_minutes, "7d");
+      const sTitle = formatQuotaWindowTitle(quotaData.secondary.window_minutes, t("quotaWeekly"));
       parts.push(
-        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(t("quotaWeekly"))}">
-          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">7d</span>
+        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(sTitle)}">
+          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">${escapeHtml(sShort)}</span>
         </span>`,
       );
     }
@@ -1094,8 +1102,8 @@ function renderDrawer(): void {
       bodyHtml = `<div class="sb-desc">${escapeHtml(t("quotaUnavailable"))}</div>`;
     } else {
       const boxes: string[] = [];
-      if (q.primary) boxes.push(renderQuotaWindowBox(t("quota5h"), q.primary, true));
-      if (q.secondary) boxes.push(renderQuotaWindowBox(t("quotaWeekly"), q.secondary, false));
+      if (q.primary) boxes.push(renderQuotaWindowBox(formatQuotaWindowTitle(q.primary.window_minutes, t("quota5h")), q.primary, true));
+      if (q.secondary) boxes.push(renderQuotaWindowBox(formatQuotaWindowTitle(q.secondary.window_minutes, t("quotaWeekly")), q.secondary, false));
       const planBadge = q.plan_type ? `<span class="sb-badge">${escapeHtml(String(q.plan_type).toUpperCase())}</span>` : "";
       const availCards = (q.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown");
       const cardSelectHtml = availCards.length >= 2
@@ -1487,6 +1495,8 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   renderStatusBanner(isRunning);
   const canMessage = Boolean(app.getHostCapabilities()?.message);
   const isOwnedByCurrentSession = Boolean(rec && currentSessionKey && rec.session_key === currentSessionKey);
+  const activeOrdered = (snapshot?.active_calls || []).slice().sort((a, b) => a.call_id.localeCompare(b.call_id));
+  const activeCycleIdx = rec ? activeOrdered.findIndex((c) => c.call_id === rec.call_id) : -1;
   const sig = rec
     ? JSON.stringify([
         telemetryViewMode,
@@ -1494,6 +1504,8 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         isOwnedByCurrentSession,
         isRunning,
         rec.call_id,
+        activeOrdered.length,
+        activeCycleIdx,
         rec.status,
         rec.model,
         rec.reasoning_effort,
@@ -1736,6 +1748,10 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     const left = [rec.sandbox, rec.token_usage ? `${formatTokens(rec.token_usage.total_tokens)} tok` : ""]
       .filter(Boolean)
       .join(" · ");
+    const cycleBtn =
+      telemetryViewMode === "all" && isRunning && activeOrdered.length > 1 && activeCycleIdx >= 0
+        ? `<button type="button" class="btn btn-subtle" data-cycle-live="1" title="${escapeHtml(t("sbSwitchLiveTaskTitle"))}" style="height:23px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(t("sbSwitchLiveTask", { i: activeCycleIdx + 1, n: activeOrdered.length }))}</button>`
+        : "";
     const right =
       telemetryViewMode === "session" && isRunning && rec.job_id && isOwnedByCurrentSession
         ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
@@ -1744,7 +1760,10 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
               <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
               <button type="button" class="btn btn-subtle" data-dismiss-record="${escapeHtml(rec.call_id)}" title="${escapeHtml(t("sbDismissRecordTitle"))}" style="height:23px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(t("sbDismissRecordBtn"))}</button>
             </div>`
-          : `<span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>`;
+          : `<div style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;">
+              ${cycleBtn}
+              <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
+            </div>`;
     footEl.innerHTML = `<span>${escapeHtml(left || rec.tool)}</span>${right}`;
   }
 }
@@ -1793,15 +1812,36 @@ function renderState(force = false): void {
   const activeCalls = snapshot.active_calls || [];
   const historyCalls = snapshot.history || [];
   if (activeCalls.length) {
-    renderRecord(activeCalls[0], true, force);
+    let selected = stickyLiveCallId ? activeCalls.find((c) => c.call_id === stickyLiveCallId) || null : null;
+    if (!selected) {
+      selected = activeCalls[0];
+      stickyLiveCallId = selected.call_id;
+    }
+    renderRecord(selected, true, force);
     return;
   }
+  stickyLiveCallId = null;
   const latest = historyCalls[0] || null;
   if (latest && (latest.call_id === dismissedRecordId || isSidebarQuotaFailureRecovered(latest))) {
     renderRecord(null, false, force, isSidebarQuotaFailureRecovered(latest));
     return;
   }
   renderRecord(latest, false, force);
+}
+
+function scheduleSidebarTelemetryPoll(): void {
+  if (telemetryPollTimer !== null) {
+    window.clearTimeout(telemetryPollTimer);
+    telemetryPollTimer = null;
+  }
+  if (document.hidden || lifecycleAbort.signal.aborted) return;
+  const delayMs = liveCallId ? 1000 : 3500;
+  telemetryPollTimer = window.setTimeout(() => {
+    telemetryPollTimer = null;
+    if (!document.hidden && !lifecycleAbort.signal.aborted) {
+      void fetchTelemetry();
+    }
+  }, delayMs);
 }
 
 async function fetchTelemetry(): Promise<void> {
@@ -1830,6 +1870,8 @@ async function fetchTelemetry(): Promise<void> {
     }
   } catch {
     // Ignore transient polling failures.
+  } finally {
+    scheduleSidebarTelemetryPoll();
   }
 }
 
@@ -2134,8 +2176,12 @@ async function savePrefs(
         prefsLoadFailed = false;
         prefsData = normalized;
         if (normalized.session_key) {
+          const hadKey = Boolean(currentSessionKey);
           currentSessionKey = normalized.session_key;
           saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, currentSessionKey);
+          if (!hadKey && telemetryViewMode === "session") {
+            void fetchTelemetry();
+          }
         }
         if (normalized.has_session_override && currentSessionKey?.startsWith("conv-")) {
           saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, currentSessionKey);
@@ -2968,6 +3014,16 @@ root.addEventListener("click", async (event) => {
     renderState(true);
     return;
   }
+  if (button.dataset.cycleLive) {
+    const activeOrdered = (snapshot?.active_calls || []).slice().sort((a, b) => a.call_id.localeCompare(b.call_id));
+    if (activeOrdered.length > 1) {
+      const idx = activeOrdered.findIndex((c) => c.call_id === stickyLiveCallId);
+      const next = activeOrdered[(idx + 1) % activeOrdered.length];
+      stickyLiveCallId = next.call_id;
+      renderState(true);
+    }
+    return;
+  }
   if (button.dataset.cancel) {
     const cancelJobId = button.dataset.cancel;
     if (
@@ -3003,9 +3059,6 @@ lifecycleTimers.push(
     renderStatusBanner(true);
   }, 6000),
   window.setInterval(() => {
-    if (!document.hidden) void fetchTelemetry();
-  }, 2500),
-  window.setInterval(() => {
     if (!document.hidden && prefsData.codex_enabled) {
       const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
       const forceAfterReset = Boolean(resetsAt && Date.now() / 1000 >= resetsAt);
@@ -3031,8 +3084,17 @@ document.addEventListener("visibilitychange", () => {
     }
     if (prefsData.tibo_monitor_enabled !== false) void fetchTiboStatus(false);
     if (!activeDrawer) void fetchPrefs(false);
+  } else if (telemetryPollTimer !== null) {
+    window.clearTimeout(telemetryPollTimer);
+    telemetryPollTimer = null;
   }
 }, { signal: lifecycleAbort.signal });
+lifecycleAbort.signal.addEventListener("abort", () => {
+  if (telemetryPollTimer !== null) {
+    window.clearTimeout(telemetryPollTimer);
+    telemetryPollTimer = null;
+  }
+});
 
 async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: string): Promise<void> {
   const seq = ++prefsReqSeq;
@@ -3163,7 +3225,11 @@ app.ontoolresult = (result) => {
   ) {
     void adoptTempOverrideOntoPermanent(candidateTempKey, incomingKey);
     renderState(true);
-    if (shouldRepollAll) void fetchTelemetry();
+    if (shouldRepollAll) {
+      void fetchTelemetry();
+    } else if (telemetryViewMode === "all" || currentSessionKey) {
+      scheduleSidebarTelemetryPoll();
+    }
     return;
   }
 
@@ -3193,6 +3259,8 @@ app.ontoolresult = (result) => {
   renderState(true);
   if (shouldRepollAll) {
     void fetchTelemetry();
+  } else if (telemetryViewMode === "all" || currentSessionKey) {
+    scheduleSidebarTelemetryPoll();
   }
 };
 

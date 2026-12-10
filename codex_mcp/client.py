@@ -5,7 +5,8 @@ from __future__ import annotations
 import atexit
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from concurrent.futures import FIRST_COMPLETED, Future, wait
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import math
@@ -40,6 +41,7 @@ from codex_mcp.git_audit import (
     normalize_rel_path,
     paths_overlap,
 )
+from codex_mcp.jobs import ExecutionJob, JobManager
 from codex_mcp.prefs import (
     DEFAULT_PRIMARY_MODEL,
     adopt_session_override,
@@ -60,6 +62,10 @@ from codex_mcp.tibo_monitor import TiboResetMonitor
 
 DEFAULT_HIGH_COST_MODEL_TOKENS = ("astra",)
 DEFAULT_QUOTA_WARN_PERCENT = 80
+DEFAULT_MCP_HANDOFF_SEC = 140.0
+MAX_TASK_WAIT_SEC = 140.0
+MCP_REQUEST_TIMEOUT_SEC = 180.0
+TURN_START_RECOVERY_SEC = 20.0
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 
 
@@ -91,10 +97,30 @@ def _resolve_timeout(explicit: float | None, fallback: float) -> float:
     return fallback
 
 
+def _resolve_handoff_sec(explicit: float | None) -> float:
+    if explicit is None:
+        try:
+            value = float(os.environ.get("CODEX_MCP_HANDOFF_SEC", ""))
+        except ValueError:
+            return DEFAULT_MCP_HANDOFF_SEC
+        return value if math.isfinite(value) else DEFAULT_MCP_HANDOFF_SEC
+    if isinstance(explicit, bool) or not isinstance(explicit, (int, float)) or not math.isfinite(explicit):
+        raise ValueError("handoff_sec must be a finite number.")
+    return explicit
+
+
 class _PendingRequest:
     def __init__(self) -> None:
         self.event = threading.Event()
         self.response: dict[str, Any] | None = None
+
+
+class _LateTurnStart(RuntimeError):
+    def __init__(self, response: dict[str, Any], proc: subprocess.Popen[str] | None, timeout_sec: float) -> None:
+        super().__init__(f"Codex turn/start timed out after {timeout_sec:.0f}s.")
+        self.turn_id = ((response.get("result") or {}).get("turn") or {}).get("id")
+        self.rejected = "error" in response
+        self.proc = proc
 
 
 class CodexAppServerClient:
@@ -104,19 +130,24 @@ class CodexAppServerClient:
         self._explicit_exe = codex_exe
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
-        self._lifecycle_lock = threading.Lock()
+        self._lifecycle_lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._next_id = 1
         self._pending: dict[int, _PendingRequest] = {}
         self._thread_queues: dict[str, Queue[dict[str, Any] | None]] = {}
         self._threads: dict[str, dict[str, Any]] = {}
-        self._thread_locks: dict[str, threading.Lock] = {}
+        self._thread_locks: dict[str, threading.RLock] = {}
         self._thread_lock_users: dict[str, int] = {}
         self._active_write_scopes: dict[str, tuple[str, list[str] | None]] = {}
         self._stderr_tail: deque[str] = deque(maxlen=60)
         self._stderr_thread: threading.Thread | None = None
-        self._jobs: dict[str, dict[str, Any]] = {}
+        self.job_manager = JobManager()
+        self._jobs = self.job_manager.jobs
+        self._job_context = threading.local()
+        self._connection_generation = 0
+        self._shutdown_signal: Future[None] = Future()
+        self._ask_cwd_lock = threading.Lock()
         self._user_agent: str | None = None
         self._account: dict[str, Any] = {}
         self._ask_cwd: str | None = None
@@ -124,7 +155,7 @@ class CodexAppServerClient:
         self._quota_refreshing = False
         self._quota_guard_state: dict[str, Any] | None = None
         self._in_flight_turns = 0
-        self._pending_rotation_after_drain = False
+        self._pending_rotation_after_drain: int | None = None
         self._browser_login_lock = threading.RLock()
         self._browser_login_proc: subprocess.Popen[str] | None = None
         self._browser_login_staging: Path | None = None
@@ -155,10 +186,10 @@ class CodexAppServerClient:
         return self._resolved_exe
 
     def _get_ask_cwd(self) -> str:
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
+        with self._ask_cwd_lock:
+            if not self._ask_cwd or not os.path.isdir(self._ask_cwd):
+                self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
             return self._ask_cwd
-        self._ask_cwd = tempfile.mkdtemp(prefix="codex-mcp-ask-")
-        return self._ask_cwd
 
     def _allow_api_key(self) -> bool:
         return os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}
@@ -192,6 +223,12 @@ class CodexAppServerClient:
             self._prefs_path, updates, session_key=session_key, reset_session_override=reset_session_override
         ))
 
+    def _quota_identity_locked(self, configured: Any) -> tuple[str, int]:
+        return self.account_pool.get_active_account(configured)["id"], self._connection_generation
+
+    def _quota_identity_matches_locked(self, identity: tuple[str, int], configured: Any) -> bool:
+        return identity[1] == self._connection_generation and self._quota_identity_locked(configured) == identity
+
     def _ensure_codex_enabled(
         self,
         prefs: dict[str, Any],
@@ -201,33 +238,38 @@ class CodexAppServerClient:
     ) -> None:
         if prefs["codex_enabled"] is False:
             raise RuntimeError("CODEX_DISABLED: Codex is disabled for this session/global configuration.")
-        guard = self.evaluate_quota_guard(prefs=prefs, session_key=session_key, allow_live_refresh=True)
-        if guard.get("paused"):
-            if allow_rotate and guard.get("can_rotate"):
-                with self._state_lock:
-                    in_flight = self._in_flight_turns
-                if in_flight == 0:
-                    rotated = self._try_rotate_to_next_healthy_account(prefs=prefs)
-                    if rotated is not None:
+        configured = prefs.get("codex_accounts")
+        while True:
+            with self._lifecycle_lock:
+                identity = self._quota_identity_locked(configured)
+            guard = self.evaluate_quota_guard(
+                prefs=prefs, session_key=session_key, allow_live_refresh=True,
+                _expected_identity=identity, _defer_withdrawal=True,
+            )
+            with self._lifecycle_lock:
+                if not self._quota_identity_matches_locked(identity, configured):
+                    continue
+                if not guard.get("paused"):
+                    return
+                if allow_rotate and guard.get("can_rotate"):
+                    if self._try_rotate_to_next_healthy_account(prefs=prefs) is not None:
                         return
-                else:
-                    with self._state_lock:
-                        self._pending_rotation_after_drain = True
-            withdrawn = self.withdraw_queued_jobs(
-                reason="5h_quota_low",
-                resets_at=guard.get("resets_at"),
-                resets_at_iso=guard.get("resets_at_iso"),
-            )
-            rem = guard.get("primary_remaining_percent")
-            threshold = guard.get("threshold_percent")
-            resets_at = guard.get("resets_at")
-            resets_iso = guard.get("resets_at_iso") or "unknown"
-            withdrawn_note = f" Withdrawn queued jobs: {len(withdrawn)}." if withdrawn else ""
-            raise RuntimeError(
-                f"CODEX_QUOTA_PAUSED: Codex 5h quota remaining {rem}% (<= {threshold}%). "
-                "In-flight Codex tasks will finish; queued/new tasks are handed back to Antigravity to execute locally "
-                f"until 5h reset at {resets_iso} (resets_at={resets_at}).{withdrawn_note}"
-            )
+                withdrawn = self.withdraw_queued_jobs(
+                    reason=guard.get("reason") or "5h_quota_low",
+                    resets_at=guard.get("resets_at"), resets_at_iso=guard.get("resets_at_iso"),
+                    account_id=identity[0],
+                )
+                break
+        rem = guard.get("primary_remaining_percent")
+        threshold = guard.get("threshold_percent")
+        resets_at = guard.get("resets_at")
+        resets_iso = guard.get("resets_at_iso") or "unknown"
+        withdrawn_note = f" Withdrawn queued jobs: {len(withdrawn)}." if withdrawn else ""
+        raise RuntimeError(
+            f"CODEX_QUOTA_PAUSED: Codex 5h quota remaining {rem}% (<= {threshold}%). "
+            "In-flight Codex tasks will finish; queued/new tasks are handed back to Antigravity to execute locally "
+            f"until 5h reset at {resets_iso} (resets_at={resets_at}).{withdrawn_note}"
+        )
 
     def _high_cost_tokens(self) -> tuple[str, ...]:
         raw = os.environ.get("CODEX_HIGH_COST_MODELS", "").strip()
@@ -487,9 +529,9 @@ class CodexAppServerClient:
                     req_id = event["id"]
                     with self._state_lock:
                         pending = self._pending.get(req_id)
-                    if pending is not None:
-                        pending.response = event
-                        pending.event.set()
+                        if self._proc is proc and pending is not None:
+                            pending.response = event
+                            pending.event.set()
                     continue
 
                 params = event.get("params") or {}
@@ -510,6 +552,7 @@ class CodexAppServerClient:
             pending.event.set()
         for queue in self._thread_queues.values():
             queue.put(None)
+        self.job_manager.wake_all_waiters(shutdown=False)
 
     def _request(self, method: str, params: dict[str, Any], timeout_sec: float = 30.0) -> dict[str, Any]:
         with self._state_lock:
@@ -520,10 +563,34 @@ class CodexAppServerClient:
             stderr_tail = self._stderr_tail
 
         try:
-            self._send_json({"id": req_id, "method": method, "params": params})
+            payload = {"id": req_id, "method": method, "params": params}
+            job = self._current_job()
+            proc = None
+            if method == "turn/start" or (job is not None and method in {"thread/start", "thread/resume"}):
+                with self._lifecycle_lock:
+                    self._check_job_connection()
+                    if job is not None:
+                        self._check_job(job)
+                        if method == "turn/start" and not self.job_manager.begin_turn(job):
+                            raise RuntimeError("Codex job was cancelled before dispatch.")
+                    proc = self._proc
+                    self._send_json(payload)
+            else:
+                self._send_json(payload)
             if not pending.event.wait(timeout=timeout_sec):
+                if method == "turn/start":
+                    # Keep the request registered and the worker's execution locks held.
+                    # The reader can deliver a late reply without blocking on interrupt RPC.
+                    pending.event.wait(TURN_START_RECOVERY_SEC)
+                    with self._state_lock:
+                        response = pending.response
+                    if response is not None:
+                        raise _LateTurnStart(response, proc, timeout_sec)
+                    self._reset_uncertain_turn(proc)
                 raise RuntimeError(f"Codex {method} timed out after {timeout_sec:.0f}s.")
             if pending.response is None:
+                if method == "turn/start":
+                    self._reset_uncertain_turn(proc)
                 raise self._app_server_error(f"Codex app-server closed while waiting for {method}.", stderr_tail)
             if "error" in pending.response:
                 err = pending.response["error"]
@@ -533,8 +600,14 @@ class CodexAppServerClient:
             with self._state_lock:
                 self._pending.pop(req_id, None)
 
+    def _reset_uncertain_turn(self, proc: subprocess.Popen[str] | None) -> None:
+        with self._lifecycle_lock:
+            if proc is not None and self._proc is proc:
+                self._reset_connection_locked()
+
     def ensure_started(self) -> None:
         with self._lifecycle_lock:
+            self._check_job_connection()
             if self._proc is not None and self._proc.poll() is None:
                 return
             self._start_locked()
@@ -619,18 +692,29 @@ class CodexAppServerClient:
                     except OSError:
                         pass
 
+    def _reset_connection_locked(self) -> None:
+        self._connection_generation += 1
+        self._terminate_proc_locked()
+        self.job_manager.wake_all_waiters(shutdown=False)
+
     def shutdown(self) -> None:
+        with self._state_lock:
+            if self._shutdown_signal.done():
+                return
+            self._shutdown_signal.set_result(None)
+        self.job_manager.wake_all_waiters(shutdown=True)
         try:
             self.cancel_browser_account_login()
         except Exception:
             pass
         with self._lifecycle_lock:
-            self._terminate_proc_locked()
+            self._reset_connection_locked()
             with self._state_lock:
                 self._clear_threads_locked()
-        if self._ask_cwd and os.path.isdir(self._ask_cwd):
-            shutil.rmtree(self._ask_cwd, ignore_errors=True)
-            self._ask_cwd = None
+        with self._ask_cwd_lock:
+            if self._ask_cwd and os.path.isdir(self._ask_cwd):
+                shutil.rmtree(self._ask_cwd, ignore_errors=True)
+                self._ask_cwd = None
 
     def list_models(self, session_key: str | None = None) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
@@ -759,11 +843,23 @@ class CodexAppServerClient:
         with self._state_lock:
             lock = self._thread_locks.get(thread_id)
             if lock is None:
-                lock = self._thread_locks[thread_id] = threading.Lock()
+                lock = self._thread_locks[thread_id] = threading.RLock()
             self._thread_lock_users[thread_id] = self._thread_lock_users.get(thread_id, 0) + 1
         try:
-            with lock:
-                yield
+            job = self._current_job()
+            if job is None:
+                with lock:
+                    yield
+            else:
+                while True:
+                    self._check_job(job)
+                    if lock.acquire(timeout=0.1):
+                        break
+                try:
+                    self._check_job(job)
+                    yield
+                finally:
+                    lock.release()
         finally:
             with self._state_lock:
                 self._thread_lock_users[thread_id] -= 1
@@ -911,7 +1007,10 @@ class CodexAppServerClient:
             if sandbox == "read-only":
                 self._check_read_only_thread(thread_id, meta)
 
-        with self._thread_turn_lock(tid if not thread_id else None):
+        job_stack = getattr(self._job_context, "locks", None)
+        if job_stack is not None and not thread_id:
+            job_stack.enter_context(self._thread_turn_lock(tid))
+        with self._thread_turn_lock(tid if not thread_id and job_stack is None else None):
             return self._run_turn(
                 tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb,
                 before_turn=before_turn,
@@ -960,11 +1059,24 @@ class CodexAppServerClient:
 
             if before_turn is not None:
                 before_turn()
-            with self._state_lock:
-                self._in_flight_turns += 1
-                turn_entered = True
-            turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
+            job = self._current_job()
+            with self._lifecycle_lock:
+                self._check_job_connection()
+                connection_generation = self._connection_generation
+                if job is not None:
+                    self._check_job(job)
+                else:
+                    with self._state_lock:
+                        self._in_flight_turns += 1
+                        turn_entered = True
+            try:
+                turn_res = self._request("turn/start", turn_params, timeout_sec=20.0)
+            except _LateTurnStart as exc:
+                self._finish_late_turn(tid, exc, event_queue, job)
+                raise
             turn_id = (turn_res.get("turn") or {}).get("id")
+            if job is not None and self.job_manager.update_progress(job, thread_id=tid, turn_id=turn_id):
+                self._try_interrupt(tid, turn_id)
             if progress_cb:
                 progress_cb(tid, turn_id, effective_model, effective_effort, "inProgress", "running")
 
@@ -1043,7 +1155,10 @@ class CodexAppServerClient:
                         err = turn.get("error") or status
                         if is_usage_limit_error(err):
                             partial = "\n\n".join(final_messages or all_messages).strip()
-                            raise self._handle_usage_limit_error(err, partial_output=partial)
+                            raise self._handle_usage_limit_error(
+                                err, partial_output=partial, admitted=job is not None,
+                                connection_generation=connection_generation,
+                            )
                         raise RuntimeError(f"Codex turn did not complete cleanly: {err}")
 
                     output_text = "\n\n".join(final_messages or all_messages).strip()
@@ -1070,20 +1185,217 @@ class CodexAppServerClient:
                         "text": output_text,
                     }
         finally:
-            should_rotate = False
             with self._state_lock:
                 if self._thread_queues.get(tid) is event_queue:
                     self._thread_queues.pop(tid)
-                if turn_entered:
-                    self._in_flight_turns = max(0, self._in_flight_turns - 1)
-                    if self._in_flight_turns == 0 and self._pending_rotation_after_drain:
-                        self._pending_rotation_after_drain = False
-                        should_rotate = True
-            if should_rotate:
+            if turn_entered:
+                self._rotate_after_drain(self._release_turn())
+
+    def _release_turn(self) -> int | None:
+        with self._state_lock:
+            self._in_flight_turns -= 1
+            if self._in_flight_turns:
+                return None
+            generation = self._pending_rotation_after_drain
+            self._pending_rotation_after_drain = None
+            return generation
+
+    def _finish_late_turn(
+        self, tid: str, error: _LateTurnStart, queue: Queue[dict[str, Any] | None], job: ExecutionJob | None,
+    ) -> None:
+        if error.rejected:
+            return
+        if error.turn_id and self._proc is error.proc:
+            if job is not None:
+                self.job_manager.update_progress(job, thread_id=tid, turn_id=error.turn_id)
+            self._try_interrupt(tid, error.turn_id)
+            deadline = time.monotonic() + TURN_START_RECOVERY_SEC
+            while (remaining := deadline - time.monotonic()) > 0:
                 try:
-                    self._try_rotate_to_next_healthy_account()
-                except Exception:
-                    pass
+                    event = queue.get(timeout=remaining)
+                except Empty:
+                    break
+                if event is None:
+                    break
+                if event.get("method") == "turn/completed":
+                    turn = (event.get("params") or {}).get("turn") or {}
+                    if turn.get("id") == error.turn_id:
+                        return
+        self._reset_uncertain_turn(error.proc)
+
+    def _rotate_after_drain(self, connection_generation: int | None) -> None:
+        if connection_generation is not None:
+            try:
+                with self._lifecycle_lock:
+                    if connection_generation == self._connection_generation:
+                        self._try_rotate_to_next_healthy_account()
+            except Exception:
+                pass
+
+    def _current_job(self) -> ExecutionJob | None:
+        return getattr(self._job_context, "job", None)
+
+    def _check_job_connection(self) -> None:
+        if self._shutdown_signal.done():
+            raise RuntimeError("Codex client is shutting down.")
+        if getattr(self._job_context, "generation", self._connection_generation) != self._connection_generation:
+            raise RuntimeError("Codex connection changed during thread setup.")
+
+    def _check_job(self, job: ExecutionJob) -> None:
+        if self._shutdown_signal.done():
+            raise RuntimeError("Codex client is shutting down.")
+        snapshot = self.job_manager.snapshot(job)
+        if snapshot["handback_to_antigravity"]:
+            raise RuntimeError(snapshot["error"])
+        if snapshot["cancel_requested"]:
+            raise RuntimeError("Codex job was cancelled before dispatch.")
+
+    def _check_job_enabled(self, session_key: str | None) -> None:
+        job = self._current_job()
+        if job is not None:
+            self._check_job(job)
+            if not self.get_prefs(session_key=session_key)["codex_enabled"]:
+                raise RuntimeError("CODEX_DISABLED: Codex is disabled for this session/global configuration.")
+
+    def _admit_job(self, prefs: dict[str, Any], **metadata: Any) -> None:
+        job = self._current_job()
+        if job is None:
+            return
+        self._check_job(job)
+        self.job_manager.update_progress(job, session_key=prefs.get("session_key"), **metadata)
+        if job["claimed"]:
+            return
+        while True:
+            with self._lifecycle_lock:
+                self._check_job_connection()
+                account_id, generation = self._quota_identity_locked(prefs.get("codex_accounts"))
+                with self._state_lock:
+                    guard = self._quota_guard_state or {}
+                    reset_at = self._parse_reset_timestamp(guard.get("resets_at"))
+                    paused = (
+                        guard.get("paused") and guard.get("account_id") == account_id
+                        and reset_at is not None and reset_at > time.time()
+                    )
+                    if not paused:
+                        if self.job_manager.claim(job, account_id=account_id):
+                            self._job_context.generation = generation
+                            self._in_flight_turns += 1
+                            return
+                        break
+            self._check_job(job)
+            self._ensure_codex_enabled(prefs, prefs.get("session_key"))
+        self._check_job(job)
+        raise RuntimeError("Codex job could not be admitted.")
+
+    def _hold_job_thread(self, thread_id: str) -> None:
+        if self._current_job() is not None:
+            self._job_context.locks.enter_context(self._thread_turn_lock(thread_id))
+
+    def _job_progress(self, **fields: Any) -> None:
+        job = self._current_job()
+        if job is not None:
+            self.job_manager.update_progress(job, **fields)
+
+    def _job_step(self, call_id: str, kind: str, label: str) -> None:
+        self.telemetry.record_step(call_id, kind, label)
+        job = self._current_job()
+        if job is not None:
+            self.job_manager.append_step(job, kind, label)
+
+    def _start_job_worker(
+        self, job: ExecutionJob, runner: Callable[[], dict[str, Any]],
+        *, preflight: Callable[[], None] | None = None,
+    ) -> list[BaseException]:
+        errors: list[BaseException] = []
+        ready: Future[None] | None = Future() if preflight is not None else None
+
+        def execute() -> None:
+            self._job_context.job = job
+            result: dict[str, Any] = {}
+            error: BaseException | None = None
+            try:
+                with ExitStack() as locks:
+                    self._job_context.locks = locks
+                    self._check_job(job)
+                    if preflight is not None and ready is not None:
+                        preflight()
+                        ready.set_result(None)
+                    result = runner()
+            except BaseException as exc:
+                error = exc
+                if job["tool"] != "codex_start_task":
+                    errors.append(exc)
+            finally:
+                claimed = job["claimed"]
+                self._job_context.__dict__.clear()
+                rotation_generation = self._release_turn() if claimed else None
+                if error is not None:
+                    message = str(error)
+                    self.job_manager.fail(
+                        job, message, handback=message.startswith(("CODEX_QUOTA_PAUSED:", "CODEX_QUOTA_HANDBACK:")),
+                    )
+                    if ready is not None and not ready.done():
+                        self.job_manager.discard_unsubmitted_failure(job, preflight=True)
+                        ready.set_exception(error)
+                else:
+                    self.job_manager.complete(job, result)
+                self._rotate_after_drain(rotation_generation)
+
+        def worker() -> None:
+            try:
+                execute()
+            finally:
+                self.job_manager.release_worker(job)
+
+        try:
+            threading.Thread(target=worker, name=f"codex-job-{job.job_id}", daemon=True).start()
+        except RuntimeError as exc:
+            self.job_manager.release_worker(job)
+            self.job_manager.fail(job, str(exc))
+            self.job_manager.discard_unsubmitted_failure(job)
+            raise
+        if ready is not None:
+            wait((ready, self._shutdown_signal), return_when=FIRST_COMPLETED)
+            if not ready.done():
+                raise RuntimeError("Codex client is shutting down.")
+            ready.result()
+        return errors
+
+    def run_with_handoff(
+        self,
+        tool_name: str,
+        runner: Callable[[], dict[str, Any]],
+        *,
+        handoff_sec: float | None = None,
+        request_received_at: float | None = None,
+        metadata: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        started_at = time.monotonic() if request_received_at is None else request_received_at
+        budget = _resolve_handoff_sec(handoff_sec)
+        if budget > 0 and time.monotonic() - started_at >= MCP_REQUEST_TIMEOUT_SEC:
+            raise RuntimeError("Codex request expired before dispatch. Submit it again to start a new job.")
+        job = self.job_manager.create_job(tool_name, for_worker=True, **{**(metadata or {}), "started_at": started_at})
+        errors = self._start_job_worker(job, runner)
+        remaining = None if budget <= 0 else max(0.0, budget - (time.monotonic() - started_at))
+        self.job_manager.wait(job, remaining, until_terminal=True)
+        snapshot = self.job_manager.mark_handed_off(job)
+        if snapshot["status"] == "completed":
+            return snapshot["result"]
+        if snapshot["status"] != "running":
+            self.job_manager.discard_unsubmitted_failure(job)
+            if errors:
+                raise errors[0]
+            raise RuntimeError(snapshot["error"] or f"Codex job {job.job_id} was {snapshot['status']}.")
+        return {
+            **{key: snapshot[key] for key in (
+                "status", "handed_off", "job_id", "tool", "thread_id", "model", "reasoning_effort",
+                "progress_note", "steps", "elapsed_ms",
+            )},
+            "next_action": (
+                f"Task is still running in background. Call codex_task_status(job_id={job.job_id!r}, "
+                "wait_sec=120) to wait for completion without hitting the 180s MCP timeout."
+            ),
+        }
 
     def _try_interrupt(self, thread_id: str, turn_id: str | None) -> None:
         if not turn_id:
@@ -1108,6 +1420,8 @@ class CodexAppServerClient:
         prefs = self.get_prefs(session_key=session_key)
         self._ensure_codex_enabled(prefs, session_key)
         if thread_id:
+            self._hold_job_thread(thread_id)
+            self._admit_job(prefs)
             tracked = self._get_thread_metadata(thread_id)
             self._check_read_only_thread(thread_id, tracked)
             thread_cwd = tracked.get("cwd")
@@ -1136,10 +1450,15 @@ class CodexAppServerClient:
         t0 = time.monotonic()
 
         def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+            self._job_progress(thread_id=tid, turn_id=_turn_id, model=m, reasoning_effort=e, progress_note=note)
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
             with self._thread_turn_lock(thread_id):
+                self._admit_job(
+                    prefs, cwd=target_cwd, sandbox="read-only", model=guarded_model,
+                    reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                )
                 res = self._execute_turn(
                     prompt=prompt,
                     cwd=target_cwd,
@@ -1149,7 +1468,8 @@ class CodexAppServerClient:
                     thread_id=thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+                    milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                    before_turn=lambda: self._check_job_enabled(session_key),
                 )
             quota_warning = self._build_quota_warning()
             if quota_warning:
@@ -1199,7 +1519,10 @@ class CodexAppServerClient:
         _execution_options: tuple[str, str | None] | None = None,
     ) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
-        self._ensure_codex_enabled(prefs, session_key)
+        if (job := self._current_job()) is not None and job["claimed"]:
+            self._check_job_enabled(session_key)
+        else:
+            self._ensure_codex_enabled(prefs, session_key)
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if execution_track is not None and execution_track not in EXECUTION_TRACKS:
@@ -1209,6 +1532,8 @@ class CodexAppServerClient:
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
         if thread_id:
+            self._hold_job_thread(thread_id)
+            self._admit_job(prefs)
             self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
         guarded_model, reasoning_effort = _execution_options or self._resolve_execution_options(
             model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
@@ -1226,31 +1551,21 @@ class CodexAppServerClient:
             cwd=cwd,
             prompt=prompt,
             thread_id=thread_id,
-            job_id=_job_id,
+            job_id=_job_id or (self._current_job() or {}).get("job_id"),
             execution_track=execution_track,
         )
         t0 = time.monotonic()
 
         def _combined_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
+            self._job_progress(thread_id=tid, turn_id=turn_id, model=m, reasoning_effort=e, progress_note=note)
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
             if progress_cb:
                 progress_cb(tid, turn_id, m, e, st, note)
 
         def _combined_milestone(kind: str, label: str) -> None:
-            self.telemetry.record_step(call_id, kind, label)
+            self._job_step(call_id, kind, label)
             if milestone_cb:
                 milestone_cb(kind, label)
-
-        def _recheck_enabled() -> None:
-            if _job_id is not None:
-                with self._state_lock:
-                    job_rec = self._jobs.get(_job_id)
-                    if job_rec and job_rec.get("status") == "withdrawn_to_antigravity":
-                        raise RuntimeError(
-                            f"CODEX_QUOTA_HANDBACK: Queued job {_job_id} was withdrawn due to 5h quota guard; "
-                            "execute locally on Antigravity."
-                        )
-            self._ensure_codex_enabled(self.get_prefs(session_key=session_key), session_key)
 
         before_map = None
         delta: dict[str, Any] = {}
@@ -1268,6 +1583,10 @@ class CodexAppServerClient:
             with self._write_scope_guard(cwd, sandbox, allowed_paths), self._thread_turn_lock(thread_id):
                 before_map = capture_git_baseline(cwd)
                 try:
+                    self._admit_job(
+                        prefs, cwd=cwd, sandbox=sandbox, model=guarded_model,
+                        reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                    )
                     result = self._execute_turn(
                         prompt=effective_prompt,
                         cwd=cwd,
@@ -1278,7 +1597,7 @@ class CodexAppServerClient:
                         timeout_sec=effective_timeout,
                         progress_cb=_combined_progress,
                         milestone_cb=_combined_milestone,
-                        before_turn=_recheck_enabled if _job_id is not None else None,
+                        before_turn=lambda: self._check_job_enabled(session_key),
                     )
                     delta = _audit_workspace()
                 except Exception:
@@ -1360,8 +1679,11 @@ class CodexAppServerClient:
             validate_direct_scope(cwd, allowed_paths)
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
-        if thread_id:
-            self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
+        with self._state_lock:
+            tracked = self._threads.get(thread_id) if thread_id else None
+            thread_cwd = tracked.get("cwd") if tracked is not None else None
+        if thread_id and tracked is not None:
+            self._check_thread_workspace(thread_id, thread_cwd, cwd)
         guarded_model, reasoning_effort = self._resolve_execution_options(
             model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
@@ -1374,102 +1696,39 @@ class CodexAppServerClient:
         defaults = read_codex_defaults()
         expected_model = guarded_model
         expected_effort = reasoning_effort or defaults.get("default_reasoning_effort")
-        job_id = uuid.uuid4().hex[:10]
+        job = self.job_manager.create_job(
+            "codex_start_task", for_worker=True,
+            cwd=cwd, sandbox=sandbox, model=expected_model, reasoning_effort=expected_effort,
+            thread_id=thread_id, prompt=prompt, allowed_paths=allowed_paths,
+            forbidden_paths=forbidden_paths, session_key=prefs["session_key"],
+        )
 
-        job: dict[str, Any] = {
-            "job_id": job_id,
-            "status": "running",
-            "turn_started": False,
-            "handback_to_antigravity": False,
-            "cwd": cwd,
-            "sandbox": sandbox,
-            "model": expected_model,
-            "reasoning_effort": expected_effort,
-            "thread_id": thread_id,
-            "turn_id": None,
-            "prompt": prompt,
-            "allowed_paths": list(allowed_paths or []),
-            "forbidden_paths": list(forbidden_paths or []),
-            "started_at": time.monotonic(),
-            "progress_note": "starting",
-            "steps": [],
-            "result": None,
-            "error": None,
-        }
-        with self._state_lock:
-            self._jobs[job_id] = job
+        def validate_saved_thread() -> None:
+            self._hold_job_thread(thread_id)
+            self._admit_job(prefs)
+            self._check_job_enabled(session_key)
+            self._check_thread_workspace(thread_id, self._get_thread_metadata(thread_id).get("cwd"), cwd)
 
-        def _on_progress(tid: str, turn_id: str | None, m: str | None, e: str | None, st: str, note: str | None) -> None:
-            with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
-                    return
-                j["thread_id"] = tid
-                if turn_id:
-                    j["turn_id"] = turn_id
-                    j["turn_started"] = True
-                if m:
-                    j["model"] = m
-                if e:
-                    j["reasoning_effort"] = e
-                if note:
-                    j["progress_note"] = note
-
-        def _on_milestone(kind: str, label: str) -> None:
-            with self._state_lock:
-                j = self._jobs.get(job_id)
-                if not j:
-                    return
-                steps: list[dict[str, str]] = j["steps"]
-                steps.append(
-                    {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
-                )
-                del steps[:-12]
-
-        def _worker() -> None:
-            try:
-                res = self.run_task(
-                    prompt=prompt,
-                    cwd=cwd,
-                    sandbox=sandbox,
-                    thread_id=thread_id,
-                    allowed_paths=allowed_paths,
-                    forbidden_paths=forbidden_paths,
-                    timeout_sec=effective_timeout,
-                    session_key=session_key,
-                    progress_cb=_on_progress,
-                    milestone_cb=_on_milestone,
-                    execution_track=execution_track,
-                    _telemetry_tool="codex_start_task",
-                    _job_id=job_id,
-                    _execution_options=(guarded_model, reasoning_effort),
-                )
-                with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] != "cancelled":
-                        j["status"] = "completed"
-                        j["model"] = res.get("model")
-                        j["reasoning_effort"] = res.get("reasoning_effort")
-                        j["thread_id"] = res.get("thread_id")
-                        j["turn_id"] = res.get("turn_id")
-                        j["result"] = res
-            except Exception as exc:
-                msg = str(exc)
-                is_handback = "CODEX_QUOTA_HANDBACK" in msg or "CODEX_QUOTA_PAUSED" in msg
-                with self._state_lock:
-                    j = self._jobs.get(job_id)
-                    if j and j["status"] not in {"cancelled", "withdrawn_to_antigravity"}:
-                        if is_handback:
-                            j["status"] = "withdrawn_to_antigravity"
-                            j["handback_to_antigravity"] = True
-                            j["progress_note"] = "handed back to Antigravity (5h quota guard)"
-                        else:
-                            j["status"] = "failed"
-                        j["error"] = msg
-
-        threading.Thread(target=_worker, daemon=True).start()
+        self._start_job_worker(
+            job,
+            lambda: self.run_task(
+                prompt=prompt,
+                cwd=cwd,
+                sandbox=sandbox,
+                thread_id=thread_id,
+                allowed_paths=allowed_paths,
+                forbidden_paths=forbidden_paths,
+                timeout_sec=effective_timeout,
+                session_key=session_key,
+                execution_track=execution_track,
+                _telemetry_tool="codex_start_task",
+                _job_id=job.job_id,
+                _execution_options=(guarded_model, reasoning_effort),
+            ),
+            preflight=validate_saved_thread if thread_id and tracked is None else None,
+        )
         response: dict[str, Any] = {
-            "job_id": job_id,
+            "job_id": job.job_id,
             "status": "running",
             "model": expected_model,
             "reasoning_effort": expected_effort,
@@ -1560,9 +1819,14 @@ class CodexAppServerClient:
         t0 = time.monotonic()
 
         def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+            self._job_progress(thread_id=tid, turn_id=_turn_id, model=m, reasoning_effort=e, progress_note=note)
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
+            self._admit_job(
+                prefs, cwd=cwd, sandbox="read-only", model=guarded_model,
+                reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+            )
             res = self._execute_turn(
                 prompt=review_prompt,
                 cwd=cwd,
@@ -1572,7 +1836,8 @@ class CodexAppServerClient:
                 thread_id=None,
                 timeout_sec=effective_timeout,
                 progress_cb=_on_progress,
-                milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+                milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                before_turn=lambda: self._check_job_enabled(session_key),
             )
             parsed = self._parse_review_response(res.get("text", ""))
             res.update(
@@ -1651,7 +1916,6 @@ class CodexAppServerClient:
         guarded_model, reasoning_effort = self._resolve_execution_options(
             model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
-        target_dir.mkdir(parents=True, exist_ok=True)
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
         def _snapshot_images() -> dict[str, tuple[int, int]]:
@@ -1664,7 +1928,6 @@ class CodexAppServerClient:
                     snap[str(item.relative_to(base_real)).replace("\\", "/")] = (st.st_mtime_ns, st.st_size)
             return snap
 
-        before_imgs = _snapshot_images()
         purpose_label = "参考图（用于确认风格与方向）" if purpose == "reference" else "正式配图（用于页面/交付物）"
         img_prompt = (
             f"请使用你的图片生成能力生成 {variants} 版{purpose_label}，保存到相对目录 `./{norm_out}/`，"
@@ -1687,10 +1950,18 @@ class CodexAppServerClient:
         t0 = time.monotonic()
 
         def _on_progress(tid: str, _turn_id: str | None, m: str | None, e: str | None, _st: str, note: str | None) -> None:
+            self._job_progress(thread_id=tid, turn_id=_turn_id, model=m, reasoning_effort=e, progress_note=note)
             self.telemetry.update_call(call_id, thread_id=tid, model=m, reasoning_effort=e, progress_note=note)
 
         try:
             with self._write_scope_guard(cwd, "workspace-write", [norm_out]):
+                self._admit_job(
+                    prefs, cwd=cwd, sandbox="workspace-write", model=guarded_model,
+                    reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                    allowed_paths=[norm_out],
+                )
+                target_dir.mkdir(parents=True, exist_ok=True)
+                before_imgs = _snapshot_images()
                 res = self._execute_turn(
                     prompt=img_prompt,
                     cwd=cwd,
@@ -1700,9 +1971,10 @@ class CodexAppServerClient:
                     thread_id=None,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self.telemetry.record_step(call_id, kind, label),
+                    milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                    before_turn=lambda: self._check_job_enabled(session_key),
                 )
-            after_imgs = _snapshot_images()
+                after_imgs = _snapshot_images()
             generated_files = sorted(
                 path for path, sig in after_imgs.items() if before_imgs.get(path) != sig
             )
@@ -1739,28 +2011,26 @@ class CodexAppServerClient:
             )
             raise
 
-    def task_status(self, job_id: str) -> dict[str, Any]:
-        with self._state_lock:
-            job = self._jobs.get(job_id)
-            if not job:
-                raise ValueError(f"Unknown job_id: {job_id}")
-            snapshot = dict(job)
-            snapshot["steps"] = [dict(s) for s in job.get("steps") or []]
-        snapshot["elapsed_ms"] = int((time.monotonic() - snapshot.pop("started_at")) * 1000)
-        return snapshot
+    def task_status(
+        self, job_id: str, wait_sec: float = 0.0, *, request_received_at: float | None = None,
+    ) -> dict[str, Any]:
+        if (
+            isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float))
+            or wait_sec < 0 or (isinstance(wait_sec, float) and not math.isfinite(wait_sec))
+        ):
+            raise ValueError("Parameter 'wait_sec' must be a finite non-negative number.")
+        remaining = min(wait_sec, MAX_TASK_WAIT_SEC)
+        if request_received_at is not None:
+            remaining -= time.monotonic() - request_received_at
+        if remaining > 0:
+            return self.job_manager.wait(job_id, remaining)
+        return self.job_manager.snapshot(job_id)
 
     def cancel_task(self, job_id: str) -> dict[str, Any]:
-        with self._state_lock:
-            job = self._jobs.get(job_id)
-            if not job:
-                raise ValueError(f"Unknown job_id: {job_id}")
-            tid = job.get("thread_id")
-            turn_id = job.get("turn_id")
-            if job["status"] == "running":
-                job["status"] = "cancelled"
-        if tid and turn_id:
+        tid, turn_id, already_terminal = self.job_manager.request_cancel(job_id)
+        if not already_terminal and tid and turn_id:
             self._try_interrupt(tid, turn_id)
-        return self.task_status(job_id)
+        return self.job_manager.snapshot(job_id)
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
         if action == "list":
@@ -1783,7 +2053,7 @@ class CodexAppServerClient:
 
         if action == "reset":
             with self._lifecycle_lock:
-                self._terminate_proc_locked()
+                self._reset_connection_locked()
                 with self._state_lock:
                     cleared = len(self._threads)
                     self._clear_threads_locked()
@@ -1795,11 +2065,6 @@ class CodexAppServerClient:
         self, limit: int = 50, *, session_key: str | None = None, session_only: bool = False,
     ) -> dict[str, Any]:
         defaults = read_codex_defaults()
-        exe_path: str | None = None
-        try:
-            exe_path = self.codex_exe
-        except FileNotFoundError:
-            exe_path = None
         snap = self.telemetry.get_snapshot(
             limit=limit,
             session_key=session_key,
@@ -1807,14 +2072,24 @@ class CodexAppServerClient:
             defaults={
                 "default_model": defaults.get("default_model"),
                 "default_reasoning_effort": defaults.get("default_reasoning_effort"),
-                "codex_exe": exe_path,
+                "codex_exe": self._resolved_exe,
             },
         )
-        cached_quota = self.get_cached_rate_limits()
+        if self._lifecycle_lock.acquire(blocking=False):
+            try:
+                cached_quota = self.get_cached_rate_limits()
+                if cached_quota is not None:
+                    cached_quota["quota_guard"] = self.evaluate_quota_guard(
+                        quota=cached_quota, session_key=session_key,
+                    )
+            finally:
+                self._lifecycle_lock.release()
+        else:
+            with self._state_lock:
+                cached_quota = dict(self._quota_cache[1]) if self._quota_cache else None
+                if cached_quota is not None:
+                    cached_quota["quota_guard"] = dict(self._quota_guard_state or {})
         if cached_quota is not None:
-            cached_quota["quota_guard"] = self.evaluate_quota_guard(
-                quota=cached_quota, session_key=session_key, allow_live_refresh=False
-            )
             snap["quota"] = cached_quota
         return snap
 
@@ -1869,38 +2144,27 @@ class CodexAppServerClient:
         reason: str = "5h_quota_low",
         resets_at: int | None = None,
         resets_at_iso: str | None = None,
+        account_id: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Recall scheduled/queued jobs that have not started turning yet so Antigravity can execute them locally."""
-        withdrawn: list[dict[str, Any]] = []
-        with self._state_lock:
-            for jid, job in self._jobs.items():
-                if job.get("status") == "running" and not job.get("turn_started"):
-                    job["status"] = "withdrawn_to_antigravity"
-                    job["handback_to_antigravity"] = True
-                    job["resets_at"] = resets_at
-                    job["resets_at_iso"] = resets_at_iso
-                    job["progress_note"] = f"withdrawn ({reason}) — execute locally on Antigravity"
-                    job["error"] = (
-                        f"CODEX_QUOTA_HANDBACK: Job {jid} withdrawn before execution ({reason}); "
-                        f"complete locally on Antigravity (5h resets_at={resets_at_iso or resets_at})."
-                    )
-                    withdrawn.append(
-                        {
-                            "job_id": jid,
-                            "cwd": job.get("cwd"),
-                            "allowed_paths": list(job.get("allowed_paths") or []),
-                            "prompt_preview": str(job.get("prompt") or "")[:240],
-                        }
-                    )
-        return withdrawn
+        return self.job_manager.withdraw_queued(
+            reason, resets_at=resets_at, resets_at_iso=resets_at_iso, account_id=account_id,
+        )
 
-    def _handle_usage_limit_error(self, err: Any, *, partial_output: str = "") -> RuntimeError:
+    def _handle_usage_limit_error(
+        self, err: Any, *, partial_output: str = "", admitted: bool = False,
+        connection_generation: int | None = None,
+    ) -> RuntimeError:
         """Record 5h reset time, withdraw queued jobs, schedule rotation if another account is healthy, and build handback error."""
         now = time.time()
         err_text = str(err)
         prefs = self.get_prefs()
         configured = prefs.get("codex_accounts")
-        active = self.account_pool.get_active_account(configured)
+        stale = RuntimeError(f"CODEX_QUOTA_EXCEEDED: Codex usage limit reported on a closed connection ({err_text}).")
+        with self._lifecycle_lock:
+            if connection_generation is not None and connection_generation != self._connection_generation:
+                return stale
+            active = self.account_pool.get_active_account(configured)
+            identity = active["id"], self._connection_generation
 
         resets_at = parse_usage_limit_reset_hint(err_text, now_ts=now)
         try:
@@ -1915,17 +2179,6 @@ class CodexAppServerClient:
             resets_at = int(now + 5 * 3600)
         resets_iso = datetime.fromtimestamp(resets_at, tz=timezone.utc).isoformat()
 
-        self.account_pool.record_account_quota(
-            active["id"],
-            primary_remaining=0,
-            primary_used=100,
-            secondary_remaining=None,
-            resets_at=resets_at,
-            plan_type=self._account.get("planType"),
-            paused=True,
-            reason="usage_limit_exceeded",
-            triggered_at=int(now),
-        )
         new_state = {
             "paused": True,
             "account_id": active["id"],
@@ -1937,33 +2190,49 @@ class CodexAppServerClient:
             "primary_used_percent": 100,
             "reason": "usage_limit_exceeded",
         }
-        with self._state_lock:
-            self._quota_guard_state = new_state
-        self._save_quota_guard_disk_state(new_state)
-
-        withdrawn = self.withdraw_queued_jobs(
-            reason="usage_limit_exceeded", resets_at=resets_at, resets_at_iso=resets_iso
-        )
-        rotation_enabled = bool(prefs.get("account_rotation_enabled", True))
-        next_acc = (
-            self.account_pool.pick_next_available_account(configured, exclude_ids={active["id"]}, now_ts=now)
-            if rotation_enabled
-            else None
-        )
+        with self._lifecycle_lock:
+            if not self._quota_identity_matches_locked(identity, configured):
+                return stale
+            self._set_quota_guard_state_locked(new_state)
+            self.account_pool.record_account_quota(
+                active["id"],
+                primary_remaining=0,
+                primary_used=100,
+                secondary_remaining=None,
+                resets_at=resets_at,
+                plan_type=self._account.get("planType"),
+                paused=True,
+                reason="usage_limit_exceeded",
+                triggered_at=int(now),
+            )
+            next_acc = (
+                self.account_pool.pick_next_available_account(configured, exclude_ids={identity[0]}, now_ts=now)
+                if prefs.get("account_rotation_enabled", True)
+                else None
+            )
+            if next_acc is not None:
+                with self._state_lock:
+                    self._pending_rotation_after_drain = identity[1]
+                withdrawn = []
+            else:
+                withdrawn = self.withdraw_queued_jobs(
+                    reason="usage_limit_exceeded", resets_at=resets_at, resets_at_iso=resets_iso, account_id=identity[0],
+                )
         if next_acc is not None:
-            with self._state_lock:
-                self._pending_rotation_after_drain = True
             rotate_note = (
                 f" Auto-rotating to next healthy Codex account '{next_acc['label']}' ({next_acc['id']}) once in-flight work clears."
             )
-        else:
+        elif not admitted:
             rotate_note = (
                 f" No alternative healthy Codex account available; Antigravity should take over and complete the task locally until {resets_iso}."
             )
+        else:
+            rotate_note = " No alternative healthy Codex account is available."
         withdrawn_note = f" Withdrawn queued jobs: {len(withdrawn)}." if withdrawn else ""
         partial_note = f" Partial output preserved ({len(partial_output)} chars)." if partial_output else ""
+        error_code = "CODEX_QUOTA_EXCEEDED" if admitted else "CODEX_QUOTA_HANDBACK"
         return RuntimeError(
-            f"CODEX_QUOTA_HANDBACK: Codex account '{active['label']}' hit usage limit ({err_text}). "
+            f"{error_code}: Codex account '{active['label']}' hit usage limit ({err_text}). "
             f"Recorded 5h reset at {resets_iso} (resets_at={resets_at}).{rotate_note}{withdrawn_note}{partial_note}"
         )
 
@@ -1984,19 +2253,16 @@ class CodexAppServerClient:
         )
         if next_acc is None or next_acc["id"] == active["id"]:
             return None
-        with self._state_lock:
-            if self._in_flight_turns > 0:
-                self._pending_rotation_after_drain = True
-                return None
-        self.account_pool.set_active_account(next_acc["id"], configured)
-        self.account_pool.mark_auto_rotated()
         with self._lifecycle_lock:
-            self._terminate_proc_locked()
-        with self._state_lock:
-            self._quota_cache = None
-            self._quota_guard_state = None
-            self._pending_rotation_after_drain = False
-        self._save_quota_guard_disk_state(None)
+            with self._state_lock:
+                if self._in_flight_turns > 0:
+                    self._pending_rotation_after_drain = self._connection_generation
+                    return None
+            if self.account_pool.get_active_account(configured)["id"] != active["id"]:
+                return None
+            self.account_pool.set_active_account(next_acc["id"], configured)
+            self.account_pool.mark_auto_rotated()
+            self._clear_account_connection_locked()
         return {
             "rotated": True,
             "from_account_id": active["id"],
@@ -2233,25 +2499,32 @@ class CodexAppServerClient:
         }
 
     def switch_account(self, account_id: str, *, force: bool = False) -> dict[str, Any]:
-        with self._state_lock:
-            if self._in_flight_turns > 0 and not force:
-                raise RuntimeError(
-                    f"Cannot switch Codex account while {self._in_flight_turns} turn(s) are still running; wait for completion."
-                )
         prefs = self.get_prefs()
-        target = self.account_pool.set_active_account(account_id, prefs.get("codex_accounts"))
         with self._lifecycle_lock:
-            self._terminate_proc_locked()
-        with self._state_lock:
-            self._quota_cache = None
-            self._quota_guard_state = None
-            self._pending_rotation_after_drain = False
-        self._save_quota_guard_disk_state(None)
+            with self._state_lock:
+                if self._in_flight_turns > 0 and not force:
+                    raise RuntimeError(
+                        f"Cannot switch Codex account while {self._in_flight_turns} turn(s) are still running; wait for completion."
+                    )
+            target = self.account_pool.set_active_account(account_id, prefs.get("codex_accounts"))
+            self._clear_account_connection_locked()
         return {
             "ok": True,
             "active_account": target,
             "pool": self.get_accounts_status(),
         }
+
+    def _set_quota_guard_state_locked(self, state: dict[str, Any] | None) -> None:
+        with self._state_lock:
+            self._quota_guard_state = state
+        self._save_quota_guard_disk_state(state)
+
+    def _clear_account_connection_locked(self) -> None:
+        self._reset_connection_locked()
+        with self._state_lock:
+            self._quota_cache = None
+            self._pending_rotation_after_drain = None
+        self._set_quota_guard_state_locked(None)
 
     def remove_account(self, account_id: str) -> dict[str, Any]:
         prefs = self.get_prefs()
@@ -2262,14 +2535,11 @@ class CodexAppServerClient:
         if len(remaining) == len(existing):
             raise ValueError(f"Unknown Codex account id: {account_id!r}")
         active = self.account_pool.get_active_account(existing)
-        self.set_prefs({"codex_accounts": remaining})
-        if active["id"] == account_id:
-            self.account_pool.set_active_account(remaining[0]["id"], remaining)
-            with self._lifecycle_lock:
-                self._terminate_proc_locked()
-            with self._state_lock:
-                self._quota_cache = None
-                self._quota_guard_state = None
+        with self._lifecycle_lock:
+            self.set_prefs({"codex_accounts": remaining})
+            if active["id"] == account_id:
+                self.account_pool.set_active_account(remaining[0]["id"], remaining)
+                self._clear_account_connection_locked()
         return {"ok": True, "removed_id": account_id, "pool": self.get_accounts_status()}
 
     def update_account_config(
@@ -2336,15 +2606,23 @@ class CodexAppServerClient:
         quota: dict[str, Any] | None = None,
         session_key: str | None = None,
         allow_live_refresh: bool = False,
+        _expected_identity: tuple[str, int] | None = None,
+        _defer_withdrawal: bool = False,
     ) -> dict[str, Any]:
         """Dynamically evaluate 5h quota boundary; keep running turns finishing, withdraw queued, rotate or pause until 5h reset."""
         eff_prefs = prefs if prefs is not None else self.get_prefs(session_key=session_key)
         threshold = float(eff_prefs.get("quota_guard_5h_min_remaining_percent", 5))
         configured_accounts = eff_prefs.get("codex_accounts")
         rotation_enabled = bool(eff_prefs.get("account_rotation_enabled", True))
-        active_account = self.account_pool.get_active_account(configured_accounts)
-        with self._state_lock:
-            in_flight = self._in_flight_turns
+        with self._lifecycle_lock:
+            if _expected_identity is not None and _expected_identity[1] != self._connection_generation:
+                return {"active": False, "paused": False, "strategy_tier": "unknown", "reason": "account_changed"}
+            active_account = self.account_pool.get_active_account(configured_accounts)
+            identity = active_account["id"], self._connection_generation
+            with self._state_lock:
+                in_flight = self._in_flight_turns
+                persisted = dict(self._quota_guard_state) if self._quota_guard_state else None
+            current_quota = quota if quota is not None else self.get_cached_rate_limits()
         base: dict[str, Any] = {
             "active": False,
             "paused": False,
@@ -2365,6 +2643,9 @@ class CodexAppServerClient:
             "next_available_account": None,
             "in_flight_turns": in_flight,
         }
+        if _expected_identity is not None and _expected_identity != identity:
+            base.update(strategy_tier="unknown", reason="account_changed")
+            return base
         if eff_prefs.get("codex_enabled") is False:
             base["reason"] = "codex_disabled"
             return base
@@ -2377,10 +2658,20 @@ class CodexAppServerClient:
         now = time.time()
         auto_resumed = False
 
-        with self._state_lock:
-            persisted = dict(self._quota_guard_state) if isinstance(self._quota_guard_state, dict) else None
+        if persisted and persisted.get("account_id") not in (None, identity[0]):
+            persisted = None
 
-        current_quota = quota if quota is not None else self.get_cached_rate_limits()
+        def clear_pause() -> None:
+            with self._lifecycle_lock:
+                if self._quota_identity_matches_locked(identity, configured_accounts):
+                    self._set_quota_guard_state_locked(None)
+
+        def find_rotation() -> dict[str, Any] | None:
+            if rotation_enabled:
+                return self.account_pool.pick_next_available_account(
+                    configured_accounts, exclude_ids={identity[0]}, now_ts=now, min_remaining_percent=threshold,
+                )
+            return None
 
         # Check whether a previously recorded 5h pause has elapsed or been cleared by fresh quota.
         if persisted and persisted.get("paused"):
@@ -2399,9 +2690,7 @@ class CodexAppServerClient:
                     and p_rem > threshold
                     and current_quota.get("ordinary_usage_allowed") is not False
                 ):
-                    with self._state_lock:
-                        self._quota_guard_state = None
-                    self._save_quota_guard_disk_state(None)
+                    clear_pause()
                     persisted = None
                     auto_resumed = True
 
@@ -2419,16 +2708,12 @@ class CodexAppServerClient:
                     and p_rem > threshold
                     and current_quota.get("ordinary_usage_allowed") is not False
                 ):
-                    with self._state_lock:
-                        self._quota_guard_state = None
-                    self._save_quota_guard_disk_state(None)
+                    clear_pause()
                     persisted = None
                     auto_resumed = True
                 elif not allow_live_refresh:
                     # Reset timestamp already passed while reading cached state: release lock so next live check refreshes.
-                    with self._state_lock:
-                        self._quota_guard_state = None
-                    self._save_quota_guard_disk_state(None)
+                    clear_pause()
                     persisted = None
                     auto_resumed = True
 
@@ -2463,40 +2748,36 @@ class CodexAppServerClient:
                     "primary_used_percent": base["primary_used_percent"],
                     "reason": reason,
                 }
-                with self._state_lock:
-                    self._quota_guard_state = new_state
-                    if in_flight > 0:
-                        self._pending_rotation_after_drain = True
-                self._save_quota_guard_disk_state(new_state)
                 sec_win = current_quota.get("secondary") or {}
-                sec_rem = sec_win.get("remaining_percent")
-                sec_used = sec_win.get("used_percent")
                 sec_resets = self._parse_reset_timestamp(sec_win.get("resets_at"))
-                self.account_pool.record_account_quota(
-                    active_account["id"],
-                    primary_remaining=base["primary_remaining_percent"],
-                    primary_used=base["primary_used_percent"],
-                    secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
-                    secondary_used=sec_used if type(sec_used) in (int, float) else None,
-                    secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
-                    reset_credits_available=current_quota.get("reset_credits_available"),
-                    resets_at=effective_resets,
-                    plan_type=current_quota.get("plan_type"),
-                    paused=True,
-                    reason=reason,
-                    triggered_at=triggered_ts,
-                )
-                next_acc = (
-                    self.account_pool.pick_next_available_account(
-                        configured_accounts,
-                        exclude_ids={active_account["id"]},
-                        now_ts=now,
-                        min_remaining_percent=threshold,
+                with self._lifecycle_lock:
+                    if not self._quota_identity_matches_locked(identity, configured_accounts):
+                        base.update(strategy_tier="unknown", reason="account_changed")
+                        return base
+                    self._set_quota_guard_state_locked(new_state)
+                    self.account_pool.record_account_quota(
+                        identity[0],
+                        primary_remaining=base["primary_remaining_percent"],
+                        primary_used=base["primary_used_percent"],
+                        secondary_remaining=sec_win.get("remaining_percent"),
+                        secondary_used=sec_win.get("used_percent"),
+                        secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
+                        reset_credits_available=current_quota.get("reset_credits_available"),
+                        resets_at=effective_resets,
+                        plan_type=current_quota.get("plan_type"),
+                        paused=True,
+                        reason=reason,
+                        triggered_at=triggered_ts,
                     )
-                    if rotation_enabled
-                    else None
-                )
-                self.withdraw_queued_jobs(reason=reason, resets_at=effective_resets, resets_at_iso=resets_iso)
+                    next_acc = find_rotation()
+                    if next_acc is not None:
+                        with self._state_lock:
+                            if self._in_flight_turns:
+                                self._pending_rotation_after_drain = identity[1]
+                    elif not _defer_withdrawal:
+                        self.withdraw_queued_jobs(
+                            reason=reason, resets_at=effective_resets, resets_at_iso=resets_iso, account_id=identity[0],
+                        )
                 base.update(
                     {
                         "paused": True,
@@ -2524,6 +2805,7 @@ class CodexAppServerClient:
             if persisted and persisted.get("paused"):
                 rec_resets = self._parse_reset_timestamp(persisted.get("resets_at"))
                 if rec_resets is not None and now < rec_resets:
+                    next_acc = find_rotation()
                     resets_int = int(rec_resets)
                     resets_iso = datetime.fromtimestamp(resets_int, tz=timezone.utc).isoformat()
                     base.update(
@@ -2536,6 +2818,8 @@ class CodexAppServerClient:
                             "resets_at_iso": resets_iso,
                             "seconds_until_reset": max(0, int(resets_int - now)),
                             "triggered_at": persisted.get("triggered_at"),
+                            "can_rotate": next_acc is not None,
+                            "next_available_account": next_acc["id"] if next_acc else None,
                             "reason": persisted.get("reason") or "5h_quota_low",
                             "message": (
                                 f"Codex 5h quota paused until {resets_iso}; Antigravity handles tasks locally."
@@ -2551,19 +2835,23 @@ class CodexAppServerClient:
             sec_rem = sec_win.get("remaining_percent")
             sec_used = sec_win.get("used_percent")
             sec_resets = self._parse_reset_timestamp(sec_win.get("resets_at"))
-            self.account_pool.record_account_quota(
-                active_account["id"],
-                primary_remaining=base["primary_remaining_percent"],
-                primary_used=base["primary_used_percent"],
-                secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
-                secondary_used=sec_used if type(sec_used) in (int, float) else None,
-                secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
-                reset_credits_available=current_quota.get("reset_credits_available"),
-                resets_at=resets_int,
-                plan_type=current_quota.get("plan_type"),
-                paused=False,
-                reason=None,
-            )
+            with self._lifecycle_lock:
+                if not self._quota_identity_matches_locked(identity, configured_accounts):
+                    base.update(strategy_tier="unknown", reason="account_changed")
+                    return base
+                self.account_pool.record_account_quota(
+                    active_account["id"],
+                    primary_remaining=base["primary_remaining_percent"],
+                    primary_used=base["primary_used_percent"],
+                    secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
+                    secondary_used=sec_used if type(sec_used) in (int, float) else None,
+                    secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
+                    reset_credits_available=current_quota.get("reset_credits_available"),
+                    resets_at=resets_int,
+                    plan_type=current_quota.get("plan_type"),
+                    paused=False,
+                    reason=None,
+                )
             base.update(
                 {
                     "strategy_tier": "normal",
@@ -2579,6 +2867,7 @@ class CodexAppServerClient:
         if persisted and persisted.get("paused"):
             rec_resets = self._parse_reset_timestamp(persisted.get("resets_at"))
             if rec_resets is not None and now < rec_resets:
+                next_acc = find_rotation()
                 resets_int = int(rec_resets)
                 resets_iso = datetime.fromtimestamp(resets_int, tz=timezone.utc).isoformat()
                 base.update(
@@ -2591,6 +2880,8 @@ class CodexAppServerClient:
                         "resets_at_iso": resets_iso,
                         "seconds_until_reset": max(0, int(resets_int - now)),
                         "triggered_at": persisted.get("triggered_at"),
+                        "can_rotate": next_acc is not None,
+                        "next_available_account": next_acc["id"] if next_acc else None,
                         "reason": persisted.get("reason") or "5h_quota_low",
                         "message": f"Codex 5h quota paused until {resets_iso}; Antigravity handles tasks locally.",
                     }
@@ -2607,6 +2898,9 @@ class CodexAppServerClient:
                 return
             data = json.loads(self._quota_cache_path.read_text(encoding="utf-8"))
             if isinstance(data, dict) and data.get("available"):
+                account_id = self.account_pool.get_active_account(self.get_prefs().get("codex_accounts"))["id"]
+                if data.pop("account_id", account_id) != account_id:
+                    return
                 age = max(0.0, time.time() - float(data.get("fetched_at") or 0))
                 self._quota_cache = (time.monotonic() - age, data)
         except (OSError, ValueError):
@@ -2638,6 +2932,9 @@ class CodexAppServerClient:
 
     def _fetch_rate_limits_live(self) -> dict[str, Any]:
         now = time.monotonic()
+        configured = self.get_prefs().get("codex_accounts")
+        with self._lifecycle_lock:
+            identity = self._quota_identity_locked(configured)
         try:
             self.ensure_started()
             raw = self._request("account/rateLimits/read", {}, timeout_sec=15.0)
@@ -2708,12 +3005,18 @@ class CodexAppServerClient:
                 "reset_credits": [],
             }
 
-        with self._state_lock:
-            if payload.get("available") or self._quota_cache is None:
-                self._quota_cache = (now, payload)
-        self._save_quota_disk_cache(payload)
+        with self._lifecycle_lock:
+            if not self._quota_identity_matches_locked(identity, configured):
+                return {
+                    "available": False, "mode": "unavailable", "reason": "Codex account changed during quota refresh.",
+                    "primary": None, "secondary": None, "reset_credits_available": 0,
+                }
+            with self._state_lock:
+                if payload.get("available") or self._quota_cache is None:
+                    self._quota_cache = (now, payload)
+            self._save_quota_disk_cache({**payload, "account_id": identity[0]})
         result_payload = dict(payload)
-        result_payload["quota_guard"] = self.evaluate_quota_guard(quota=payload, allow_live_refresh=False)
+        result_payload["quota_guard"] = self.evaluate_quota_guard(quota=payload, _expected_identity=identity)
         return result_payload
 
     def get_rate_limits(self, *, force: bool = False, session_key: str | None = None) -> dict[str, Any]:
@@ -2722,7 +3025,8 @@ class CodexAppServerClient:
         if self._allow_api_key():
             return self.get_cached_rate_limits() or {}
 
-        if self.get_prefs(session_key=session_key)["codex_enabled"] is False:
+        prefs = self.get_prefs(session_key=session_key)
+        if prefs["codex_enabled"] is False:
             cached_only = self.get_cached_rate_limits()
             if cached_only is not None:
                 return cached_only
@@ -2736,15 +3040,17 @@ class CodexAppServerClient:
                 "reset_credits_available": 0,
             }
 
-        with self._state_lock:
-            cached = self._quota_cache
-            refreshing = self._quota_refreshing
+        with self._lifecycle_lock:
+            identity = self._quota_identity_locked(prefs.get("codex_accounts"))
+            with self._state_lock:
+                cached = self._quota_cache
+                refreshing = self._quota_refreshing
 
         if not force and cached is not None:
             age = now - cached[0]
             cached_payload = dict(cached[1])
             cached_payload["quota_guard"] = self.evaluate_quota_guard(
-                quota=cached_payload, session_key=session_key, allow_live_refresh=False
+                quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
             )
             if age < 60.0:
                 return cached_payload

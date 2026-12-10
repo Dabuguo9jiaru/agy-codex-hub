@@ -62,6 +62,7 @@ class TelemetryStore:
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
+        now = time.monotonic()
         entry: dict[str, Any] = {
             "call_id": call_id,
             "job_id": job_id,
@@ -71,7 +72,8 @@ class TelemetryStore:
             "track_reasons": None,
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
-            "started_mono": time.monotonic(),
+            "started_mono": now,
+            "last_activity_mono": now,
             "model": model,
             "reasoning_effort": reasoning_effort,
             "sandbox": sandbox,
@@ -86,13 +88,13 @@ class TelemetryStore:
         return call_id
 
     def update_call(self, call_id: str, **fields: Any) -> None:
+        updates = {key: value for key, value in fields.items() if value is not None}
         with self._lock:
             entry = self._active.get(call_id)
-            if not entry:
+            if entry is None or not updates:
                 return
-            for k, v in fields.items():
-                if v is not None:
-                    entry[k] = v
+            entry.update(updates)
+            entry["last_activity_mono"] = time.monotonic()
 
     def record_step(self, call_id: str, kind: str, label: str) -> None:
         with self._lock:
@@ -105,6 +107,7 @@ class TelemetryStore:
             )
             del steps[:-12]
             entry["progress_note"] = label
+            entry["last_activity_mono"] = time.monotonic()
 
     def finish_call(
         self,
@@ -217,19 +220,25 @@ class TelemetryStore:
         with self._lock:
             now_mono = time.monotonic()
             active_calls: list[dict[str, Any]] = []
-            for entry in self._active.values():
-                if session_only and (not session_key or entry.get("session_key") != session_key):
-                    continue
+            entries = (
+                entry for entry in self._active.values()
+                if not session_only or (session_key and entry.get("session_key") == session_key)
+            )
+            for entry in sorted(
+                entries,
+                key=lambda entry: (entry["last_activity_mono"], entry["started_mono"]),
+                reverse=True,
+            ):
                 snap = dict(entry)
                 snap["steps"] = [dict(step) for step in entry["steps"]]
-                started = snap.pop("started_mono", now_mono)
+                started = snap.pop("started_mono")
+                snap.pop("last_activity_mono")
                 snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
                 active_calls.append(snap)
             records = [] if session_only and not session_key else self._read_records_locked()
 
         if session_only:
             records = [record for record in records if record.get("session_key") == session_key]
-        active_calls.sort(key=lambda x: x.get("elapsed_ms", 0), reverse=True)
 
         total_calls = len(records)
         success_count = 0

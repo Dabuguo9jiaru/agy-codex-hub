@@ -7,6 +7,7 @@ import subprocess
 from typing import Any
 
 from .__version__ import __version__
+from .proc import NON_INTERACTIVE_GIT_ENV, run_noninteractive
 
 
 def _run_git(
@@ -16,15 +17,11 @@ def _run_git(
     timeout_sec: int = 20,
 ) -> tuple[int, str, str]:
     try:
-        proc = subprocess.run(
-            ["git", *args],
+        proc = run_noninteractive(
+            ["git", "-c", "core.askPass=", *args],
             cwd=str(repo_root),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             timeout=max(3, int(timeout_sec)),
-            check=False,
+            extra_env=NON_INTERACTIVE_GIT_ENV,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except FileNotFoundError:

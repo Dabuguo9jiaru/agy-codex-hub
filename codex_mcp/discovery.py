@@ -13,6 +13,8 @@ import sys
 import tomllib
 from typing import Any
 
+from .proc import run_noninteractive
+
 
 _WINDOWS_APPX_RE = re.compile(
     r"([A-Za-z]:[\\/]+Program Files[\\/]+WindowsApps[\\/]+OpenAI\.Codex_[^\\/\"']+)",
@@ -30,18 +32,16 @@ def _parse_version_tuple(text: str) -> tuple[int, ...]:
 
 def _query_appx_install_location() -> str | None:
     try:
-        proc = subprocess.run(
+        proc = run_noninteractive(
             [
                 "powershell",
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
+                "[Console]::OutputEncoding=[System.Text.UTF8Encoding]::new($false); "
                 "(Get-AppxPackage OpenAI.Codex).InstallLocation",
             ],
-            capture_output=True,
-            text=True,
             timeout=5,
-            check=False,
         )
     except (OSError, subprocess.SubprocessError):
         return None

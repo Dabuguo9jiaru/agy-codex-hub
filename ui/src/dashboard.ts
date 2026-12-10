@@ -6,6 +6,7 @@ import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   applyThemeFromContext,
   CODEX_MARK_SVG,
+  confirmDialog,
   copyWithFeedback,
   defaultConditionForMetric,
   escapeHtml,
@@ -14,6 +15,7 @@ import {
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatQuotaWindowTitle,
   formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
@@ -116,15 +118,16 @@ body { padding: clamp(10px, 2vw, 20px); }
 .call p, .hist-body p, .local-model p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fg-fs-base); line-height: var(--fg-lh-base); }
 .call-meta { font-size: var(--fg-fs-sm); color: var(--fg-muted); }
 
-.orb-hero { display: grid; gap: 11px; padding: 14px 15px; }
+.orb-hero { display: grid; gap: 11px; padding: 14px 15px; min-width: 0; overflow: hidden; }
+.orb-hero > * { min-width: 0; }
 .orb-scope-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  padding-bottom: 8px; border-bottom: 1px solid var(--fg-border);
+  padding-bottom: 8px; border-bottom: 1px solid var(--fg-border); min-width: 0; overflow: hidden;
 }
-.orb-scope-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.orb-scope-chips { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; max-width: 100%; }
 .orb-scope-chip {
   display: inline-flex; align-items: center; gap: 5px;
-  max-width: 240px; height: 24px; padding: 0 9px; border-radius: 999px;
+  max-width: min(240px, 100%); height: 24px; padding: 0 9px; border-radius: 999px;
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
   color: var(--fg-muted); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); cursor: pointer;
   transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
@@ -145,11 +148,12 @@ body { padding: clamp(10px, 2vw, 20px); }
   padding: 2px 7px; border-radius: 999px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
 }
-.orb-hero-top { display: flex; align-items: center; gap: 12px; }
+.orb-hero-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .orb-canvas-wrap { width: 42px; height: 42px; flex: none; display: grid; place-items: center; }
 .orb-head-info { flex: 1; min-width: 0; display: grid; gap: 3px; }
-.orb-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
-.orb-title-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; }
+.orb-title-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; overflow: hidden; }
+.orb-title-left { display: inline-flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+.orb-title-right { display: inline-flex; align-items: center; gap: 7px; flex: none; }
 .orb-title { font-size: var(--fg-fs-md); font-weight: var(--fg-w-semibold); color: var(--fg-text); letter-spacing: -0.01em; }
 .phase-chip {
   display: inline-flex; align-items: center; padding: 1.5px 8px; border-radius: 999px;
@@ -455,6 +459,11 @@ let searchQuery = "";
 let modelFilter = "";
 let typeFilter: TypeFilter = "all";
 let autoRefresh = true;
+let clearInFlight = false;
+let resetInFlight = false;
+const cancellingJobIds = new Set<string>();
+let dashTelemetryPollTimer: number | null = null;
+let dashTornDown = false;
 let overviewSessionFilter = "";
 let snapshot: TelemetrySnapshot | null = null;
 let healthData: HealthPayload | null = null;
@@ -648,7 +657,7 @@ function renderShell(): void {
               ${renderLangButton()}
               <button type="button" class="btn" id="auto" aria-pressed="${autoRefresh}">${escapeHtml(autoRefresh ? t("autoOn") : t("autoOff"))}</button>
               <button type="button" class="btn" id="refresh">${ICONS.refresh}<span>${escapeHtml(t("refresh"))}</span></button>
-              <button type="button" class="btn btn-danger hide-narrow" id="clear">${ICONS.trash}<span>${escapeHtml(t("clearHistory"))}</span></button>
+              <button type="button" class="btn btn-danger hide-narrow" id="clear" ${clearInFlight ? "disabled" : ""}>${ICONS.trash}<span>${escapeHtml(t("clearHistory"))}</span></button>
             </div>
           </div>
           <div class="topbar-tabs">
@@ -677,7 +686,10 @@ function renderShell(): void {
                     <span class="orb-title" id="orb-title">${escapeHtml(t("orbIdle"))}</span>
                     <span class="phase-chip" id="orb-phase-chip"></span>
                   </span>
-                  <span class="orb-pct mono tabular" id="orb-pct"></span>
+                  <span class="orb-title-right">
+                    <span class="orb-pct mono tabular" id="orb-pct"></span>
+                    <span id="orb-hero-actions"></span>
+                  </span>
                 </div>
                 <div class="orb-sub" id="orb-sub">${escapeHtml(t("orbIdleSub"))}</div>
               </div>
@@ -749,7 +761,7 @@ function renderShell(): void {
           <section class="fg-shell section">
             <div class="section-head">
               <span class="section-title">${ICONS.terminal}<h2>${escapeHtml(t("threadsTitle"))}</h2></span>
-              <button type="button" class="btn btn-danger" id="reset">${ICONS.refresh}<span>${escapeHtml(t("resetServer"))}</span></button>
+              <button type="button" class="btn btn-danger" id="reset" ${resetInFlight ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("resetServer"))}</span></button>
             </div>
             <div id="thread-list" class="thread-list"></div>
           </section>
@@ -844,8 +856,8 @@ function renderQuotaCard(): string {
         </div>
       </div>
       <div class="quota-grid">
-        ${renderQuotaWindow(t("quota5h"), q.primary, false)}
-        ${renderQuotaWindow(t("quotaWeekly"), q.secondary, true)}
+        ${renderQuotaWindow(formatQuotaWindowTitle(q.primary?.window_minutes, t("quota5h")), q.primary, false)}
+        ${renderQuotaWindow(formatQuotaWindowTitle(q.secondary?.window_minutes, t("quotaWeekly")), q.secondary, true)}
       </div>
       ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span><button type="button" class="btn btn-subtle" data-tab="orchestration">${escapeHtml(t("tabOrchestration"))} →</button></div>` : ""}
     </section>`;
@@ -1076,7 +1088,7 @@ function renderOrchestration(): void {
       </div>
       ${
         quotaData?.available
-          ? `<div class="quota-grid">${renderQuotaWindow(t("quota5h"), quotaData.primary, false)}${renderQuotaWindow(t("quotaWeekly"), quotaData.secondary, true)}</div>`
+          ? `<div class="quota-grid">${renderQuotaWindow(formatQuotaWindowTitle(quotaData.primary?.window_minutes, t("quota5h")), quotaData.primary, false)}${renderQuotaWindow(formatQuotaWindowTitle(quotaData.secondary?.window_minutes, t("quotaWeekly")), quotaData.secondary, true)}</div>`
           : `<p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>`
       }
       ${
@@ -1248,7 +1260,11 @@ function renderLive(calls: TelemetryRecord[]): string {
           <div class="controls mono tabular call-meta">
             <span>${escapeHtml(shortCwd(call.cwd))}</span>
             <span data-clock="${escapeHtml(call.call_id)}">${formatDuration(call.elapsed_ms)}</span>
-            ${call.job_id ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(call.job_id)}">${escapeHtml(t("cancel"))}</button>` : ""}
+            ${
+              call.job_id
+                ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(call.job_id)}" ${cancellingJobIds.has(call.job_id) ? "disabled" : ""}>${escapeHtml(cancellingJobIds.has(call.job_id) ? t("cancelling") : t("cancel"))}</button>`
+                : ""
+            }
           </div>
         </div>
         ${call.prompt_preview ? `<p>${escapeHtml(call.prompt_preview)}</p>` : ""}
@@ -1418,10 +1434,14 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const scopedCompleted = scopedHistory.filter((r) => r.status === "completed").length;
   const scopedSuccessRate = scopedHistory.length ? Math.round((100 * scopedCompleted) / scopedHistory.length) : 100;
 
+  const primaryJobId = primary?.job_id || "";
+  const primaryCancelling = Boolean(primaryJobId && cancellingJobIds.has(primaryJobId));
   const heroSig = JSON.stringify([
     overviewSessionFilter,
     phase,
     primary?.call_id || lastHistory?.call_id || "none",
+    primaryJobId,
+    primaryCancelling,
     primary?.steps?.length || 0,
     primary?.steps?.[primary.steps.length - 1]?.label || "",
     overviewSessionFilter ? scopedTotal : stats.total_calls,
@@ -1434,10 +1454,17 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const titleEl = document.getElementById("orb-title");
   const chipEl = document.getElementById("orb-phase-chip");
   const pctEl = document.getElementById("orb-pct");
+  const actionsEl = document.getElementById("orb-hero-actions");
   const subEl = document.getElementById("orb-sub");
   const progEl = document.getElementById("orb-progress");
   const stepsEl = document.getElementById("orb-steps");
   const footEl = document.getElementById("orb-foot");
+
+  if (actionsEl) {
+    actionsEl.innerHTML = primary && primaryJobId
+      ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(primaryJobId)}" ${primaryCancelling ? "disabled" : ""} style="height:22px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(primaryCancelling ? t("cancelling") : t("cancel"))}</button>`
+      : "";
+  }
 
   if (chipEl) {
     if (primary) {
@@ -1540,7 +1567,7 @@ function renderOverview(): void {
   const extraCalls = active_calls.length > 1 ? active_calls.slice(1) : [];
   setHtmlIfChanged(
     "live-overview",
-    JSON.stringify(extraCalls.map((c) => [c.call_id, c.steps?.length || 0])),
+    JSON.stringify(extraCalls.map((c) => [c.call_id, c.steps?.length || 0, cancellingJobIds.has(c.job_id || "")])),
     renderLive(extraCalls),
   );
 
@@ -2443,6 +2470,7 @@ root.addEventListener("click", async (event) => {
     autoRefresh = !autoRefresh;
     button.setAttribute("aria-pressed", String(autoRefresh));
     button.textContent = autoRefresh ? t("autoOn") : t("autoOff");
+    scheduleDashTelemetryPoll();
     return;
   }
   if (button.id === "refresh") {
@@ -2495,10 +2523,38 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "clear") {
-    if (!window.confirm(t("clearConfirm"))) return;
-    await app.callServerTool({ name: "codex_clear_telemetry", arguments: {} });
-    showToast(t("clearedToast"));
-    await fetchTelemetry();
+    if (clearInFlight) return;
+    clearInFlight = true;
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title: t("clearConfirmTitle"),
+        message: t("clearConfirm"),
+        confirmLabel: t("clearHistory"),
+        cancelLabel: t("sbConfirmNo"),
+        tone: "danger",
+      });
+      if (!confirmed) return;
+      const liveBtn = document.getElementById("clear") as HTMLButtonElement | null;
+      if (liveBtn) liveBtn.disabled = true;
+      const res = await app.callServerTool({ name: "codex_clear_telemetry", arguments: {} });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err);
+        return;
+      }
+      showToast(t("clearedToast"));
+      await fetchTelemetry();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"));
+    } finally {
+      clearInFlight = false;
+      const liveBtn = document.getElementById("clear") as HTMLButtonElement | null;
+      if (liveBtn) {
+        liveBtn.disabled = false;
+        if (!confirmed) liveBtn.focus();
+      }
+    }
     return;
   }
   if (button.id === "export-json") {
@@ -2509,19 +2565,68 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "reset") {
-    if (!window.confirm(t("resetConfirm"))) return;
-    triggerButtonSpin(button);
-    await app.callServerTool({ name: "codex_app_threads", arguments: { action: "reset" } });
-    showToast(t("resetToast"));
-    await fetchSystem();
+    if (resetInFlight) return;
+    resetInFlight = true;
+    let confirmed = false;
+    try {
+      confirmed = await confirmDialog({
+        title: t("resetConfirmTitle"),
+        message: t("resetConfirm"),
+        confirmLabel: t("resetServer"),
+        cancelLabel: t("sbConfirmNo"),
+        tone: "danger",
+      });
+      if (!confirmed) return;
+      const liveBtn = document.getElementById("reset") as HTMLButtonElement | null;
+      if (liveBtn) {
+        liveBtn.disabled = true;
+        triggerButtonSpin(liveBtn);
+      }
+      const res = await app.callServerTool({ name: "codex_app_threads", arguments: { action: "reset" } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err);
+        return;
+      }
+      showToast(t("resetToast"));
+      await fetchSystem();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"));
+    } finally {
+      resetInFlight = false;
+      const liveBtn = document.getElementById("reset") as HTMLButtonElement | null;
+      if (liveBtn) {
+        liveBtn.disabled = false;
+        if (!confirmed) liveBtn.focus();
+      }
+    }
     return;
   }
   if (button.dataset.cancel) {
+    const cancelJobId = button.dataset.cancel;
+    if (cancellingJobIds.has(cancelJobId)) return;
+    cancellingJobIds.add(cancelJobId);
     button.disabled = true;
     button.textContent = t("cancelling");
-    await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: button.dataset.cancel } });
-    showToast(t("cancelledToast"));
-    await fetchTelemetry();
+    if (snapshot) renderOverview();
+    try {
+      const res = await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: cancelJobId } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err);
+      } else {
+        const payload = extractStructuredPayload<{ status?: string; cancel_requested?: boolean }>(res);
+        if (payload?.status === "cancelled" || payload?.cancel_requested === true) {
+          showToast(t("cancelledToast"));
+        }
+      }
+      await fetchTelemetry();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"));
+    } finally {
+      cancellingJobIds.delete(cancelJobId);
+      if (snapshot) renderOverview();
+    }
     return;
   }
   if (button.dataset.closeThread) {
@@ -2570,12 +2675,40 @@ window.setInterval(() => {
   });
 }, 250);
 
-window.setInterval(() => {
-  if (autoRefresh && !document.hidden) void fetchTelemetry();
-}, 3000);
+function scheduleDashTelemetryPoll(): void {
+  if (dashTelemetryPollTimer !== null) {
+    window.clearTimeout(dashTelemetryPollTimer);
+    dashTelemetryPollTimer = null;
+  }
+  if (dashTornDown || !autoRefresh || document.hidden) return;
+  const hasActive = Boolean(snapshot?.active_calls?.length);
+  const delayMs = hasActive ? 1000 : 3500;
+  dashTelemetryPollTimer = window.setTimeout(() => {
+    dashTelemetryPollTimer = null;
+    if (!dashTornDown && autoRefresh && !document.hidden) {
+      void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
+    }
+  }, delayMs);
+}
+
+app.onteardown = async () => {
+  dashTornDown = true;
+  if (dashTelemetryPollTimer !== null) {
+    window.clearTimeout(dashTelemetryPollTimer);
+    dashTelemetryPollTimer = null;
+  }
+  return {};
+};
+
+scheduleDashTelemetryPoll();
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && autoRefresh) void fetchTelemetry();
+  if (!dashTornDown && !document.hidden && autoRefresh) {
+    void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
+  } else if (dashTelemetryPollTimer !== null) {
+    window.clearTimeout(dashTelemetryPollTimer);
+    dashTelemetryPollTimer = null;
+  }
 });
 
 app.ontoolresult = (result) => {
@@ -2590,6 +2723,7 @@ app.ontoolresult = (result) => {
     }
     renderOverview();
     renderTimeline();
+    scheduleDashTelemetryPoll();
   }
 };
 

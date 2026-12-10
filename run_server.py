@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import sys
 import threading
+import time
 from typing import Any
 
 from codex_mcp import CodexAppServerClient, __version__
@@ -26,6 +27,13 @@ DASHBOARD_URI = "ui://codex/dashboard.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
 MAX_STRUCTURED_BYTES = 512 * 1024
+HANDOFF_TOOLS = {"codex_ask", "codex_run_task", "codex_review", "codex_generate_image"}
+FAST_TOOLS = {
+    "codex_get_telemetry", "codex_open_status", "codex_open_monitor",
+    "codex_app_get_prefs", "codex_app_set_prefs",
+    "codex_cancel_task", "codex_clear_telemetry", "codex_app_accounts_status",
+    "codex_app_adopt_session", "codex_app_tibo_dismiss",
+}
 
 RESOURCES: list[dict[str, Any]] = [
     {
@@ -272,11 +280,12 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_task_status",
-        "description": "Check the status, active Codex model/effort, progress, or final result of an async job.",
+        "description": "Check a Codex job or optionally wait for its final result.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "minLength": 1},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 140, "default": 0},
             },
             "required": ["job_id"],
             "additionalProperties": False,
@@ -636,16 +645,50 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
     if len(encoded) <= MAX_STRUCTURED_BYTES:
         return data
-    bounded = dict(data)
-    if isinstance(bounded.get("text"), str) and len(bounded["text"]) > 8000:
-        bounded["text"] = bounded["text"][:8000] + "\n...[truncated for UI]"
-    if isinstance(bounded.get("diff_stat"), str) and len(bounded["diff_stat"]) > 4000:
-        bounded["diff_stat"] = bounded["diff_stat"][:4000] + "\n...[truncated]"
+    def bound_fields(record: dict[str, Any]) -> dict[str, Any]:
+        bounded = dict(record)
+        for field, limit in (("text", 8000), ("diff_stat", 4000)):
+            value = record.get(field)
+            if isinstance(value, str) and len(value) > limit:
+                bounded[field] = value[:limit] + "\n...[truncated for UI]"
+        return bounded
+
+    bounded = bound_fields(data)
+    if isinstance(data.get("result"), dict):
+        bounded["result"] = bound_fields(data["result"])
+        if len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) > MAX_STRUCTURED_BYTES:
+            # A long prompt or review field can also make a polled result oversized.
+            # The complete payload remains available in the tool's text content.
+            fields = sorted(
+                (
+                    (len(json.dumps(value, ensure_ascii=False).encode("utf-8")), record, key)
+                    for record in (bounded, bounded["result"])
+                    for key, value in record.items()
+                    if key not in {"job_id", "status", "tool", "result"}
+                ),
+                key=lambda field: field[0],
+                reverse=True,
+            )
+            bounded["structured_content_truncated"] = True
+            for _, record, key in fields:
+                record.pop(key)
+                if len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) <= MAX_STRUCTURED_BYTES:
+                    break
     return bounded
 
 
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
-    if tool_name in {"codex_list_models", "codex_app_models"}:
+    if tool_name == "codex_task_status":
+        header = (
+            f"[Codex Job | Tool: {data.get('tool') or 'unknown'} | Job: {data['job_id']} | "
+            f"Status: {data['status']} | Progress: {data.get('progress_note') or 'pending'}]"
+        )
+    elif data.get("handed_off") and tool_name in HANDOFF_TOOLS:
+        header = (
+            f"[Codex Handoff | Tool: {tool_name} | Job: {data['job_id']} | Status: running | "
+            f"Model: {data.get('model') or 'pending'} | Thread: {data.get('thread_id') or 'pending'}]"
+        )
+    elif tool_name in {"codex_list_models", "codex_app_models"}:
         header = (
             f"[Codex Default Model: {data.get('configured_default_model') or 'unknown'} | "
             f"Default Reasoning: {data.get('configured_default_reasoning_effort') or 'unknown'} | "
@@ -835,7 +878,9 @@ def _optional_str_list(args: dict[str, Any], key: str, *, allow_blank: bool = Fa
     return [x.strip() for x in raw]
 
 
-def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) -> dict[str, Any]:
+def _call_tool(
+    client: CodexAppServerClient, name: str, args: dict[str, Any], *, request_received_at: float | None = None,
+) -> dict[str, Any]:
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models(session_key=_optional_session_key(args))
     if name == "codex_ask":
@@ -904,7 +949,10 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
             timeout_sec=_optional_timeout(args, 3600),
         )
     if name == "codex_task_status":
-        return client.task_status(job_id=_require_str(args, "job_id"))
+        return client.task_status(
+            job_id=_require_str(args, "job_id"), wait_sec=args.get("wait_sec", 0),
+            request_received_at=request_received_at,
+        )
     if name == "codex_cancel_task":
         return client.cancel_task(job_id=_require_str(args, "job_id"))
     if name in {"codex_manage_threads", "codex_app_threads"}:
@@ -1032,7 +1080,9 @@ def _call_tool(client: CodexAppServerClient, name: str, args: dict[str, Any]) ->
     raise LookupError(f"Unknown tool: {name}")
 
 
-def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dict[str, Any]:
+def handle_message(
+    client: CodexAppServerClient, message: dict[str, Any], *, request_received_at: float | None = None,
+) -> dict[str, Any]:
     method = message.get("method")
     params = message.get("params") or {}
 
@@ -1069,7 +1119,26 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
         if not isinstance(name, str) or not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
         try:
-            data = _call_tool(client, name, args)
+            if name in HANDOFF_TOOLS:
+                sandbox = "read-only"
+                if name == "codex_run_task":
+                    sandbox = args.get("sandbox", "workspace-write")
+                elif name == "codex_generate_image":
+                    sandbox = "workspace-write"
+                data = client.run_with_handoff(
+                    name, lambda: _call_tool(client, name, args),
+                    request_received_at=request_received_at,
+                    metadata={
+                        **{key: args.get(key) for key in (
+                            "cwd", "model", "reasoning_effort", "thread_id",
+                            "session_key", "allowed_paths", "forbidden_paths",
+                        )},
+                        "prompt": args.get("prompt") or args.get("acceptance_criteria"),
+                        "sandbox": sandbox,
+                    },
+                )
+            else:
+                data = _call_tool(client, name, args, request_received_at=request_received_at)
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
                 "structuredContent": _bound_structured_content(data),
@@ -1080,10 +1149,12 @@ def handle_message(client: CodexAppServerClient, message: dict[str, Any]) -> dic
     raise LookupError(f"Unknown MCP method: {method}")
 
 
-def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> None:
+def _dispatch_request(
+    client: CodexAppServerClient, message: dict[str, Any], request_received_at: float | None = None,
+) -> None:
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
     try:
-        reply["result"] = handle_message(client, message)
+        reply["result"] = handle_message(client, message, request_received_at=request_received_at)
     except LookupError as exc:
         reply["error"] = {"code": -32601, "message": str(exc)}
     except ValueError as exc:
@@ -1091,6 +1162,26 @@ def _dispatch_request(client: CodexAppServerClient, message: dict[str, Any]) -> 
     except Exception as exc:
         reply["error"] = {"code": -32603, "message": f"CodexMCP internal error: {exc}"}
     _write_stdout(reply)
+
+
+def _uses_fast_lane(message: dict[str, Any]) -> bool:
+    params = message.get("params")
+    if not isinstance(params, dict) or not isinstance(params.get("name"), str):
+        return True
+    name = params["name"]
+    if name in FAST_TOOLS:
+        return True
+    args = params.get("arguments")
+    if not isinstance(args, dict):
+        args = {}
+    if name == "codex_task_status":
+        wait_sec = args.get("wait_sec", 0)
+        return isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not wait_sec > 0
+    if name in {"codex_manage_threads", "codex_app_threads"}:
+        return args.get("action") in ("list", "close")
+    if name == "codex_app_health":
+        return args.get("ui_bundle") is not None
+    return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1110,30 +1201,55 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, indent=2))
         return 0 if report["ok"] else 1
 
-    with ThreadPoolExecutor(max_workers=4, thread_name_prefix="mcp-worker") as pool:
-        for raw_line in sys.stdin.buffer:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                message = json.loads(line.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                _write_stdout(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": None,
-                        "error": {"code": -32700, "message": "Invalid JSON."},
-                    }
-                )
-                continue
+    handoff_workers = 8
+    handoff_slots = threading.BoundedSemaphore(handoff_workers)
+    with (
+        ThreadPoolExecutor(max_workers=6, thread_name_prefix="mcp-fast") as fast_pool,
+        ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-work") as work_pool,
+        ThreadPoolExecutor(max_workers=handoff_workers, thread_name_prefix="mcp-handoff") as handoff_pool,
+    ):
+        try:
+            for raw_line in sys.stdin.buffer:
+                request_received_at = time.monotonic()
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    message = json.loads(line.decode("utf-8"))
+                except (UnicodeDecodeError, ValueError):
+                    _write_stdout(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": None,
+                            "error": {"code": -32700, "message": "Invalid JSON."},
+                        }
+                    )
+                    continue
 
-            if not isinstance(message, dict) or "id" not in message:
-                continue
+                if not isinstance(message, dict) or "id" not in message:
+                    continue
 
-            if message.get("method") == "tools/call":
-                pool.submit(_dispatch_request, client, message)
-            else:
-                _dispatch_request(client, message)
+                if message.get("method") == "tools/call":
+                    params = message.get("params")
+                    name = params.get("name") if isinstance(params, dict) else None
+                    if isinstance(name, str) and name in HANDOFF_TOOLS:
+                        if not handoff_slots.acquire(blocking=False):
+                            _write_stdout({
+                                "jsonrpc": "2.0", "id": message["id"],
+                                "result": {"isError": True, "content": [{
+                                    "type": "text", "text": "Codex execution lane is full. Retry when a slot is available.",
+                                }]},
+                            })
+                        else:
+                            future = handoff_pool.submit(_dispatch_request, client, message, request_received_at)
+                            future.add_done_callback(lambda _: handoff_slots.release())
+                    else:
+                        pool = fast_pool if _uses_fast_lane(message) else work_pool
+                        pool.submit(_dispatch_request, client, message, request_received_at)
+                else:
+                    _dispatch_request(client, message, request_received_at)
+        finally:
+            client.shutdown()
     return 0
 
 

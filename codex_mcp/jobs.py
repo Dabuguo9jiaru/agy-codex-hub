@@ -1,0 +1,291 @@
+"""Bounded execution records and atomic job lifecycle transitions."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import threading
+import time
+from typing import Any
+import uuid
+
+
+class ExecutionJob(dict):
+    """Dictionary record kept compatible with the client's legacy job registry."""
+
+    def __init__(self, tool: str, **metadata: Any) -> None:
+        super().__init__(
+            job_id=uuid.uuid4().hex[:10], tool=tool, status="running",
+            claimed=False, turn_started=False, cancel_requested=False,
+            handed_off=False, handback_to_antigravity=False,
+            cwd=None, sandbox=None, model=None, reasoning_effort=None,
+            thread_id=None, turn_id=None, session_key=None, account_id=None,
+            prompt=None, allowed_paths=[], forbidden_paths=[],
+            started_at=time.monotonic(), completed_at=None,
+            progress_note="starting", steps=[], result=None, error=None,
+        )
+        for key in (
+            "cwd", "sandbox", "model", "reasoning_effort", "thread_id",
+            "session_key", "account_id", "prompt", "started_at",
+        ):
+            if key in metadata:
+                self[key] = metadata[key]
+        for key in ("allowed_paths", "forbidden_paths"):
+            paths = metadata.get(key)
+            if isinstance(paths, list):
+                self[key] = list(paths)
+        self["done_event"] = threading.Event()
+
+    @property
+    def job_id(self) -> str:
+        return self["job_id"]
+
+    @property
+    def done_event(self) -> threading.Event:
+        return self["done_event"]
+
+
+class JobManager:
+    def __init__(self, max_jobs: int = 128, completed_ttl_sec: float = 1800.0) -> None:
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.max_jobs = max_jobs
+        self.completed_ttl_sec = completed_ttl_sec
+        self._lock = threading.Lock()
+        self._shutdown = False
+        self._active_workers: set[str] = set()
+
+    def _prune(self) -> None:
+        cutoff = time.monotonic() - self.completed_ttl_sec
+        for job_id, job in list(self.jobs.items()):
+            completed_at = job.get("completed_at")
+            if (
+                job["status"] != "running" and job_id not in self._active_workers
+                and completed_at is not None and completed_at <= cutoff
+            ):
+                del self.jobs[job_id]
+
+    def create_job(self, tool: str, *, for_worker: bool = False, **metadata: Any) -> ExecutionJob:
+        with self._lock:
+            if self._shutdown:
+                raise RuntimeError("Codex client is shutting down.")
+            if for_worker and len(self._active_workers) >= self.max_jobs:
+                raise RuntimeError("Codex job capacity reached. Try again after a worker exits.")
+            self._prune()
+            if len(self.jobs) >= self.max_jobs:
+                oldest = min(
+                    (
+                        job for job in self.jobs.values()
+                        if job["status"] != "running" and job["job_id"] not in self._active_workers
+                    ),
+                    key=lambda job: (
+                        bool(job.get("handed_off") or job.get("tool") == "codex_start_task"),
+                        job.get("completed_at") or 0,
+                    ),
+                    default=None,
+                )
+                if oldest is None:
+                    raise RuntimeError("Codex job capacity reached. Try again after a job finishes.")
+                del self.jobs[oldest["job_id"]]
+            job = ExecutionJob(tool, **metadata)
+            self.jobs[job.job_id] = job
+            if for_worker:
+                self._active_workers.add(job.job_id)
+            return job
+
+    def release_worker(self, job: ExecutionJob) -> None:
+        with self._lock:
+            self._active_workers.discard(job.job_id)
+
+    def _get(self, job: str | ExecutionJob) -> dict[str, Any]:
+        if isinstance(job, ExecutionJob):
+            return job
+        if job not in self.jobs:
+            raise ValueError(f"Unknown job_id: {job}")
+        return self.jobs[job]
+
+    @staticmethod
+    def _event(job: dict[str, Any]) -> threading.Event:
+        if "done_event" not in job:
+            job["done_event"] = threading.Event()
+        return job["done_event"]
+
+    def claim(self, job_id: str | ExecutionJob, *, account_id: str | None = None) -> bool:
+        with self._lock:
+            job = self._get(job_id)
+            if (
+                job["status"] != "running" or job.get("claimed")
+                or job.get("turn_started") or job.get("cancel_requested")
+            ):
+                return False
+            job.update(claimed=True, account_id=account_id or job.get("account_id"))
+            return True
+
+    def begin_turn(self, job_id: str | ExecutionJob) -> bool:
+        with self._lock:
+            job = self._get(job_id)
+            if (
+                job["status"] != "running" or not job.get("claimed")
+                or job.get("cancel_requested") or job.get("turn_started")
+            ):
+                return False
+            job["turn_started"] = True
+            return True
+
+    def update_progress(self, job_id: str | ExecutionJob, **fields: Any) -> bool:
+        """Publish progress and report whether a newly published turn needs interruption."""
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] != "running":
+                return False
+            new_turn = fields.get("turn_id") and not job.get("turn_id")
+            if new_turn:
+                job["turn_started"] = True
+            job.update({
+                key: value for key, value in fields.items()
+                if key in {
+                    "thread_id", "turn_id", "model", "reasoning_effort", "progress_note",
+                    "cwd", "sandbox", "session_key", "allowed_paths", "forbidden_paths",
+                } and value is not None
+            })
+            return bool(new_turn and job.get("cancel_requested"))
+
+    def append_step(self, job_id: str | ExecutionJob, kind: str, label: str) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] == "running":
+                steps = job.setdefault("steps", [])
+                steps.append({
+                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "kind": kind,
+                    "label": label[:200],
+                })
+                del steps[:-12]
+
+    def request_cancel(self, job_id: str) -> tuple[str | None, str | None, bool]:
+        with self._lock:
+            self._prune()
+            job = self._get(job_id)
+            terminal = job["status"] != "running"
+            if terminal or job.get("cancel_requested"):
+                return None, None, terminal
+            job["cancel_requested"] = True
+            if not (job.get("claimed") or job.get("turn_started")):
+                self._finish(job, "cancelled")
+            return job.get("thread_id"), job.get("turn_id"), False
+
+    def withdraw_unclaimed(self, job_id: str, reason: str, **details: Any) -> bool:
+        with self._lock:
+            job = self.jobs.get(job_id)
+            return job is not None and self._withdraw(job, reason, details)
+
+    def _withdraw(self, job: dict[str, Any], reason: str, details: dict[str, Any]) -> bool:
+        if job["status"] != "running" or job.get("claimed") or job.get("turn_started"):
+            return False
+        job.update(
+            **details, handback_to_antigravity=True,
+            progress_note="handed back to Antigravity (5h quota guard)",
+        )
+        self._finish(job, "withdrawn_to_antigravity", error=reason)
+        return True
+
+    def withdraw_queued(
+        self, reason: str, *, resets_at: int | None, resets_at_iso: str | None, account_id: str | None = None,
+    ) -> list[dict[str, Any]]:
+        withdrawn = []
+        with self._lock:
+            for job_id, job in self.jobs.items():
+                if account_id is not None and job.get("account_id") not in (None, account_id):
+                    continue
+                error = (
+                    f"CODEX_QUOTA_HANDBACK: Job {job_id} withdrawn before execution ({reason}); "
+                    f"complete locally on Antigravity (5h resets_at={resets_at_iso or resets_at})."
+                )
+                if self._withdraw(job, error, {"resets_at": resets_at, "resets_at_iso": resets_at_iso}):
+                    withdrawn.append({
+                        "job_id": job_id,
+                        "cwd": job.get("cwd"),
+                        "allowed_paths": list(job.get("allowed_paths") or []),
+                        "prompt_preview": str(job.get("prompt") or "")[:240],
+                    })
+        return withdrawn
+
+    def _finish(self, job: dict[str, Any], status: str, **fields: Any) -> None:
+        job.update(status=status, completed_at=time.monotonic(), **fields)
+        self._event(job).set()
+
+    def complete(self, job_id: str | ExecutionJob, result: dict[str, Any]) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] != "running":
+                return
+            if job.get("cancel_requested"):
+                self._finish(job, "cancelled")
+                return
+            for key in ("model", "reasoning_effort", "thread_id", "turn_id", "cwd", "sandbox"):
+                if result.get(key) is not None:
+                    job[key] = result[key]
+            self._finish(job, "completed", result=result)
+
+    def fail(self, job_id: str | ExecutionJob, error: str, *, handback: bool = False) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] != "running":
+                return
+            if job.get("cancel_requested"):
+                self._finish(job, "cancelled")
+            elif not handback or not self._withdraw(job, error, {}):
+                self._finish(job, "failed", error=error)
+
+    @staticmethod
+    def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
+        snapshot = {key: value for key, value in job.items() if key not in {"started_at", "done_event"}}
+        for key in ("allowed_paths", "forbidden_paths"):
+            if key in snapshot:
+                snapshot[key] = list(snapshot[key])
+        snapshot["steps"] = [dict(step) for step in job.get("steps") or []]
+        end = job.get("completed_at")
+        if end is None:
+            end = time.monotonic()
+        snapshot["elapsed_ms"] = int((end - job["started_at"]) * 1000)
+        return snapshot
+
+    def snapshot(self, job_id: str | ExecutionJob) -> dict[str, Any]:
+        with self._lock:
+            self._prune()
+            return self._snapshot(self._get(job_id))
+
+    def wait(self, job_id: str | ExecutionJob, timeout_sec: float | None, *, until_terminal: bool = False) -> dict[str, Any]:
+        deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        with self._lock:
+            self._prune()
+            job = self._get(job_id)
+        while True:
+            with self._lock:
+                if job["status"] != "running" or self._shutdown:
+                    return self._snapshot(job)
+                event = self._event(job)
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            wait_for = None if remaining is None else min(remaining, threading.TIMEOUT_MAX)
+            signalled = event.wait(wait_for)
+            if not until_terminal or (not signalled and wait_for == remaining):
+                with self._lock:
+                    return self._snapshot(job)
+
+    def mark_handed_off(self, job_id: str | ExecutionJob) -> dict[str, Any]:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] == "running":
+                job["handed_off"] = True
+            return self._snapshot(job)
+
+    def discard_unsubmitted_failure(self, job: ExecutionJob, *, preflight: bool = False) -> None:
+        with self._lock:
+            if job["status"] == "failed" and not job["handed_off"] and (preflight or not job["claimed"]):
+                self.jobs.pop(job.job_id, None)
+
+    def wake_all_waiters(self, *, shutdown: bool = True) -> None:
+        with self._lock:
+            self._shutdown |= shutdown
+            for job in self.jobs.values():
+                self._event(job).set()
+                if job["status"] == "running" and not self._shutdown:
+                    job["done_event"] = threading.Event()
