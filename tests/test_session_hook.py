@@ -255,7 +255,7 @@ class SessionHookTemplateTests(unittest.TestCase):
             "matcher": "call_mcp_tool|mcp_(?i:codex|codex-dev|codex-mcp)_codex_.*|codex_.*",
             "hooks": [{
                 "type": "command",
-                "command": 'python "/absolute/path/to/antigravity-codex-mcp/examples/hooks/inject_session_key.py"',
+                "command": 'python "/absolute/path/to/agy-codex-hub/examples/hooks/inject_session_key.py"',
                 "timeout": 5,
             }],
         }])

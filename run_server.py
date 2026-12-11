@@ -500,7 +500,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_app_check_update",
-        "description": "Check whether the antigravity-codex-mcp git repository has newer commits upstream.",
+        "description": "Check whether the agy-codex-hub git repository has newer commits upstream.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -513,7 +513,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_app_apply_update",
-        "description": "Safely fast-forward update antigravity-codex-mcp when the local git worktree is clean.",
+        "description": "Safely fast-forward update agy-codex-hub when the local git worktree is clean.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"destructiveHint": False, "idempotentHint": True},
         "_meta": {"ui": {"visibility": ["app"]}},

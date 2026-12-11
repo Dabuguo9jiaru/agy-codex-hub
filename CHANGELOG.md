@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to `antigravity-codex-mcp` will be documented in this file.
+All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 

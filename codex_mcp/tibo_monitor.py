@@ -341,7 +341,7 @@ def _default_http_get(url: str, timeout_sec: float = 8.0) -> str:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "Mozilla/5.0 (compatible; AntigravityCodexMCP/2.4; +https://github.com/Dabuguo9jiaru/antigravity-codex-mcp)",
+            "User-Agent": "Mozilla/5.0 (compatible; AGYCodexHub/2.5; +https://github.com/Dabuguo9jiaru/agy-codex-hub)",
             "Accept": "application/rss+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
         },
     )

@@ -3,7 +3,7 @@
     "codex": {
       "command": "python",
       "args": [
-        "C:/path/to/antigravity-codex-mcp/run_server.py"
+        "C:/path/to/agy-codex-hub/run_server.py"
       ],
       "env": {
         "CODEX_PRIMARY_MODEL": "gpt-6.2-sol",

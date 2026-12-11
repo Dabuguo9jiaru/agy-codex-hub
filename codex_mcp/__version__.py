@@ -1,3 +1,3 @@
-"""Single source of truth for antigravity-codex-mcp version."""
+"""Single source of truth for agy-codex-hub version."""
 
 __version__ = "2.5.0"

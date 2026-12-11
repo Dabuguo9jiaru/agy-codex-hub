@@ -1,26 +1,24 @@
 <div align="center">
 
-# AGY-Codex Hub (`antigravity-codex-mcp`)
+# AGY-Codex Hub
 
 **Unified Google Antigravity × Local Official OpenAI Codex Orchestration Hub & Dual-Account Manager — featuring smart AGY & Codex auto-switching, collapsed low-quota alerts, per-conversation native isolation, blind dual-plan hard guardrails, isolated read-only code review, official 5h/weekly quota & reset-credit management, and a Frosted Graphite Hub & Status MCP App UI.**
 
 [简体中文](./README.md) · **English**
 
-[![Release](https://img.shields.io/github/v/release/Dabuguo9jiaru/antigravity-codex-mcp?style=flat-square&color=10b981)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/releases)
-[![CI](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Dabuguo9jiaru/agy-codex-hub?style=flat-square&color=10b981)](https://github.com/Dabuguo9jiaru/agy-codex-hub/releases)
+[![CI](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
 [![MCP Apps](https://img.shields.io/badge/MCP-34%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
-[![Forked From](https://img.shields.io/badge/Forked%20From-poliucode%2Fantigravity--codex--mcp-1f6feb?style=flat-square&logo=github)](https://github.com/poliucode/antigravity-codex-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 
 </div>
 
 > [!NOTE]
 > **Project Identity & Naming Unification (v2.5.0)**
-> - **Unified Plugin & UI Names**: Global dashboard is **AGY-Codex Hub**, and the right auxiliary pane is **AGY-Codex Status**.
-> - **Backward-Compatible Identifiers**: The repository/package slug remains `antigravity-codex-mcp`, MCP `serverInfo.name` remains `codex-mcp`, and all `codex_*` tool names and `ui://codex/*` resource URIs stay 100% backward-compatible.
-> - **Attribution**: Forked and substantially extended from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License), with optional local integration with [antigravity-context-viewer](https://github.com/elviscjn-cjn/antigravity-context-viewer) for desktop & mobile AGY account switching.
+> - **Unified Brand & Repo**: Repository and global dashboard are **AGY-Codex Hub (`agy-codex-hub`)**, and the right auxiliary pane is **AGY-Codex Status**.
+> - **Backward-Compatible Protocol Identifiers**: MCP `serverInfo.name` remains `codex-mcp`, and all `codex_*` tool names and `ui://codex/*` resource URIs stay 100% backward-compatible.
 
 ---
 
@@ -78,10 +76,10 @@
 ## Official Protocol Guarantee · Zero Unofficial Ban Risk
 
 > [!IMPORTANT]
-> **AGY-Codex Hub (`antigravity-codex-mcp`) runs 100% on OpenAI's official local `codex app-server --stdio` protocol.**
+> **AGY-Codex Hub (`agy-codex-hub`) runs 100% on OpenAI's official local `codex app-server --stdio` protocol.**
 > It is **NOT** a reverse-engineered web wrapper, cookie harvester, OAuth hijacker, or third-party proxy pool.
 
-| Security Dimension | AGY-Codex Hub (`antigravity-codex-mcp`) | Unofficial Reverse Proxies / Cookie Wrappers |
+| Security Dimension | AGY-Codex Hub (`agy-codex-hub`) | Unofficial Reverse Proxies / Cookie Wrappers |
 | :--- | :--- | :--- |
 | **Underlying Protocol** | Official OpenAI `codex app-server --stdio` | Reverse-engineered web endpoints / private APIs |
 | **Credential Handling** | Managed strictly by official local CLI & isolated local profiles | Extracts & forwards ChatGPT cookies / OAuth tokens |
@@ -105,7 +103,7 @@ flowchart LR
         DB["AGY-Codex Hub (Global Dashboard)<br/>Overview · Accounts · Orchestration · History · System"]
     end
 
-    subgraph MCP["AGY-Codex Hub / antigravity-codex-mcp (Zero-Dep Python)"]
+    subgraph MCP["AGY-Codex Hub / agy-codex-hub (Zero-Dep Python)"]
         SRV["run_server.py<br/>34 MCP Tools + SEP-1865 Apps"]
         PKG["codex_mcp/ Package<br/>client · jobs · routing · prefs · account_pool<br/>agy_bridge · agy_sessions · git_audit · doctor · telemetry"]
     end
@@ -151,7 +149,7 @@ Automatic Dark/Light host theme synchronization (zero flash) with instant **`EN 
 ### 2. Clone & Register MCP Server
 
 ```powershell
-git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
+git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git
 ```
 
 Add the `"codex"` server to `~/.gemini/config/mcp_config.json` (copy the full 34-tool approval list from [examples/mcp_config.json](./examples/mcp_config.json)), then run the built-in self-check:

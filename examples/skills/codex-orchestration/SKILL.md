@@ -5,7 +5,7 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
 
 # codex-orchestration: Antigravity × Codex 对话级隔离、两轨分流与分阶段协作规范
 
-本规范用于将 **「每对话独立配置 → 启停开关 & Low 短路 → 5 维两轨判界（简单本地直做 / 复杂双方案对撞） → 逐条合成拍板 → 转译派活与越界审计 → 读改动跑测试验收 → 独立隔离终审」** 闭环落地到 `antigravity-codex-mcp` 底座。
+本规范用于将 **「每对话独立配置 → 启停开关 & Low 短路 → 5 维两轨判界（简单本地直做 / 复杂双方案对撞） → 逐条合成拍板 → 转译派活与越界审计 → 读改动跑测试验收 → 独立隔离终审」** 闭环落地到 `AGY-Codex Hub` 底座。
 
 ---
 

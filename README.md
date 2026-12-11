@@ -1,26 +1,24 @@
 <div align="center">
 
-# AGY-Codex Hub (`antigravity-codex-mcp`)
+# AGY-Codex Hub
 
 **Google Antigravity × 本机官方 OpenAI Codex 统一编排中控与双账号管理插件：融合 AGY / Codex 双账号智能自动切号、收起态低额度预警、对话级原生隔离编排、盲测双方案硬护栏、独立隔离终审、官方 5h/周额度与免费重置券管理，内置 Frosted Graphite 风格全局中控台（AGY-Codex Hub）与右侧状态栏（AGY-Codex Status）。**
 
 **简体中文** · [English](./README.en.md)
 
-[![Release](https://img.shields.io/github/v/release/Dabuguo9jiaru/antigravity-codex-mcp?style=flat-square&color=10b981)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/releases)
-[![CI](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Dabuguo9jiaru/agy-codex-hub?style=flat-square&color=10b981)](https://github.com/Dabuguo9jiaru/agy-codex-hub/releases)
+[![CI](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
 [![MCP Apps](https://img.shields.io/badge/MCP-34%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
-[![Forked From](https://img.shields.io/badge/Forked%20From-poliucode%2Fantigravity--codex--mcp-1f6feb?style=flat-square&logo=github)](https://github.com/poliucode/antigravity-codex-mcp)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 
 </div>
 
 > [!NOTE]
 > **项目定位与命名统一（v2.5.0）**
-> - **插件与面板统一品牌名**：全局大盘为 **AGY-Codex Hub（AGY-Codex 中控台）**，右侧辅助栏为 **AGY-Codex Status（AGY-Codex 状态栏）**。
-> - **向后兼容标识**：仓库名与包名保留 `antigravity-codex-mcp`，MCP `serverInfo.name` 保留 `codex-mcp`，全部 `codex_*` 工具名与 `ui://codex/*` 资源 URI 保持 100% 兼容，升级无需改动既有配置。
-> - **Fork 来源说明**：本项目 Fork 并深度二次开发自 [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp)（MIT License），并可选联动 [antigravity-context-viewer](https://github.com/elviscjn-cjn/antigravity-context-viewer) 实现桌面端与手机端统一的 AGY 账号切换体验。
+> - **统一品牌名**：仓库与全局中控台为 **AGY-Codex Hub（`agy-codex-hub`）**，右侧辅助栏为 **AGY-Codex Status（AGY-Codex 状态栏）**。
+> - **向后兼容协议标识**：MCP `serverInfo.name` 保留 `codex-mcp`，全部 `codex_*` 工具名与 `ui://codex/*` 资源 URI 保持 100% 兼容，升级无需改动既有调用。
 
 ---
 
@@ -103,7 +101,7 @@ flowchart LR
         DB["AGY-Codex Hub (全局中控台)<br/>概览 · 账号管理 · 编排与策略 · 调用历史 · 系统与线程"]
     end
 
-    subgraph MCP["AGY-Codex Hub / antigravity-codex-mcp (零依赖 Python)"]
+    subgraph MCP["AGY-Codex Hub / agy-codex-hub (零依赖 Python)"]
         SRV["run_server.py<br/>34 MCP Tools + SEP-1865 Apps"]
         PKG["codex_mcp/ 核心模块<br/>client · jobs · routing · prefs · account_pool<br/>agy_bridge · agy_sessions · git_audit · doctor · telemetry"]
     end
@@ -149,7 +147,7 @@ flowchart LR
 ### 2. 克隆仓库并注册 MCP
 
 ```powershell
-git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
+git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git
 ```
 
 打开 Antigravity 全局 MCP 配置文件 `~/.gemini/config/mcp_config.json`，参考 [examples/mcp_config.json](./examples/mcp_config.json) 添加 `"codex"` 服务（包含完整 34 个工具白名单，将路径替换为你的实际克隆路径）：
@@ -160,7 +158,7 @@ git clone https://github.com/Dabuguo9jiaru/antigravity-codex-mcp.git
     "codex": {
       "command": "python",
       "args": [
-        "C:/path/to/antigravity-codex-mcp/run_server.py"
+        "C:/path/to/agy-codex-hub/run_server.py"
       ],
       "env": {
         "CODEX_PRIMARY_MODEL": "gpt-6.2-sol",

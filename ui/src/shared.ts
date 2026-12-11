@@ -583,7 +583,7 @@ export function extractStructuredPayload<T = Record<string, any>>(toolResult: an
   }
 }
 
-export const GITHUB_REPO_URL = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp";
+export const GITHUB_REPO_URL = "https://github.com/Dabuguo9jiaru/agy-codex-hub";
 
 function normalizeToolErrorMessage(raw: string): string {
   const text = raw.trim();

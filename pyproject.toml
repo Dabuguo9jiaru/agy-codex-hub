@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "antigravity-codex-mcp"
+name = "agy-codex-hub"
 version = "2.5.0"
 description = "AGY-Codex Hub: Zero-dependency local OpenAI Codex & Antigravity unified MCP server with Frosted Graphite Hub & Status UI."
 readme = "README.md"
@@ -13,10 +13,10 @@ dependencies = []
 keywords = ["mcp", "mcp-server", "mcp-apps", "agy-codex-hub", "openai-codex", "antigravity", "orchestrator", "account-switching"]
 
 [project.urls]
-Homepage = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp"
-Repository = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp"
-Issues = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/issues"
-Changelog = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/Dabuguo9jiaru/agy-codex-hub"
+Repository = "https://github.com/Dabuguo9jiaru/agy-codex-hub"
+Issues = "https://github.com/Dabuguo9jiaru/agy-codex-hub/issues"
+Changelog = "https://github.com/Dabuguo9jiaru/agy-codex-hub/blob/main/CHANGELOG.md"
 Upstream = "https://github.com/poliucode/antigravity-codex-mcp"
 
 [tool.setuptools.packages.find]
