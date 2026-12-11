@@ -5,17 +5,19 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "antigravity-codex-mcp"
 version = "2.5.0"
-description = "Zero-dependency local OpenAI Codex MCP server & live Frosted Graphite MCP App monitor for Google Antigravity Orchestrator."
+description = "AGY-Codex Hub: Zero-dependency local OpenAI Codex & Antigravity unified MCP server with Frosted Graphite Hub & Status UI."
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
 dependencies = []
-keywords = ["mcp", "mcp-server", "mcp-apps", "openai-codex", "antigravity", "orchestrator"]
+keywords = ["mcp", "mcp-server", "mcp-apps", "agy-codex-hub", "openai-codex", "antigravity", "orchestrator", "account-switching"]
 
 [project.urls]
-Homepage = "https://github.com/poliucode/antigravity-codex-mcp"
-Repository = "https://github.com/poliucode/antigravity-codex-mcp"
-Issues = "https://github.com/poliucode/antigravity-codex-mcp/issues"
+Homepage = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp"
+Repository = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp"
+Issues = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/issues"
+Changelog = "https://github.com/Dabuguo9jiaru/antigravity-codex-mcp/blob/main/CHANGELOG.md"
+Upstream = "https://github.com/poliucode/antigravity-codex-mcp"
 
 [tool.setuptools.packages.find]
 include = ["codex_mcp*"]
