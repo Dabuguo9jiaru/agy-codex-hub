@@ -61,7 +61,8 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
     match = _WINDOWS_APPX_RE.search(raw)
     if not match:
         return None
-    return os.path.normpath(match.group(1))
+    normalized_root = re.sub(r"[\\/]+", r"\\", match.group(1))
+    return os.path.normpath(normalized_root)
 
 
 def find_codex_exe(
