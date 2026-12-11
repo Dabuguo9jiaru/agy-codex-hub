@@ -237,7 +237,26 @@
               "messageCode": { "type": ["string", "null"] }
             }
           },
-          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" }
+          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "offloadAdvice": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status", "geminiFiveHourPct", "geminiWeeklyPct", "hasEligibleStandby", "secondaryPoolUsable",
+              "recommendedStrategy"
+            ],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["healthy", "low_no_standby", "exhausted_no_standby", "standby_available", "unknown"]
+              },
+              "geminiFiveHourPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+              "geminiWeeklyPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+              "hasEligibleStandby": { "type": "boolean" },
+              "secondaryPoolUsable": { "type": "boolean" },
+              "recommendedStrategy": { "type": ["string", "null"], "enum": ["codex_first", null] }
+            }
+          }
         }
       }
     },

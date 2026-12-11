@@ -306,6 +306,107 @@ class TestAppServerClient(unittest.TestCase):
         self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
         self.addCleanup(self.client.shutdown)
 
+    def test_blind_plan_tool_enforces_fresh_read_only_turn_and_validates_before_execution(self):
+        def ask(**arguments):
+            return run_server.handle_message(self.client, {
+                "method": "tools/call", "params": {"name": "codex_ask", "arguments": arguments},
+            })
+
+        with mock.patch.object(self.client, "_execute_turn", return_value={"text": "Independent plan"}) as execute:
+            for arguments, error in (
+                ({"blind_plan": True, "thread_id": "saved"}, "BLIND_PLAN_VIOLATION:"),
+                ({"blind_plan": True, "prompt": "free form"}, "BLIND_PLAN_VIOLATION:"),
+                ({"blind_plan": True, "prompt": None}, "BLIND_PLAN_VIOLATION:"),
+                ({"blind_plan": True, "user_request": "I propose a cache."}, "BLIND_PLAN_ANCHORING_REJECTED:"),
+                ({"blind_plan": True, "user_request": "Design a cache.", "context_paths": ["README.md\n"]}, "BLIND_PLAN_VIOLATION:"),
+                ({"blind_plan": "true", "prompt": "plain"}, "Parameter 'blind_plan' must be a boolean."),
+                ({"blind_plan": False}, "Parameter 'prompt' must be a non-empty string."),
+            ):
+                with self.subTest(arguments=arguments):
+                    result = ask(**arguments)
+                    self.assertTrue(result["isError"])
+                    self.assertTrue(result["content"][0]["text"].startswith(error))
+            execute.assert_not_called()
+            result = ask(blind_plan=True, user_request="Design a cache.", context_paths=["README.md"], cwd=self.tmp)
+            self.assertEqual(result["structuredContent"]["blind_plan"], {
+                "enforced": True, "source": "verbatim_input", "fresh_thread": True, "context_paths_count": 1,
+            })
+            turn = execute.call_args.kwargs
+            self.assertIsNone(turn["thread_id"])
+            self.assertEqual(turn["sandbox"], "read-only")
+            self.assertIn("at least one rejected alternative", turn["prompt"])
+            self.assertIn("top edge-case risks", turn["prompt"])
+            execute.return_value = {"text": "Plain response"}
+            result = ask(prompt="Plain request", cwd=self.tmp)
+            self.assertNotIn("blind_plan", result["structuredContent"])
+            self.assertEqual(execute.call_args.kwargs["prompt"], "Plain request")
+
+    def test_quota_error_response_preserves_legacy_prefix_and_structured_disposition(self):
+        self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:choice")
+        reset = int(time.time()) + 600
+        low_quota = {
+            "available": True, "primary": {"remaining_percent": 5, "used_percent": 95, "resets_at": reset},
+        }
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=low_quota):
+            for session, policy, action in (
+                ("chat:choice", "ask_user", "ask_user_choice"),
+                ("chat:default", "auto_handback", "handback_local"),
+            ):
+                result = run_server.handle_message(self.client, {
+                    "method": "tools/call", "params": {"name": "codex_ask", "arguments": {
+                        "prompt": "Check", "session_key": session,
+                    }},
+                })
+                self.assertTrue(result["isError"])
+                error = result["content"][0]["text"]
+                self.assertTrue(error.startswith("CODEX_QUOTA_PAUSED:"))
+                self.assertEqual(result["structuredContent"]["error"], error)
+                dispo = result["structuredContent"]["quota_disposition"]
+                self.assertEqual((dispo["policy"], dispo["action_required"], dispo["stage"]), (policy, action, "plan"))
+                self.assertEqual(dispo["resets_at"], reset)
+                self.assertEqual(dispo["resume_wait_sec"], dispo["seconds_until_reset"] + 30)
+                with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value={}):
+                    model_reply = run_server.handle_message(self.client, {
+                        "method": "tools/call", "params": {"name": "codex_list_models", "arguments": {"session_key": session}},
+                    })["structuredContent"]
+                guard = model_reply["quota_guard"]
+                self.assertEqual(guard["exhausted_behavior"], policy)
+                self.assertEqual(guard["disposition"]["policy"], policy)
+                self.assertEqual(model_reply["quota_disposition"], guard["disposition"])
+
+    def test_model_list_and_thread_start_rpc_quota_errors_have_structured_dispositions(self):
+        session = "chat:choice"
+        self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key=session)
+        for tool, rpc_method, stage, args in (
+            ("codex_list_models", "model/list", "other", {}),
+            ("codex_ask", "thread/start", "plan", {"prompt": "Check", "cwd": self.tmp}),
+        ):
+            with self.subTest(tool=tool):
+                self.client._quota_guard_state = None
+                with (
+                    mock.patch.object(self.client, "get_cached_rate_limits", return_value=None),
+                    mock.patch.object(self.client, "ensure_started"),
+                    mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": False}),
+                    mock.patch.object(self.client, "_request", side_effect=RuntimeError("Quota is exhausted")) as request,
+                ):
+                    result = run_server.handle_message(self.client, {
+                        "method": "tools/call", "params": {"name": tool, "arguments": {"session_key": session, **args}},
+                    })
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[0], rpc_method)
+                self.assertTrue(result["isError"])
+                self.assertTrue(result["content"][0]["text"].startswith("CODEX_QUOTA_EXCEEDED:"))
+                self.assertEqual(result["structuredContent"]["error"], result["content"][0]["text"])
+                disposition = result["structuredContent"]["quota_disposition"]
+                self.assertEqual(disposition["policy"], "ask_user")
+                self.assertEqual(disposition["stage"], stage)
+                self.assertEqual(disposition["reason"], "usage_limit_exceeded")
+                self.assertIsNone(disposition["resets_at"])
+                self.assertIsNone(disposition["resume_wait_sec"])
+                self.assertEqual(disposition["available_choices"], ["handback_local"])
+
     def test_disabled_execution_tools_and_model_listing_do_not_start_codex(self) -> None:
         cwd = self.tmp
         key = "chat:disabled"
@@ -899,7 +1000,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
                 "tibo_monitor_enabled", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
-                "orchestration_note", "reset_credit_policy",
+                "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "codex_enabled", "session_key", "reset_session_override",
             },
         )
@@ -909,6 +1010,17 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(set_prefs_schema["account_proactive_earliest_reset"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
+        self.assertEqual(set_prefs_schema["quota_exhausted_behavior"], {
+            "type": "string", "enum": ["auto_handback", "ask_user"],
+        })
+        ask_schema = by_name["codex_ask"]["inputSchema"]
+        self.assertFalse(ask_schema["additionalProperties"])
+        self.assertNotIn("prompt", ask_schema.get("required", []))
+        self.assertEqual(ask_schema["properties"]["prompt"], {"type": "string", "minLength": 1})
+        self.assertEqual(ask_schema["properties"]["blind_plan"]["default"], False)
+        self.assertEqual(ask_schema["properties"]["user_request"]["minLength"], 1)
+        self.assertEqual(ask_schema["properties"]["context_paths"]["maxItems"], 32)
+        self.assertEqual(ask_schema["properties"]["constraints"]["maxItems"], 20)
         consume_schema = by_name["codex_app_consume_reset_credit"]["inputSchema"]
         self.assertEqual(consume_schema["properties"]["expected_account_id"], {"type": "string"})
         self.assertFalse(consume_schema["additionalProperties"])
@@ -931,7 +1043,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         for name in ("codex_ask", "codex_run_task", "codex_start_task", "codex_review", "codex_generate_image"):
             schema = by_name[name]["inputSchema"]
             self.assertEqual(schema["properties"]["session_key"], {"type": "string"})
-            self.assertNotIn("session_key", schema["required"])
+            self.assertNotIn("session_key", schema.get("required", []))
         for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
@@ -1583,7 +1695,7 @@ class TestGovernanceExtensions(unittest.TestCase):
         status_text = status_res["content"][0]["text"]
         self.assertEqual(
             status_text,
-            "[Codex Status | Session: chat:compact | Enabled: true | Mode: auto | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]",
+            "[AGY-Codex Status | Session: chat:compact | Enabled: true | Mode: auto | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]",
         )
         self.assertNotIn("Inspect huge payload", status_text)
         self.assertEqual(len(status_res["structuredContent"]["history"]), 1)
@@ -1595,12 +1707,17 @@ class TestGovernanceExtensions(unittest.TestCase):
             {"method": "tools/call", "params": {"name": "codex_open_monitor", "arguments": {}}},
         )
         monitor_text = monitor_res["content"][0]["text"]
-        self.assertEqual(
-            monitor_text,
-            "[Codex Monitor | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]",
-        )
+        hub_header = "[AGY-Codex Hub | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]"
+        self.assertEqual(monitor_text, hub_header)
         self.assertNotIn("Inspect huge payload", monitor_text)
         self.assertEqual(len(monitor_res["structuredContent"]["history"]), 1)
+
+        telemetry_res = run_server.handle_message(
+            self.client,
+            {"method": "tools/call", "params": {"name": "codex_get_telemetry", "arguments": {}}},
+        )
+        telemetry_text = telemetry_res["content"][0]["text"]
+        self.assertTrue(telemetry_text.startswith(hub_header), telemetry_text)
 
 
 if __name__ == "__main__":

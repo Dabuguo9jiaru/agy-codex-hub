@@ -100,6 +100,15 @@ export interface AgyAutoSwitchState {
   lastEvent: AgyAutoSwitchLastEvent | null;
 }
 
+export interface AgyOffloadAdvice {
+  status: "healthy" | "low_no_standby" | "exhausted_no_standby" | "standby_available" | "unknown";
+  geminiFiveHourPct: number | null;
+  geminiWeeklyPct: number | null;
+  hasEligibleStandby: boolean;
+  secondaryPoolUsable: boolean;
+  recommendedStrategy: "codex_first" | null;
+}
+
 export interface AgyOverviewPayload {
   schemaVersion: 1;
   available: boolean;
@@ -115,6 +124,7 @@ export interface AgyOverviewPayload {
   accounts: AgyAccountItem[];
   switchState: AgySwitchState;
   autoSwitch?: AgyAutoSwitchState;
+  offloadAdvice?: AgyOffloadAdvice | null;
 }
 
 export interface AgyRefreshPayload {
@@ -480,6 +490,8 @@ export interface AgyControllerOptions {
   surface: "sidebar" | "dashboard";
   isVisible: () => boolean;
   onStateChange?: () => void;
+  isCodexEnabled?: () => boolean;
+  onOffloadCodexFirst?: () => Promise<void> | void;
 }
 
 export class AgyAccountsController {
@@ -487,6 +499,8 @@ export class AgyAccountsController {
   private readonly surface: "sidebar" | "dashboard";
   private readonly isVisible: () => boolean;
   private readonly onStateChange?: () => void;
+  private readonly isCodexEnabled?: () => boolean;
+  private readonly onOffloadCodexFirst?: () => Promise<void> | void;
 
   public overview: AgyOverviewPayload | null = null;
   public loading = false;
@@ -500,6 +514,7 @@ export class AgyAccountsController {
   private busyAccountId: string | null = null;
   private switchingAccountId: string | null = null;
   private autoSwitchSaving = false;
+  private offloading = false;
   private lastSwitchHandoff: { targetEmail: string | null; handoffUrl: string | null } | null = null;
   private pollErrorCount = 0;
   private disposed = false;
@@ -509,6 +524,8 @@ export class AgyAccountsController {
     this.surface = options.surface;
     this.isVisible = options.isVisible;
     this.onStateChange = options.onStateChange;
+    this.isCodexEnabled = options.isCodexEnabled;
+    this.onOffloadCodexFirst = options.onOffloadCodexFirst;
   }
 
   public mount(container: HTMLElement | null): void {
@@ -537,14 +554,15 @@ export class AgyAccountsController {
   public syncPolling(): void {
     if (this.disposed) return;
     this.stopPolling();
+    if (document.hidden) return;
     const pendingRestart = this.overview?.switchState?.status === "restart_pending";
-    if (document.hidden || (!this.isVisible() && !pendingRestart)) return;
-    const baseMs = pendingRestart ? 3000 : 5000;
-    const delayMs = Math.min(30000, baseMs * Math.pow(2, Math.min(3, this.pollErrorCount)));
+    const visible = this.isVisible();
+    const baseMs = pendingRestart ? 3000 : visible ? 5000 : 60000;
+    const delayMs = Math.min(120000, baseMs * Math.pow(2, Math.min(3, this.pollErrorCount)));
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null;
       if (this.disposed) return;
-      if (!document.hidden && (this.isVisible() || this.overview?.switchState?.status === "restart_pending")) {
+      if (!document.hidden) {
         void this.fetchOverview(true).finally(() => this.syncPolling());
       }
     }, delayMs);
@@ -643,6 +661,19 @@ export class AgyAccountsController {
       const email = button.dataset.agyEmail || "";
       if (email) {
         await copyWithFeedback(email, t("agyEmailCopied"));
+      }
+      return true;
+    }
+    if (action === "offload-codex-first") {
+      if (!this.onOffloadCodexFirst || this.offloading) return true;
+      if (this.isCodexEnabled && !this.isCodexEnabled()) return true;
+      this.offloading = true;
+      this.render();
+      try {
+        await this.onOffloadCodexFirst();
+      } finally {
+        this.offloading = false;
+        if (!this.disposed) this.render();
       }
       return true;
     }
@@ -820,6 +851,80 @@ export class AgyAccountsController {
     }
   }
 
+  public getCollapsedAlert(): {
+    status: "low_no_standby" | "exhausted_no_standby";
+    severity: "warn" | "err";
+    h5: number | null;
+    w7: number | null;
+    secondaryPoolUsable: boolean;
+    canOffload: boolean;
+    offloading: boolean;
+  } | null {
+    const ov = this.overview;
+    if (!ov || !ov.available || !ov.viewerAvailable) return null;
+    if (ov.switchState?.status === "restart_pending") return null;
+    const activeAcc = ov.accounts.find((a) => a.isActive) || null;
+    if (!activeAcc) return null;
+    if (
+      ov.active?.email &&
+      activeAcc.email &&
+      ov.active.email.toLowerCase() !== activeAcc.email.toLowerCase()
+    ) {
+      return null;
+    }
+    const adv = ov.offloadAdvice;
+    if (!adv || (adv.status !== "low_no_standby" && adv.status !== "exhausted_no_standby")) {
+      return null;
+    }
+    // Guard against stale snapshot whose low/exhausted window already passed resetAtMs.
+    const g = getGeminiPool(activeAcc);
+    const nowMs = Date.now();
+    const updatedMs =
+      typeof activeAcc.quotaUpdatedAtMs === "number" && Number.isFinite(activeAcc.quotaUpdatedAtMs)
+        ? activeAcc.quotaUpdatedAtMs
+        : null;
+    const isWindowStale = (win: AgyQuotaWindow | null | undefined): boolean => {
+      if (!win) return false;
+      if (win.isResetPassed) return true;
+      if (typeof win.resetAtMs === "number" && Number.isFinite(win.resetAtMs) && win.resetAtMs <= nowMs) {
+        return updatedMs === null || updatedMs < win.resetAtMs;
+      }
+      return false;
+    };
+    const h5 = clampPct(adv.geminiFiveHourPct);
+    const w7 = clampPct(adv.geminiWeeklyPct);
+    const h5LowFresh = h5 !== null && h5 <= 15 && !isWindowStale(g?.fiveHour);
+    const w7LowFresh = w7 !== null && w7 <= 15 && !isWindowStale(g?.weekly);
+    if (!h5LowFresh && !w7LowFresh) return null;
+    const isExhausted = (h5LowFresh && h5 === 0) || (w7LowFresh && w7 === 0);
+    return {
+      status: isExhausted ? "exhausted_no_standby" : "low_no_standby",
+      severity: isExhausted ? "err" : "warn",
+      h5,
+      w7,
+      secondaryPoolUsable: Boolean(adv.secondaryPoolUsable),
+      canOffload: Boolean(this.onOffloadCodexFirst && (!this.isCodexEnabled || this.isCodexEnabled())),
+      offloading: this.offloading,
+    };
+  }
+
+  public async triggerOffload(): Promise<void> {
+    if (!this.onOffloadCodexFirst || this.offloading) return;
+    if (this.isCodexEnabled && !this.isCodexEnabled()) return;
+    this.offloading = true;
+    this.onStateChange?.();
+    this.render(true);
+    try {
+      await this.onOffloadCodexFirst();
+    } finally {
+      this.offloading = false;
+      if (!this.disposed) {
+        this.onStateChange?.();
+        this.render(true);
+      }
+    }
+  }
+
   public getTopBarSummary(): {
     activeEmail: string | null;
     tierLabel: string | null;
@@ -895,6 +1000,7 @@ export class AgyAccountsController {
     const activeEmail = ov.active?.email;
     const srcCls = ov.active?.source === "host_live" ? "is-ok" : "";
     const bannerHtml = this.buildSwitchBannerHtml(ov);
+    const offloadHtml = this.buildOffloadAdviceHtml(ov);
     const autoHtml = ov.autoSwitch ? this.buildAutoSwitchHtml(ov.autoSwitch) : "";
     const sorted = sortAccounts(ov.accounts);
     const cardsHtml = sorted.length
@@ -917,8 +1023,40 @@ export class AgyAccountsController {
       </div>
       <div class="agy-iso-hint">${escapeHtml(t("agyCrossIsolationHint"))}</div>
       ${bannerHtml}
+      ${offloadHtml}
       ${autoHtml}
       ${cardsHtml}
+    </div>`;
+  }
+
+  private buildOffloadAdviceHtml(ov: AgyOverviewPayload): string {
+    const adv = ov.offloadAdvice;
+    if (!adv || (adv.status !== "low_no_standby" && adv.status !== "exhausted_no_standby")) {
+      return "";
+    }
+    const isExhausted = adv.status === "exhausted_no_standby";
+    const h5 = clampPct(adv.geminiFiveHourPct);
+    const w7 = clampPct(adv.geminiWeeklyPct);
+    const title = isExhausted ? t("agyOffloadExhaustedTitle") : t("agyOffloadLowTitle");
+    const desc = t("agyOffloadDesc", {
+      h5: h5 === null ? "—" : `${h5}%`,
+      w7: w7 === null ? "—" : `${w7}%`,
+    });
+    const secondaryTip = adv.secondaryPoolUsable
+      ? `<div class="agy-banner-desc">${escapeHtml(t("agyOffloadSecondaryHint"))}</div>`
+      : "";
+    const codexAvailable = !this.isCodexEnabled || this.isCodexEnabled();
+    const btnHtml =
+      this.onOffloadCodexFirst && codexAvailable
+        ? `<div class="agy-banner-actions">
+            <button type="button" class="btn btn-primary" data-agy-action="offload-codex-first" ${this.offloading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("agyOffloadBtn"))}</span></button>
+          </div>`
+        : "";
+    return `<div class="agy-banner ${isExhausted ? "is-err" : "is-warn"}" role="status">
+      <div class="agy-banner-title">${escapeHtml(title)}</div>
+      <div class="agy-banner-desc">${escapeHtml(desc)}</div>
+      ${secondaryTip}
+      ${btnHtml}
     </div>`;
   }
 

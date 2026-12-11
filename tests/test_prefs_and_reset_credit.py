@@ -51,6 +51,24 @@ class ClientTestCase(unittest.TestCase):
 
 
 class TestPreferences(ClientTestCase):
+    def test_quota_exhaustion_policy_global_session_and_legacy_snapshots(self):
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 3,
+            "session_overrides": {"chat:legacy": {"mode": "manual"}},
+        }), encoding="utf-8")
+        self.assertEqual(self.client.get_prefs()["quota_exhausted_behavior"], "auto_handback")
+        self.assertEqual(self.client.get_prefs("chat:legacy")["quota_exhausted_behavior"], "auto_handback")
+
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"})
+        self.assertEqual(self.client.get_prefs("chat:new")["quota_exhausted_behavior"], "ask_user")
+        self.assertEqual(self.client.get_prefs("chat:legacy")["quota_exhausted_behavior"], "auto_handback")
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:legacy")
+        self.client.set_prefs({"quota_exhausted_behavior": "auto_handback"})
+        self.assertEqual(self.client.get_prefs("chat:legacy")["quota_exhausted_behavior"], "ask_user")
+        self.assertEqual(self.client.get_prefs("chat:new")["quota_exhausted_behavior"], "auto_handback")
+        with self.assertRaises(ValueError):
+            self.client.set_prefs({"quota_exhausted_behavior": "pause_everything"})
+
     def test_defaults_merging_and_persistence(self) -> None:
         fields = SESSION_PREF_FIELDS | ACCOUNT_PREF_FIELDS
         defaults = {

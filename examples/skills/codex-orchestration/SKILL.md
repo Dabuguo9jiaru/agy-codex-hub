@@ -15,10 +15,26 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
    - 每条对话无论是否自定义配置，都以 Antigravity 宿主提供的本对话永久 **`Conversation ID`** 作为唯一主键，并在调用以下 7 个支持会话键的工具时**必须始终透传 `session_key="<conversation-id>"`**（即使处于「跟随全局设置」也绝不省略，彻底消除 `session_key=null` 跨对话串台）：`codex_list_models`、`codex_ask`、`codex_run_task`、`codex_start_task`、`codex_review`、`codex_generate_image`、`codex_open_status`（注意：`codex_task_status`、`codex_cancel_task`、`codex_manage_threads` 不接受 `session_key`，切勿传入）。
    - 若上下文中出现右侧栏附着的临时 `[Codex Session Config | session_key=<conv-xxx>]` 且与 `<conversation-id>` 不同：无论 `codex_enabled` 为 `true` 还是 `false`，均先调用一次 `codex_open_status(session_key="<conversation-id>", adopt_session_key="<conv-xxx>")` 将覆写原子迁移到永久主键（`codex_open_status` 不拉起 `codex.exe`、不执行 Codex，确保预先关闭 Codex 的配置永久落盘到 `<conversation-id>`）；若为 `codex_enabled=false`，随后直接本地完成任务，严禁调用任何 Codex 执行工具。
    - **右侧面板同步**：
-     - *显式同步 / 临时键迁移*：当用户主动请求打开/同步 **Codex Status**（如点击侧栏「同步本对话记录」）或需执行临时 `conv-*` 键的一次性迁移（带 `adopt_session_key`）时，直接调用 `codex_open_status(session_key="<conversation-id>", ...)`（不拉起 `codex.exe`，不受 `codex_enabled=false` 限制）。
+     - *显式同步 / 临时键迁移*：当用户主动请求打开/同步 **AGY-Codex Status**（如点击侧栏「同步本对话记录」）或需执行临时 `conv-*` 键的一次性迁移（带 `adopt_session_key`）时，直接调用 `codex_open_status(session_key="<conversation-id>", ...)`（不拉起 `codex.exe`，不受 `codex_enabled=false` 限制）。
      - *首次使用自动同步*：仅在**经 `codex_list_models` 预检（或当前上下文）确认 `codex_enabled=true` 且未触发 Low 短路后**，在本对话首次发起实际 Codex 方案/执行调用时（如随 `codex_ask` 或用户显式点名直通 `codex_run_task(execution_track="direct")` 并行）调用一次 `codex_open_status(session_key="<conversation-id>")` 完成自动绑定；绝不在确认启用前自动同步，Track S 本地任务、关闭 Codex、Low 短路时绝不触发自动同步（若此前已执行 `adopt_session_key` 迁移，则视为已完成首次绑定）。
      - *可选兜底*：在 `~/.gemini/config/hooks.json` 安装 `examples/hooks/inject_session_key.py`（`PreToolUse`），当 7 个 Codex 会话工具的 `session_key` 缺失、`null` 或空白且宿主 `conversationId` 合法时自动补齐。
-2. **第 1 级 · Codex 启停总开关（`codex_enabled`）**：若本对话或继承的全局配置为 `codex_enabled=false`（不使用 Codex），**严禁调用任何 Codex 执行工具**，全部工作由反重力本地完成（后端 5 个执行工具硬拦截返回 `CODEX_DISABLED`）。
+2. **第 1 级 · Codex 启停总开关（`codex_enabled`）与动态 5h 额度护栏 / 耗尽处置**：
+   - 若本对话或继承的全局配置为 `codex_enabled=false`（不使用 Codex），**严禁调用任何 Codex 执行工具**，全部工作由反重力本地完成（后端 5 个执行工具硬拦截返回 `CODEX_DISABLED`）。
+   - **动态 5h 额度护栏与无可用账号处置（`quota_exhausted_behavior`）**：
+     - 当 5h 剩余降至 **≤ 5%**（或配置的 `quota_guard_5h_min_remaining_percent`）、`quota_guard.paused == true` 或工具返回 `CODEX_QUOTA_PAUSED` / `CODEX_QUOTA_HANDBACK` / `CODEX_QUOTA_EXCEEDED`（读取结构化 `quota_disposition`）时：
+       - **正在执行的任务保持完成**。
+       - 若多账号轮换已同步切至健康备用号（`rotation_state == "rotated"`，`action_required == "retry_on_rotated_account"`）：直接在新备用账号上重试被中断的调用。
+       - 若存在健康备用号等待在途任务清空（`rotation_state` 为 `waiting_drain` / `ready_to_rotate`，`action_required == "wait_rotation"`）：**禁止反重力重复接管仍在 Codex 队列中的任务**，等待在途任务结束后自动切至备用号继续。
+       - 仅当**无任何可用 Codex 备用号**（`rotation_state == "none"`）时，按本对话生效的 `quota_disposition.policy`（`quota_exhausted_behavior`）执行：
+         - **`auto_handback`（默认 · 不阻塞）**：排队任务被撤回（`handback_to_antigravity=true`），直接将剩余工作退回反重力本地执行（遵循下方「分阶段退回降级规则」），在 `resets_at` 到期前不再调用 Codex。
+         - **`ask_user`（弹窗询问）**：排队任务暂停等待选择（`handback_to_antigravity=false`），调用 `ask_question` 向用户展示当前阶段、重置时间 `resets_at` 与预计等待时长。提供选项 ① 退回反重力本地继续（始终可用；等待 > 2 小时 / 重置时间未知 / 周额度耗尽时标记 `(Recommended)`）；**仅当 `quota_disposition.resume_wait_sec` 为有效正整数（≥ 30）且 `available_choices` 包含 `"wait_for_reset"` 时**，提供选项 ② 等待额度恢复后自动继续任务（5h 重置 ≤ 2 小时时标记 `(Recommended)`）。若重置时间未知（`resume_wait_sec` 为 `null`），**禁止调用 `schedule`**，仅提供退回本地或手动暂停。当用户选择有效等待选项时，调用 `schedule(DurationSeconds=resume_wait_sec, Prompt=<包含剩余范围、文件路径、验收命令的自包含续跑指令>)` 并直接结束本轮（等待期间 0 Token，到期由 Reactive Wakeup 自动唤醒续跑，无需用户手动回复“继续”；前提：桌面端持续运行未重启）。
+     - **分阶段退回降级规则（消除重复工作）**：
+       - `plan`（方案阶段）：**跳过双方案对撞**（禁止“反重力自己和自己对撞”），直接输出单一完整方案 + 显式自查/风险/备选否决表交用户确认。
+       - `execute`（执行阶段）：**先检查 `git status` 与 `git diff`** 核对 Codex 已落盘的部分改动，再仅补完剩余未完成范围，避免重复修改或覆盖。
+       - `review`（审查阶段）：**禁止在同上下文里自己审自己**，必须委派隔离只读子代理（`invoke_subagent(TypeName="research", ...)`）审计全部 Diff 后再本地交付。
+   - **AGY 低额度提前卸流（Early Offload）**：
+     - Codex 作为 MCP Server 依赖反重力主对话发起调用；一旦 AGY Gemini 100% 耗尽且无备用 Google 账号，主对话将无法再调 Codex。
+     - 当 `codex_app_agy_overview` 返回 `offloadAdvice.status == "low_no_standby"`（Gemini ≤ 15% 且无可用 AGY 备用号）且 Codex 额度充裕时，应提前提示或切至 `codex_first` + `codex_start_task` 将重活外包给 Codex 省流（若 `secondaryPoolUsable == true`，也可提示切换同账号下的 `Claude / GPT` 额度池继续）。
 3. **第 2 级 · 开启 Codex 前提下的 Low 模型短路**：在 `codex_enabled=true` 前提下，当 Antigravity 当前使用 **Low 模型 / 低思考档位** 时，**自动短路不调用 Codex**，由反重力直接快速完成；仅当用户在本轮消息中**显式指名要求**调用 Codex 时才破例执行。
 4. **第 3 级 · 任务分级判轨（方案 A 两轨边界 · 服务端策略 `v1`）**：
    - **Track S · 简单 / 小任务（以下 5 项必须全部满足 — AND 准入）**：
@@ -41,11 +57,11 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
 
 1. **任务调度策略（`delegation_strategy` · 全局默认 + 对话独立覆盖）**：
    - **`balanced`（效率优先）**：
-     - **阶段 1 · 方案共创与对撞（`plan`）**：反重力查代码/查数据/查线上并独立出方案 A；同时调 `codex_ask(session_key=..., cwd=...)` 让 Codex 独立出方案 B；反重力逐条对比合成一份（标清采纳了谁的、没采纳的为什么）交用户拍板。
+     - **阶段 1 · 盲测双方案共创与对撞（`plan` · 服务端硬护栏）**：反重力查代码/查数据/查线上并独立出方案 A；同时并行调用 **`codex_ask(blind_plan=True, session_key=..., cwd=..., user_request=<用户原始需求原文>, context_paths=[...], constraints=[...])`** 让 Codex 独立出方案 B。**严禁**向 `blind_plan=True` 传入 `prompt`、`thread_id`、方案 A 草稿或引导性措辞（如 `Plan A` / `我建议采用` / `do you agree`），服务端硬护栏会直接拦截（`BLIND_PLAN_VIOLATION` / `BLIND_PLAN_ANCHORING_REJECTED`）并强制开全新只读隔离线程与中性第一性原理提示词。仅在双方独立方案均产出后，反重力再逐条对比合成一份（标清采纳了谁的、没采纳的为什么）交用户拍板。
      - **阶段 2 · 定接口与分工执行（`execute`）**：用户拍板后，反重力定接口与验收标准——**前端/交互/文案由反重力写，后端/核心逻辑/算法/单测派活给 Codex**（传 `execution_track="dual_plan"` 并用互斥 `allowed_paths`/`forbidden_paths` 安全并行）。
      - **阶段 3 · 验收与隔离审查（`review`）**：反重力读全部改动、跑测试验收，随后**必须**调用 `codex_review` 做独立隔离终审（最多 2 轮），通过则本地交付。
    - **`codex_first`（Codex 优先）**：
-     - **阶段 1 · 方案共创与对撞（`plan`）**：反重力与 `codex_ask` 各自出方案 → 逐条对比合成一份交用户拍板。
+     - **阶段 1 · 盲测双方案共创与对撞（`plan` · 服务端硬护栏）**：反重力独立出方案 A，并行调用 `codex_ask(blind_plan=True, ...)` 产出独立方案 B → 逐条对比合成一份交用户拍板。
      - **阶段 2 · 全量执行交 Codex（`execute`）**：拍板后反重力**严禁直接修改业务代码**，将全部开发/重构/测试执行派给 Codex（传 `execution_track="dual_plan"`；预计 <2.5 分钟优先用 `codex_run_task`，长任务用 `codex_start_task`）。
      - **阶段 3 · 反重力严格验收与隔离终审（`review`）**：Codex 完成后，反重力读全部改动、跑测试验收；不通过则明确列问题让 Codex 同线程返工；测试通过且存在代码写入时**必须**调用独立只读 `codex_review`（最多 2 轮），通过则本地交付。
 2. **模型与推理配置（`mode` · 保持 Schema v3 精简 3 阶段）**：

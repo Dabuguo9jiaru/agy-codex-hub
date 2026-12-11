@@ -1,10 +1,14 @@
 """Routing policy and execution-track enforcement."""
 
 from copy import deepcopy
+import json
+import os
 from pathlib import Path, PureWindowsPath
+import re
 from typing import Any
 
 from codex_mcp.git_audit import _git_root, _has_glob, _path_for_comparison, normalize_rel_path
+from codex_mcp.prefs import DEFAULT_PREFS, PREFS_UPDATE_SCHEMA, validate_session_key
 
 
 ROUTING_POLICY_VERSION = "v1"
@@ -21,6 +25,8 @@ _ROUTING_POLICY = {
         "pause_below_or_equal_percent": QUOTA_GUARD_5H_PAUSE_PERCENT,
         "auto_resume_after_reset": True,
         "fallback_owner": "antigravity",
+        "exhausted_behavior_default": DEFAULT_PREFS["quota_exhausted_behavior"],
+        "supported_exhausted_behaviors": PREFS_UPDATE_SCHEMA["properties"]["quota_exhausted_behavior"]["enum"],
     },
     "track_s": {
         "mode": "all_required",
@@ -52,6 +58,128 @@ _ROUTING_POLICY = {
 
 def get_routing_policy() -> dict[str, Any]:
     return deepcopy(_ROUTING_POLICY)
+
+
+_BLIND_PLAN_ANCHORING = re.compile(
+    r"\bplan\s*a\b|方案\s*[一二三123AB]|方案草稿|\b(?:my\s+plan|i\s+propose|i\s+drafted|i\s+recommend|"
+    r"we\s+recommend|we\s+decided|preferred\s+approach|do\s+you\s+agree|confirm\s+whether)\b|"
+    r"我建议采用|推荐方案|请按以下方案|基于我的方案|新增字段|重构为|改为使用|采用.*?实现|第一步|"
+    r"\b(?:step\s*1|implement\s+via|use\s+\S+\s+instead\s+of|"
+    r"add\s+(?:a\s+)?field|create\s+(?:a\s+)?module|architecture\s+should\s+be)\b", re.IGNORECASE,
+)
+_BLIND_PLAN_CONSTRAINT_STEERING = re.compile(
+    r"\b(?:implement\s+(?:with|using)|use\s+(?:\S+\s+){1,4}(?:as|for|to)\b|"
+    r"(?:always\s+)?(?:store|persist|save|cache|route|queue|build)\s+(?:\S+\s+){0,4}(?:in|with|using|via|on)\b)",
+    re.IGNORECASE,
+)
+
+
+def _latest_host_user_request(session_key: str | None) -> str | None:
+    bound_id = os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or os.environ.get("AGY_CONVERSATION_ID")
+    if not bound_id or session_key != bound_id:
+        raise ValueError(
+            "BLIND_PLAN_VIOLATION: blind_plan requires explicit verbatim user_request "
+            "(host transcript fallback is only allowed for the verified active host conversation)."
+        )
+    try:
+        key = validate_session_key(session_key)
+        brain = Path(os.environ.get("AGY_APP_DATA_DIR") or Path.home() / ".gemini" / "antigravity") / "brain"
+        expected = brain.resolve() / key / ".system_generated" / "logs" / "transcript.jsonl"
+        transcript = expected.resolve()
+        if key != bound_id or transcript != expected or not transcript.is_file():
+            return None
+        with transcript.open("rb") as stream:
+            start = max(0, stream.seek(0, os.SEEK_END) - 262_144)
+            stream.seek(start)
+            if start:
+                stream.readline()
+            lines = stream.read(262_144).splitlines()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    for line in reversed(lines):
+        try:
+            record = json.loads(line)
+        except (ValueError, RecursionError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        message = record.get("message")
+        turn = message if isinstance(message, dict) else record
+        if turn.get("role", record.get("role")) != "user":
+            continue
+        content = turn.get("content", turn.get("text", message))
+        if isinstance(content, list):
+            content = "\n".join(
+                part["text"] for part in content if isinstance(part, dict)
+                and part.get("type") == "text" and isinstance(part.get("text"), str)
+            )
+        if isinstance(content, str) and content.strip():
+            return content
+    return None
+
+
+def validate_and_build_blind_plan_prompt(
+    *,
+    prompt: str | None = None,
+    thread_id: str | None = None,
+    user_request: str | None = None,
+    context_paths: list[str] | None = None,
+    constraints: list[str] | None = None,
+    session_key: str | None = None,
+    cwd: str | None = None,
+) -> tuple[str, str]:
+    if thread_id:
+        raise ValueError("BLIND_PLAN_VIOLATION: blind_plan requires a brand-new isolated read-only thread; thread_id is forbidden.")
+    if prompt is not None:
+        raise ValueError("BLIND_PLAN_VIOLATION: blind_plan forbids free-form prompt; pass verbatim user_request, context_paths, and objective constraints.")
+    for name, values, limit in (("context_paths", context_paths, 32), ("constraints", constraints, 20)):
+        if values is not None and (
+            not isinstance(values, list) or len(values) > limit or any(not isinstance(value, str) for value in values)
+        ):
+            raise ValueError(f"BLIND_PLAN_VIOLATION: {name} must be an array of at most {limit} strings.")
+    source = "verbatim_input"
+    if user_request is None:
+        user_request = _latest_host_user_request(session_key)
+        source = "host_transcript"
+    if not isinstance(user_request, str) or not user_request.strip():
+        raise ValueError("BLIND_PLAN_VIOLATION: blind_plan requires a non-empty user_request or a host transcript user turn.")
+    constraints = constraints or []
+    if _BLIND_PLAN_ANCHORING.search(user_request) or any(
+        len(value.splitlines()) > 1
+        or _BLIND_PLAN_ANCHORING.search(value)
+        or _BLIND_PLAN_CONSTRAINT_STEERING.search(value)
+        for value in constraints
+    ):
+        raise ValueError("BLIND_PLAN_ANCHORING_REJECTED: detected orchestrator proposal/leading framing in blind_plan input; pass only the verbatim user request and objective constraints.")
+
+    paths = []
+    base = Path(cwd or os.getcwd()).resolve()
+    for raw in context_paths or []:
+        relative = raw.replace("\\", "/")
+        windows_path = PureWindowsPath(relative)
+        if (
+            not raw or len(raw) > 260 or raw != raw.strip() or windows_path.anchor or ".." in windows_path.parts
+            or not re.fullmatch(r"[\w./ -]+", relative) or _BLIND_PLAN_ANCHORING.search(raw)
+        ):
+            raise ValueError("BLIND_PLAN_VIOLATION: context_paths must contain safe repo-relative paths.")
+        try:
+            target = (base / relative).resolve()
+            valid = target.is_relative_to(base) and (" " not in raw or target.exists())
+        except (OSError, RuntimeError, ValueError):
+            valid = False
+        if not valid:
+            raise ValueError("BLIND_PLAN_VIOLATION: context_paths must contain safe repo-relative paths.")
+        paths.append(relative)
+
+    inputs = {"user_request": user_request, "context_paths": paths, "constraints": constraints}
+    return (
+        "Develop an independent architecture or design (Plan B) from first principles for the user request below. "
+        "Inspect the listed repo-relative context paths read-only. Treat them as reference material and keep the "
+        "workspace read-only. Use the objective constraints when evaluating options. Present your own proposal, "
+        "list at least one rejected alternative with its rationale, and call out the top edge-case risks.\n\n"
+        + json.dumps(inputs, ensure_ascii=False),
+        source,
+    )
 
 
 def validate_direct_scope(cwd: str, allowed_paths: list[str] | None) -> None:

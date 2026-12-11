@@ -87,7 +87,7 @@ body { padding: clamp(10px, 2vw, 20px); }
   border-radius: 2px; background: var(--fg-accent);
 }
 .dashboard-tab { display: grid; gap: 12px; min-width: 0; }
-.dashboard-tab[hidden] { display: none !important; }
+.dashboard-tab[hidden], .section[hidden], [hidden] { display: none !important; }
 #live-overview:empty { display: none; }
 .section { display: grid; gap: 11px; padding: 14px 15px; }
 .section-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; }
@@ -267,7 +267,50 @@ body { padding: clamp(10px, 2vw, 20px); }
 .model-grid { display: grid; gap: 10px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); }
 .hist-row summary { cursor: pointer; list-style: none; }
 .hist-row summary::-webkit-details-marker { display: none; }
+.hist-preview { margin-top: 5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .hist-body { display: grid; gap: 9px; margin-top: 10px; border-top: 1px solid var(--fg-border); padding-top: 10px; }
+body.is-timeline-view { height: 100vh; height: 100dvh; overflow: hidden; box-sizing: border-box; }
+body.is-timeline-view #app,
+body.is-timeline-view .dash-wrap { height: 100%; }
+body.is-timeline-view .dash { height: 100%; display: flex; flex-direction: column; min-height: 0; }
+body.is-timeline-view .dash > header,
+body.is-timeline-view #telemetry-error,
+body.is-timeline-view #dash-agy-alert-host { flex: none; }
+#dash-agy-alert-host:empty { display: none; }
+.dash-agy-alert {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 9px 13px; border-radius: var(--fg-radius-sm);
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 48%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
+}
+.dash-agy-alert.is-err {
+  border-color: color-mix(in srgb, var(--fg-err) 52%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-err) 10%, var(--fg-surface));
+}
+.dash-agy-alert-main { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; min-width: 0; }
+.dash-agy-alert-title {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-warn);
+}
+.dash-agy-alert.is-err .dash-agy-alert-title { color: var(--fg-err); }
+.dash-agy-alert-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
+.dash-agy-alert-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.dash-agy-alert-actions .btn { height: 26px; padding: 0 10px; font-size: var(--fg-fs-xs); }
+.nav-alert-dot {
+  width: 7px; height: 7px; border-radius: 999px; flex: none;
+  background: var(--fg-warn); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-warn) 22%, transparent);
+}
+.nav-alert-dot.is-err {
+  background: var(--fg-err); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-err) 22%, transparent);
+}
+body.is-timeline-view #tab-timeline { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+body.is-timeline-view #tab-timeline > .section-head,
+body.is-timeline-view #tab-timeline > .filters,
+body.is-timeline-view #history-pager,
+body.is-timeline-view #history-empty { flex: none; }
+body.is-timeline-view #history-list { flex: 1 1 auto; min-height: 0; align-content: start; overflow: hidden; }
+body.is-timeline-view #history-list.has-expanded { overflow-y: auto; }
+body.is-timeline-view #history-pager { margin-top: auto; }
 .local-model, .thread { display: grid; align-content: start; gap: 6px; }
 .local-model h3 { font-size: var(--fg-fs-base); font-weight: var(--fg-w-semibold); }
 .notice { color: var(--fg-muted); font-size: var(--fg-fs-sm); padding: 6px 0; }
@@ -283,8 +326,97 @@ body { padding: clamp(10px, 2vw, 20px); }
   .topbar-inner { padding: 10px 12px; }
   .section { padding: 12px; }
 }
-.orch-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; }
-@container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } }
+.orch-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+.orch-grid > .section { display: flex; flex-direction: column; height: 100%; }
+.orch-grid .orch-foot { margin-top: auto; padding-top: 8px; }
+.orch-toggle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
+.orch-toggle-cell {
+  display: flex; flex-direction: column; gap: 7px; min-width: 0;
+  padding: 10px 11px; border-radius: 10px;
+  border: 1px solid var(--fg-border);
+  background: color-mix(in srgb, var(--fg-surface-2) 52%, transparent);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.orch-toggle-cell.is-dirty {
+  border-color: color-mix(in srgb, var(--fg-warn) 56%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 6%, var(--fg-surface-2));
+}
+.orch-toggle-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.orch-toggle-cell .orch-subhead { margin-top: 0; }
+.orch-pending-tag {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 1px 6px; border-radius: 999px;
+  font-size: 11px; font-weight: var(--fg-w-semibold); line-height: 1.4; white-space: nowrap;
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 40%, transparent);
+}
+.orch-toggle-cell.is-dirty .orch-seg-btn.is-active,
+.orch-setting-block.is-dirty .orch-seg-btn.is-active {
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 52%, transparent);
+  color: var(--fg-warn);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-warn) 16%, transparent);
+}
+.orch-setting-block {
+  display: flex; flex-direction: column; gap: 8px; min-width: 0;
+  padding: 10px 11px; border-radius: 10px;
+  border: 1px solid var(--fg-border);
+  background: color-mix(in srgb, var(--fg-surface-2) 45%, transparent);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.orch-setting-block.is-dirty {
+  border-color: color-mix(in srgb, var(--fg-warn) 56%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 6%, var(--fg-surface-2));
+}
+.orch-setting-block .orch-subhead { margin-top: 0; }
+.orch-unsaved-hint {
+  margin-right: auto; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  color: var(--fg-warn); display: inline-flex; align-items: center; gap: 5px;
+}
+.orch-toggle-cell .orch-seg { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.orch-toggle-cell .orch-seg-btn { padding: 5px 6px; gap: 4px; font-size: var(--fg-fs-xs); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.orch-toggle-cell .orch-desc { font-size: var(--fg-fs-xs); line-height: 1.5; }
+@container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } .orch-grid > .section { height: auto; } }
+@container (max-width: 440px) { .orch-toggle-grid { grid-template-columns: 1fr; } }
+.acc-sub-tabs {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
+  border-radius: 10px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
+}
+.acc-sub-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  border: 1px solid transparent; border-radius: 8px; padding: 7px 14px;
+  font-family: var(--fg-sans); font-size: var(--fg-fs-base); font-weight: var(--fg-w-medium);
+  background: transparent; color: var(--fg-muted); cursor: pointer; white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+.acc-sub-btn:hover:not(.is-active) { color: var(--fg-text); background: color-mix(in srgb, var(--fg-surface) 60%, transparent); }
+.acc-sub-btn.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 13%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 44%, transparent);
+  color: var(--fg-accent);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-accent) 14%, transparent);
+}
+.pager-bar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px;
+  padding-top: 10px; margin-top: 4px; border-top: 1px solid var(--fg-border);
+}
+.pager-info { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.pager-controls { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.pager-btn {
+  min-width: 28px; height: 26px; padding: 0 8px; border-radius: 7px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  cursor: pointer; transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.pager-btn:hover:not(:disabled):not(.is-active) { border-color: var(--fg-border-strong); color: var(--fg-text); background: var(--fg-surface-2); }
+.pager-btn.is-active {
+  border-color: color-mix(in srgb, var(--fg-accent) 48%, transparent);
+  background: color-mix(in srgb, var(--fg-accent) 14%, var(--fg-surface));
+  color: var(--fg-accent); font-weight: var(--fg-w-semibold);
+}
+.pager-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.pager-ellipsis { padding: 0 4px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .orch-seg {
   display: inline-grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
   border-radius: 9px; background: var(--fg-surface-2); border: 1px solid var(--fg-border); width: fit-content;
@@ -389,6 +521,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   auto_check_update: false,
   sidebar_default_view: "all",
   quota_guard_5h_min_remaining_percent: 5,
+  quota_exhausted_behavior: "auto_handback",
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
   account_proactive_earliest_reset: false,
@@ -443,6 +576,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     auto_check_update: Boolean(src.auto_check_update),
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
+    quota_exhausted_behavior: src.quota_exhausted_behavior === "ask_user" ? "ask_user" : "auto_handback",
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
@@ -458,6 +592,14 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
 }
 
 let activeTab: Tab = "overview";
+let accountsSubTab: "agy" | "codex" = "agy";
+let historyPageSize = 6;
+let historyResizeRaf: number | null = null;
+let historyPageCap: { key: string; maxFit: number } | null = null;
+const THREAD_PAGE_SIZE = 10;
+let historyPage = 1;
+let threadPage = 1;
+let pruneThreadsInFlight = false;
 let chartMetric: ChartMetric = "calls";
 const expandedCallIds = new Set<string>();
 let searchQuery = "";
@@ -499,6 +641,7 @@ let confirmUpdateOpen = false;
 let autoUpdateCheckedOnce = false;
 let prefsReqSeq = 0;
 let prefsLoading = false;
+let prefsLoaded = false;
 let prefsLoadFailed = false;
 
 const domSig = new Map<string, string>();
@@ -510,7 +653,20 @@ const app = new App({ name: "AGY-Codex Hub", version: "2.5.0" }, {});
 const agyCtrl = new AgyAccountsController({
   app,
   surface: "dashboard",
-  isVisible: () => activeTab === "accounts",
+  isVisible: () => activeTab === "accounts" && accountsSubTab === "agy",
+  isCodexEnabled: () => prefsLoaded && !prefsLoadFailed && prefsData.codex_enabled !== false,
+  onStateChange: () => {
+    renderDashboardAgyAlert();
+  },
+  onOffloadCodexFirst: async () => {
+    if (!prefsLoaded || prefsLoadFailed || prefsData.codex_enabled === false) return;
+    await saveDashboardPrefs(
+      {
+        delegation_strategy: "codex_first",
+      },
+      { strategyOnly: true, toastOnSuccess: t("agyOffloadSwitchedToast") },
+    );
+  },
 });
 const style = document.createElement("style");
 style.textContent = DASHBOARD_CSS;
@@ -677,7 +833,7 @@ function renderShell(): void {
               ${tabs
                 .map(
                   ([id, label, icon]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
-                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
+                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "accounts" ? `<span id="nav-accounts-alert"></span>` : ""}${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
                 )
                 .join("")}
             </div>
@@ -686,6 +842,7 @@ function renderShell(): void {
         </header>
 
         <div class="error" id="telemetry-error" role="status"></div>
+        <div id="dash-agy-alert-host"></div>
 
         <div class="dashboard-tab" id="tab-overview" ${activeTab !== "overview" ? "hidden" : ""}>
           <section class="fg-shell orb-hero" id="orb-hero">
@@ -725,10 +882,14 @@ function renderShell(): void {
         </div>
 
         <div class="dashboard-tab" id="tab-accounts" ${activeTab !== "accounts" ? "hidden" : ""}>
-          <section class="fg-shell section" id="dash-agy-section">
+          <div class="acc-sub-tabs" role="tablist" aria-label="${escapeHtml(t("tabAccounts"))}">
+            <button type="button" class="acc-sub-btn ${accountsSubTab === "agy" ? "is-active" : ""}" role="tab" aria-selected="${accountsSubTab === "agy"}" data-accounts-subtab="agy">${escapeHtml(t("agyTitle"))}</button>
+            <button type="button" class="acc-sub-btn ${accountsSubTab === "codex" ? "is-active" : ""}" role="tab" aria-selected="${accountsSubTab === "codex"}" data-accounts-subtab="codex">${escapeHtml(t("codexAccountsTitle"))}</button>
+          </div>
+          <section class="fg-shell section" id="dash-agy-section" ${accountsSubTab !== "agy" ? "hidden" : ""}>
             <div id="dash-agy-host"></div>
           </section>
-          <section class="fg-shell section" id="dash-codex-accounts-section">
+          <section class="fg-shell section" id="dash-codex-accounts-section" ${accountsSubTab !== "codex" ? "hidden" : ""}>
             <div id="dash-codex-accounts-host"></div>
           </section>
         </div>
@@ -755,6 +916,7 @@ function renderShell(): void {
             </div>
           </div>
           <div id="history-list" class="history-list"></div>
+          <div id="history-pager"></div>
           <p id="history-empty" class="notice" hidden>${escapeHtml(t("timelineEmpty"))}</p>
         </section>
 
@@ -780,11 +942,16 @@ function renderShell(): void {
             <div id="local-models"></div>
           </section>
           <section class="fg-shell section">
-            <div class="section-head">
+            <div class="section-head" style="flex-wrap:wrap;gap:8px;">
               <span class="section-title">${ICONS.terminal}<h2>${escapeHtml(t("threadsTitle"))}</h2></span>
-              <button type="button" class="btn btn-danger" id="reset" ${resetInFlight ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("resetServer"))}</span></button>
+              <div class="controls">
+                <span id="thread-prune-actions"></span>
+                <button type="button" class="btn btn-danger" id="reset" ${resetInFlight ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("resetServer"))}</span></button>
+              </div>
             </div>
+            <div id="thread-prune-note"></div>
             <div id="thread-list" class="thread-list"></div>
+            <div id="thread-pager"></div>
           </section>
         </div>
       </main>
@@ -792,8 +959,127 @@ function renderShell(): void {
 
   mountOrb();
   bindInputEvents();
-  agyCtrl.mount(activeTab === "accounts" ? document.getElementById("dash-agy-host") : null);
+  document.body.classList.toggle("is-timeline-view", activeTab === "timeline");
+  agyCtrl.mount(activeTab === "accounts" && accountsSubTab === "agy" ? document.getElementById("dash-agy-host") : null);
+  renderDashboardAgyAlert();
   renderAllData();
+  if (activeTab === "timeline") scheduleHistoryPageSync();
+}
+
+function getMatchedFreshDashboardCodexAlert(): {
+  severity: "warn" | "err";
+  paused: boolean;
+  h5: number | null;
+  w7: number | null;
+} | null {
+  if (prefsData.codex_enabled === false) return null;
+  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || null;
+  const liveQ = quotaData?.available ? quotaData : null;
+  const liveAccId = typeof liveQ?.account_id === "string" && liveQ.account_id.trim() ? liveQ.account_id.trim() : null;
+  const matchedQ = liveQ && (!activeAcc || (liveAccId && liveAccId === activeAcc.id)) ? liveQ : null;
+  const nowSec = Date.now() / 1000;
+  const isStale = (resetsAt: number | null | undefined, fetchedAt: number | null | undefined): boolean => {
+    if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0 || resetsAt > nowSec) return false;
+    return typeof fetchedAt !== "number" || !Number.isFinite(fetchedAt) || fetchedAt < resetsAt;
+  };
+  const fetchedAt = matchedQ?.fetched_at ?? activeAcc?.last_checked_at ?? null;
+  const p5h = matchedQ?.primary ? matchedQ.primary.remaining_percent : (activeAcc?.primary_remaining_percent ?? null);
+  const p7d = matchedQ?.secondary ? matchedQ.secondary.remaining_percent : (activeAcc?.secondary_remaining_percent ?? null);
+  const p5hReset = matchedQ?.primary?.resets_at ?? activeAcc?.resets_at ?? null;
+  const p7dReset = matchedQ?.secondary?.resets_at ?? activeAcc?.secondary_resets_at ?? null;
+  const g = matchedQ?.quota_guard;
+  if (g?.active && g.paused && !isStale(g.resets_at, matchedQ?.fetched_at)) {
+    return {
+      severity: "err",
+      paused: true,
+      h5: typeof p5h === "number" ? p5h : (g.primary_remaining_percent ?? null),
+      w7: typeof p7d === "number" ? p7d : null,
+    };
+  }
+  const low5hFresh = typeof p5h === "number" && p5h <= 15 && !isStale(p5hReset, fetchedAt);
+  const low7dFresh = typeof p7d === "number" && p7d <= 15 && !isStale(p7dReset, fetchedAt);
+  if (!low5hFresh && !low7dFresh) return null;
+  const exhausted = (low5hFresh && p5h <= 0) || (low7dFresh && p7d <= 0);
+  return {
+    severity: exhausted ? "err" : "warn",
+    paused: false,
+    h5: typeof p5h === "number" ? p5h : null,
+    w7: typeof p7d === "number" ? p7d : null,
+  };
+}
+
+function renderDashboardAgyAlert(): void {
+  const host = document.getElementById("dash-agy-alert-host");
+  const navDot = document.getElementById("nav-accounts-alert");
+  const onAgyView = activeTab === "accounts" && accountsSubTab === "agy";
+  const onCodexAccountsView = activeTab === "accounts" && accountsSubTab === "codex";
+  const agyAlert = agyCtrl.getCollapsedAlert();
+  const codexAlert = getMatchedFreshDashboardCodexAlert();
+  const showAgyBanner = Boolean(agyAlert && !onAgyView);
+  const showCodexBanner = Boolean(codexAlert && !onCodexAccountsView && activeTab !== "orchestration");
+  if (navDot) {
+    const showDot = showAgyBanner || (Boolean(codexAlert) && !onCodexAccountsView);
+    const isErrDot = (showAgyBanner && agyAlert?.severity === "err") || (Boolean(codexAlert) && !onCodexAccountsView && codexAlert?.severity === "err");
+    const dotTitle = showAgyBanner
+      ? agyAlert?.severity === "err"
+        ? t("agyCollapsedExhaustedTitle")
+        : t("agyCollapsedLowTitle")
+      : codexAlert?.paused
+        ? t("codexCollapsedPausedTitle")
+        : codexAlert?.severity === "err"
+          ? t("codexCollapsedExhaustedTitle")
+          : t("codexCollapsedLowTitle");
+    navDot.innerHTML = showDot
+      ? `<span class="nav-alert-dot ${isErrDot ? "is-err" : ""}" title="${escapeHtml(dotTitle)}"></span>`
+      : "";
+  }
+  if (!host) return;
+  const parts: string[] = [];
+  if (showAgyBanner && agyAlert) {
+    const isErr = agyAlert.severity === "err";
+    const title = isErr ? t("agyCollapsedExhaustedTitle") : t("agyCollapsedLowTitle");
+    const metrics = t("agyCollapsedMetrics", {
+      h5: agyAlert.h5 === null ? "—" : `${agyAlert.h5}%`,
+      w7: agyAlert.w7 === null ? "—" : `${agyAlert.w7}%`,
+    });
+    const showOffload = agyAlert.canOffload && prefsData.delegation_strategy !== "codex_first";
+    parts.push(`<div class="dash-agy-alert ${isErr ? "is-err" : ""}" role="status">
+      <div class="dash-agy-alert-main">
+        <span class="dash-agy-alert-title">${ICONS.bolt}<span>${escapeHtml(title)}</span></span>
+        <span class="dash-agy-alert-meta mono tabular">${escapeHtml(metrics)}</span>
+      </div>
+      <div class="dash-agy-alert-actions">
+        ${showOffload ? `<button type="button" class="btn btn-primary" id="dash-agy-alert-offload" ${agyAlert.offloading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("agyOffloadShortBtn"))}</span></button>` : ""}
+        <button type="button" class="btn btn-subtle" id="dash-agy-alert-open">${escapeHtml(t("agyHubOpenAccountsBtn"))}</button>
+      </div>
+    </div>`);
+  }
+  if (showCodexBanner && codexAlert) {
+    const isErr = codexAlert.severity === "err";
+    const title = codexAlert.paused
+      ? t("codexCollapsedPausedTitle")
+      : isErr
+        ? t("codexCollapsedExhaustedTitle")
+        : t("codexCollapsedLowTitle");
+    const metrics = t("agyCollapsedMetrics", {
+      h5: codexAlert.h5 === null ? "—" : `${codexAlert.h5}%`,
+      w7: codexAlert.w7 === null ? "—" : `${codexAlert.w7}%`,
+    });
+    parts.push(`<div class="dash-agy-alert ${isErr ? "is-err" : ""}" role="status">
+      <div class="dash-agy-alert-main">
+        <span class="dash-agy-alert-title">${ICONS.gauge}<span>${escapeHtml(title)}</span></span>
+        <span class="dash-agy-alert-meta mono tabular">${escapeHtml(metrics)}</span>
+      </div>
+      <div class="dash-agy-alert-actions">
+        <button type="button" class="btn btn-subtle" id="dash-codex-alert-open">${escapeHtml(t("codexHubOpenAccountsBtn"))}</button>
+      </div>
+    </div>`);
+  }
+  const nextHtml = parts.join("");
+  if (host.innerHTML !== nextHtml) {
+    host.innerHTML = nextHtml;
+    if (activeTab === "timeline") scheduleHistoryPageSync();
+  }
 }
 
 function miniRingSvg(usedPct: number, toneColor: string): string {
@@ -956,6 +1242,41 @@ function renderDashboardCodexAccounts(): void {
   });
 }
 
+function isOrchLeftDirty(): boolean {
+  if (!prefsLoaded) return false;
+  if ((draftPrefs.codex_enabled !== false) !== (prefsData.codex_enabled !== false)) return true;
+  if ((draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session")) return true;
+  if (draftPrefs.codex_enabled === false) return false;
+  if (draftPrefs.delegation_strategy !== prefsData.delegation_strategy) return true;
+  if ((draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback")) return true;
+  if (draftPrefs.mode !== prefsData.mode) return true;
+  if (draftPrefs.mode === "manual") {
+    return (
+      (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
+      (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
+    );
+  }
+  return (
+    draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
+    (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
+    draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
+    draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
+    draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
+    Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
+    (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()
+  );
+}
+
+function isOrchRightDirty(): boolean {
+  if (!prefsLoaded) return false;
+  return (
+    Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) !==
+      Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5) ||
+    (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false) ||
+    JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy)
+  );
+}
+
 function renderOrchestration(): void {
   const host = document.getElementById("tab-orchestration");
   if (!host) return;
@@ -1026,8 +1347,10 @@ function renderOrchestration(): void {
       </div>`;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const isAskOnLimit = draftPrefs.quota_exhausted_behavior === "ask_user";
   const isEnabled = draftPrefs.codex_enabled !== false;
   const savedEnabled = prefsData.codex_enabled !== false;
+  const savedAskOnLimit = prefsData.quota_exhausted_behavior === "ask_user";
   const savedStratLabel =
     prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
   const savedReasoningLabel =
@@ -1044,15 +1367,92 @@ function renderOrchestration(): void {
   const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
   const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
   const policyVer = draftPrefs.routing_policy?.policy_version || "v1";
-  const strategyAndModelHtml = isEnabled
-    ? `
-      <p class="orch-desc">${escapeHtml(t("sbCodexEnabledHint"))}</p>
-      <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
+  const enabledDirty = prefsLoaded && isEnabled !== savedEnabled;
+  const viewDirty =
+    prefsLoaded && (draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session");
+  const stratDirty = prefsLoaded && draftPrefs.delegation_strategy !== prefsData.delegation_strategy;
+  const exhaustedDirty =
+    prefsLoaded &&
+    (draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback");
+  const leftDirty = isOrchLeftDirty();
+  const rightDirty = isOrchRightDirty();
+  const pendingTagHtml = `<span class="orch-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
+
+  const toggleGridHtml = `<div class="orch-toggle-grid">
+    <div class="orch-toggle-cell ${enabledDirty ? "is-dirty" : ""}">
+      <div class="orch-toggle-head">
+        <div class="orch-subhead">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
+        ${enabledDirty ? pendingTagHtml : ""}
+      </div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span></button>
+        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-orch-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span></button>
+      </div>
+      <p class="orch-desc" ${!isEnabled ? 'style="color:var(--fg-warn);"' : ""}>${escapeHtml(isEnabled ? t("sbCodexEnabledHint") : t("sbCodexDisabledDesc"))}</p>
+    </div>
+    <div class="orch-toggle-cell ${viewDirty ? "is-dirty" : ""}">
+      <div class="orch-toggle-head">
+        <div class="orch-subhead">${escapeHtml(t("sbDefaultViewTitle"))}</div>
+        ${viewDirty ? pendingTagHtml : ""}
+      </div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view !== "session" ? "is-active" : ""}" data-orch-sidebar-view="all">${activeMark(draftPrefs.sidebar_default_view !== "session")}<span>${escapeHtml(t("sbDefaultViewAll"))}</span></button>
+        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view === "session" ? "is-active" : ""}" data-orch-sidebar-view="session">${activeMark(draftPrefs.sidebar_default_view === "session")}<span>${escapeHtml(t("sbDefaultViewSession"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(t("sbDefaultViewHint"))}</p>
+    </div>
+    ${
+      isEnabled
+        ? `<div class="orch-toggle-cell ${stratDirty ? "is-dirty" : ""}">
+      <div class="orch-toggle-head">
+        <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
+        ${stratDirty ? pendingTagHtml : ""}
+      </div>
       <div class="orch-seg">
         <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span></button>
         <button type="button" class="orch-seg-btn ${isCodexFirst ? "is-active" : ""}" data-orch-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span></button>
       </div>
       <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</p>
+    </div>
+    <div class="orch-toggle-cell ${exhaustedDirty ? "is-dirty" : ""}">
+      <div class="orch-toggle-head">
+        <div class="orch-subhead">${escapeHtml(t("sbExhaustedBehaviorTitle"))}</div>
+        ${exhaustedDirty ? pendingTagHtml : ""}
+      </div>
+      <div class="orch-seg">
+        <button type="button" class="orch-seg-btn ${!isAskOnLimit ? "is-active" : ""}" data-orch-exhausted="auto_handback">${activeMark(!isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span></button>
+        <button type="button" class="orch-seg-btn ${isAskOnLimit ? "is-active" : ""}" data-orch-exhausted="ask_user">${activeMark(isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(isAskOnLimit ? t("sbExhaustedAskUserDesc") : t("sbExhaustedAutoHandbackDesc"))}</p>
+    </div>`
+        : ""
+    }
+  </div>`;
+
+  const modelBlockDirty =
+    prefsLoaded &&
+    (draftPrefs.mode !== prefsData.mode ||
+      (draftPrefs.mode === "manual"
+        ? (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
+          (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
+        : draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
+          (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
+          draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
+          draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
+          draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
+          Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
+          (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()));
+  const guardDirty =
+    prefsLoaded &&
+    Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) !==
+      Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
+  const creditDirty =
+    prefsLoaded && JSON.stringify(pol) !== JSON.stringify(prefsData.reset_credit_policy);
+  const tiboDirty =
+    prefsLoaded && (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false);
+
+  const strategyAndModelHtml = isEnabled
+    ? `
       <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
         <div style="display:flex;align-items:center;gap:6px;font-weight:var(--fg-w-semibold);font-size:var(--fg-fs-sm);color:var(--fg-text);">
           <span>${escapeHtml(t("trackPolicyTitle"))}</span>
@@ -1061,13 +1461,18 @@ function renderOrchestration(): void {
         <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
         <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
       </div>
-      <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span></button>
-        <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
-      </div>
-      ${modelFields}`
-    : `<p class="orch-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</p>`;
+      <div class="orch-setting-block ${modelBlockDirty ? "is-dirty" : ""}">
+        <div class="orch-toggle-head">
+          <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
+          ${modelBlockDirty ? pendingTagHtml : ""}
+        </div>
+        <div class="orch-seg">
+          <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span></button>
+          <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
+        </div>
+        ${modelFields}
+      </div>`
+    : "";
 
   const globalStatusHtml = `<div class="orch-status-bar">
     <span style="font-weight:600;color:var(--fg-subtle);">${escapeHtml(t("sbStatusGlobalPrefix"))}</span>
@@ -1075,7 +1480,8 @@ function renderOrchestration(): void {
     ${
       savedEnabled
         ? `<span class="orch-chip">${escapeHtml(t("sbStatusStrategy", { strategy: savedStratLabel }))}</span>
-           <span class="orch-chip">${escapeHtml(savedReasoningLabel)}</span>`
+           <span class="orch-chip">${escapeHtml(savedReasoningLabel)}</span>
+           ${savedAskOnLimit ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedAskChip"))}</span>` : ""}`
         : ""
     }
   </div>`;
@@ -1084,22 +1490,15 @@ function renderOrchestration(): void {
     <section class="fg-shell section">
       <div class="section-head" style="flex-wrap:wrap;gap:8px;">
         <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
+        ${leftDirty ? `<span class="orch-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
       </div>
       <p class="orch-desc">${escapeHtml(t("sbMonitorGlobalHint"))}</p>
       ${globalStatusHtml}
-      <div class="orch-subhead">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span></button>
-        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-orch-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span></button>
-      </div>
+      ${toggleGridHtml}
       ${strategyAndModelHtml}
-      <div class="orch-subhead">${escapeHtml(t("sbDefaultViewTitle"))}</div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view !== "session" ? "is-active" : ""}" data-orch-sidebar-view="all">${activeMark(draftPrefs.sidebar_default_view !== "session")}<span>${escapeHtml(t("sbDefaultViewAll"))}</span></button>
-        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view === "session" ? "is-active" : ""}" data-orch-sidebar-view="session">${activeMark(draftPrefs.sidebar_default_view === "session")}<span>${escapeHtml(t("sbDefaultViewSession"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbDefaultViewHint"))}</p>
-      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;">
+      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;align-items:center;">
+        ${leftDirty ? `<span class="orch-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</span>` : ""}
+        ${leftDirty ? `<button type="button" class="btn btn-subtle" id="d-reset-model-prefs">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
         <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveGlobalPolicy"))}</button>
       </div>
     </section>
@@ -1107,7 +1506,10 @@ function renderOrchestration(): void {
     <section class="fg-shell section">
       <div class="section-head">
         <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("sbQuotaDrawerTitle"))}</h2></span>
-        <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+        <div class="controls">
+          ${rightDirty ? `<span class="orch-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
+          <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+        </div>
       </div>
       ${
         quotaData?.available
@@ -1171,48 +1573,65 @@ function renderOrchestration(): void {
             </div>`
           : ""
       }
-      <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
-      <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) }))}</p>
-      <div class="orch-field orch-field-inline">
-        <label for="d-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
-        <input id="d-guard-5h-pct" class="orch-input mono tabular" type="number" min="0" max="50" step="1" value="${Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5)}" />
+      <div class="orch-setting-block ${guardDirty ? "is-dirty" : ""}">
+        <div class="orch-toggle-head">
+          <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
+          ${guardDirty ? pendingTagHtml : ""}
+        </div>
+        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) }))}</p>
+        <div class="orch-field orch-field-inline">
+          <label for="d-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
+          <input id="d-guard-5h-pct" class="orch-input mono tabular" type="number" min="0" max="50" step="1" value="${Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5)}" />
+        </div>
       </div>
-      <div class="orch-subhead">${escapeHtml(t("sbAutoCreditTitle"))}</div>
-      <label class="orch-check">
-        <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
-        <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
-      </label>
-      ${
-        pol.allow_model_auto_use
-          ? `<div class="orch-field orch-field-inline">
-              <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-              <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-            </div>
-            <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
-            ${renderResetScenarioBuilder(pol.scenarios, "d")}`
-          : ""
-      }
-      <div class="orch-subhead">${escapeHtml(t("tiboMonitorTitle"))}</div>
-      <label class="orch-check">
-        <input type="checkbox" id="d-tibo-enable-chk" ${draftPrefs.tibo_monitor_enabled !== false ? "checked" : ""} />
-        <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
-      </label>
-      ${
-        draftPrefs.tibo_monitor_enabled !== false
-          ? `${renderTiboInsightsCard(tiboData)}
-            ${
-              tiboData?.checked_at
-                ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(tiboData.ok ? (tiboData.has_alert ? t("tiboAlertTag") : t("tiboNoAlert")) : t("tiboFetchFailed"))}</p>`
-                : ""
-            }
-            <div class="controls" style="justify-content:flex-start;">
-              <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
-              <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
-            </div>`
-          : ""
-      }
-      <div class="orch-foot">
-        <button type="button" class="btn btn-primary" id="d-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
+      <div class="orch-setting-block ${creditDirty ? "is-dirty" : ""}">
+        <div class="orch-toggle-head">
+          <div class="orch-subhead">${escapeHtml(t("sbAutoCreditTitle"))}</div>
+          ${creditDirty ? pendingTagHtml : ""}
+        </div>
+        <label class="orch-check">
+          <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
+          <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
+        </label>
+        ${
+          pol.allow_model_auto_use
+            ? `<div class="orch-field orch-field-inline">
+                <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+              </div>
+              <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
+              ${renderResetScenarioBuilder(pol.scenarios, "d")}`
+            : ""
+        }
+      </div>
+      <div class="orch-setting-block ${tiboDirty ? "is-dirty" : ""}">
+        <div class="orch-toggle-head">
+          <div class="orch-subhead">${escapeHtml(t("tiboMonitorTitle"))}</div>
+          ${tiboDirty ? pendingTagHtml : ""}
+        </div>
+        <label class="orch-check">
+          <input type="checkbox" id="d-tibo-enable-chk" ${draftPrefs.tibo_monitor_enabled !== false ? "checked" : ""} />
+          <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
+        </label>
+        ${
+          draftPrefs.tibo_monitor_enabled !== false
+            ? `${renderTiboInsightsCard(tiboData)}
+              ${
+                tiboData?.checked_at
+                  ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(tiboData.ok ? (tiboData.has_alert ? t("tiboAlertTag") : t("tiboNoAlert")) : t("tiboFetchFailed"))}</p>`
+                  : ""
+              }
+              <div class="controls" style="justify-content:flex-start;">
+                <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+              </div>`
+            : ""
+        }
+      </div>
+      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;align-items:center;">
+        ${rightDirty ? `<span class="orch-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</span>` : ""}
+        ${rightDirty ? `<button type="button" class="btn btn-subtle" id="d-reset-credit-policy">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
+        <button type="button" class="btn btn-primary" id="d-save-credit-policy" ${!prefsLoaded || prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
       </div>
     </section>
   </div>`;
@@ -1352,9 +1771,16 @@ function renderChart(days: TelemetryDay[]): string {
 interface TrackedSessionOption {
   key: string;
   running: boolean;
-  project: string;
+  folder: string;
+  title: string;
   fullCwd: string;
   count: number;
+}
+
+function leafFolderName(cwd?: string | null): string {
+  if (!cwd) return "";
+  const parts = cwd.trim().replace(/[\\/]+$/, "").split(/[\\/]+/).filter(Boolean);
+  return parts[parts.length - 1] || "";
 }
 
 function isTempAskCwd(cwd?: string | null): boolean {
@@ -1364,27 +1790,31 @@ function isTempAskCwd(cwd?: string | null): boolean {
 
 function extractTrackedSessions(snap: TelemetrySnapshot): TrackedSessionOption[] {
   const byKey = new Map<string, TrackedSessionOption>();
+  const titles = snap.session_titles || {};
   const ingest = (rec: TelemetryRecord, running: boolean): void => {
     const rawKey = typeof rec.session_key === "string" ? rec.session_key.trim() : "";
     if (!rawKey) return;
     const cwd = (rec.cwd || "").trim();
-    const project = cwd && !isTempAskCwd(cwd) ? shortCwd(cwd) : "";
+    const folder = cwd && !isTempAskCwd(cwd) ? leafFolderName(cwd) : "";
+    const title = typeof titles[rawKey] === "string" ? titles[rawKey].trim() : "";
     const existing = byKey.get(rawKey);
     if (existing) {
       existing.count += 1;
       if (running) existing.running = true;
-      if (!existing.project && project) {
-        existing.project = project;
+      if (!existing.folder && folder) {
+        existing.folder = folder;
         existing.fullCwd = cwd;
       } else if (!existing.fullCwd && cwd) {
         existing.fullCwd = cwd;
       }
+      if (!existing.title && title) existing.title = title;
       return;
     }
     byKey.set(rawKey, {
       key: rawKey,
       running,
-      project,
+      folder,
+      title,
       fullCwd: cwd,
       count: 1,
     });
@@ -1434,7 +1864,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
 
   const scopeSig = JSON.stringify([
     overviewSessionFilter,
-    visibleSessions.map((s) => [s.key, s.running, s.project, s.count]),
+    visibleSessions.map((s) => [s.key, s.running, s.folder, s.title, s.count]),
   ]);
   const scopeBarEl = document.getElementById("orb-scope-bar");
   if (scopeBarEl && domSig.get("orb-scope-bar") !== scopeSig) {
@@ -1443,10 +1873,16 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
       `<button type="button" class="orb-scope-chip ${!overviewSessionFilter ? "is-active" : ""}" data-orb-session="" title="${escapeHtml(t("orbScopeAllTitle"))}"><span class="orb-scope-label">${escapeHtml(t("orbScopeAll"))}</span></button>`,
       ...visibleSessions.map((s) => {
         const shortId = s.key.slice(0, 8);
-        const label = s.project
-          ? `${s.project} · ${shortId} (${s.count})`
-          : `${t("orbScopeChatFallback", { id: shortId })} (${s.count})`;
-        const title = t("orbScopeSessionTitle", { key: s.key, cwd: s.fullCwd || "—" });
+        const label =
+          s.folder && s.title
+            ? `${s.folder} · ${s.title}`
+            : s.title
+              ? s.title
+              : s.folder
+                ? `${s.folder} · ${shortId}`
+                : t("orbScopeChatFallback", { id: shortId });
+        const titlePrefix = s.title ? `${s.title} · ` : "";
+        const title = `${titlePrefix}${t("orbScopeSessionTitle", { key: s.key, cwd: s.fullCwd || "—" })} (${s.count})`;
         return `<button type="button" class="orb-scope-chip ${overviewSessionFilter === s.key ? "is-active" : ""}" data-orb-session="${escapeHtml(s.key)}" title="${escapeHtml(title)}">${s.running ? '<span class="orb-scope-dot"></span>' : ""}<span class="orb-scope-label">${escapeHtml(label)}</span></button>`;
       }),
     ].join("");
@@ -1574,8 +2010,14 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
 
 function renderOverview(): void {
   if (!snapshot) return;
-  if (!quotaData && snapshot.quota) {
+  if (
+    snapshot.quota &&
+    (!quotaData ||
+      snapshot.quota.account_id !== quotaData.account_id ||
+      (snapshot.quota.fetched_at ?? 0) >= (quotaData.fetched_at ?? 0))
+  ) {
     quotaData = snapshot.quota;
+    renderDashboardAgyAlert();
   }
   const { active_calls, stats, defaults } = snapshot;
 
@@ -1711,6 +2153,90 @@ function getFilteredHistory(): TelemetryRecord[] {
   });
 }
 
+function renderPaginationBar(
+  kind: "history" | "threads",
+  page: number,
+  totalItems: number,
+  pageSize: number,
+): string {
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  if (totalPages <= 1) return "";
+  const current = Math.max(1, Math.min(page, totalPages));
+  const pages: (number | "...")[] = [];
+  for (let p = 1; p <= totalPages; p += 1) {
+    if (p === 1 || p === totalPages || Math.abs(p - current) <= 1) {
+      pages.push(p);
+    } else if (pages[pages.length - 1] !== "...") {
+      pages.push("...");
+    }
+  }
+  const btns = pages
+    .map((p) =>
+      p === "..."
+        ? `<span class="pager-ellipsis" aria-hidden="true">…</span>`
+        : `<button type="button" class="pager-btn tabular ${p === current ? "is-active" : ""}" data-pager-kind="${kind}" data-pager-page="${p}" ${p === current ? 'aria-current="page"' : ""}>${p}</button>`,
+    )
+    .join("");
+  return `<nav class="pager-bar" aria-label="Pagination">
+    <span class="pager-info mono tabular">${escapeHtml(t("pagerInfo", { page: current, total: totalPages, count: totalItems }))}</span>
+    <div class="pager-controls">
+      <button type="button" class="pager-btn" data-pager-kind="${kind}" data-pager-page="${current - 1}" ${current <= 1 ? "disabled" : ""}>${escapeHtml(t("pagerPrev"))}</button>
+      ${btns}
+      <button type="button" class="pager-btn" data-pager-kind="${kind}" data-pager-page="${current + 1}" ${current >= totalPages ? "disabled" : ""}>${escapeHtml(t("pagerNext"))}</button>
+    </div>
+  </nav>`;
+}
+
+function syncHistoryPageSize(allowRerender = true): void {
+  if (activeTab !== "timeline") return;
+  const listEl = document.getElementById("history-list");
+  if (!listEl) return;
+  const avail = listEl.clientHeight;
+  if (avail <= 0) return;
+  const capKey = `${Math.round(avail)}|${historyPage}|${searchQuery}|${modelFilter}|${typeFilter}|${snapshot?.history?.length ?? 0}`;
+  if (historyPageCap && historyPageCap.key !== capKey) {
+    historyPageCap = null;
+  }
+  const gap = parseFloat(getComputedStyle(listEl).rowGap || "8") || 8;
+  const collapsedRows = [...listEl.querySelectorAll<HTMLElement>(".hist-row:not([open])")];
+  const measuredMax = collapsedRows.reduce((max, el) => Math.max(max, el.offsetHeight), 0);
+  const rowH = measuredMax > 24 ? Math.max(62, measuredMax) : 66;
+  const hasVisibleOpen = Boolean(listEl.querySelector(".hist-row[open]"));
+  const overflowing = !hasVisibleOpen && listEl.scrollHeight > listEl.clientHeight + 2;
+  let nextSize = historyPageSize;
+  if (overflowing && historyPageSize > 1) {
+    nextSize = Math.max(1, Math.min(historyPageSize - 1, Math.floor((avail + gap) / (rowH + gap))));
+    historyPageCap = { key: capKey, maxFit: nextSize };
+  } else if (!overflowing && !hasVisibleOpen) {
+    if (collapsedRows.length >= historyPageSize) {
+      const contentBottom = collapsedRows.reduce((max, el) => Math.max(max, el.offsetTop + el.offsetHeight), 0);
+      const remaining = avail - contentBottom;
+      if (remaining >= rowH + gap) {
+        const extra = Math.floor(remaining / (rowH + gap));
+        nextSize = Math.min(50, historyPageSize + extra);
+      }
+    } else if (collapsedRows.length > 0) {
+      const capEstimate = Math.max(1, Math.min(50, Math.floor((avail + gap) / (rowH + gap))));
+      if (capEstimate > historyPageSize) nextSize = capEstimate;
+    }
+  }
+  if (historyPageCap && historyPageCap.key === capKey) {
+    nextSize = Math.min(nextSize, historyPageCap.maxFit);
+  }
+  if (nextSize !== historyPageSize) {
+    historyPageSize = nextSize;
+    if (allowRerender) renderTimeline();
+  }
+}
+
+function scheduleHistoryPageSync(): void {
+  if (historyResizeRaf !== null) cancelAnimationFrame(historyResizeRaf);
+  historyResizeRaf = requestAnimationFrame(() => {
+    historyResizeRaf = null;
+    syncHistoryPageSize(true);
+  });
+}
+
 function renderTimeline(): void {
   if (!snapshot) return;
   const select = document.getElementById("history-model") as HTMLSelectElement | null;
@@ -1725,6 +2251,12 @@ function renderTimeline(): void {
   }
 
   const filtered = getFilteredHistory();
+  const totalPages = Math.max(1, Math.ceil(filtered.length / historyPageSize));
+  if (historyPage > totalPages) historyPage = totalPages;
+  if (historyPage < 1) historyPage = 1;
+  const startIdx = (historyPage - 1) * historyPageSize;
+  const pageItems = filtered.slice(startIdx, startIdx + historyPageSize);
+
   const countEl = document.getElementById("history-count");
   if (countEl) countEl.textContent = t("timelineCount", { shown: filtered.length, total: snapshot.history.length });
 
@@ -1735,12 +2267,14 @@ function renderTimeline(): void {
     searchQuery,
     modelFilter,
     typeFilter,
-    filtered.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id)]),
+    historyPage,
+    historyPageSize,
+    pageItems.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id)]),
   ]);
   setHtmlIfChanged(
     "history-list",
     listSig,
-    filtered
+    pageItems
       .map((rec) => {
         const open = expandedCallIds.has(rec.call_id);
         const ok = rec.status === "completed";
@@ -1760,7 +2294,7 @@ function renderTimeline(): void {
                 ${rec.token_usage ? `<span>${formatTokens(rec.token_usage.total_tokens)}</span>` : ""}
               </div>
             </div>
-            ${rec.prompt_preview ? `<p class="muted" style="margin-top:6px;">${escapeHtml(rec.prompt_preview)}</p>` : ""}
+            ${rec.prompt_preview ? `<p class="muted hist-preview">${escapeHtml(rec.prompt_preview)}</p>` : ""}
           </summary>
           <div class="hist-body">
             ${rec.changed_files?.length ? renderFileChips(rec.changed_files) : ""}
@@ -1777,6 +2311,14 @@ function renderTimeline(): void {
       })
       .join(""),
   );
+  const listEl = document.getElementById("history-list");
+  if (listEl) listEl.classList.toggle("has-expanded", Boolean(listEl.querySelector(".hist-row[open]")));
+  setHtmlIfChanged(
+    "history-pager",
+    JSON.stringify([historyPage, filtered.length, historyPageSize]),
+    renderPaginationBar("history", historyPage, filtered.length, historyPageSize),
+  );
+  if (activeTab === "timeline") scheduleHistoryPageSync();
 }
 
 function renderUpdateSection(): string {
@@ -1902,11 +2444,36 @@ function renderSystem(): void {
   );
 
   const list = threadsData?.threads || [];
+  const archivedCount =
+    typeof threadsData?.archived_count === "number"
+      ? threadsData.archived_count
+      : list.filter((th) => th.conversation_state === "archived").length;
+  const autoPruned = Number(threadsData?.auto_pruned_deleted || 0);
+  const totalThreadPages = Math.max(1, Math.ceil(list.length / THREAD_PAGE_SIZE));
+  if (threadPage > totalThreadPages) threadPage = totalThreadPages;
+  if (threadPage < 1) threadPage = 1;
+  const threadStart = (threadPage - 1) * THREAD_PAGE_SIZE;
+  const threadSlice = list.slice(threadStart, threadStart + THREAD_PAGE_SIZE);
+
+  setHtmlIfChanged(
+    "thread-prune-actions",
+    JSON.stringify([archivedCount, pruneThreadsInFlight]),
+    archivedCount > 0
+      ? `<button type="button" class="btn btn-subtle" id="prune-archived-threads" ${pruneThreadsInFlight ? "disabled" : ""}>${escapeHtml(t("threadPruneArchivedBtn", { n: archivedCount }))}</button>`
+      : "",
+  );
+  setHtmlIfChanged(
+    "thread-prune-note",
+    JSON.stringify([autoPruned]),
+    autoPruned > 0
+      ? `<p class="notice" style="margin:0 0 6px;color:var(--fg-ok);">${escapeHtml(t("threadAutoPrunedHint", { n: autoPruned }))}</p>`
+      : "",
+  );
   setHtmlIfChanged(
     "thread-list",
-    JSON.stringify(list),
-    list.length
-      ? list
+    JSON.stringify([threadPage, threadSlice]),
+    threadSlice.length
+      ? threadSlice
           .map(
             (th) => `
         <article class="thread">
@@ -1915,18 +2482,24 @@ function renderSystem(): void {
               <span class="mono" style="font-size:12px;">${escapeHtml(th.thread_id)}</span>
               ${renderModelBadge(th.model)}
               ${renderEffortPips(th.reasoning_effort)}
+              ${th.conversation_state === "archived" ? `<span class="pill" style="color:var(--fg-warn);border-color:color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border));">${escapeHtml(t("threadArchivedBadge"))}</span>` : ""}
             </div>
             <div class="controls">
               <span class="muted" style="font-size:11.5px;">${escapeHtml(t("turnsCount", { n: th.turn_count }))}</span>
               <button type="button" class="btn btn-subtle" data-copy-thread="${escapeHtml(th.thread_id)}">${ICONS.copy}<span>${escapeHtml(t("copyThread"))}</span></button>
-              <button type="button" class="btn btn-danger" data-close-thread="${escapeHtml(th.thread_id)}">${escapeHtml(t("closeThread"))}</button>
+              <button type="button" class="btn btn-danger" data-close-thread="${escapeHtml(th.thread_id)}">${escapeHtml(t("threadUntrackBtn"))}</button>
             </div>
           </div>
-          <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(th.cwd)}</span>
+          <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(th.session_title ? `${th.session_title} · ${th.cwd}` : th.cwd)}</span>
         </article>`,
           )
           .join("")
       : `<p class="notice">${escapeHtml(t("noThreads"))}</p>`,
+  );
+  setHtmlIfChanged(
+    "thread-pager",
+    JSON.stringify([threadPage, list.length, THREAD_PAGE_SIZE]),
+    renderPaginationBar("threads", threadPage, list.length, THREAD_PAGE_SIZE),
   );
 }
 
@@ -1980,6 +2553,7 @@ async function fetchQuota(force = false): Promise<void> {
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
       if (activeTab === "accounts") renderDashboardCodexAccounts();
+      renderDashboardAgyAlert();
       if (snapshot) updateOrbHero(snapshot);
     }
   } catch {
@@ -2006,10 +2580,12 @@ async function fetchSystem(): Promise<void> {
 function bindInputEvents(): void {
   document.getElementById("history-search")?.addEventListener("input", (e) => {
     searchQuery = (e.target as HTMLInputElement).value;
+    historyPage = 1;
     renderTimeline();
   });
   document.getElementById("history-model")?.addEventListener("change", (e) => {
     modelFilter = (e.target as HTMLSelectElement).value;
+    historyPage = 1;
     renderTimeline();
   });
 }
@@ -2022,9 +2598,15 @@ root.addEventListener(
     if (!callId) return;
     if (details.open) expandedCallIds.add(callId);
     else expandedCallIds.delete(callId);
+    const listEl = document.getElementById("history-list");
+    if (listEl) listEl.classList.toggle("has-expanded", Boolean(listEl.querySelector(".hist-row[open]")));
   },
   true,
 );
+
+window.addEventListener("resize", () => {
+  if (activeTab === "timeline") scheduleHistoryPageSync();
+});
 
 const busyRefreshIds = new Set<string>();
 
@@ -2366,13 +2948,139 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.dataset.accountsSubtab) {
+    const nextSub = button.dataset.accountsSubtab === "codex" ? "codex" : "agy";
+    if (accountsSubTab !== nextSub) {
+      accountsSubTab = nextSub;
+      root.querySelectorAll<HTMLButtonElement>("[data-accounts-subtab]").forEach((b) => {
+        const active = b.dataset.accountsSubtab === accountsSubTab;
+        b.classList.toggle("is-active", active);
+        b.setAttribute("aria-selected", String(active));
+      });
+      const agySec = document.getElementById("dash-agy-section");
+      const codexSec = document.getElementById("dash-codex-accounts-section");
+      if (agySec) agySec.hidden = accountsSubTab !== "agy";
+      if (codexSec) codexSec.hidden = accountsSubTab !== "codex";
+      agyCtrl.mount(accountsSubTab === "agy" ? document.getElementById("dash-agy-host") : null);
+      renderDashboardAgyAlert();
+      if (accountsSubTab === "agy") {
+        void agyCtrl.fetchOverview(false);
+      } else {
+        renderDashboardCodexAccounts();
+        void fetchDashboardAccountPool();
+        void fetchQuota(false);
+      }
+    }
+    return;
+  }
+  if (button.dataset.pagerKind && button.dataset.pagerPage) {
+    const nextPage = Number(button.dataset.pagerPage);
+    if (Number.isFinite(nextPage) && nextPage >= 1) {
+      if (button.dataset.pagerKind === "history") {
+        historyPage = Math.floor(nextPage);
+        renderTimeline();
+      } else if (button.dataset.pagerKind === "threads") {
+        threadPage = Math.floor(nextPage);
+        renderSystem();
+      }
+    }
+    return;
+  }
+  if (button.id === "prune-archived-threads") {
+    if (pruneThreadsInFlight) return;
+    pruneThreadsInFlight = true;
+    renderSystem();
+    try {
+      const res = await app.callServerTool({
+        name: "codex_app_threads",
+        arguments: { action: "prune_archived" },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err);
+      } else {
+        const payload = extractStructuredPayload<{ pruned_count?: number }>(res);
+        showToast(t("threadPrunedToast", { n: Number(payload?.pruned_count ?? 0) }));
+      }
+      await fetchSystem();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"));
+    } finally {
+      pruneThreadsInFlight = false;
+      renderSystem();
+    }
+    return;
+  }
+  if (button.id === "dash-agy-alert-offload") {
+    await agyCtrl.triggerOffload();
+    renderDashboardAgyAlert();
+    return;
+  }
+  if (button.id === "dash-codex-alert-open") {
+    if (activeTab === "orchestration") {
+      syncOrchDraftFromDom();
+      if (isOrchLeftDirty() || isOrchRightDirty()) {
+        const leave = await confirmDialog({
+          title: t("orchLeaveConfirmTitle"),
+          message: t("orchLeaveConfirmMsg"),
+          confirmLabel: t("orchLeaveConfirmYes"),
+          cancelLabel: t("sbConfirmNo"),
+          tone: "danger",
+        });
+        if (!leave) return;
+      }
+    }
+    activeTab = "accounts";
+    accountsSubTab = "codex";
+    renderShell();
+    renderDashboardCodexAccounts();
+    void fetchDashboardAccountPool();
+    void fetchQuota(false);
+    return;
+  }
+  if (button.id === "dash-agy-alert-open") {
+    if (activeTab === "orchestration") {
+      syncOrchDraftFromDom();
+      if (isOrchLeftDirty() || isOrchRightDirty()) {
+        const leave = await confirmDialog({
+          title: t("orchLeaveConfirmTitle"),
+          message: t("orchLeaveConfirmMsg"),
+          confirmLabel: t("orchLeaveConfirmYes"),
+          cancelLabel: t("sbConfirmNo"),
+          tone: "danger",
+        });
+        if (!leave) return;
+      }
+    }
+    activeTab = "accounts";
+    accountsSubTab = "agy";
+    renderShell();
+    void agyCtrl.fetchOverview(false);
+    return;
+  }
   if (button.dataset.tab) {
-    activeTab = button.dataset.tab as Tab;
+    const nextTab = button.dataset.tab as Tab;
+    if (activeTab === "orchestration" && nextTab !== "orchestration") {
+      syncOrchDraftFromDom();
+      if (isOrchLeftDirty() || isOrchRightDirty()) {
+        const leave = await confirmDialog({
+          title: t("orchLeaveConfirmTitle"),
+          message: t("orchLeaveConfirmMsg"),
+          confirmLabel: t("orchLeaveConfirmYes"),
+          cancelLabel: t("sbConfirmNo"),
+          tone: "danger",
+        });
+        if (!leave) return;
+      }
+    }
+    activeTab = nextTab;
     renderShell();
     if (activeTab === "accounts") {
-      void agyCtrl.fetchOverview(false);
-      void fetchDashboardAccountPool();
-      void fetchQuota(false);
+      if (accountsSubTab === "agy") void agyCtrl.fetchOverview(false);
+      else {
+        void fetchDashboardAccountPool();
+        void fetchQuota(false);
+      }
     }
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
     if (activeTab === "orchestration") {
@@ -2384,6 +3092,29 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.id === "d-reset-model-prefs") {
+    draftPrefs.codex_enabled = prefsData.codex_enabled;
+    draftPrefs.sidebar_default_view = prefsData.sidebar_default_view;
+    draftPrefs.delegation_strategy = prefsData.delegation_strategy;
+    draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
+    draftPrefs.mode = prefsData.mode;
+    draftPrefs.manual_model = prefsData.manual_model;
+    draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
+    draftPrefs.auto_primary_model = prefsData.auto_primary_model;
+    draftPrefs.auto_review_model = prefsData.auto_review_model;
+    draftPrefs.auto_effort_by_stage = structuredClone(prefsData.auto_effort_by_stage);
+    draftPrefs.block_high_cost_models = prefsData.block_high_cost_models;
+    draftPrefs.orchestration_note = prefsData.orchestration_note;
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-reset-credit-policy") {
+    draftPrefs.quota_guard_5h_min_remaining_percent = prefsData.quota_guard_5h_min_remaining_percent;
+    draftPrefs.tibo_monitor_enabled = prefsData.tibo_monitor_enabled;
+    draftPrefs.reset_credit_policy = structuredClone(prefsData.reset_credit_policy);
+    renderOrchestration();
+    return;
+  }
   if (button.dataset.orchEnabled !== undefined) {
     syncOrchDraftFromDom();
     draftPrefs.codex_enabled = button.dataset.orchEnabled !== "false";
@@ -2393,6 +3124,12 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.orchStrategy) {
     syncOrchDraftFromDom();
     draftPrefs.delegation_strategy = button.dataset.orchStrategy === "codex_first" ? "codex_first" : "balanced";
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.orchExhausted) {
+    syncOrchDraftFromDom();
+    draftPrefs.quota_exhausted_behavior = button.dataset.orchExhausted === "ask_user" ? "ask_user" : "auto_handback";
     renderOrchestration();
     return;
   }
@@ -2439,6 +3176,7 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "d-save-credit-policy") {
+    if (!prefsLoaded || prefsLoading || prefsLoadFailed) return;
     syncOrchDraftFromDom();
     const pol = draftPrefs.reset_credit_policy;
     const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
@@ -2498,6 +3236,7 @@ root.addEventListener("click", async (event) => {
         codex_enabled: true,
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
+        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
         mode: "manual",
         manual_model: m,
         manual_reasoning_effort: e,
@@ -2514,6 +3253,7 @@ root.addEventListener("click", async (event) => {
         codex_enabled: true,
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
+        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
@@ -2535,6 +3275,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.filter) {
     typeFilter = button.dataset.filter as TypeFilter;
+    historyPage = 1;
     root.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((b) => {
       b.setAttribute("aria-pressed", String(b.dataset.filter === typeFilter));
     });
@@ -2784,8 +3525,8 @@ scheduleDashTelemetryPoll();
 document.addEventListener("visibilitychange", () => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
     void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
+    void agyCtrl.fetchOverview(true);
     if (activeTab === "accounts") {
-      void agyCtrl.fetchOverview(true);
       void fetchDashboardAccountPool();
     }
     agyCtrl.syncPolling();
@@ -2828,6 +3569,7 @@ void fetchHealth();
 void fetchQuota(false);
 void fetchPrefs();
 void fetchDashboardAccountPool();
+void agyCtrl.fetchOverview(true);
 
 async function checkPluginUpdate(silent = false): Promise<void> {
   if (checkingUpdate || applyingUpdate) return;
@@ -2896,9 +3638,11 @@ async function fetchPrefs(): Promise<void> {
     if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
+      const hadUnsaved = prefsLoaded && activeTab === "orchestration" && (isOrchLeftDirty() || isOrchRightDirty());
+      prefsLoaded = true;
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
-      draftPrefs = structuredClone(prefsData);
+      if (!hadUnsaved) draftPrefs = structuredClone(prefsData);
       if (prefsData.auto_check_update && !autoUpdateCheckedOnce) {
         autoUpdateCheckedOnce = true;
         void checkPluginUpdate(true);
@@ -2911,8 +3655,12 @@ async function fetchPrefs(): Promise<void> {
   } finally {
     if (seq === prefsReqSeq) {
       prefsLoading = false;
-      if (activeTab === "accounts") renderDashboardCodexAccounts();
+      if (activeTab === "accounts") {
+        renderDashboardCodexAccounts();
+        agyCtrl.render();
+      }
       if (activeTab === "orchestration") renderOrchestration();
+      renderDashboardAgyAlert();
       renderSystem();
     }
   }
@@ -2920,7 +3668,7 @@ async function fetchPrefs(): Promise<void> {
 
 async function saveDashboardPrefs(
   payload: Record<string, unknown>,
-  options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
+  options: { accountOnly?: boolean; strategyOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
   try {
@@ -2945,13 +3693,31 @@ async function saveDashboardPrefs(
         void fetchQuota(false);
         void fetchDashboardTiboStatus(false);
         void fetchDashboardAccountPool();
+      } else if (options.strategyOnly) {
+        prefsLoadFailed = false;
+        prefsData.delegation_strategy = normalized.delegation_strategy;
+        draftPrefs.delegation_strategy = normalized.delegation_strategy;
       } else {
+        const keepRightDraft = activeTab === "orchestration" && isOrchRightDirty();
+        const savedRightDraft = keepRightDraft
+          ? {
+              quota_guard_5h_min_remaining_percent: draftPrefs.quota_guard_5h_min_remaining_percent,
+              tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled,
+              reset_credit_policy: structuredClone(draftPrefs.reset_credit_policy),
+            }
+          : null;
         prefsLoadFailed = false;
         prefsData = normalized;
         draftPrefs = structuredClone(prefsData);
+        if (savedRightDraft) {
+          draftPrefs.quota_guard_5h_min_remaining_percent = savedRightDraft.quota_guard_5h_min_remaining_percent;
+          draftPrefs.tibo_monitor_enabled = savedRightDraft.tibo_monitor_enabled;
+          draftPrefs.reset_credit_policy = savedRightDraft.reset_credit_policy;
+        }
       }
       if (activeTab === "accounts") renderDashboardCodexAccounts();
       if (activeTab === "orchestration") renderOrchestration();
+      renderDashboardAgyAlert();
       renderSystem();
       showToast(options.toastOnSuccess || t("sbSavedToast"));
       return true;
@@ -3017,6 +3783,7 @@ async function fetchDashboardAccountPool(): Promise<void> {
   } finally {
     accountPoolLoading = false;
     if (activeTab === "accounts") renderDashboardCodexAccounts();
+    renderDashboardAgyAlert();
   }
 }
 
@@ -3197,6 +3964,8 @@ root.addEventListener("change", (event) => {
     if (!pEff.includes(draftPrefs.auto_effort_by_stage.plan)) draftPrefs.auto_effort_by_stage.plan = pEff[0] || "medium";
     if (!pEff.includes(draftPrefs.auto_effort_by_stage.execute)) draftPrefs.auto_effort_by_stage.execute = pEff[0] || "high";
     if (!rEff.includes(draftPrefs.auto_effort_by_stage.review)) draftPrefs.auto_effort_by_stage.review = rEff[0] || "medium";
+    renderOrchestration();
+  } else {
     renderOrchestration();
   }
 });

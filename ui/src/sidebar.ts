@@ -67,6 +67,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   },
   block_high_cost_models: true,
   quota_guard_5h_min_remaining_percent: 5,
+  quota_exhausted_behavior: "auto_handback",
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
   account_proactive_earliest_reset: false,
@@ -128,9 +129,56 @@ body {
 .sb-scroll-body::-webkit-scrollbar-thumb:hover {
   background: color-mix(in srgb, var(--fg-muted) 48%, transparent);
 }
-#sb-tibo-alert-host:empty, #sb-quota-guard-host:empty, #sb-drawer-host:empty,
+#sb-agy-alert-host:empty, #sb-tibo-alert-host:empty, #sb-quota-guard-host:empty, #sb-drawer-host:empty,
 #sb-view-banner-host:empty, #sb-progress:empty, #sb-steps:empty, #sb-files:empty, #sb-err:empty {
   display: none;
+}
+.sb-agy-alert {
+  display: grid; gap: 6px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 48%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface));
+}
+.sb-agy-alert.is-err {
+  border-color: color-mix(in srgb, var(--fg-err) 52%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-err) 10%, var(--fg-surface));
+}
+.sb-agy-alert-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.sb-agy-alert-title {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-warn);
+}
+.sb-agy-alert.is-err .sb-agy-alert-title { color: var(--fg-err); }
+.sb-agy-alert-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
+.sb-agy-alert-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sb-agy-alert-actions .btn { height: 24px; padding: 0 9px; font-size: var(--fg-fs-xs); }
+.sb-setting-block {
+  display: grid; gap: 6px; padding: 8px 9px; border-radius: 9px;
+  border: 1px solid var(--fg-border);
+  background: color-mix(in srgb, var(--fg-surface-2) 48%, transparent);
+  transition: border-color 140ms ease, background 140ms ease;
+}
+.sb-setting-block.is-dirty {
+  border-color: color-mix(in srgb, var(--fg-warn) 56%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 7%, var(--fg-surface-2));
+}
+.sb-setting-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
+.sb-pending-tag {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 1px 6px; border-radius: 999px;
+  font-size: 11px; font-weight: var(--fg-w-semibold); line-height: 1.4; white-space: nowrap;
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 40%, transparent);
+}
+.sb-setting-block.is-dirty .sb-seg-btn.is-active {
+  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 52%, transparent);
+  color: var(--fg-warn);
+  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-warn) 16%, transparent);
+}
+.sb-unsaved-hint {
+  width: 100%; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  color: var(--fg-warn);
 }
 .sb-tibo-alert {
   display: grid; gap: 7px; padding: 9px 10px; border-radius: 9px;
@@ -163,34 +211,59 @@ body {
   font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); line-height: 1;
 }
 .sb-head-title { font-size: var(--fg-fs-md); font-weight: var(--fg-w-semibold); color: var(--fg-text); letter-spacing: -0.01em; }
-.sb-meta-groups { display: grid; gap: 6px; }
+.sb-meta-groups { display: grid; gap: 7px; }
+.sb-accounts-group {
+  display: grid; gap: 6px; padding: 7px; border-radius: 11px;
+  border: 1px solid var(--fg-border);
+  background: color-mix(in srgb, var(--fg-surface-2) 48%, var(--fg-surface));
+}
+.sb-accounts-group-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  padding: 0 3px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-subtle);
+  letter-spacing: 0.01em;
+}
 .sb-group-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px;
   width: 100%; text-align: left;
-  padding: 6px 9px; border-radius: 9px;
+  padding: 7px 10px; min-height: 38px; border-radius: 9px;
   background: var(--fg-surface-2); border: 1px solid var(--fg-border);
   font-family: var(--fg-sans); font-size: var(--fg-fs-sm); cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease;
+}
+.sb-accounts-group .sb-group-bar {
+  background: var(--fg-surface);
 }
 .sb-group-bar:hover { border-color: var(--fg-border-strong); }
 .sb-group-bar.is-open {
   border-color: color-mix(in srgb, var(--fg-accent) 55%, var(--fg-border));
   background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface-2));
 }
+.sb-group-bar.is-alert-warn {
+  border-color: color-mix(in srgb, var(--fg-warn) 58%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 6%, var(--fg-surface));
+}
+.sb-group-bar.is-alert-err {
+  border-color: color-mix(in srgb, var(--fg-err) 60%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-err) 6%, var(--fg-surface));
+}
 .sb-group-main {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px 6px;
   flex: 1; min-width: 0;
 }
 .sb-group-label {
-  display: inline-flex; align-items: center; justify-content: center;
-  min-width: 30px; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-subtle);
-  letter-spacing: 0.02em; flex: none;
+  display: inline-flex; align-items: center; justify-content: flex-start;
+  min-width: 56px; font-size: var(--fg-fs-base); font-weight: var(--fg-w-bold); color: var(--fg-text);
+  letter-spacing: 0.01em; flex: none; white-space: nowrap;
 }
 .sb-group-action {
   display: inline-flex; align-items: center; gap: 3px;
-  font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); color: var(--fg-subtle); flex: none;
-  padding: 2px 7px; border-radius: 999px; background: var(--fg-surface);
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); color: var(--fg-muted); flex: none;
+  padding: 2px 9px; border-radius: 999px; background: var(--fg-surface);
   border: 1px solid var(--fg-border); white-space: nowrap;
+}
+.sb-accounts-group .sb-group-action {
+  background: var(--fg-surface-2);
 }
 .sb-group-bar.is-open .sb-group-action {
   color: var(--fg-accent);
@@ -299,10 +372,23 @@ body {
 .sb-status-label { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-subtle); margin-right: 1px; }
 .sb-chip {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 2px 8px; border-radius: 999px;
-  font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); line-height: 1.38;
+  padding: 2px 9px; border-radius: 999px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); line-height: 1.4;
   background: var(--fg-surface); border: 1px solid var(--fg-border); color: var(--fg-text);
   max-width: 100%; overflow-wrap: anywhere;
+}
+.sb-accounts-group .sb-chip:not(.is-on):not(.is-off):not(.is-custom):not(.is-warn):not(.is-err) {
+  background: var(--fg-surface-2);
+}
+.sb-chip.is-warn {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 40%, transparent);
+}
+.sb-chip.is-err {
+  color: var(--fg-err);
+  background: color-mix(in srgb, var(--fg-err) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-err) 42%, transparent);
 }
 .sb-chip-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
 .sb-chip.is-on {
@@ -370,10 +456,10 @@ body {
   border-radius: 9px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
 }
 .sb-seg-btn {
-  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  border: 1px solid transparent; border-radius: 7px; padding: 5px 10px;
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  border: 1px solid transparent; border-radius: 7px; padding: 5px 8px;
   font-family: var(--fg-sans); font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium);
-  background: transparent; color: var(--fg-muted); cursor: pointer;
+  background: transparent; color: var(--fg-muted); cursor: pointer; white-space: nowrap;
   transition: background 140ms ease, color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 }
 .sb-seg-btn:hover:not(.is-active) { color: var(--fg-text); background: color-mix(in srgb, var(--fg-surface) 60%, transparent); }
@@ -391,7 +477,7 @@ body {
 }
 .sb-seg-live {
   font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium); padding: 0 5px; border-radius: 999px;
-  background: color-mix(in srgb, var(--fg-ok) 14%, transparent); color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 14%, transparent); color: var(--fg-ok); white-space: nowrap;
 }
 .sb-desc { font-size: var(--fg-fs-sm); color: var(--fg-subtle); line-height: var(--fg-lh-base); }
 
@@ -543,7 +629,22 @@ const agyCtrl = new AgyAccountsController({
   app,
   surface: "sidebar",
   isVisible: () => activeDrawer === "agy",
-  onStateChange: () => renderAgyTopBar(),
+  onStateChange: () => {
+    renderAgyTopBar();
+    renderAgyCollapsedAlertBanner();
+  },
+  isCodexEnabled: () => prefsLoaded && !prefsLoadFailed && prefsData.codex_enabled !== false,
+  onOffloadCodexFirst: async () => {
+    if (!prefsLoaded || prefsLoadFailed || prefsData.codex_enabled === false) return;
+    const sessionKey = currentSessionKey || generateSessionKey();
+    await savePrefs(
+      {
+        session_key: sessionKey,
+        delegation_strategy: "codex_first",
+      },
+      { strategyOnly: true, toastOnSuccess: t("agyOffloadSwitchedToast") },
+    );
+  },
 });
 const lifecycleTimers: number[] = [];
 const lifecycleAbort = new AbortController();
@@ -637,6 +738,7 @@ let lastRenderSig = "";
 let prefsReqSeq = 0;
 let telemetryReqSeq = 0;
 let prefsLoading = false;
+let prefsLoaded = false;
 let prefsLoadFailed = false;
 let contextClearPending = false;
 let latestSessionSaveId = 0;
@@ -672,7 +774,7 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
     return [
       `[Codex Session Config | session_key=${key}]`,
       `prefs_scope=global | ${trackClause}`,
-      `This conversation follows Codex Monitor global defaults. Read effective settings via codex_list_models(session_key="${key}"). Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
+      `This conversation follows AGY-Codex Hub global defaults. Read effective settings via codex_list_models(session_key="${key}"). Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
     ].join("\n");
   }
   if (!p.codex_enabled) {
@@ -683,9 +785,18 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
     ].join("\n");
   }
   const guard = quotaData?.quota_guard;
+  const exhaustedBehavior = p.quota_exhausted_behavior === "ask_user" ? "ask_user" : "auto_handback";
+  const hasKnownReset = Boolean(guard && !guard.reset_estimated && (guard.resets_at_iso || guard.resets_at));
+  const resetText = hasKnownReset ? String(guard?.resets_at_iso || guard?.resets_at) : "unknown";
   const guardLine =
     guard?.paused
-      ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${guard.resets_at_iso || guard.resets_at || "unknown"}) | Do NOT call Codex execution tools until 5h quota resets; complete tasks locally on Antigravity. Re-check via codex_list_models after resets_at to resume.`
+      ? guard.can_rotate
+        ? `\nquota_guard=waiting_rotation(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; next=${guard.next_available_account || "standby"}) | Healthy Codex standby is available; wait for in-flight turn drain and automatic account rotation instead of duplicating queued Codex tasks locally.`
+        : exhaustedBehavior === "ask_user"
+          ? hasKnownReset
+            ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=ask_user) | No eligible Codex standby remains. Ask the user via ask_question whether to hand back locally or wait and auto-resume via schedule once resets_at passes.`
+            : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=ask_user) | No eligible Codex standby remains and reset time is unknown. Do NOT call schedule; ask the user via ask_question whether to hand back locally or pause manually.`
+          : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=auto_handback) | Do NOT call Codex execution tools until 5h quota resets; complete tasks locally on Antigravity. Re-check via codex_list_models after resets_at to resume.`
       : "";
   const strat = p.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
   const modelSummary =
@@ -695,7 +806,7 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
   const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
   return [
     `[Codex Session Config | session_key=${key}]`,
-    `codex_enabled=true | strategy=${strat} | ${trackClause} | ${modelSummary}${guardLine}${noteLine}`,
+    `codex_enabled=true | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause} | ${modelSummary}${guardLine}${noteLine}`,
     `Always pass session_key="${key}" to codex_list_models, codex_ask, codex_run_task, codex_start_task, codex_review, codex_generate_image, and codex_open_status in this conversation.`,
   ].join("\n");
 }
@@ -737,6 +848,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     block_high_cost_models: src.block_high_cost_models ?? true,
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
+    quota_exhausted_behavior: src.quota_exhausted_behavior === "ask_user" ? "ask_user" : "auto_handback",
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
@@ -878,20 +990,60 @@ function getSupportedEfforts(modelId?: string | null): string[] {
 }
 
 function hasUnsavedModelChanges(): boolean {
-  return (
-    draftPrefs.codex_enabled !== prefsData.codex_enabled ||
+  if (!prefsLoaded) return false;
+  if ((draftPrefs.codex_enabled !== false) !== (prefsData.codex_enabled !== false)) return true;
+  if (draftPrefs.codex_enabled === false) return false;
+  if (
     draftPrefs.delegation_strategy !== prefsData.delegation_strategy ||
-    draftPrefs.mode !== prefsData.mode ||
-    draftPrefs.manual_model !== prefsData.manual_model ||
-    draftPrefs.manual_reasoning_effort !== prefsData.manual_reasoning_effort ||
+    (draftPrefs.quota_exhausted_behavior || "auto_handback") !==
+      (prefsData.quota_exhausted_behavior || "auto_handback") ||
+    draftPrefs.mode !== prefsData.mode
+  ) {
+    return true;
+  }
+  if (draftPrefs.mode === "manual") {
+    return (
+      (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
+      (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
+    );
+  }
+  return (
     draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
-    draftPrefs.auto_review_model !== prefsData.auto_review_model ||
+    (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
     draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
     draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
     draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
-    draftPrefs.block_high_cost_models !== prefsData.block_high_cost_models ||
-    draftPrefs.orchestration_note !== prefsData.orchestration_note
+    Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
+    (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()
   );
+}
+
+function hasUnsavedQuotaChanges(): boolean {
+  if (!prefsLoaded) return false;
+  return (
+    Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) !==
+      Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5) ||
+    (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false) ||
+    JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy)
+  );
+}
+
+function hasActiveDrawerUnsavedChanges(): boolean {
+  if (activeDrawer === "model") return hasUnsavedModelChanges();
+  if (activeDrawer === "quota") return hasUnsavedQuotaChanges();
+  return false;
+}
+
+async function confirmDiscardSidebarChanges(): Promise<boolean> {
+  syncDraftFromDom();
+  if (!hasActiveDrawerUnsavedChanges()) return true;
+  return confirmDialog({
+    title: t("sbLeaveDrawerConfirmTitle"),
+    message: t("sbLeaveDrawerConfirmMsg"),
+    confirmLabel: t("sbLeaveDrawerConfirmYes"),
+    cancelLabel: t("sbConfirmNo"),
+    tone: "danger",
+  });
 }
 
 function renderEffectiveStatusBar(): void {
@@ -911,9 +1063,14 @@ function renderEffectiveStatusBar(): void {
     const stratLabel =
       prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
     const modeLabel = prefsData.mode === "manual" ? t("sbModeManual") : t("sbModeAuto");
+    const askChip =
+      prefsData.quota_exhausted_behavior === "ask_user"
+        ? `<span class="sb-chip">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
+        : "";
     detailChips = `
       <span class="sb-chip">${escapeHtml(stratLabel)}</span>
-      <span class="sb-chip">${escapeHtml(modeLabel)}</span>`;
+      <span class="sb-chip">${escapeHtml(modeLabel)}</span>
+      ${askChip}`;
   }
   const dirtyChip =
     activeDrawer === "model" && hasUnsavedModelChanges()
@@ -933,6 +1090,25 @@ function renderEffectiveStatusBar(): void {
   </button>`;
 }
 
+function getMatchedLiveCodexQuota(): QuotaPayload | null {
+  const liveQ = quotaData?.available ? quotaData : null;
+  if (!liveQ) return null;
+  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || null;
+  if (!activeAcc) return liveQ;
+  const liveQuotaAccId =
+    typeof liveQ.account_id === "string" && liveQ.account_id.trim()
+      ? liveQ.account_id.trim()
+      : null;
+  return liveQuotaAccId && liveQuotaAccId === activeAcc.id ? liveQ : null;
+}
+
+function isCodexWindowResetStale(resetsAt: number | null | undefined, fetchedAt: number | null | undefined): boolean {
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return false;
+  const nowSec = Date.now() / 1000;
+  if (resetsAt > nowSec) return false;
+  return typeof fetchedAt !== "number" || !Number.isFinite(fetchedAt) || fetchedAt < resetsAt;
+}
+
 function renderAccountTopBar(): void {
   const host = document.getElementById("sb-account-bar-host");
   if (!host) return;
@@ -944,15 +1120,13 @@ function renderAccountTopBar(): void {
     displayAcc?.label ||
     accountPoolData?.active_account_label ||
     "Default (~/.codex)";
-  const liveQ = quotaData?.available ? quotaData : null;
-  const liveQuotaAccId =
-    typeof liveQ?.account_id === "string" && liveQ.account_id.trim()
-      ? liveQ.account_id.trim()
-      : null;
-  const matchedLiveQ = liveQ && activeAcc && liveQuotaAccId && liveQuotaAccId === activeAcc.id ? liveQ : null;
+  const matchedLiveQ = getMatchedLiveCodexQuota();
   const plan = matchedLiveQ?.plan_type || activeAcc?.plan_type || null;
   const p5h = matchedLiveQ?.primary ? matchedLiveQ.primary.remaining_percent : (activeAcc?.primary_remaining_percent ?? null);
   const p7d = matchedLiveQ?.secondary ? matchedLiveQ.secondary.remaining_percent : (activeAcc?.secondary_remaining_percent ?? null);
+  const fetchedAt = matchedLiveQ?.fetched_at ?? activeAcc?.last_checked_at ?? null;
+  const p5hReset = matchedLiveQ?.primary?.resets_at ?? activeAcc?.resets_at ?? null;
+  const p7dReset = matchedLiveQ?.secondary?.resets_at ?? activeAcc?.secondary_resets_at ?? null;
   const autoOn = prefsData.account_rotation_enabled !== false;
   const autoStatus = accountPoolData?.auto_switch?.status;
   const autoBadge = autoOn
@@ -960,10 +1134,38 @@ function renderAccountTopBar(): void {
       ? { label: t("agyAutoStatusCooldown"), cls: "is-warn" }
       : { label: t("codexAutoChipShort"), cls: "is-ok" }
     : null;
+  const extraParts: string[] = [];
+  let codexAlertTone: "warn" | "err" | null = null;
+  if (matchedLiveQ) {
+    const credits = matchedLiveQ.reset_credits_available ?? 0;
+    extraParts.push(
+      `<span class="sb-chip" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>`,
+    );
+  }
+  const guardPausedFresh =
+    Boolean(prefsData.codex_enabled && matchedLiveQ?.quota_guard?.active && matchedLiveQ?.quota_guard?.paused) &&
+    !isCodexWindowResetStale(matchedLiveQ?.quota_guard?.resets_at, matchedLiveQ?.fetched_at);
+  if (guardPausedFresh) {
+    codexAlertTone = "err";
+    extraParts.push(
+      `<span class="sb-chip is-err" title="${escapeHtml(matchedLiveQ?.quota_guard?.message || "")}">${escapeHtml(t("sbQuotaGuardPausedChip"))}</span>`,
+    );
+  } else if (prefsData.codex_enabled) {
+    const low5hFresh = typeof p5h === "number" && p5h <= 15 && !isCodexWindowResetStale(p5hReset, fetchedAt);
+    const low7dFresh = typeof p7d === "number" && p7d <= 15 && !isCodexWindowResetStale(p7dReset, fetchedAt);
+    if (low5hFresh || low7dFresh) {
+      const exhausted = (low5hFresh && p5h <= 0) || (low7dFresh && p7d <= 0);
+      codexAlertTone = exhausted ? "err" : "warn";
+      extraParts.push(
+        `<span class="sb-chip ${exhausted ? "is-err" : "is-warn"}">${escapeHtml(exhausted ? t("quotaExhaustedShortChip") : t("quotaLowShortChip"))}</span>`,
+      );
+    }
+  }
+  const codexDrawerOpen = activeDrawer === "accounts" || activeDrawer === "quota";
   host.innerHTML = renderAccountSummaryBar({
     drawerId: "accounts",
-    isOpen: activeDrawer === "accounts",
-    title: t("sbAccountDrawerTitle"),
+    isOpen: codexDrawerOpen,
+    title: `${t("sbAccountDrawerTitle")} · ${t("sbQuotaDrawerTitle")}`,
     groupLabel: t("sbAccountGroupLabel"),
     available: true,
     unavailableText: t("sbAgyUnavailableShort"),
@@ -973,7 +1175,9 @@ function renderAccountTopBar(): void {
     pct5h: typeof p5h === "number" ? p5h : null,
     pct7d: typeof p7d === "number" ? p7d : null,
     autoBadge,
-    actionLabel: activeDrawer === "accounts" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
+    extraChipsHtml: extraParts.join(""),
+    alertTone: codexAlertTone,
+    actionLabel: codexDrawerOpen ? t("sbGroupActionClose") : t("sbGroupActionManage"),
   });
 }
 
@@ -981,11 +1185,15 @@ function renderAgyTopBar(): void {
   const host = document.getElementById("sb-agy-bar-host");
   if (!host) return;
   const sum = agyCtrl.getTopBarSummary();
+  const alert = agyCtrl.getCollapsedAlert();
   const autoChip = sum.autoBadge
     ? sum.autoBadge.cls === "is-ok"
       ? { label: t("codexAutoChipShort"), cls: "is-ok" }
       : sum.autoBadge
     : null;
+  const agyExtraHtml = alert
+    ? `<span class="sb-chip ${alert.severity === "err" ? "is-err" : "is-warn"}">${escapeHtml(alert.severity === "err" ? t("quotaExhaustedShortChip") : t("quotaLowShortChip"))}</span>`
+    : "";
   host.innerHTML = renderAccountSummaryBar({
     drawerId: "agy",
     isOpen: activeDrawer === "agy",
@@ -999,80 +1207,57 @@ function renderAgyTopBar(): void {
     pct5h: sum.gemini5hPct,
     pct7d: sum.geminiWeeklyPct,
     autoBadge: autoChip,
+    extraChipsHtml: agyExtraHtml,
+    alertTone: alert ? alert.severity : null,
     actionLabel: activeDrawer === "agy" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
   });
+}
+
+function renderAgyCollapsedAlertBanner(): void {
+  const host = document.getElementById("sb-agy-alert-host");
+  if (!host) return;
+  if (activeDrawer === "agy") {
+    host.innerHTML = "";
+    return;
+  }
+  const alert = agyCtrl.getCollapsedAlert();
+  if (!alert) {
+    host.innerHTML = "";
+    return;
+  }
+  const isErr = alert.severity === "err";
+  const title = isErr ? t("agyCollapsedExhaustedTitle") : t("agyCollapsedLowTitle");
+  const metrics = t("agyCollapsedMetrics", {
+    h5: alert.h5 === null ? "—" : `${alert.h5}%`,
+    w7: alert.w7 === null ? "—" : `${alert.w7}%`,
+  });
+  const showOffload = alert.canOffload && prefsData.delegation_strategy !== "codex_first";
+  host.innerHTML = `<div class="sb-agy-alert ${isErr ? "is-err" : ""}" role="status">
+    <div class="sb-agy-alert-head">
+      <span class="sb-agy-alert-title">${ICONS.bolt}<span>${escapeHtml(title)}</span></span>
+      <span class="sb-agy-alert-meta mono tabular">${escapeHtml(metrics)}</span>
+    </div>
+    <div class="sb-agy-alert-actions">
+      ${showOffload ? `<button type="button" class="btn btn-primary" id="sb-agy-alert-offload" ${alert.offloading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("agyOffloadShortBtn"))}</span></button>` : ""}
+      <button type="button" class="btn btn-subtle" id="sb-agy-alert-open">${escapeHtml(t("agyCollapsedOpenBtn"))}</button>
+    </div>
+  </div>`;
 }
 
 function renderHeaderPills(): void {
   renderAgyTopBar();
   renderAccountTopBar();
-  const el = document.getElementById("sb-quota-bar-host");
-  if (!el) return;
-  const parts: string[] = [];
-
-  if (quotaData?.available) {
-    if (quotaData.primary) {
-      const used = quotaData.primary.used_percent;
-      const rem = quotaData.primary.remaining_percent;
-      const tone = quotaTone(used);
-      const pShort = formatQuotaWindowShort(quotaData.primary.window_minutes, "5h");
-      const pTitle = formatQuotaWindowTitle(quotaData.primary.window_minutes, t("quota5h"));
-      parts.push(
-        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(pTitle)}">
-          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">${escapeHtml(pShort)}</span>
-        </span>`,
-      );
-    }
-    if (quotaData.secondary) {
-      const used = quotaData.secondary.used_percent;
-      const rem = quotaData.secondary.remaining_percent;
-      const tone = quotaTone(used);
-      const sShort = formatQuotaWindowShort(quotaData.secondary.window_minutes, "7d");
-      const sTitle = formatQuotaWindowTitle(quotaData.secondary.window_minutes, t("quotaWeekly"));
-      parts.push(
-        `<span class="sb-quota-chip ${tone.pillCls}" title="${escapeHtml(sTitle)}">
-          ${miniRingSvg(rem, tone.color)}<span class="mono tabular">${rem}%</span><span class="ctx-pill-sub mono">${escapeHtml(sShort)}</span>
-        </span>`,
-      );
-    }
-    const credits = quotaData.reset_credits_available ?? 0;
-    parts.push(
-      `<span class="sb-quota-chip" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
-        <span>${escapeHtml(t("sbPillCredits", { n: credits }))}</span>
-      </span>`,
-    );
-    if (prefsData.codex_enabled && quotaData.quota_guard?.paused) {
-      parts.push(
-        `<span class="sb-quota-chip is-err" title="${escapeHtml(quotaData.quota_guard.message || "")}">
-          <span>${escapeHtml(t("sbQuotaGuardPausedChip"))}</span>
-        </span>`,
-      );
-    }
-  } else {
-    parts.push(
-      `<span class="sb-quota-chip">
-        ${ICONS.gauge}<span>${escapeHtml(t("quotaTitle"))}</span>
-      </span>`,
-    );
-  }
-
-  const actionLabel = activeDrawer === "quota" ? t("sbGroupActionClose") : t("sbGroupActionDetails");
-  el.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "quota" ? "is-open" : ""}" data-drawer="quota" title="${escapeHtml(t("sbQuotaDrawerTitle"))}">
-    <span class="sb-group-main">
-      <span class="sb-group-label">${escapeHtml(t("sbQuotaGroupLabel"))}</span>
-      ${parts.join("")}
-    </span>
-    <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
-  </button>`;
   renderEffectiveStatusBar();
+  renderAgyCollapsedAlertBanner();
   renderQuotaGuardBanner();
 }
 
 function renderQuotaGuardBanner(): void {
   const host = document.getElementById("sb-quota-guard-host");
   if (!host) return;
-  const g = quotaData?.quota_guard;
-  if (!prefsData.codex_enabled || !g || !g.active) {
+  const matchedLiveQ = getMatchedLiveCodexQuota();
+  const g = matchedLiveQ?.quota_guard;
+  if (!prefsData.codex_enabled || !g || !g.active || isCodexWindowResetStale(g.resets_at, matchedLiveQ?.fetched_at)) {
     host.innerHTML = "";
     return;
   }
@@ -1149,8 +1334,15 @@ function renderDrawer(): void {
     return;
   }
 
+  const renderCodexSubTabs = (activeTab: "accounts" | "quota"): string => `
+    <div class="sb-seg" role="tablist" aria-label="${escapeHtml(t("sbAccountGroupLabel"))}">
+      <button type="button" class="sb-seg-btn ${activeTab === "accounts" ? "is-active" : ""}" role="tab" aria-selected="${activeTab === "accounts"}" data-codex-tab="accounts">${escapeHtml(t("sbAccountDrawerTitle"))}</button>
+      <button type="button" class="sb-seg-btn ${activeTab === "quota" ? "is-active" : ""}" role="tab" aria-selected="${activeTab === "quota"}" data-codex-tab="quota">${escapeHtml(t("sbQuotaDrawerTitle"))}</button>
+    </div>`;
+
   if (activeDrawer === "accounts") {
     host.innerHTML = `<div class="sb-drawer">
+      ${renderCodexSubTabs("accounts")}
       ${renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "sb", {
         activeQuota: quotaData,
         proactiveEarliestReset: Boolean(prefsData.account_proactive_earliest_reset),
@@ -1202,6 +1394,12 @@ function renderDrawer(): void {
         : "";
       const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
       const tiboOn = draftPrefs.tibo_monitor_enabled !== false;
+      const guardDirty = prefsLoaded && guardPct !== Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
+      const creditDirty =
+        prefsLoaded && JSON.stringify(pol) !== JSON.stringify(prefsData.reset_credit_policy);
+      const tiboDirty = prefsLoaded && tiboOn !== (prefsData.tibo_monitor_enabled !== false);
+      const quotaDirty = guardDirty || creditDirty || tiboDirty;
+      const pendingTagHtml = `<span class="sb-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
       const tiboStatusLine = !tiboOn
         ? ""
         : tiboData?.checked_at
@@ -1242,54 +1440,72 @@ function renderDrawer(): void {
               </div>`
             : ""
         }
-        <div class="sb-divider"></div>
-        <div class="sb-drawer-title">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
-        <div class="sb-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</div>
-        <div class="sb-field sb-field-inline">
-          <label for="sb-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
-          <input id="sb-guard-5h-pct" class="sb-input mono tabular" type="number" min="0" max="50" step="1" value="${guardPct}" />
+        <div class="sb-setting-block ${guardDirty ? "is-dirty" : ""}">
+          <div class="sb-setting-head">
+            <div class="sb-drawer-title">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
+            ${guardDirty ? pendingTagHtml : ""}
+          </div>
+          <div class="sb-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</div>
+          <div class="sb-field sb-field-inline">
+            <label for="sb-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
+            <input id="sb-guard-5h-pct" class="sb-input mono tabular" type="number" min="0" max="50" step="1" value="${guardPct}" />
+          </div>
         </div>
-        <div class="sb-divider"></div>
-        <div class="sb-drawer-title">${escapeHtml(t("sbAutoCreditTitle"))}</div>
-        <label class="sb-check">
-          <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
-          <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
-        </label>
-        ${
-          pol.allow_model_auto_use
-            ? `<div class="sb-field sb-field-inline">
-                <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-                <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-              </div>
-              <div class="sb-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</div>
-              ${renderResetScenarioBuilder(pol.scenarios, "sb")}`
-            : ""
-        }
-        <div class="sb-divider"></div>
-        <div class="sb-drawer-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></div>
-        <label class="sb-check">
-          <input type="checkbox" id="sb-tibo-enable-chk" ${tiboOn ? "checked" : ""} />
-          <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
-        </label>
-        ${
-          tiboOn
-            ? `${renderTiboInsightsCard(tiboData)}
-              ${tiboStatusLine ? `<div class="sb-desc">${escapeHtml(tiboStatusLine)}</div>` : ""}
-              <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" class="btn btn-subtle" id="sb-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
-                <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
-              </div>`
-            : ""
-        }
-        <div class="sb-form-foot">
-          <button type="button" class="btn btn-primary" id="sb-save-credit-policy">${escapeHtml(t("sbSavePolicy"))}</button>
+        <div class="sb-setting-block ${creditDirty ? "is-dirty" : ""}">
+          <div class="sb-setting-head">
+            <div class="sb-drawer-title">${escapeHtml(t("sbAutoCreditTitle"))}</div>
+            ${creditDirty ? pendingTagHtml : ""}
+          </div>
+          <label class="sb-check">
+            <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
+            <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
+          </label>
+          ${
+            pol.allow_model_auto_use
+              ? `<div class="sb-field sb-field-inline">
+                  <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                  <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+                </div>
+                <div class="sb-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</div>
+                ${renderResetScenarioBuilder(pol.scenarios, "sb")}`
+              : ""
+          }
+        </div>
+        <div class="sb-setting-block ${tiboDirty ? "is-dirty" : ""}">
+          <div class="sb-setting-head">
+            <div class="sb-drawer-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></div>
+            ${tiboDirty ? pendingTagHtml : ""}
+          </div>
+          <label class="sb-check">
+            <input type="checkbox" id="sb-tibo-enable-chk" ${tiboOn ? "checked" : ""} />
+            <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
+          </label>
+          ${
+            tiboOn
+              ? `${renderTiboInsightsCard(tiboData)}
+                ${tiboStatusLine ? `<div class="sb-desc">${escapeHtml(tiboStatusLine)}</div>` : ""}
+                <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                  <button type="button" class="btn btn-subtle" id="sb-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                  <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+                </div>`
+              : ""
+          }
+        </div>
+        <div class="sb-form-foot" style="gap:6px;flex-wrap:wrap;">
+          ${quotaDirty ? `<div class="sb-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</div>` : ""}
+          ${quotaDirty ? `<button type="button" class="btn btn-subtle" id="sb-discard-credit-policy">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
+          <button type="button" class="btn btn-primary" id="sb-save-credit-policy" ${!prefsLoaded || prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
         </div>
       `;
     }
 
     host.innerHTML = `<div class="sb-drawer">
+      ${renderCodexSubTabs("quota")}
       <div class="sb-drawer-head">
-        <span class="sb-drawer-title">${ICONS.gauge}<span>${escapeHtml(t("sbQuotaDrawerTitle"))}</span></span>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="sb-drawer-title">${ICONS.gauge}<span>${escapeHtml(t("sbQuotaDrawerTitle"))}</span></span>
+          ${hasUnsavedQuotaChanges() ? `<span class="sb-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
+        </div>
         <div class="sb-drawer-actions">
           <button type="button" class="btn btn-subtle" id="sb-refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("refresh"))}</span></button>
         </div>
@@ -1373,9 +1589,11 @@ function renderDrawer(): void {
     `;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const isAskOnLimit = draftPrefs.quota_exhausted_behavior === "ask_user";
   const isEnabled = draftPrefs.codex_enabled !== false;
   const savedEnabled = prefsData.codex_enabled !== false;
   const savedCodexFirst = prefsData.delegation_strategy === "codex_first";
+  const savedAskOnLimit = prefsData.quota_exhausted_behavior === "ask_user";
   const savedManual = prefsData.mode === "manual";
   const liveTag = (isLive: boolean, isSelected: boolean): string =>
     isLive && !isSelected ? `<span class="sb-seg-live">${escapeHtml(t("sbEffectiveTag"))}</span>` : "";
@@ -1386,40 +1604,86 @@ function renderDrawer(): void {
   const scopeBadge = isCustomSession ? t("sbSessionScopeCustom") : t("sbSessionScopeGlobal");
   const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
 
+  const enabledDirty = prefsLoaded && isEnabled !== savedEnabled;
+  const stratDirty = prefsLoaded && isCodexFirst !== savedCodexFirst;
+  const exhaustedDirty = prefsLoaded && isAskOnLimit !== savedAskOnLimit;
+  const modelBlockDirty =
+    prefsLoaded &&
+    (isManual !== savedManual ||
+      (isManual
+        ? (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
+          (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
+        : draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
+          (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
+          draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
+          draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
+          draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
+          Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
+          (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()));
+  const modelDirty = hasUnsavedModelChanges();
+  const pendingTagHtml = `<span class="sb-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
+
   const strategyAndModelHtml = isEnabled
     ? `
-      <div class="sb-desc">${escapeHtml(t("sbCodexEnabledHint"))}</div>
-      <div class="sb-divider"></div>
-      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
-      <div class="sb-seg">
-        <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span>${liveTag(savedEnabled && !savedCodexFirst, !isCodexFirst)}</button>
-        <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span>${liveTag(savedEnabled && savedCodexFirst, isCodexFirst)}</button>
+      <div class="sb-setting-block ${stratDirty ? "is-dirty" : ""}">
+        <div class="sb-setting-head">
+          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
+          ${stratDirty ? pendingTagHtml : ""}
+        </div>
+        <div class="sb-seg">
+          <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span>${liveTag(savedEnabled && !savedCodexFirst, !isCodexFirst)}</button>
+          <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span>${liveTag(savedEnabled && savedCodexFirst, isCodexFirst)}</button>
+        </div>
+        <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</div>
       </div>
-      <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</div>
-      <div class="sb-divider"></div>
-      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
-      <div class="sb-seg">
-        <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span>${liveTag(savedEnabled && !savedManual, !isManual)}</button>
-        <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span>${liveTag(savedEnabled && savedManual, isManual)}</button>
+      <div class="sb-setting-block ${exhaustedDirty ? "is-dirty" : ""}">
+        <div class="sb-setting-head">
+          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbExhaustedBehaviorTitle"))}</div>
+          ${exhaustedDirty ? pendingTagHtml : ""}
+        </div>
+        <div class="sb-seg">
+          <button type="button" class="sb-seg-btn ${!isAskOnLimit ? "is-active" : ""}" data-set-exhausted="auto_handback">${activeMark(!isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span>${liveTag(savedEnabled && !savedAskOnLimit, !isAskOnLimit)}</button>
+          <button type="button" class="sb-seg-btn ${isAskOnLimit ? "is-active" : ""}" data-set-exhausted="ask_user">${activeMark(isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span>${liveTag(savedEnabled && savedAskOnLimit, isAskOnLimit)}</button>
+        </div>
+        <div class="sb-desc">${escapeHtml(isAskOnLimit ? t("sbExhaustedAskUserDesc") : t("sbExhaustedAutoHandbackDesc"))}</div>
       </div>
-      ${modeFieldsHtml}`
-    : `<div class="sb-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexDisabledDesc"))}</div>`;
+      <div class="sb-setting-block ${modelBlockDirty ? "is-dirty" : ""}">
+        <div class="sb-setting-head">
+          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
+          ${modelBlockDirty ? pendingTagHtml : ""}
+        </div>
+        <div class="sb-seg">
+          <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span>${liveTag(savedEnabled && !savedManual, !isManual)}</button>
+          <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span>${liveTag(savedEnabled && savedManual, isManual)}</button>
+        </div>
+        ${modeFieldsHtml}
+      </div>`
+    : "";
 
   host.innerHTML = `<div class="sb-drawer">
     <div class="sb-drawer-head">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
         <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
         ${isCustomSession ? `<span class="sb-chip is-custom" style="font-size:var(--fg-fs-xs);padding:1px 7px;">${escapeHtml(t("sbSessionScopeCustom"))}</span>` : ""}
+        ${modelDirty ? `<span class="sb-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
       </div>
     </div>
     <div class="sb-desc">${escapeHtml(scopeHint)}</div>
-    <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
-    <div class="sb-seg">
-      <button type="button" class="sb-seg-btn ${isEnabled ? "is-active" : ""}" data-set-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span>${liveTag(savedEnabled, isEnabled)}</button>
-      <button type="button" class="sb-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-set-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span>${liveTag(!savedEnabled, !isEnabled)}</button>
+    <div class="sb-setting-block ${enabledDirty ? "is-dirty" : ""}">
+      <div class="sb-setting-head">
+        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
+        ${enabledDirty ? pendingTagHtml : ""}
+      </div>
+      <div class="sb-seg">
+        <button type="button" class="sb-seg-btn ${isEnabled ? "is-active" : ""}" data-set-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span>${liveTag(savedEnabled, isEnabled)}</button>
+        <button type="button" class="sb-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-set-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span>${liveTag(!savedEnabled, !isEnabled)}</button>
+      </div>
+      <div class="sb-desc" ${!isEnabled ? 'style="color:var(--fg-warn);"' : ""}>${escapeHtml(isEnabled ? t("sbCodexEnabledHint") : t("sbCodexDisabledDesc"))}</div>
     </div>
     ${strategyAndModelHtml}
-    <div class="sb-form-foot" style="gap:8px;flex-wrap:wrap;">
+    <div class="sb-form-foot" style="gap:6px;flex-wrap:wrap;">
+      ${modelDirty ? `<div class="sb-unsaved-hint">${escapeHtml(t("sbUnsavedSaveHint"))}</div>` : ""}
+      ${modelDirty ? `<button type="button" class="btn btn-subtle" id="sb-discard-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
       ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
       <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
     </div>
@@ -1448,11 +1712,16 @@ function mountShell(): void {
       </div>
       <div class="sb-scroll-body" id="sb-scroll-body">
         <div class="sb-meta-groups">
-          <div id="sb-agy-bar-host"></div>
-          <div id="sb-account-bar-host"></div>
-          <div id="sb-quota-bar-host"></div>
+          <section class="sb-accounts-group" aria-label="${escapeHtml(t("tabAccounts"))}">
+            <div class="sb-accounts-group-head">
+              <span>${escapeHtml(t("tabAccounts"))}</span>
+            </div>
+            <div id="sb-agy-bar-host"></div>
+            <div id="sb-account-bar-host"></div>
+          </section>
           <div id="sb-status-bar-host"></div>
         </div>
+        <div id="sb-agy-alert-host"></div>
         <div id="sb-tibo-alert-host"></div>
         <div id="sb-quota-guard-host"></div>
         <div id="sb-drawer-host"></div>
@@ -1700,8 +1969,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   cardEl?.classList.toggle("fg-live-glow", isRunning);
 
   if (countEl) {
+    const stepCount = typeof rec.step_count === "number" && rec.step_count > 0 ? rec.step_count : (steps.length || 1);
     countEl.hidden = !isRunning;
-    countEl.textContent = isRunning ? t("sbStepsCount", { n: steps.length || 1 }) : "";
+    countEl.textContent = isRunning ? t("sbStepsCount", { n: stepCount }) : "";
   }
   if (phaseEl) {
     phaseEl.hidden = false;
@@ -2115,6 +2385,7 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       const prevEnabled = prefsData.codex_enabled;
+      prefsLoaded = true;
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
       let switchedDefaultView = false;
@@ -2133,7 +2404,8 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
           switchedDefaultView = true;
         }
       }
-      if (resetDraft || !activeDrawer) {
+      const keepLocalDraft = !resetDraft && hasActiveDrawerUnsavedChanges();
+      if ((resetDraft || !activeDrawer) && !keepLocalDraft) {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();
@@ -2157,6 +2429,7 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
         if (!resetDraft && !prefsLoadFailed) syncDraftFromDom();
         renderDrawer();
       }
+      agyCtrl.render();
     }
   }
 }
@@ -2184,7 +2457,7 @@ async function fetchModels(forceForEnable = false): Promise<void> {
 
 async function savePrefs(
   payload: Record<string, unknown>,
-  options: { accountOnly?: boolean; toastOnSuccess?: string } = {},
+  options: { accountOnly?: boolean; strategyOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
   const saveId = options.accountOnly ? 0 : ++latestSessionSaveId;
@@ -2242,7 +2515,31 @@ async function savePrefs(
         void fetchQuota(false);
         void fetchTiboStatus(false);
         void fetchAccountPool();
+      } else if (options.strategyOnly) {
+        prefsLoadFailed = false;
+        prefsData = normalized;
+        if (normalized.session_key) {
+          const hadKey = Boolean(currentSessionKey);
+          currentSessionKey = normalized.session_key;
+          saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, currentSessionKey);
+          if (!hadKey && telemetryViewMode === "session") {
+            void fetchTelemetry();
+          }
+        }
+        if (normalized.has_session_override && currentSessionKey?.startsWith("conv-")) {
+          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, currentSessionKey);
+        }
+        draftPrefs.delegation_strategy = normalized.delegation_strategy;
+        contextSynced = await syncConversationContext(prefsData);
+        contextClearPending = !prefsData.has_session_override ? !contextSynced : false;
       } else {
+        const savedRightDraft = keepRightDraft
+          ? {
+              quota_guard_5h_min_remaining_percent: draftPrefs.quota_guard_5h_min_remaining_percent,
+              tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled,
+              reset_credit_policy: structuredClone(draftPrefs.reset_credit_policy),
+            }
+          : null;
         prefsLoadFailed = false;
         prefsData = normalized;
         if (normalized.session_key) {
@@ -2263,6 +2560,11 @@ async function savePrefs(
           }
         }
         draftPrefs = structuredClone(prefsData);
+        if (savedRightDraft) {
+          draftPrefs.quota_guard_5h_min_remaining_percent = savedRightDraft.quota_guard_5h_min_remaining_percent;
+          draftPrefs.tibo_monitor_enabled = savedRightDraft.tibo_monitor_enabled;
+          draftPrefs.reset_credit_policy = savedRightDraft.reset_credit_policy;
+        }
         contextSynced = await syncConversationContext(prefsData);
         if (!prefsData.has_session_override) {
           contextClearPending = !contextSynced;
@@ -2286,6 +2588,7 @@ async function savePrefs(
       const errText = Array.isArray(res?.content)
         ? String((res.content[0] as { text?: string } | undefined)?.text || "")
         : "";
+      if (activeDrawer === "model" || activeDrawer === "quota") renderDrawer();
       showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
       return false;
     }
@@ -2480,7 +2783,8 @@ root.addEventListener("change", (event) => {
       draftPrefs.auto_effort_by_stage.review = revEfforts[0] || "medium";
     }
     renderDrawer();
-  } else if (activeDrawer === "model") {
+  } else if (activeDrawer === "model" || activeDrawer === "quota") {
+    renderDrawer();
     renderEffectiveStatusBar();
   }
 }, { signal: lifecycleAbort.signal });
@@ -2877,9 +3181,48 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.id === "sb-agy-alert-offload") {
+    await agyCtrl.triggerOffload();
+    renderHeaderPills();
+    return;
+  }
+  if (button.id === "sb-agy-alert-open") {
+    if (!(await confirmDiscardSidebarChanges())) return;
+    activeDrawer = "agy";
+    confirmResetOpen = false;
+    draftPrefs = structuredClone(prefsData);
+    renderHeaderPills();
+    renderDrawer();
+    void agyCtrl.fetchOverview(false);
+    return;
+  }
+  if (button.dataset.codexTab) {
+    const nextTab = button.dataset.codexTab === "quota" ? "quota" : "accounts";
+    if (activeDrawer !== nextTab) {
+      if (!(await confirmDiscardSidebarChanges())) return;
+      activeDrawer = nextTab;
+      confirmResetOpen = false;
+      draftPrefs = structuredClone(prefsData);
+      renderHeaderPills();
+      renderDrawer();
+      if (nextTab === "quota") {
+        void fetchQuota(false);
+        void fetchAccountPool();
+      } else {
+        void fetchAccountPool();
+        if (prefsData.codex_enabled) void fetchQuota(false);
+      }
+    }
+    return;
+  }
   if (button.dataset.drawer) {
+    if (!(await confirmDiscardSidebarChanges())) return;
     const next = button.dataset.drawer as "accounts" | "agy" | "quota" | "model";
-    activeDrawer = activeDrawer === next ? null : next;
+    if (next === "accounts") {
+      activeDrawer = activeDrawer === "accounts" || activeDrawer === "quota" ? null : "accounts";
+    } else {
+      activeDrawer = activeDrawer === next ? null : next;
+    }
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
     renderHeaderPills();
@@ -2905,32 +3248,38 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.setEnabled !== undefined) {
     syncDraftFromDom();
     const nextEnabled = button.dataset.setEnabled !== "false";
-    // Invalidate any stale background fetchPrefs so it cannot clobber the user's immediate toggle.
-    ++prefsReqSeq;
-    prefsLoading = false;
-    prefsLoadFailed = false;
     draftPrefs.codex_enabled = nextEnabled;
-    prefsData.codex_enabled = nextEnabled;
-    prefsData.has_session_override = true;
-    // Unify panel scope to Current Chat ("跟随对话") so disable/enable state is consistent top-to-bottom.
-    telemetryViewMode = "session";
-    hasUserToggledView = true;
-    hasAppliedDefaultView = true;
-    renderHeaderPills();
     renderDrawer();
-    renderViewControls();
-    renderState(true);
-    const sessionKey = currentSessionKey || generateSessionKey();
-    await savePrefs(
-      { session_key: sessionKey, codex_enabled: nextEnabled },
-      { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
-    );
     if (nextEnabled && !modelList.length) void fetchModels(true);
     return;
   }
+  if (button.id === "sb-discard-model-prefs") {
+    draftPrefs.codex_enabled = prefsData.codex_enabled;
+    draftPrefs.delegation_strategy = prefsData.delegation_strategy;
+    draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
+    draftPrefs.mode = prefsData.mode;
+    draftPrefs.manual_model = prefsData.manual_model;
+    draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
+    draftPrefs.auto_primary_model = prefsData.auto_primary_model;
+    draftPrefs.auto_review_model = prefsData.auto_review_model;
+    draftPrefs.auto_effort_by_stage = structuredClone(prefsData.auto_effort_by_stage);
+    draftPrefs.block_high_cost_models = prefsData.block_high_cost_models;
+    draftPrefs.orchestration_note = prefsData.orchestration_note;
+    renderDrawer();
+    return;
+  }
+  if (button.id === "sb-discard-credit-policy") {
+    draftPrefs.quota_guard_5h_min_remaining_percent = prefsData.quota_guard_5h_min_remaining_percent;
+    draftPrefs.tibo_monitor_enabled = prefsData.tibo_monitor_enabled;
+    draftPrefs.reset_credit_policy = structuredClone(prefsData.reset_credit_policy);
+    renderDrawer();
+    return;
+  }
   if (button.hasAttribute("data-close-drawer")) {
+    if (!(await confirmDiscardSidebarChanges())) return;
     activeDrawer = null;
     confirmResetOpen = false;
+    draftPrefs = structuredClone(prefsData);
     renderHeaderPills();
     renderDrawer();
     return;
@@ -2938,6 +3287,12 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.setStrategy) {
     syncDraftFromDom();
     draftPrefs.delegation_strategy = button.dataset.setStrategy === "codex_first" ? "codex_first" : "balanced";
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setExhausted) {
+    syncDraftFromDom();
+    draftPrefs.quota_exhausted_behavior = button.dataset.setExhausted === "ask_user" ? "ask_user" : "auto_handback";
     renderDrawer();
     return;
   }
@@ -2977,6 +3332,7 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "sb-save-credit-policy") {
+    if (!prefsLoaded || prefsLoading || prefsLoadFailed) return;
     syncDraftFromDom();
     const pol = draftPrefs.reset_credit_policy;
     const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
@@ -3024,6 +3380,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-reset-session-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
+    if (!(await confirmDiscardSidebarChanges())) return;
     if (!currentSessionKey) {
       if (contextClearPending) {
         const cleared = await syncConversationContext(prefsData);
@@ -3063,6 +3420,7 @@ root.addEventListener("click", async (event) => {
         session_key: sessionKey,
         codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
+        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
         mode: "manual",
         manual_model: m,
         manual_reasoning_effort: e,
@@ -3079,6 +3437,7 @@ root.addEventListener("click", async (event) => {
         session_key: sessionKey,
         codex_enabled: true,
         delegation_strategy: draftPrefs.delegation_strategy,
+        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
@@ -3201,7 +3560,7 @@ lifecycleTimers.push(
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     void fetchTelemetry();
-    if (activeDrawer === "agy") void agyCtrl.fetchOverview(true);
+    void agyCtrl.fetchOverview(true);
     agyCtrl.syncPolling();
     if (prefsData.codex_enabled) {
       const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
@@ -3235,8 +3594,11 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       const normalized = normalizePrefs(data);
+      const keepOpenDraft = hasActiveDrawerUnsavedChanges();
       prefsData = normalized;
-      draftPrefs = structuredClone(normalized);
+      if (!keepOpenDraft) {
+        draftPrefs = structuredClone(normalized);
+      }
       currentSessionKey = permanentKey;
       saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, permanentKey);
       saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
@@ -3372,7 +3734,8 @@ app.ontoolresult = (result) => {
       if (incomingKey && !incomingKey.startsWith("conv-") && prefsData.has_session_override) {
         saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
       }
-      if (!hasPendingUserSave && (!activeDrawer || wasLoading || currentSessionKey !== prevKey)) {
+      const keepOpenDraft = hasActiveDrawerUnsavedChanges();
+      if (!hasPendingUserSave && !keepOpenDraft && (!activeDrawer || wasLoading || currentSessionKey !== prevKey)) {
         draftPrefs = structuredClone(prefsData);
       }
       renderHeaderPills();

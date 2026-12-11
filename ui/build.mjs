@@ -43,3 +43,4 @@ ${jsCode}
 
 await buildSingleHtml("sidebar.ts", "AGY-Codex Status", "sidebar.html");
 await buildSingleHtml("dashboard.ts", "AGY-Codex Hub", "dashboard.html");
+await buildSingleHtml("card.ts", "AGY-Codex Card", "card.html");

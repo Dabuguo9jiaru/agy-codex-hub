@@ -31,6 +31,7 @@ DEFAULT_PREFS = {
     "auto_check_update": False,
     "sidebar_default_view": "all",
     "quota_guard_5h_min_remaining_percent": 5,
+    "quota_exhausted_behavior": "auto_handback",
     "tibo_monitor_enabled": True,
     "account_rotation_enabled": True,
     "account_proactive_earliest_reset": False,
@@ -49,6 +50,7 @@ DEFAULT_PREFS = {
 SESSION_PREF_FIELDS = {
     "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
     "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
+    "quota_exhausted_behavior",
 }
 ACCOUNT_PREF_FIELDS = {
     "reset_credit_policy",
@@ -134,6 +136,7 @@ PREFS_UPDATE_SCHEMA = {
         "auto_check_update": {"type": "boolean"},
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
+        "quota_exhausted_behavior": {"type": "string", "enum": ["auto_handback", "ask_user"]},
         "tibo_monitor_enabled": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
@@ -345,7 +348,8 @@ def _load_prefs(path: Path) -> dict[str, Any]:
         if key in overrides:
             raise ValueError(f"Duplicate session_key in prefs.session_overrides: {key!r}.")
         overrides[key] = _merge(
-            _session_snapshot(prefs), patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]"
+            {**_session_snapshot(prefs), "quota_exhausted_behavior": DEFAULT_PREFS["quota_exhausted_behavior"]},
+            patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]",
         )
     return prefs
 

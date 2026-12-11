@@ -129,6 +129,134 @@ class TestClientHandoff(unittest.TestCase):
             "primary": {"used_percent": 96, "remaining_percent": 4, "resets_at": int(time.time()) + 3600},
         }
 
+    def test_quota_choice_recommendation_boundary_and_weekly_override(self):
+        for seconds, reason, expected in (
+            (None, "5h_quota_low", "handback_local"),
+            (7201, "usage_limit_exceeded", "handback_local"),
+            (7200, "usage_limit_exceeded", "wait_for_reset"),
+            (7200, "weekly_quota_exhausted", "handback_local"),
+            (0, "5h_quota_low", "wait_for_reset"),
+        ):
+            with self.subTest(seconds=seconds, reason=reason):
+                result = client_module._build_quota_disposition(
+                    {"quota_exhausted_behavior": "ask_user"}, {
+                        "seconds_until_reset": seconds, "resets_at": 1_700_000_000 if seconds is not None else None,
+                    },
+                    stage="review", reason=reason, rotation_state="none", withdrawn_jobs=[],
+                )
+                self.assertEqual(result["recommended_choice"], expected)
+                self.assertEqual(result["resume_wait_sec"], seconds + 30 if seconds is not None else None)
+                self.assertEqual(result["available_choices"], [
+                    "handback_local", "wait_for_reset",
+                ] if seconds is not None else ["handback_local"])
+                self.assertEqual(result["owner"], "awaiting_user_choice")
+
+    def test_rotation_actions_take_priority_over_local_fallback_policies(self):
+        for rotation, action, owner, options in (
+            ("waiting_drain", "wait_rotation", "codex_rotating", ["wait_rotation", "handback_local"]),
+            ("ready_to_rotate", "wait_rotation", "codex_rotating", ["wait_rotation", "handback_local"]),
+            ("rotated", "retry_on_rotated_account", "codex", ["retry_on_rotated_account"]),
+        ):
+            for policy in ("ask_user", "auto_handback"):
+                with self.subTest(rotation=rotation, policy=policy):
+                    result = client_module._build_quota_disposition(
+                        {"quota_exhausted_behavior": policy}, {}, stage="execute", reason="5h_quota_low",
+                        rotation_state=rotation, withdrawn_jobs=[],
+                    )
+                    self.assertEqual(result["action_required"], action)
+                    self.assertEqual(result["recommended_choice"], action)
+                    self.assertEqual(result["owner"], owner)
+                    self.assertEqual(result["available_choices"], options)
+
+    def test_quota_guard_withdrawal_uses_each_queued_jobs_session_policy(self):
+        ask_session = "chat:choice"
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key=ask_session)
+        other = self.client.job_manager.create_job(
+            "codex_run_task", session_key="chat:default", cwd="private-cwd", prompt="private-request",
+            allowed_paths=["private-file"],
+        )
+        choice = self.client.job_manager.create_job("codex_review", session_key=ask_session, prompt="private-choice")
+        unscoped = self.client.job_manager.create_job("codex_ask")
+        guard = self.client.evaluate_quota_guard(quota=self._low_quota(), session_key=ask_session)
+        self.assertEqual(guard["disposition"]["rotation_state"], "none")
+        summary = {
+            "job_id": choice.job_id, "tool": "codex_review",
+            "status": "failed", "handback_to_antigravity": False,
+        }
+        self.assertEqual(guard["disposition"]["withdrawn_jobs"], [summary])
+        auto_status = self.client.task_status(other.job_id)
+        self.assertTrue(auto_status["handback_to_antigravity"])
+        self.assertEqual(auto_status["quota_disposition"]["stage"], "execute")
+        self.assertEqual(auto_status["quota_disposition"]["action_required"], "handback_local")
+        ask_status = self.client.task_status(choice.job_id)
+        self.assertFalse(ask_status["handback_to_antigravity"])
+        self.assertEqual(ask_status["quota_disposition"]["stage"], "review")
+        self.assertEqual(ask_status["quota_disposition"]["action_required"], "ask_user_choice")
+        self.assertEqual(ask_status["quota_disposition"]["withdrawn_jobs"], [summary])
+        self.assertEqual(self.client.task_status(unscoped.job_id)["quota_disposition"]["withdrawn_jobs"], [])
+
+    def test_quota_errors_report_only_matching_session_jobs(self):
+        for source in ("admission", "mid_turn"):
+            for session in ("chat:caller", None):
+                with self.subTest(source=source, session=session):
+                    same = self.client.job_manager.create_job("codex_ask", session_key=session, prompt="private prompt")
+                    other = self.client.job_manager.create_job("codex_ask", session_key="chat:other")
+                    if source == "admission":
+                        with (
+                            mock.patch.object(self.client, "get_cached_rate_limits", return_value=self._low_quota()),
+                            self.assertRaises(client_module.QuotaBlockedError) as raised,
+                        ):
+                            self.client._ensure_codex_enabled(self.client.get_prefs(session), session)
+                        error = raised.exception
+                    else:
+                        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": False}):
+                            error = self.client._handle_usage_limit_error("usage limit exceeded", session_key=session)
+                    reports = error.quota_disposition["withdrawn_jobs"]
+                    self.assertEqual(reports, [{
+                        "job_id": same.job_id, "tool": "codex_ask",
+                        "status": "withdrawn_to_antigravity", "handback_to_antigravity": True,
+                    }] if session else [])
+                    self.assertTrue(self.client.task_status(other.job_id)["handback_to_antigravity"])
+                    self.assertNotIn(other.job_id, str(error))
+
+    def test_mid_turn_usage_exhaustion_keeps_structured_error_and_job_disposition(self):
+        session = "chat:choice"
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key=session)
+        expires = int(time.time()) + 3600
+
+        def rpc(method, params, **kwargs):
+            if method == "thread/start":
+                return {"thread": {"id": "test-thread", "cwd": self.cwd}}
+            if method == "turn/start":
+                self.client._thread_queues[params["threadId"]].put({
+                    "method": "turn/completed",
+                    "params": {"turn": {"id": "test-turn", "status": "failed", "error": {
+                        "message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded",
+                    }}},
+                })
+                return {"turn": {"id": "test-turn"}}
+            raise AssertionError(method)
+
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", side_effect=rpc),
+            mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={
+                "available": True, "primary": {"resets_at": expires},
+                "secondary": {"remaining_percent": 0, "resets_at": expires + 300},
+            }),
+        ):
+            task = self.client.start_task(prompt="Check", cwd=self.cwd, sandbox="read-only", session_key=session)
+            status = self.client.task_status(task["job_id"], wait_sec=2)
+            self.assertEqual(status["status"], "failed")
+            self.assertTrue(status["error"].startswith("CODEX_QUOTA_EXCEEDED:"))
+            disposition = status["quota_disposition"]
+            self.assertEqual(disposition["policy"], "ask_user")
+            self.assertEqual(disposition["reason"], "weekly_exhausted")
+            self.assertEqual(disposition["stage"], "execute")
+            self.assertEqual(disposition["resets_at"], expires + 300)
+            self.assertEqual(disposition["recommended_choice"], "handback_local")
+            self.assertFalse(status["handback_to_antigravity"])
+
     def test_fast_completion_preserves_payload_and_exception_identity(self):
         result = {"text": "done", "extra": {"message": "original payload"}}
         self.assertIs(self.client.run_with_handoff("codex_ask", lambda: result, handoff_sec=2), result)
@@ -494,11 +622,20 @@ class TestClientHandoff(unittest.TestCase):
 
     def test_usage_limit_failover_waits_for_all_turns_and_honors_cooldown(self):
         self._configure_accounts()
+        ready = self.client.evaluate_quota_guard(quota=self._low_quota())["disposition"]
+        self.assertEqual(ready["rotation_state"], "ready_to_rotate")
+        self.assertEqual(ready["action_required"], "wait_rotation")
         self.client._in_flight_turns = 2
         usage_error = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": False}):
             handback = self.client._handle_usage_limit_error(usage_error, admitted=True)
         self.assertIn("once in-flight work clears", str(handback))
+        self.assertEqual(handback.quota_disposition["rotation_state"], "waiting_drain")
+        self.assertEqual(handback.quota_disposition["action_required"], "wait_rotation")
+        with self.assertRaises(client_module.QuotaBlockedError) as admitted:
+            self.client._ensure_codex_enabled(self.client.get_prefs(), stage="review")
+        self.assertEqual(admitted.exception.quota_disposition["rotation_state"], "waiting_drain")
+        self.assertEqual(admitted.exception.quota_disposition["withdrawn_jobs"], [])
         self.assertEqual(self.client.get_accounts_status()["auto_switch"]["status"], "waiting_idle")
 
         self.client._rotate_after_drain(self.client._release_turn())

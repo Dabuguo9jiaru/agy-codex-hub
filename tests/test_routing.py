@@ -12,9 +12,108 @@ from codex_mcp.__version__ import __version__
 from codex_mcp.client import CodexAppServerClient
 import codex_mcp.git_audit as git_audit
 from codex_mcp.git_audit import capture_git_baseline, compute_git_delta, get_git_status_map
-from codex_mcp.routing import audit_track_compliance, get_routing_policy, validate_direct_scope
+from codex_mcp.routing import (
+    audit_track_compliance, get_routing_policy, validate_and_build_blind_plan_prompt, validate_direct_scope,
+)
 from codex_mcp.telemetry import TelemetryStore
 import run_server
+
+
+class TestBlindPlanValidation(unittest.TestCase):
+    def test_rejects_anchoring_in_verbatim_input_and_constraints(self):
+        phrases = (
+            "Plan A", "方案 A", "方案草稿", "my plan", "I propose", "I drafted", "I recommend",
+            "we recommend", "we decided", "preferred approach", "Do you agree", "confirm whether",
+            "我建议采用", "推荐方案", "请按以下方案", "基于我的方案",
+            "方案 二", "方案3", "方案B", "新增字段", "重构为", "改为使用", "采用 Redis 实现",
+            "第一步", "STEP 1", "implement via Redis", "use SQLite instead of Redis", "add field",
+            "create module", "architecture should be",
+        )
+        for phrase in phrases:
+            with self.subTest(phrase=phrase):
+                with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                    validate_and_build_blind_plan_prompt(user_request=f"Assess this. {phrase} a cache.")
+                with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                    validate_and_build_blind_plan_prompt(user_request="Design a cache.", constraints=[phrase])
+        for constraint in ("RAM < 512 MB\nLatency < 5ms", "RAM < 512 MB\rLatency < 5ms", "RAM < 512 MB\u2028Latency < 5ms"):
+            with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                validate_and_build_blind_plan_prompt(user_request="Design a cache.", constraints=[constraint])
+        # Normal verbatim user tech constraints must be allowed in user_request,
+        # while prescriptive implementation steering in constraints is still rejected.
+        prompt, source = validate_and_build_blind_plan_prompt(
+            user_request="Build a job queue. Use PostgreSQL for persistence.",
+        )
+        self.assertEqual(source, "verbatim_input")
+        self.assertIn("Use PostgreSQL for persistence.", prompt)
+        with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+            validate_and_build_blind_plan_prompt(
+                user_request="Design a cache.",
+                constraints=["Use Redis as the shared cache."],
+            )
+
+    def test_context_paths_are_relative_and_cannot_carry_prose(self):
+        with TemporaryDirectory() as cwd:
+            (Path(cwd) / "project files").mkdir()
+            paths = ["pkg\\cache.py", "project files", "README.md"]
+            prompt, source = validate_and_build_blind_plan_prompt(
+                cwd=cwd, user_request="Design a cache.", context_paths=paths, constraints=["RAM < 512 MB"],
+            )
+            self.assertEqual(source, "verbatim_input")
+            self.assertEqual(json.loads(prompt.split("\n\n", 1)[1]), {
+                "user_request": "Design a cache.",
+                "context_paths": ["pkg/cache.py", "project files", "README.md"],
+                "constraints": ["RAM < 512 MB"],
+            })
+            for path in ("../outside", "C:outside", "/tmp/file", "src/file\n", "Inspect the old backend.", "x" * 261):
+                with self.subTest(path=path), self.assertRaisesRegex(ValueError, "^BLIND_PLAN_VIOLATION:"):
+                    validate_and_build_blind_plan_prompt(cwd=cwd, user_request="Design a cache.", context_paths=[path])
+
+    def test_uses_latest_nonempty_transcript_user_turn_and_still_checks_constraints(self):
+        key = "chat-123"
+        with TemporaryDirectory() as cwd, mock.patch.dict(os.environ, {
+            "AGY_APP_DATA_DIR": cwd, "ANTIGRAVITY_CONVERSATION_ID": key,
+        }):
+            transcript = Path(cwd) / "brain" / key / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            turns = [
+                {"role": "user", "content": "Earlier request."},
+                {"message": {"role": "user", "content": [{"type": "text", "text": "Design a cache."}]}},
+                {"role": "assistant", "content": "I propose a cache."},
+                {"role": "user", "content": " "},
+            ]
+            transcript.write_text("\n".join(map(json.dumps, turns)) + "\n{incomplete", encoding="utf-8")
+            prompt, source = validate_and_build_blind_plan_prompt(session_key=key)
+            self.assertEqual(source, "host_transcript")
+            self.assertIn("Design a cache.", prompt)
+            self.assertNotIn("I propose a cache.", prompt)
+            prompt, source = validate_and_build_blind_plan_prompt(session_key=key, user_request="Design a queue.")
+            self.assertEqual(source, "verbatim_input")
+            self.assertIn("Design a queue.", prompt)
+            with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                validate_and_build_blind_plan_prompt(session_key=key, constraints=["Do you agree?"])
+            transcript.write_text(json.dumps({"role": "user", "content": "Compare Plan A designs."}), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                validate_and_build_blind_plan_prompt(session_key=key)
+            with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_VIOLATION:"):
+                validate_and_build_blind_plan_prompt(session_key="../chat-123")
+
+    def test_transcript_fallback_never_opens_an_unbound_conversations_transcript(self):
+        with TemporaryDirectory() as cwd:
+            wrong_key = "different-chat"
+            transcript = Path(cwd) / "brain" / wrong_key / ".system_generated" / "logs" / "transcript.jsonl"
+            transcript.parent.mkdir(parents=True)
+            transcript.write_text(json.dumps({"role": "user", "content": "Private design request."}), encoding="utf-8")
+            for binding in ({}, {"ANTIGRAVITY_CONVERSATION_ID": "active-chat"}, {"AGY_CONVERSATION_ID": "active-chat"}):
+                with (
+                    self.subTest(binding=binding),
+                    mock.patch.dict(os.environ, {"AGY_APP_DATA_DIR": cwd, **binding}, clear=True),
+                    mock.patch.object(Path, "open") as open_path,
+                ):
+                    with self.assertRaisesRegex(ValueError, "requires explicit verbatim user_request"):
+                        validate_and_build_blind_plan_prompt(session_key=wrong_key)
+                    open_path.assert_not_called()
+            with mock.patch.dict(os.environ, {"AGY_APP_DATA_DIR": cwd, "AGY_CONVERSATION_ID": wrong_key}, clear=True):
+                self.assertEqual(validate_and_build_blind_plan_prompt(session_key=wrong_key)[1], "host_transcript")
 
 
 class TestRoutingPolicy(unittest.TestCase):
@@ -27,6 +126,8 @@ class TestRoutingPolicy(unittest.TestCase):
                 "pause_below_or_equal_percent": 5,
                 "auto_resume_after_reset": True,
                 "fallback_owner": "antigravity",
+                "exhausted_behavior_default": "auto_handback",
+                "supported_exhausted_behaviors": ["auto_handback", "ask_user"],
             },
             "track_s": {
                 "mode": "all_required",

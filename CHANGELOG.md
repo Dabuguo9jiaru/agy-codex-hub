@@ -4,6 +4,48 @@ All notable changes to `antigravity-codex-mcp` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.5.0] - 2026-12-11
+
+### 重大融合与新能力
+- **融合 `AGY-Codex Hub`（中控台）与 `AGY-Codex Status`（右侧状态栏）**：
+  - 集成可选本地 Node 桥接（`codex_mcp/agy/`、`codex_mcp/agy_bridge.py`、`codex_mcp/agy_tools.py`），在手机端与桌面端同一插件内统一管理 **AGY（Google / Gemini）** 与 **Codex（OpenAI）** 双账号体系，并采用主/旧双锁文件兼容升级平滑互斥。
+  - 侧边栏与中控台全面统一命名为 `AGY-Codex Hub` / `AGY-Codex Status`，清除残留旧名称与硬编码 `codex-dev` 提示文案。
+- **AGY + Codex 智能自动切号与低额度预警**：
+  - 支持 AGY 与 Codex 双侧智能自动切号（含「空闲时优先切至最快周重置账号」开关、原子重启窗口预留、重置卡账号归属校验）。
+  - 面板详情未展开时，在侧边栏收起态账号条、紧凑预警条及中控台非详情页顶部自动展示 AGY / Codex 额度偏低或耗尽提醒（带一键「切至 Codex 优先」与详情直达入口），并校验真实时间戳与重置点防过期误报。
+- **额度耗尽治理与盲测双方案硬护栏**：
+  - 新增 `quota_exhausted_behavior`（`auto_handback` 自动退回反重力 / `ask_user` 对话弹窗询问）与结构化 `quota_disposition` 返回，支持分阶段去重退回与按剩余重置时间自动恢复。
+  - `codex_ask(blind_plan=True)` 服务端硬护栏阻止 Plan A 泄露、引导锚定及跨会话记录读取，保障独立双方案对撞质量。
+
+### 交互与稳定性升级
+- **统一「保存后生效 + 待保存高亮 + 防漏保存」体验**：
+  - 中控台「编排与策略」（2×2 均匀开关网格、模型与推理配置、右侧额度/用卡/Tibo 策略）与侧边栏「模型调度 / 额度」抽屉全部改为草稿修改态：改动即标琥珀色 `待保存`，附带 `撤销修改` 与切页/关闭抽屉确认拦截；支持跨卡/跨抽屉与失败重试草稿保留。
+- **实时对话映射、线程生命周期与自适应分页**：
+  - 新增纯标准库只读会话标题解析（`codex_mcp/agy_sessions.py`），概览实时筛选条展示简洁 `文件夹名 · 对话名`；累积 `step_count` 修复任务步骤显示上限截断在 12 步的问题。
+  - 线程列表支持自动清理已确认删除对话的空闲线程与一键「清理已归档」；活跃线程与调用历史引入分页栏，其中调用历史面板自适应屏幕高度、纯分页无上下滑动。
+- **排版与文案统一**：
+  - 统一侧边栏账号管理与模型调度栏字号/字重与 `text-size-adjust: 100%`；中控台账号管理改为双按钮切换视图、编排双栏等高对齐、固定「右侧状态栏默认视图」位置并将 `跟随本对话` 精简为 `跟随对话`。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Unified AGY-Codex Hub & Smart Account Orchestration
+- **Merged AGY & Codex Management (`AGY-Codex Hub` & `AGY-Codex Status`)**:
+  - Bundled optional local Node bridge (`codex_mcp/agy/`, `codex_mcp/agy_bridge.py`, `codex_mcp/agy_tools.py`) to manage both Antigravity (Google/Gemini) and Codex (OpenAI) accounts from desktop and mobile with dual-lock rolling-upgrade safety.
+  - Unified naming across UI, backend headers, tests, and bilingual docs, removing legacy `Codex Monitor` and hardcoded `codex-dev` strings.
+- **Smart Auto-Switch & Collapsed Quota Alerts**:
+  - Added proactive earliest-weekly-reset auto-switch toggles for both AGY and Codex, plus collapsed low/exhausted quota alert chips, compact banners, and one-click `Codex First` offload guarded by real reset/freshness timestamps.
+- **Quota Exhaustion Governance & Blind Dual-Plan Guardrails**:
+  - Added per-session/global `quota_exhausted_behavior` (`auto_handback` | `ask_user`), structured `quota_disposition`, and server-side `codex_ask(blind_plan=True)` anti-anchoring guardrails.
+
+### UX & Reliability Polish
+- **Consistent Save-to-Apply & Unsaved-Draft Protection**:
+  - All saveable settings in Hub (`2x2` toggle grid, model/reasoning, quota/credit/Tibo) and Sidebar (`Model` & `Quota` drawers) highlight pending edits in amber with `Discard` buttons, leave-tab/close-drawer confirmation guards, and cross-card/retry draft preservation.
+- **Session Titles, Thread Lifecycle & Viewport-Adaptive Pagination**:
+  - Added read-only `codex_mcp/agy_sessions.py` for concise `folder · chat` chips, cumulative `step_count` reporting, safe deleted-chat thread auto-pruning + `prune_archived`, and zero-scroll viewport-adaptive pagination on the History tab.
+
+</details>
+
 ## [2.4.3] - 2026-12-11
 
 ### 修复与新增

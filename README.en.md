@@ -25,10 +25,10 @@
 
 ### 1. Per-Conversation Native Isolation, Codex Switch & Two-Layer Orchestration
 
-Cleanly separates **Global Defaults (Codex Monitor)** from **Per-Conversation Overrides (Codex Status sidebar)** using Antigravity's native MCP App `updateModelContext` bridge — no manual project selection or path pasting required, even when multiple conversations run inside the same repo:
+Cleanly separates **Global Defaults (AGY-Codex Hub)** from **Per-Conversation Overrides (AGY-Codex Status sidebar)** using Antigravity's native MCP App `updateModelContext` bridge — no manual project selection or path pasting required, even when multiple conversations run inside the same repo:
 
-- **New Conversations Inherit Global Defaults**: Fresh and following conversations stay synced with **Codex Monitor** global defaults;
-- **One-Click Conversation Override (Independent-First)**: Applying changes in the right **Codex Status** pane snapshots an isolated server-side profile (`session_overrides[session_key]`) and attaches it natively to that conversation via `updateModelContext`; click **Follow Global** anytime to revert;
+- **New Conversations Inherit Global Defaults**: Fresh and following conversations stay synced with **AGY-Codex Hub** global defaults;
+- **One-Click Conversation Override (Independent-First)**: Applying changes in the right **AGY-Codex Status** pane snapshots an isolated server-side profile (`session_overrides[session_key]`) and attaches it natively to that conversation via `updateModelContext`; click **Follow Global** anytime to revert;
 - **Enable / Disable Codex Switch (3-Level Guard)**: Toggle Codex on/off globally or per conversation (backend hard-blocks all 5 execution tools with `CODEX_DISABLED` and skips spawning `codex.exe`); when enabled, Antigravity Low-tier sessions automatically short-circuit without calling Codex.
 
 | Control Layer | Mode | Behavior & Use Case |
@@ -50,12 +50,12 @@ Cleanly separates **Global Defaults (Codex Monitor)** from **Per-Conversation Ov
 
 ### 4. Official Free Reset-Credit Management (Native RPC)
 - Uses OpenAI's official `account/rateLimitResetCredit/consume` RPC directly:
-  - **Manual Redeem (`codex_app_consume_reset_credit`)**: Inline 2-step confirmation in both Sidebar and Monitor with persisted UUID idempotency key protection.
+  - **Manual Redeem (`codex_app_consume_reset_credit`)**: Inline 2-step confirmation in both AGY-Codex Status and AGY-Codex Hub with persisted UUID idempotency key protection.
   - **Policy-Gated Auto Redeem (`codex_use_reset_credit`)**: Fail-closed 4-condition validation (feature toggle, 5h remaining threshold, weekly remaining threshold, hours until weekly reset) plus `dry_run` preview.
 
-### 5. Upgraded Codex Status & Codex Monitor UI
-- **Codex Status (Right Pane)**: Compact header pills for 5h/7d quota, reset credits, and active strategy; inline drawers for Quota/Reset-Credit and Model/Orchestration controls; full narrow-pane text wrapping and Current Session / All Projects / per-project (`cwd`) scope filter.
-- **Codex Monitor (Global Dashboard)**: Adds a dedicated **Orchestration & Policy** 4th tab synced to the same backend preferences and reset-credit RPC, plus a **Plugin Version & Updates** card in **System & Threads** for manual update checks, safe `git pull --ff-only` one-click updates (with dirty-worktree protection), and an opt-in auto-check toggle (off by default).
+### 5. Upgraded AGY-Codex Status & AGY-Codex Hub UI
+- **AGY-Codex Status (Right Pane)**: Compact header pills for 5h/7d quota, reset credits, and active strategy; inline drawers for Quota/Reset-Credit and Model/Orchestration controls; full narrow-pane text wrapping and Current Session / All Projects / per-project (`cwd`) scope filter.
+- **AGY-Codex Hub (Global Dashboard)**: Adds a dedicated **Orchestration & Policy** 4th tab synced to the same backend preferences and reset-credit RPC, plus a **Plugin Version & Updates** card in **System & Threads** for manual update checks, safe `git pull --ff-only` one-click updates (with dirty-worktree protection), and an opt-in auto-check toggle (off by default).
 
 ---
 
@@ -85,8 +85,8 @@ Building on the upstream fork, this repository optimizes the end-to-end **Human 
 flowchart LR
     subgraph AGY["Google Antigravity"]
         P["Planner / Orchestrator<br/>Reads codex-orchestrator Rule & Skill"]
-        SB["Right Sidebar (Codex Status)<br/>7-State Orb · Quota/Policy Pills · Inline Drawers"]
-        DB["Global Dashboard (Codex Monitor)<br/>Overview · History · System · Orchestration"]
+        SB["Right Sidebar (AGY-Codex Status)<br/>7-State Orb · Quota/Policy Pills · Inline Drawers"]
+        DB["Global Dashboard (AGY-Codex Hub)<br/>Overview · History · System · Orchestration"]
     end
 
     subgraph MCP["antigravity-codex-mcp (Zero-Dep Python)"]
@@ -110,16 +110,16 @@ flowchart LR
 Clean separation of concerns with automatic Dark/Light host theme sync and instant **`EN / 中文`** switching.
 
 ### Right Auxiliary Pane (`codex_open_status` · Quota/Policy Pills, Inline Orchestration Drawer & Project Filter)
-![Codex Status Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
+![AGY-Codex Status Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
 
 ### Global Dashboard — Orchestration & Policy (2-Layer Controls & Official Reset-Credit Management)
-![Codex Monitor Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
+![AGY-Codex Hub Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
 
 ### Global Dashboard — Overview (Official 5h/Weekly Quota, KPIs, 7-Day Trend & Health)
-![Codex Monitor Overview](./docs/images/monitor-overview.png)
+![AGY-Codex Hub Overview](./docs/images/monitor-overview.png)
 
 ### Global Dashboard — Dark Theme
-![Codex Monitor Dark](./docs/images/dashboard-dark.png)
+![AGY-Codex Hub Dark](./docs/images/dashboard-dark.png)
 
 ---
 
@@ -171,14 +171,14 @@ Restart Antigravity to load the server and rules.
 | `codex_task_status` | Status | Model | Polls async job progress, model, elapsed time, and final result |
 | `codex_cancel_task` | Control | Model + App | Cancels a running background job |
 | `codex_manage_threads` | Threads | Model | Lists active threads, closes a thread, or resets `app-server` |
-| `codex_open_monitor` | Dashboard | Model + Global | Opens full **Codex Monitor** (Quota, KPIs, 7-day trend, History, Threads, Orchestration & Policy) |
-| `codex_open_status` | Sidebar | Model + Right | Opens right-pane **Codex Status** (7-state orb, quota/policy pills, inline drawers, project filter) |
+| `codex_open_monitor` | Dashboard | Model + Global | Opens full **AGY-Codex Hub** (Quota, KPIs, 7-day trend, History, Threads, Orchestration & Policy) |
+| `codex_open_status` | Sidebar | Model + Right | Opens right-pane **AGY-Codex Status** (7-state orb, quota/policy pills, inline drawers, project filter) |
 | `codex_use_reset_credit` | Reset Credit | Model | Policy-gated reset-credit consumption via official RPC (`dry_run` supported) |
 | `codex_get_telemetry` | Telemetry | App-only | Polls live active calls, 7-day stats, and call history (zero LLM tokens) |
 | `codex_clear_telemetry` | Telemetry | App-only | Clears persisted local telemetry history |
 | `codex_app_health` | Health | App-only | Reports official transport, auth mode, binary path, and UI bundle status |
 | `codex_app_quota` | Quota | App-only | Reads official 5h/7d rate limits via `account/rateLimits/read` (60s + SWR disk cache) |
-| `codex_app_models` | Models | App-only | Feeds local model matrix to Monitor & Sidebar dropdowns |
+| `codex_app_models` | Models | App-only | Feeds local model matrix to AGY-Codex Hub & AGY-Codex Status dropdowns |
 | `codex_app_threads` | Threads | App-only | Lists, closes, or resets threads from the UI |
 | `codex_app_get_prefs` | Prefs | App-only | Loads persisted routing strategy, 5-tier reasoning profile, and reset-credit policy |
 | `codex_app_set_prefs` | Prefs | App-only | Saves updated orchestration and reset-credit preferences from the UI |

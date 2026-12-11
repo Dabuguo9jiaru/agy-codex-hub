@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from copy import deepcopy
 from datetime import datetime
 import threading
 import time
 from typing import Any
 import uuid
+
+
+def execution_stage(tool: str) -> str:
+    return {
+        "codex_ask": "plan", "codex_run_task": "execute", "codex_start_task": "execute",
+        "codex_review": "review",
+    }.get(tool, "other")
 
 
 class ExecutionJob(dict):
@@ -159,6 +168,7 @@ class JobManager:
                     "label": label[:200],
                 })
                 del steps[:-12]
+                job["step_count"] = int(job.get("step_count") or 0) + 1
 
     def request_cancel(self, job_id: str) -> tuple[str | None, str | None, bool]:
         with self._lock:
@@ -189,23 +199,41 @@ class JobManager:
 
     def withdraw_queued(
         self, reason: str, *, resets_at: int | None, resets_at_iso: str | None, account_id: str | None = None,
+        exclude_job: ExecutionJob | None = None,
+        build_disposition: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         withdrawn = []
         with self._lock:
             for job_id, job in self.jobs.items():
-                if account_id is not None and job.get("account_id") not in (None, account_id):
+                if job is exclude_job or (account_id is not None and job.get("account_id") not in (None, account_id)):
                     continue
-                error = (
-                    f"CODEX_QUOTA_HANDBACK: Job {job_id} withdrawn before execution ({reason}); "
-                    f"complete locally on Antigravity (5h resets_at={resets_at_iso or resets_at})."
-                )
-                if self._withdraw(job, error, {"resets_at": resets_at, "resets_at_iso": resets_at_iso}):
-                    withdrawn.append({
-                        "job_id": job_id,
-                        "cwd": job.get("cwd"),
-                        "allowed_paths": list(job.get("allowed_paths") or []),
-                        "prompt_preview": str(job.get("prompt") or "")[:240],
-                    })
+                if job["status"] != "running" or job.get("claimed") or job.get("turn_started"):
+                    continue
+                details = {"resets_at": resets_at, "resets_at_iso": resets_at_iso}
+                disposition = build_disposition(job) if build_disposition else None
+                ask_user = disposition is not None and disposition["policy"] == "ask_user"
+                summary = {
+                    "job_id": job_id, "tool": job.get("tool"),
+                    "status": "failed" if ask_user else "withdrawn_to_antigravity",
+                    "handback_to_antigravity": not ask_user,
+                }
+                session_key = job.get("session_key")
+                if disposition is not None:
+                    disposition["withdrawn_jobs"] = [summary] if session_key is not None else []
+                    details["quota_disposition"] = disposition
+                if ask_user:
+                    self._finish(
+                        job, "failed", **details, progress_note="awaiting user choice (Codex quota guard)",
+                        error=f"CODEX_QUOTA_HANDBACK: Job {job_id} paused before execution ({reason}); "
+                        "ask the user how to proceed.",
+                    )
+                else:
+                    error = (
+                        f"CODEX_QUOTA_HANDBACK: Job {job_id} withdrawn before execution ({reason}); "
+                        f"complete locally on Antigravity (5h resets_at={resets_at_iso or resets_at})."
+                    )
+                    self._withdraw(job, error, details)
+                withdrawn.append({**summary, "session_key": session_key})
         return withdrawn
 
     def _finish(self, job: dict[str, Any], status: str, **fields: Any) -> None:
@@ -225,15 +253,30 @@ class JobManager:
                     job[key] = result[key]
             self._finish(job, "completed", result=result)
 
-    def fail(self, job_id: str | ExecutionJob, error: str, *, handback: bool = False) -> None:
+    def fail(
+        self, job_id: str | ExecutionJob, error: str, *, handback: bool = False,
+        quota_disposition: dict[str, Any] | None = None,
+    ) -> None:
         with self._lock:
             job = self._get(job_id)
             if job["status"] != "running":
                 return
             if job.get("cancel_requested"):
                 self._finish(job, "cancelled")
-            elif not handback or not self._withdraw(job, error, {}):
-                self._finish(job, "failed", error=error)
+                return
+            sanitized = (
+                {**quota_disposition, "withdrawn_jobs": []} if quota_disposition else None
+            )
+            details = {"quota_disposition": sanitized} if sanitized else {}
+            if handback and self._withdraw(job, error, details):
+                return
+            if sanitized:
+                action = sanitized.get("action_required")
+                if action == "ask_user_choice":
+                    details["progress_note"] = "awaiting user choice (Codex quota guard)"
+                elif action == "wait_rotation":
+                    details["progress_note"] = "waiting for Codex account rotation"
+            self._finish(job, "failed", error=error, **details)
 
     @staticmethod
     def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
@@ -242,6 +285,8 @@ class JobManager:
             if key in snapshot:
                 snapshot[key] = list(snapshot[key])
         snapshot["steps"] = [dict(step) for step in job.get("steps") or []]
+        if "quota_disposition" in snapshot:
+            snapshot["quota_disposition"] = deepcopy(snapshot["quota_disposition"])
         end = job.get("completed_at")
         if end is None:
             end = time.monotonic()

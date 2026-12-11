@@ -56,6 +56,7 @@ export interface CodexCallPayload {
   prompt_preview?: string;
   progress_note?: string;
   steps?: CallStep[];
+  step_count?: number;
   changed_files?: ChangedFile[];
   diff_stat?: string;
   error?: string;
@@ -93,6 +94,7 @@ export interface TelemetryRecord {
   summary_preview: string;
   progress_note?: string;
   steps?: CallStep[];
+  step_count?: number;
   changed_files?: ChangedFile[];
   diff_stat?: string;
   execution_track?: "direct" | "dual_plan" | "escalated" | null;
@@ -119,6 +121,7 @@ export interface TelemetrySnapshot {
     by_model: TelemetryModelBucket[];
   };
   history: TelemetryRecord[];
+  session_titles?: Record<string, string>;
   quota?: QuotaPayload | null;
   defaults: {
     default_model?: string | null;
@@ -143,12 +146,17 @@ export interface ModelListPayload {
 export interface ThreadListPayload {
   action: "list";
   count: number;
+  auto_pruned_deleted?: number;
+  archived_count?: number;
   threads: {
     thread_id: string;
     model?: string | null;
     reasoning_effort?: string | null;
     cwd: string;
     turn_count: number;
+    session_key?: string | null;
+    session_title?: string | null;
+    conversation_state?: "active" | "archived" | "unknown";
   }[];
 }
 
@@ -178,6 +186,7 @@ export interface QuotaGuardPayload {
   primary_used_percent?: number | null;
   resets_at?: number | null;
   resets_at_iso?: string | null;
+  reset_estimated?: boolean;
   seconds_until_reset?: number | null;
   triggered_at?: number | null;
   auto_resumed?: boolean;
@@ -417,6 +426,7 @@ export interface UserPrefsPayload {
   auto_check_update?: boolean;
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
+  quota_exhausted_behavior?: "auto_handback" | "ask_user";
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
@@ -580,8 +590,8 @@ function normalizeToolErrorMessage(raw: string): string {
   const notFound = text.match(/tool\s+[\\"]?([a-zA-Z0-9_:-]+)[\\"]?\s+not found on mcp server/i);
   if (notFound) {
     return getLang() === "zh"
-      ? `后端尚未加载新工具「${notFound[1]}」，请先在桌面端 Antigravity 的 MCP Servers 中 Refresh / 重启 codex-dev 后再试。`
-      : `MCP server has not loaded "${notFound[1]}" yet. Refresh/restart "codex-dev" in Desktop Antigravity MCP Servers and retry.`;
+      ? `后端尚未加载新工具「${notFound[1]}」，请先在桌面端 Antigravity 的 MCP Servers 中 Refresh / 重启 Codex MCP Server 后再试。`
+      : `MCP server has not loaded "${notFound[1]}" yet. Refresh/restart the Codex MCP server in Desktop Antigravity MCP Servers and retry.`;
   }
   return text;
 }
@@ -1040,6 +1050,8 @@ export interface AccountSummaryBarOptions {
   pct5h: number | null;
   pct7d: number | null;
   autoBadge?: { label: string; cls: string } | null;
+  extraChipsHtml?: string;
+  alertTone?: "warn" | "err" | null;
   actionLabel: string;
 }
 
@@ -1061,11 +1073,17 @@ export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string 
     const autoChip = opts.autoBadge
       ? `<span class="sb-chip ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : ""}">${escapeHtml(opts.autoBadge.label)}</span>`
       : "";
-    chips = `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(opts.accountLabel)}</span>${planChip}${fmtPct("5H", opts.pct5h)}${fmtPct("7D", opts.pct7d)}${autoChip}`;
+    const extra = opts.extraChipsHtml || "";
+    chips = `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(opts.accountLabel)}</span>${planChip}${fmtPct("5H", opts.pct5h)}${fmtPct("7D", opts.pct7d)}${extra}${autoChip}`;
   } else {
-    chips = `<span class="sb-chip">${escapeHtml(opts.emptyText)}</span>`;
+    chips = `<span class="sb-chip">${escapeHtml(opts.emptyText)}</span>${opts.extraChipsHtml || ""}`;
   }
-  return `<button type="button" class="sb-group-bar ${opts.isOpen ? "is-open" : ""}" data-drawer="${opts.drawerId}" title="${escapeHtml(opts.title)}">
+  const alertCls = !opts.isOpen && opts.alertTone === "err"
+    ? " is-alert-err"
+    : !opts.isOpen && opts.alertTone === "warn"
+      ? " is-alert-warn"
+      : "";
+  return `<button type="button" class="sb-group-bar ${opts.isOpen ? "is-open" : ""}${alertCls}" data-drawer="${opts.drawerId}" title="${escapeHtml(opts.title)}">
     <span class="sb-group-main">
       <span class="sb-group-label">${escapeHtml(opts.groupLabel)}</span>
       ${chips}
@@ -1795,6 +1813,8 @@ html, body {
   font-size: var(--fg-fs-base);
   font-weight: var(--fg-w-regular);
   line-height: var(--fg-lh-base);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;

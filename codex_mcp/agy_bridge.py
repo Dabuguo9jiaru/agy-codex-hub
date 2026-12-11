@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import Future
+from contextlib import ExitStack
 from dataclasses import dataclass
 import errno
 import itertools
@@ -13,7 +14,7 @@ import re
 import shutil
 import subprocess
 import threading
-from typing import Any, BinaryIO, Callable
+from typing import Any, Callable
 from uuid import uuid4
 
 from .proc import run_noninteractive
@@ -49,26 +50,28 @@ def _resolve_node() -> str:
     return node
 
 
-def _claim_owner(data_dir: Path) -> BinaryIO:
+def _claim_owner(data_dir: Path) -> ExitStack:
     data_dir.mkdir(parents=True, exist_ok=True)
-    lock = (data_dir / "codex-dev-owner.lock").open("a+b")
-    try:
-        if os.name == "nt":
-            import msvcrt
+    with ExitStack() as locks:
+        # Older bridges only lock the legacy filename.
+        for name in ("codex-mcp-owner.lock", "codex-dev-owner.lock"):
+            lock = locks.enter_context((data_dir / name).open("a+b"))
+            try:
+                if os.name == "nt":
+                    import msvcrt
 
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
 
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError as exc:
-        lock.close()
-        if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
-            raise BridgeUnavailable("duplicate_owner") from exc
-        raise
-    # The OS releases the lock when the handle closes, including after a crash.
-    return lock
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN, errno.EDEADLK}:
+                    raise BridgeUnavailable("duplicate_owner") from exc
+                raise
+        # The OS releases each lock when its handle closes, including after a crash.
+        return locks.pop_all()
 
 
 class _Connection:
@@ -224,7 +227,7 @@ class AgyBridge:
         self._data = data_dir
         self._lifecycle = threading.Lock()
         self._closed = threading.Event()
-        self._owner: BinaryIO | None = None
+        self._owner: ExitStack | None = None
         self._connection: _Connection | None = None
         self._background: threading.Thread | None = None
 

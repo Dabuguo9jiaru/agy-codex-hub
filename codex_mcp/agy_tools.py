@@ -140,6 +140,21 @@ def _field_enum(definition: str, field: str, value: Any, fallback=None):
     return _enum(value, _DEFINITIONS[definition]["properties"][field]["enum"], fallback)
 
 
+def _offload_advice(value: dict, fields: dict) -> dict:
+    status = _enum(value.get("status"), fields["status"]["enum"], "unknown")
+    advice = {
+        "status": status,
+        "hasEligibleStandby": value.get("hasEligibleStandby") is True,
+        "secondaryPoolUsable": value.get("secondaryPoolUsable") is True,
+        "recommendedStrategy": _enum(value.get("recommendedStrategy"), fields["recommendedStrategy"]["enum"])
+        if status in {"low_no_standby", "exhausted_no_standby"} else None,
+    }
+    for key in ("geminiFiveHourPct", "geminiWeeklyPct"):
+        pct = _number(value.get(key))
+        advice[key] = min(100, max(0, pct)) if pct is not None else None
+    return advice
+
+
 def _auto(value: Any, unavailable: str | None = None) -> dict:
     value = _object(value)
     candidate = _object(value.get("nextCandidate"))
@@ -198,6 +213,10 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         )
         if args.get("includeAutoSwitch") is True:
             result["autoSwitch"] = _auto(view.get("autoSwitch"), reason)
+        if isinstance(data.get("offloadAdvice"), dict):
+            result["offloadAdvice"] = _offload_advice(
+                _object(view.get("offloadAdvice")), fields["offloadAdvice"]["properties"],
+            )
         return result
     if method == "set_auto_switch":
         return {**result, "autoSwitch": _auto(data.get("autoSwitch"), unavailable)}

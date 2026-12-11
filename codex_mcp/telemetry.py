@@ -82,6 +82,7 @@ class TelemetryStore:
             "prompt_preview": (prompt or "")[:240],
             "progress_note": "initializing",
             "steps": [],
+            "step_count": 0,
         }
         with self._lock:
             self._active[call_id] = entry
@@ -106,6 +107,7 @@ class TelemetryStore:
                 {"ts": datetime.now().astimezone().isoformat(timespec="seconds"), "kind": kind, "label": label}
             )
             del steps[:-12]
+            entry["step_count"] = int(entry.get("step_count") or 0) + 1
             entry["progress_note"] = label
             entry["last_activity_mono"] = time.monotonic()
 
@@ -151,6 +153,7 @@ class TelemetryStore:
                 "prompt_preview": active.get("prompt_preview") or "",
                 "summary_preview": (summary_preview or "")[:600],
                 "steps": [dict(step) for step in (active.get("steps") or [])[-8:]],
+                "step_count": int(active.get("step_count") or len(active.get("steps") or [])),
                 "changed_files": list(changed_files or []),
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": error,

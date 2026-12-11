@@ -45,6 +45,47 @@ class TestAvailability(unittest.TestCase):
         self.client = mock.Mock()
         self.client.has_active_codex_work.return_value = True
 
+    def test_claim_owner_dual_lock_exclusion_rollback_and_release(self):
+        data_dir = Path(self.temp.name)
+
+        def acquire_raw_lock(filename):
+            handle = (data_dir / filename).open("a+b")
+            try:
+                if os.name == "nt":
+                    import msvcrt
+
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BaseException:
+                handle.close()
+                raise
+            return handle
+
+        # 1. Holding primary lock alone rejects _claim_owner.
+        with acquire_raw_lock("codex-mcp-owner.lock"):
+            with self.assertRaisesRegex(agy_bridge.BridgeUnavailable, "^duplicate_owner$"):
+                agy_bridge._claim_owner(data_dir).close()
+
+        # 2. Holding legacy lock rejects _claim_owner AND immediately releases primary lock.
+        with acquire_raw_lock("codex-dev-owner.lock"):
+            with self.assertRaisesRegex(agy_bridge.BridgeUnavailable, "^duplicate_owner$"):
+                agy_bridge._claim_owner(data_dir).close()
+            # Primary lock must have been rolled back cleanly.
+            with acquire_raw_lock("codex-mcp-owner.lock"):
+                pass
+
+        # 3. Normal claim acquires both locks and close() releases both independently.
+        owner = agy_bridge._claim_owner(data_dir)
+        owner.close()
+        with acquire_raw_lock("codex-mcp-owner.lock"):
+            pass
+        with acquire_raw_lock("codex-dev-owner.lock"):
+            pass
+
     def assert_unavailable(self, reason):
         response = run_server.handle_message(
             self.client, message("overview", includeAutoSwitch=True), agy_bridge=self.bridge,
@@ -165,6 +206,31 @@ class TestAvailability(unittest.TestCase):
         reply = run_server.handle_message(self.client, message("switch_account", accountId="backup"), agy_bridge=sidecar)
         self.assertIsNone(reply["structuredContent"]["handoffUrl"])
         self.assertNotIn("OAuth-secret", json.dumps(reply))
+
+    def test_offload_advice_projection_is_closed_and_sanitized(self):
+        sidecar = mock.Mock()
+        sidecar.call.return_value = ({
+            "viewerAvailable": True,
+            "offloadAdvice": {
+                "status": "low_no_standby", "geminiFiveHourPct": 12.5, "geminiWeeklyPct": 143,
+                "hasEligibleStandby": "true", "secondaryPoolUsable": True,
+                "recommendedStrategy": "codex_first", "diagnostic": "secret-path",
+            },
+        }, None)
+        reply = run_server.handle_message(self.client, message("overview"), agy_bridge=sidecar)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"], {
+            "status": "low_no_standby", "geminiFiveHourPct": 12.5, "geminiWeeklyPct": 100,
+            "hasEligibleStandby": False, "secondaryPoolUsable": True, "recommendedStrategy": "codex_first",
+        })
+        sidecar.call.return_value[0]["offloadAdvice"].update(
+            status="secret-status", geminiFiveHourPct=float("nan"), geminiWeeklyPct=True,
+            recommendedStrategy="secret-strategy", secondaryPoolUsable=1,
+        )
+        reply = run_server.handle_message(self.client, message("overview"), agy_bridge=sidecar)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"], {
+            "status": "unknown", "geminiFiveHourPct": None, "geminiWeeklyPct": None,
+            "hasEligibleStandby": False, "secondaryPoolUsable": False, "recommendedStrategy": None,
+        })
 
     def test_refresh_quota_never_echoes_an_unverified_account_id(self):
         sidecar = mock.Mock()

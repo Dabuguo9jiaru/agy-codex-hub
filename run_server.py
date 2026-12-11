@@ -83,6 +83,10 @@ TOOLS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
+                "blind_plan": {"type": "boolean", "default": False, "description": "Enable server-enforced blind Plan B mode (forbids Plan A leakage, thread_id reuse, and free-form prompt)."},
+                "user_request": {"type": "string", "minLength": 1, "description": "Verbatim user request for blind_plan mode."},
+                "context_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Read-only repo-relative paths/files for Codex to inspect in blind_plan mode."},
+                "constraints": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "Objective external hard constraints (no solution proposals or recommendations)."},
                 "session_key": {"type": "string"},
                 "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
                 "reasoning_effort": {
@@ -95,7 +99,6 @@ TOOLS: list[dict[str, Any]] = [
                 "allow_high_cost_model": {"type": "boolean", "default": False, "description": "Allow a high-cost model for this call if the user preference guard would block it."},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600, "description": "Idle timeout in seconds (auto-extends while Codex emits progress events)."},
             },
-            "required": ["prompt"],
             "additionalProperties": False,
         },
         "annotations": {
@@ -310,11 +313,11 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_manage_threads",
-        "description": "List active Codex threads, close a tracked thread, or reset the persistent app-server process.",
+        "description": "List tracked Codex threads, prune idle threads from archived or deleted conversations, close a tracked thread, or reset the persistent app-server process.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "close", "reset"]},
+                "action": {"type": "string", "enum": ["list", "close", "reset", "prune_archived"]},
                 "thread_id": {"type": "string"},
             },
             "required": ["action"],
@@ -327,7 +330,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "codex_open_monitor",
-        "description": "Open the full global Codex Monitor dashboard showing 5h/weekly quota, model usage, tokens, 7-day trends, and call history.",
+        "description": "Open the full global AGY-Codex Hub dashboard showing 5h/weekly quota, model usage, tokens, 7-day trends, and call history.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -722,7 +725,7 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         if guard.get("paused"):
             guard_suffix = f" | QuotaGuard: PAUSED(5h<={guard.get('threshold_percent', 5)}%, resets_at={guard.get('resets_at_iso') or guard.get('resets_at')})"
         return (
-            f"[Codex Status | Session: {session_key} | Enabled: {enabled_str} | Mode: {mode} | "
+            f"[AGY-Codex Status | Session: {session_key} | Enabled: {enabled_str} | Mode: {mode} | "
             f"Active: {len(active)} | Today: {stats.get('today_calls', 0)} | "
             f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}{guard_suffix}]"
         )
@@ -730,7 +733,7 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
         return (
-            f"[Codex Monitor | Active: {len(active)} | "
+            f"[AGY-Codex Hub | Active: {len(active)} | "
             f"Today: {stats.get('today_calls', 0)} | Total: {stats.get('total_calls', 0)} | "
             f"Tokens: {stats.get('total_tokens', 0)}]"
         )
@@ -738,7 +741,7 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
         header = (
-            f"[Codex Monitor | Active: {len(active)} | "
+            f"[AGY-Codex Hub | Active: {len(active)} | "
             f"Today: {stats.get('today_calls', 0)} | Total: {stats.get('total_calls', 0)} | "
             f"Tokens: {stats.get('total_tokens', 0)}]"
         )
@@ -897,8 +900,16 @@ def _call_tool(
     if name in {"codex_list_models", "codex_app_models"}:
         return client.list_models(session_key=_optional_session_key(args))
     if name == "codex_ask":
+        blind = _optional_bool(args, "blind_plan")
+        if blind and "prompt" in args:
+            raise ValueError("BLIND_PLAN_VIOLATION: blind_plan forbids free-form prompt; pass verbatim user_request, context_paths, and objective constraints.")
         return client.ask(
-            prompt=_require_str(args, "prompt"),
+            **({
+                "blind_plan": True,
+                "user_request": _optional_str(args, "user_request"),
+                "context_paths": args.get("context_paths"),
+                "constraints": args.get("constraints"),
+            } if blind else {"prompt": _require_str(args, "prompt")}),
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
@@ -1161,8 +1172,9 @@ def handle_message(
                     metadata={
                         **{key: args.get(key) for key in (
                             "cwd", "model", "reasoning_effort", "thread_id",
-                            "session_key", "allowed_paths", "forbidden_paths",
+                            "allowed_paths", "forbidden_paths",
                         )},
+                        "session_key": _optional_session_key(args),
                         "prompt": args.get("prompt") or args.get("acceptance_criteria"),
                         "sandbox": sandbox,
                     },
@@ -1174,7 +1186,11 @@ def handle_message(
                 "structuredContent": _bound_structured_content(data),
             }
         except (RuntimeError, ValueError, FileNotFoundError) as exc:
-            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+            error = str(exc)
+            result = {"isError": True, "content": [{"type": "text", "text": error}]}
+            if (disposition := getattr(exc, "quota_disposition", None)) is not None:
+                result["structuredContent"] = {"error": error, "quota_disposition": disposition}
+            return result
 
     raise LookupError(f"Unknown MCP method: {method}")
 

@@ -175,6 +175,65 @@ test('maps active account evidence to the six contract sources', async () => {
   assert.deepEqual((await adapter.getOverview()).active, { email: null, source: 'none' });
 });
 
+test('projects offload readiness from fresh Gemini and secondary pools regardless of auto-switch', async () => {
+  const { state, adapter } = harness();
+  test.after(() => adapter.close());
+  const window = (windowKey, remainingPct, resetAtMs = state.now + 1000) =>
+    ({ windowKey, remainingPct, resetAtMs, credential: secret });
+  const gemini = (fiveHour, weekly, fiveHourReset) => ({
+    poolKey: 'shared_gemini_main', buckets: [window('5h', fiveHour, fiveHourReset), window('weekly', weekly)]
+  });
+  const secondary = (fiveHour, weekly, fiveHourReset) => ({
+    poolKey: 'shared_3p_pool', buckets: [window('5h', fiveHour, fiveHourReset), window('weekly', weekly)]
+  });
+  const account = (record, pools, lastQuotaUpdatedAtMs = state.now) => ({
+    ...record, lastQuotaUpdatedAtMs, quotaSnapshot: { pools }
+  });
+  const query = async (pools, standby = [], capturedAt = state.now) => {
+    state.overview.accounts = [account(primary, pools, capturedAt), ...standby];
+    const result = await adapter.getOverview();
+    assertRedacted(result.offloadAdvice);
+    return result.offloadAdvice;
+  };
+
+  assert.deepEqual(await query([gemini(16, 60), secondary(10, 99)]), {
+    status: 'healthy', geminiFiveHourPct: 16, geminiWeeklyPct: 60,
+    hasEligibleStandby: false, secondaryPoolUsable: true, recommendedStrategy: null
+  });
+  assert.deepEqual(await query([gemini(15, 75), secondary(0, 20, state.now - 1)]), {
+    status: 'low_no_standby', geminiFiveHourPct: 15, geminiWeeklyPct: 75,
+    hasEligibleStandby: false, secondaryPoolUsable: true, recommendedStrategy: 'codex_first'
+  });
+  for (const pool of [gemini(80, 0), gemini(0, 80)]) {
+    const advice = await query([pool, secondary(0, 20)]);
+    assert.equal(advice.status, 'exhausted_no_standby');
+    assert.equal(advice.secondaryPoolUsable, false);
+    assert.equal(advice.recommendedStrategy, 'codex_first');
+  }
+  assert.equal((await query([gemini(0, 80, state.now - 1)])).status, 'healthy');
+  const usableStandby = account(backup, [gemini(40, 25)]);
+  for (const pool of [gemini(70, 15), gemini(0, 60)]) {
+    const advice = await query([pool], [usableStandby]);
+    assert.equal(advice.status, 'standby_available');
+    assert.equal(advice.hasEligibleStandby, true);
+    assert.equal(advice.recommendedStrategy, null);
+  }
+  state.now = 400_000;
+  assert.equal((await query([gemini(12, 65)], [usableStandby])).status, 'low_no_standby');
+  assert.equal((await query([gemini(12, 65)], [], 1_000)).status, 'unknown');
+  assert.equal((await query([gemini(null, 65)])).status, 'healthy');
+  assert.equal((await query([gemini(null, null)])).status, 'unknown');
+  assert.equal((await query([gemini(0, null, state.now)])).status, 'unknown');
+  assert.equal((await query([gemini(0, null)])).status, 'exhausted_no_standby');
+  assert.equal((await query([gemini(null, 0)])).status, 'exhausted_no_standby');
+  assert.equal((await query([gemini(15, null)])).status, 'low_no_standby');
+  assert.equal((await query([gemini(null, 15)])).status, 'low_no_standby');
+  const standby = account(backup, [gemini(40, 25)]);
+  assert.equal((await query([gemini(null, 0)], [standby])).status, 'standby_available');
+  assert.equal((await query([gemini(15, null)], [standby])).status, 'standby_available');
+  assert.equal((await query([])).recommendedStrategy, null);
+});
+
 test('an invalid viewer configuration yields sanitized errors', async () => {
   const adapter = createViewerAdapter({ viewerDir: '', dataDir: scratch });
   const result = await adapter.getOverview();

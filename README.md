@@ -25,10 +25,10 @@
 
 ### 1. 对话级原生隔离 + 启用/关闭开关 + 两层正交编排
 
-彻底解耦 **全局默认（左侧 Codex Monitor）** 与 **当前对话独立配置（右侧 Codex Status）**，基于 Antigravity 官方 MCP App 原生 `updateModelContext` 机制自动绑定当前对话，无需手动选项目或粘贴路径，同一项目内同时开多个对话也互不干扰：
+彻底解耦 **全局默认（左侧 AGY-Codex 中控台）** 与 **当前对话独立配置（右侧 AGY-Codex 状态栏）**，基于 Antigravity 官方 MCP App 原生 `updateModelContext` 机制自动绑定当前对话，无需手动选项目或粘贴路径，同一项目内同时开多个对话也互不干扰：
 
-- **新对话默认继承全局**：所有新开对话与处于「跟随全局设置」的对话实时继承 **Codex Monitor** 中的全局默认配置；
-- **右侧栏一键独立覆盖（方案 A）**：在当前对话的右侧 **Codex Status** 修改开关/策略/模型并点「应用到当前对话」后，服务端自动为当前对话创建独立快照（后续全局默认变更不再覆盖本对话），并通过 `updateModelContext` 原生透传给本对话；随时可一键「恢复跟随全局」；
+- **新对话默认继承全局**：所有新开对话与处于「跟随全局设置」的对话实时继承 **AGY-Codex 中控台** 中的全局默认配置；
+- **右侧栏一键独立覆盖（方案 A）**：在当前对话的右侧 **AGY-Codex 状态栏** 修改开关/策略/模型并点「应用到当前对话」后，服务端自动为当前对话创建独立快照（后续全局默认变更不再覆盖本对话），并通过 `updateModelContext` 原生透传给本对话；随时可一键「恢复跟随全局」；
 - **启用 / 不使用 Codex 总开关（三级边界）**：全局与单对话均支持一键关闭 Codex（顶栏显示「已关闭 Codex」，后端 5 个执行工具硬拦截 `CODEX_DISABLED` 且不启动 `codex.exe`）；在开启 Codex 的前提下，Antigravity 处于 Low 思考档位时自动短路不调用 Codex。
 
 | 控制层级 | 选项 | 适用场景与行为说明 |
@@ -53,9 +53,9 @@
   - **手动用卡（`codex_app_consume_reset_credit`）**：在侧边栏抽屉与全局大盘「编排与策略」Tab 提供二次确认按钮与持久化幂等键保护，防止重复扣卡。
   - **策略自动用卡（`codex_use_reset_credit`）**：需同时满足 4 项 fail-closed 硬条件（已开启开关、5h 剩余阈值、周剩余阈值、距周重置小时数），支持 `dry_run` 预检。
 
-### 5. 右侧 Codex Status 与全局 Codex Monitor UI 升级
-- **右侧 Codex Status**：顶栏新增 5h/7d 实时额度胶囊、重置卡余量与策略状态胶囊；支持内联展开「额度与重置卡」「模型与编排控制」抽屉；修复窄栏水平溢出并支持按「当前会话 / 全部项目 / 具体项目」筛选视图。
-- **全局 Codex Monitor**：新增第 4 个 **「编排与策略」** 标签页（与右侧栏共享同一份后端配置与重置券通道），并在 **「系统与线程」** 新增 **「版本与插件更新」** 卡片，支持手动检查更新、二次确认一键快进更新（`git pull --ff-only`，工作区有未提交修改自动拦截保护）以及可选的「打开面板时自动检查更新」开关（默认关闭，不静默联网）。
+### 5. 右侧 AGY-Codex 状态栏 与全局 AGY-Codex 中控台 UI 升级
+- **右侧 AGY-Codex 状态栏**：顶栏新增 5h/7d 实时额度胶囊、重置卡余量与策略状态胶囊；支持内联展开「额度与重置卡」「模型与编排控制」抽屉；修复窄栏水平溢出并支持按「当前会话 / 全部项目 / 具体项目」筛选视图。
+- **全局 AGY-Codex 中控台**：新增第 4 个 **「编排与策略」** 标签页（与右侧栏共享同一份后端配置与重置券通道），并在 **「系统与线程」** 新增 **「版本与插件更新」** 卡片，支持手动检查更新、二次确认一键快进更新（`git pull --ff-only`，工作区有未提交修改自动拦截保护）以及可选的「打开面板时自动检查更新」开关（默认关闭，不静默联网）。
 
 ---
 
@@ -86,8 +86,8 @@
 flowchart LR
     subgraph AGY["Google Antigravity"]
         P["主模型 / Orchestrator<br/>读取 codex-orchestrator Rule & Skill"]
-        SB["右侧 Codex Status<br/>7 态粒子球 · 额度/策略胶囊 · 内联配置抽屉"]
-        DB["全局 Codex Monitor<br/>概览 · 历史 · 系统与线程 · 编排与策略"]
+        SB["右侧 AGY-Codex 状态栏<br/>7 态粒子球 · 额度/策略胶囊 · 内联配置抽屉"]
+        DB["全局 AGY-Codex 中控台<br/>概览 · 历史 · 系统与线程 · 编排与策略"]
     end
 
     subgraph MCP["antigravity-codex-mcp (零依赖 Python)"]
@@ -110,17 +110,17 @@ flowchart LR
 
 两套视图职责彻底分离，自动跟随宿主深/浅主题（零首帧白闪），支持一键 **`EN / 中文`** 切换。
 
-### 1. 右侧辅助面板（Codex Status · 顶栏额度/策略胶囊 + 内联编排抽屉 + 项目筛选）
-![Codex Status Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
+### 1. 右侧辅助面板（AGY-Codex 状态栏 · 顶栏额度/策略胶囊 + 内联编排抽屉 + 项目筛选）
+![AGY-Codex 状态栏 Orchestration Drawer](./docs/images/sidebar-orchestration-drawer.png)
 
 ### 2. 全局监控大盘 — 编排与策略（两层正交编排控制 + 官方重置券手动/自动策略）
-![Codex Monitor Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
+![AGY-Codex 中控台 Orchestration and Policy](./docs/images/monitor-orchestration-policy.png)
 
 ### 3. 全局监控大盘 — 概览（官方 5h/周额度实时同步、KPI、7 天趋势与协议健康）
-![Codex Monitor Overview](./docs/images/monitor-overview.png)
+![AGY-Codex 中控台 Overview](./docs/images/monitor-overview.png)
 
 ### 4. 全局监控大盘 — 深色主题（Dark）
-![Codex Monitor Dark](./docs/images/dashboard-dark.png)
+![AGY-Codex 中控台 Dark](./docs/images/dashboard-dark.png)
 
 ---
 
@@ -217,8 +217,8 @@ python run_server.py --update
 | `codex_task_status` | 状态查询 | Model | 查询异步任务实时进度、模型、耗时与最终结果 |
 | `codex_cancel_task` | 任务控制 | Model + App | 中断运行中的异步任务 |
 | `codex_manage_threads` | 会话管理 | Model | 查看活跃 `thread_id`、关闭或重置 `app-server` 进程 |
-| `codex_open_monitor` | Dashboard | Model + 全局 | 打开完整全局 **Codex Monitor**（额度、KPI、7 天趋势、历史、线程管控、编排与策略） |
-| `codex_open_status` | Sidebar | Model + 右侧 | 在右侧辅助面板打开 **Codex Status**（7 态粒子球、顶栏额度/策略胶囊、内联配置抽屉与项目筛选） |
+| `codex_open_monitor` | Dashboard | Model + 全局 | 打开完整全局 **AGY-Codex 中控台**（额度、KPI、7 天趋势、历史、线程管控、编排与策略） |
+| `codex_open_status` | Sidebar | Model + 右侧 | 在右侧辅助面板打开 **AGY-Codex 状态栏**（7 态粒子球、顶栏额度/策略胶囊、内联配置抽屉与项目筛选） |
 | `codex_use_reset_credit` | 重置券策略 | Model | 满足 4 项 fail-closed 策略条件时调用官方 `account/rateLimitResetCredit/consume` 消耗重置券（支持 `dry_run`） |
 | `codex_get_telemetry` | 数据拉取 | App-only | 供面板轮询实时在途调用、7 天趋势、统计与历史（零主模型 Token） |
 | `codex_clear_telemetry` | 数据清理 | App-only | 清空本地持久化遥测记录 |

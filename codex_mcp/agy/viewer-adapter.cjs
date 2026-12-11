@@ -5,7 +5,7 @@ const { mkdirSync, readFileSync, statSync, unlinkSync, writeFileSync } = require
 const path = require('node:path');
 const { resolveViewerDir, loadViewerModule } = require('./viewer-config.cjs');
 const { stageRestartWorker } = require('./stage-restart.cjs');
-const { createAutoSwitchController } = require('./auto-switch.cjs');
+const { createAutoSwitchController, rankAutoSwitchCandidates } = require('./auto-switch.cjs');
 const { switcherDataDir } = require('./auto-switch-store.cjs');
 const { probeLanguageServer } = require('./quota-block-detector.cjs');
 
@@ -108,6 +108,36 @@ function projectAccount(record, activeEmail, nowMs) {
     quotaUpdatedAtMs: asNumber(record.lastQuotaUpdatedAtMs),
     pools
   };
+}
+
+function projectOffloadAdvice(active, accounts, nowMs, maxAgeMs) {
+  const fresh = accounts.filter(({ quotaUpdatedAtMs }) => Number.isFinite(quotaUpdatedAtMs)
+    && quotaUpdatedAtMs <= nowMs && (!Number.isFinite(maxAgeMs) || nowMs - quotaUpdatedAtMs <= maxAgeMs));
+  const account = fresh.find((candidate) => candidate.isActive);
+  const gemini = account?.pools.find(({ poolKey }) => poolKey === 'shared_gemini_main');
+  const secondary = account?.pools.find(({ poolKey }) => poolKey === 'shared_3p_pool');
+  const geminiFiveHourPct = gemini?.fiveHour?.remainingPct ?? null;
+  const geminiWeeklyPct = gemini?.weekly?.remainingPct ?? null;
+  const hasEligibleStandby = rankAutoSwitchCandidates(fresh, active.email, nowMs).length > 0;
+  const usable = (window) => Number.isFinite(window?.remainingPct)
+    && (window.remainingPct > 0 || window.isResetPassed);
+  const secondaryPoolUsable = usable(secondary?.fiveHour) && usable(secondary?.weekly);
+  let status = 'unknown';
+  let recommendedStrategy = null;
+  const knownBalances = [gemini?.fiveHour, gemini?.weekly]
+    .filter((window) => Number.isFinite(window?.remainingPct) && !window.isResetPassed)
+    .map((window) => window.remainingPct);
+  if (knownBalances.length) {
+    const lowest = Math.min(...knownBalances);
+    if (lowest <= 15) {
+      const exhausted = lowest <= 0;
+      status = hasEligibleStandby ? 'standby_available' : exhausted ? 'exhausted_no_standby' : 'low_no_standby';
+      if (!hasEligibleStandby) recommendedStrategy = 'codex_first';
+    } else {
+      status = 'healthy';
+    }
+  }
+  return { status, geminiFiveHourPct, geminiWeeklyPct, hasEligibleStandby, secondaryPoolUsable, recommendedStrategy };
 }
 
 function rollbackStatus(rolledBack, attempted) {
@@ -374,6 +404,7 @@ function createViewerAdapter(options = {}) {
     return {
       schemaVersion, viewerAvailable: false, viewerError, directBackupQueryEnabled: false,
       active: { email: null, source: 'none' }, accounts: [],
+      offloadAdvice: projectOffloadAdvice({ email: null }, [], nowFn(), 300_000),
       switchState: unreleased && !restartPendingFlush ? abortedSwitchState() : projectSwitchState({})
     };
   }
@@ -406,6 +437,8 @@ function createViewerAdapter(options = {}) {
           active,
           accounts,
           switchState,
+          offloadAdvice: projectOffloadAdvice(active, accounts, nowFn(),
+            options.autoSwitchOptions?.maxCandidateAgeMs ?? options.maxCandidateAgeMs ?? 300_000),
           ...autoFields(active, accounts)
         };
       } catch {
