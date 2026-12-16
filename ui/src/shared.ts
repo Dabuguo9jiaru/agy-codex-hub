@@ -531,6 +531,7 @@ export interface UserPrefsPayload {
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
   quota_exhausted_behavior?: QuotaExhaustedBehavior;
+  global_codex_enabled?: boolean;
   global_quota_exhausted_behavior?: QuotaExhaustedBehavior;
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
@@ -1716,6 +1717,21 @@ export function isQuotaFailureRecovered(
   if (typeof quota.fetched_at === "number" && quota.fetched_at >= recTs) return true;
   const ageSec = Date.now() / 1000 - recTs;
   return rem >= 50 && ageSec > 300;
+}
+
+export function isQuotaResetPassed(quota: QuotaPayload | null | undefined): boolean {
+  if (!quota || !quota.available) return false;
+  const nowSec = Date.now() / 1000;
+  const fetchedAt = typeof quota.fetched_at === "number" && Number.isFinite(quota.fetched_at) ? quota.fetched_at : null;
+  const windows = [quota.primary?.resets_at, quota.secondary?.resets_at, quota.quota_guard?.paused ? quota.quota_guard.resets_at : null];
+  for (const resetsAt of windows) {
+    if (typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > 0 && nowSec >= resetsAt) {
+      if (fetchedAt === null || fetchedAt <= resetsAt) {
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 export function formatRelativeAge(tsSec?: number | null): string {

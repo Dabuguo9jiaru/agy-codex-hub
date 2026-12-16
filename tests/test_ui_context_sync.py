@@ -70,17 +70,25 @@ assert.deepEqual(
   { kind: "empty" },
 );
 
-// 3. Bound permanent session: user toggles Codex OFF (true -> false) -> no sticky pill.
+// 3. Bound permanent session previously enabled (joined chat): user toggles Codex OFF (true -> false) -> attach once,
+//    and toggling back ON (true -> false -> true) before sending clears it immediately.
 const prevEnabled = captureConfigSyncSnapshot({ ...baseInput.prefs, codex_enabled: true });
 const nextDisabledPrefs = { ...baseInput.prefs, has_session_override: true, codex_enabled: false };
 const afterDisable = updatePendingConfigSync(null, baseInput.hostBoundSessionKey, prevEnabled, nextDisabledPrefs);
-assert.equal(afterDisable, null);
+assert.ok(afterDisable);
 assert.deepEqual(
   decideModelContextAction({ ...baseInput, prefs: nextDisabledPrefs, pendingConfigSync: afterDisable }),
-  { kind: "empty" },
+  { kind: "attach", reason: "pending_config", key: baseInput.hostBoundSessionKey },
 );
+const afterReEnable = updatePendingConfigSync(
+  afterDisable,
+  baseInput.hostBoundSessionKey,
+  captureConfigSyncSnapshot(nextDisabledPrefs),
+  { ...baseInput.prefs, has_session_override: true, codex_enabled: true },
+);
+assert.equal(afterReEnable, null);
 
-// 4. Bound permanent session: user toggles Codex ON (false -> true) -> pending_config pill.
+// 4. Bound permanent session (initially OFF / never enabled): user toggles Codex ON (false -> true) -> pending_config pill.
 const prevDisabled = captureConfigSyncSnapshot(baseInput.prefs);
 const nextEnabledPrefs = { ...baseInput.prefs, has_session_override: true, codex_enabled: true };
 const afterEnable = updatePendingConfigSync(null, baseInput.hostBoundSessionKey, prevDisabled, nextEnabledPrefs);
@@ -90,7 +98,7 @@ assert.deepEqual(
   { kind: "attach", reason: "pending_config", key: baseInput.hostBoundSessionKey },
 );
 
-// 5. Reverting toggle back to OFF before sending message clears pending_config immediately.
+// 5. Reverting toggle back to OFF (false -> true -> false) before sending clears pending_config immediately -> empty!
 const afterRevert = updatePendingConfigSync(
   afterEnable,
   baseInput.hostBoundSessionKey,
@@ -98,6 +106,10 @@ const afterRevert = updatePendingConfigSync(
   nextDisabledPrefs,
 );
 assert.equal(afterRevert, null);
+assert.deepEqual(
+  decideModelContextAction({ ...baseInput, prefs: nextDisabledPrefs, pendingConfigSync: afterRevert }),
+  { kind: "empty" },
+);
 
 // 6. Changing strategy or orchestration_note while Codex ON -> pending_config; reverting clears it.
 const stratChangedPrefs = { ...nextEnabledPrefs, delegation_strategy: "codex_first" };
@@ -131,12 +143,46 @@ assert.equal(
   null,
 );
 
-// 8. Temporary conv-* key with session override -> temp_override pill (even when codex_enabled=false).
+// 8. Temporary conv-* key: attach only when enabling Codex or overriding a global_codex_enabled=true default.
 assert.deepEqual(
   decideModelContextAction({
     ...baseInput,
     hostBoundSessionKey: "conv-abc123456789",
-    prefs: { ...baseInput.prefs, session_key: "conv-abc123456789", has_session_override: true, codex_enabled: false },
+    prefs: {
+      ...baseInput.prefs,
+      session_key: "conv-abc123456789",
+      has_session_override: true,
+      codex_enabled: false,
+      global_codex_enabled: false,
+    },
+  }),
+  { kind: "empty" },
+);
+assert.deepEqual(
+  decideModelContextAction({
+    ...baseInput,
+    hostBoundSessionKey: "conv-abc123456789",
+    prefs: {
+      ...baseInput.prefs,
+      session_key: "conv-abc123456789",
+      has_session_override: true,
+      codex_enabled: true,
+      global_codex_enabled: false,
+    },
+  }),
+  { kind: "attach", reason: "temp_override", key: "conv-abc123456789" },
+);
+assert.deepEqual(
+  decideModelContextAction({
+    ...baseInput,
+    hostBoundSessionKey: "conv-abc123456789",
+    prefs: {
+      ...baseInput.prefs,
+      session_key: "conv-abc123456789",
+      has_session_override: true,
+      codex_enabled: false,
+      global_codex_enabled: true,
+    },
   }),
   { kind: "attach", reason: "temp_override", key: "conv-abc123456789" },
 );

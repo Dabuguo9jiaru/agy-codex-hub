@@ -1407,6 +1407,59 @@ class TestAppServerClient(unittest.TestCase):
         snap = self.client.get_telemetry(limit=5)
         self.assertEqual(snap["quota"]["primary"]["remaining_percent"], 90)
 
+    def test_quota_refreshes_live_when_disabled_expired_or_stale_and_updates_account_pool(self) -> None:
+        now = int(time.time())
+        self.client.set_prefs({"codex_enabled": False})
+        stale_resets = now - 3600
+        self.client._quota_cache = (
+            time.monotonic() - 10,
+            {
+                "available": True,
+                "account_id": "default",
+                "mode": "chatgpt_official",
+                "plan_type": "plus",
+                "primary": {"used_percent": 22, "remaining_percent": 78, "window_minutes": 300, "resets_at": stale_resets},
+                "secondary": {"used_percent": 81, "remaining_percent": 19, "window_minutes": 10080, "resets_at": now + 3 * 86400},
+                "reset_credits_available": 1,
+                "fetched_at": stale_resets - 60,
+            },
+        )
+        fresh_rpc = {
+            "rateLimits": {
+                "planType": "plus",
+                "primary": {"usedPercent": 5, "windowDurationMins": 300, "resetsAt": now + 5 * 3600},
+                "secondary": {"usedPercent": 81, "windowDurationMins": 10080, "resetsAt": now + 3 * 86400},
+            },
+            "rateLimitResetCredits": {"availableCount": 1},
+            "ordinaryUsageAllowed": True,
+        }
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(self.client, "_request", return_value=fresh_rpc) as rpc,
+        ):
+            # Even with global codex_enabled=False and force=False, an expired 5h window refreshes live synchronously.
+            live = self.client.get_rate_limits(force=False)
+            self.assertEqual(rpc.call_count, 1)
+            self.assertEqual(live["primary"]["remaining_percent"], 95)
+            self.assertEqual(live["primary"]["resets_at"], now + 5 * 3600)
+            self.assertEqual(live["quota_guard"]["reason"], "codex_disabled")
+
+            # Active account runtime in account_pool is updated immediately with the fresh reading.
+            pool = self.client.get_accounts_status()
+            active = next(a for a in pool["accounts"] if a["is_active"])
+            self.assertEqual(active["primary_remaining_percent"], 95)
+            self.assertEqual(active["resets_at"], now + 5 * 3600)
+            self.assertGreaterEqual(active["last_checked_at"], now - 2)
+
+            # Severely stale cache (>= 120s old, e.g. 12h) also refreshes live synchronously.
+            self.client._quota_cache = (
+                time.monotonic() - 12 * 3600,
+                {**live, "fetched_at": now - 12 * 3600},
+            )
+            refreshed = self.client.get_rate_limits(force=False)
+            self.assertEqual(rpc.call_count, 2)
+            self.assertGreaterEqual(refreshed["fetched_at"], now)
+
 
 class TestMcpFramingAndApps(unittest.TestCase):
     def test_all_tools_declare_open_world_hint(self) -> None:

@@ -4440,8 +4440,78 @@ class CodexAppServerClient:
                 return {**cached[1], "account_id": account_id}
             return None
 
+    def _is_quota_window_expired(self, payload: dict[str, Any] | None, now_ts: float | None = None) -> bool:
+        """Return True if a cached 5h or weekly window has passed its reset timestamp since fetched_at."""
+        if not isinstance(payload, dict) or not payload.get("available"):
+            return False
+        now = time.time() if now_ts is None else now_ts
+        fetched_at = payload.get("fetched_at")
+        fetched_ts = float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+        for key in ("primary", "secondary"):
+            win = payload.get(key)
+            if not isinstance(win, dict):
+                continue
+            resets_ts = self._parse_reset_timestamp(win.get("resets_at"))
+            if resets_ts is not None and now >= resets_ts:
+                if fetched_ts is None or fetched_ts <= resets_ts:
+                    return True
+        return False
+
+    def _record_live_quota_to_pool_locked(
+        self,
+        account_id: str,
+        payload: dict[str, Any],
+        *,
+        threshold: float,
+    ) -> None:
+        """Always keep account_pool runtime fresh with the active account's latest observed quota."""
+        if not payload.get("available"):
+            return
+        primary = payload.get("primary") or {}
+        sec_win = payload.get("secondary") or {}
+        rem = primary.get("remaining_percent")
+        used = primary.get("used_percent")
+        resets_ts = self._parse_reset_timestamp(primary.get("resets_at"))
+        sec_rem = sec_win.get("remaining_percent")
+        sec_used = sec_win.get("used_percent")
+        sec_resets = self._parse_reset_timestamp(sec_win.get("resets_at"))
+        ordinary_blocked = payload.get("ordinary_usage_allowed") is False
+        now = time.time()
+        low_5h = type(rem) in (int, float) and rem <= threshold
+        low_weekly = type(sec_rem) in (int, float) and sec_rem <= 0 and (sec_resets is None or sec_resets > now)
+        paused = bool(low_5h or low_weekly or ordinary_blocked)
+        reason = (
+            "weekly_quota_exhausted"
+            if low_weekly
+            else "ordinary_usage_blocked"
+            if ordinary_blocked
+            else "5h_quota_low"
+            if low_5h
+            else None
+        )
+        resets_int = int(resets_ts) if resets_ts is not None else None
+        self.account_pool.record_account_quota(
+            account_id,
+            primary_remaining=rem if type(rem) in (int, float) else None,
+            primary_used=used if type(used) in (int, float) else None,
+            secondary_remaining=sec_rem if type(sec_rem) in (int, float) else None,
+            secondary_used=sec_used if type(sec_used) in (int, float) else None,
+            secondary_resets_at=int(sec_resets) if sec_resets is not None else None,
+            reset_credits_available=payload.get("reset_credits_available"),
+            resets_at=resets_int,
+            plan_type=payload.get("plan_type"),
+            paused=paused,
+            reason=reason,
+            triggered_at=int(now) if paused else None,
+            primary_reset_trusted=resets_int is not None,
+        )
+
     def _fetch_rate_limits_live(
-        self, *, auto_switch: bool = False, _defer_withdrawal: bool = False,
+        self,
+        *,
+        auto_switch: bool = False,
+        _defer_withdrawal: bool = False,
+        session_key: str | None = None,
     ) -> dict[str, Any]:
         identity = None
         try:
@@ -4557,8 +4627,19 @@ class CodexAppServerClient:
                     # Reminder persistence must never interrupt live quota reads or rotation.
                     pass
             guard = self.evaluate_quota_guard(
-                quota=payload, _expected_identity=identity, _defer_withdrawal=_defer_withdrawal,
+                quota=payload,
+                session_key=session_key,
+                _expected_identity=identity,
+                _defer_withdrawal=_defer_withdrawal,
             )
+            if payload.get("available") and guard.get("reason") == "codex_disabled":
+                # Keep active account card/pool runtime freshly synced even when Codex execution is disabled.
+                eff_prefs = self.get_prefs(session_key=session_key)
+                self._record_live_quota_to_pool_locked(
+                    active_identity[0],
+                    payload,
+                    threshold=float(eff_prefs.get("quota_guard_5h_min_remaining_percent", 5)),
+                )
             rotated_to: str | None = None
             if auto_switch and not self._reset_credit_in_progress:
                 if guard.get("paused") and guard.get("can_rotate") and not guard.get("cooldown_active"):
@@ -4573,27 +4654,12 @@ class CodexAppServerClient:
             return result_payload
 
     def get_rate_limits(self, *, force: bool = False, session_key: str | None = None) -> dict[str, Any]:
-        """Read official 5h/weekly rate limits with disk-backed SWR cache (60s fresh TTL)."""
+        """Read official 5h/weekly rate limits with real-time post-reset calibration and SWR cache."""
         now = time.monotonic()
         if self._allow_api_key():
             return self.get_cached_rate_limits() or {}
 
         prefs = self.get_prefs(session_key=session_key)
-        if prefs["codex_enabled"] is False:
-            cached_only = self.get_cached_rate_limits()
-            if cached_only is not None:
-                return cached_only
-            return {
-                "available": False,
-                "mode": "unavailable",
-                "reason": "Codex is disabled for this session/global configuration.",
-                "primary": None,
-                "secondary": None,
-                "plan_type": None,
-                "reset_credits_available": 0,
-                "account_id": self.account_pool.get_active_account(prefs.get("codex_accounts"))["id"],
-            }
-
         with self._lifecycle_lock:
             identity = self._quota_identity_locked(prefs.get("codex_accounts"))
             with self._state_lock:
@@ -4602,33 +4668,35 @@ class CodexAppServerClient:
         if not force and cached is not None and cached[1].get("account_id", identity[0]) == identity[0]:
             age = now - cached[0]
             cached_payload = {**cached[1], "account_id": identity[0]}
-            cached_payload["quota_guard"] = self.evaluate_quota_guard(
-                quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
-            )
-            if age < 60.0:
-                return cached_payload
-            # Stale-While-Revalidate: return cached immediately and refresh asynchronously
-            with self._state_lock:
-                start_refresh = not self._quota_refreshing
-                if start_refresh:
-                    self._quota_refreshing = True
+            window_expired = self._is_quota_window_expired(cached_payload)
+            if not window_expired and age < 120.0:
+                cached_payload["quota_guard"] = self.evaluate_quota_guard(
+                    quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
+                )
+                if age < 25.0:
+                    return cached_payload
+                # Stale-While-Revalidate (25s–120s): return cached immediately and refresh asynchronously
+                with self._state_lock:
+                    start_refresh = not self._quota_refreshing
+                    if start_refresh:
+                        self._quota_refreshing = True
 
-            if start_refresh:
-                def _bg_refresh() -> None:
+                if start_refresh:
+                    def _bg_refresh() -> None:
+                        try:
+                            self._fetch_rate_limits_live(auto_switch=True, session_key=session_key)
+                        finally:
+                            with self._state_lock:
+                                self._quota_refreshing = False
+
                     try:
-                        self._fetch_rate_limits_live(auto_switch=True)
-                    finally:
+                        threading.Thread(target=_bg_refresh, daemon=True).start()
+                    except RuntimeError:
                         with self._state_lock:
                             self._quota_refreshing = False
+                return cached_payload
 
-                try:
-                    threading.Thread(target=_bg_refresh, daemon=True).start()
-                except RuntimeError:
-                    with self._state_lock:
-                        self._quota_refreshing = False
-            return cached_payload
-
-        return self._fetch_rate_limits_live(auto_switch=True)
+        return self._fetch_rate_limits_live(auto_switch=True, session_key=session_key)
 
     @contextmanager
     def _reset_credit_transaction(self) -> Iterator[None]:

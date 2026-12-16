@@ -366,6 +366,7 @@ def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str
     return {
         **deepcopy({key: session_prefs[key] for key in SESSION_PREF_FIELDS}),
         **deepcopy({key: prefs[key] for key in ACCOUNT_PREF_FIELDS}),
+        "global_codex_enabled": bool(prefs["codex_enabled"]),
         "global_quota_exhausted_behavior": prefs["quota_exhausted_behavior"],
         "prefs_scope": "session" if override is not None else "global",
         "session_key": session_key,

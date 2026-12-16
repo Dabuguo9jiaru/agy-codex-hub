@@ -26,6 +26,7 @@ import {
   FROSTED_BASE_CSS,
   installInFlightToolQueue,
   isQuotaFailureRecovered,
+  isQuotaResetPassed,
   normalizeExhaustedBehavior,
   normalizeResetCreditPolicy,
   openExternalLink,
@@ -1103,10 +1104,13 @@ function miniRingSvg(remainingPct: number, toneColor: string): string {
 function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
   if (!resetsAt) return "";
   const nowSec = Math.floor(Date.now() / 1000);
-  const diffSec = Math.max(0, resetsAt - nowSec);
-  if (!isWeekly && diffSec < 24 * 3600) {
-    const h = Math.floor(diffSec / 3600);
-    const m = Math.floor((diffSec % 3600) / 60);
+  const rawDiffSec = resetsAt - nowSec;
+  if (rawDiffSec <= 0) {
+    return t("agyResetPassed");
+  }
+  if (!isWeekly && rawDiffSec < 24 * 3600) {
+    const h = Math.floor(rawDiffSec / 3600);
+    const m = Math.floor((rawDiffSec % 3600) / 60);
     const span = h > 0 ? `${h}h ${m}m` : `${Math.max(1, m)}m`;
     return t("quotaResetIn", { time: span });
   }
@@ -1114,6 +1118,10 @@ function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   const stamp = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
   return t("quotaResetAt", { time: stamp });
+}
+
+function quotaCardRenderKey(): string {
+  return `${JSON.stringify(quotaData)}|${Math.floor(Date.now() / 30000)}`;
 }
 
 function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, isWeekly: boolean): string {
@@ -2057,6 +2065,7 @@ function renderOverview(): void {
   ) {
     quotaData = snapQuota;
     renderDashboardAgyAlert();
+    if (activeTab === "accounts") renderDashboardCodexAccounts();
   }
   const { active_calls, stats, defaults } = snapshot;
 
@@ -2083,7 +2092,7 @@ function renderOverview(): void {
     renderLive(extraCalls),
   );
 
-  setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+  setHtmlIfChanged("overview-quota", quotaCardRenderKey(), renderQuotaCard());
 
   const successRate = stats.total_calls ? Math.round((100 * stats.success_count) / stats.total_calls) : 0;
   const models = [...stats.by_model].sort((a, b) => b.calls - a.calls);
@@ -2557,6 +2566,7 @@ function setError(message: string): void {
 
 async function fetchTelemetry(): Promise<void> {
   try {
+    const prevActiveCount = snapshot?.active_calls?.length ?? 0;
     const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: { limit: 120 } });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
@@ -2564,6 +2574,10 @@ async function fetchTelemetry(): Promise<void> {
       setError("");
       renderOverview();
       renderTimeline();
+      const nextActiveCount = data.active_calls?.length ?? 0;
+      if (prevActiveCount > 0 && nextActiveCount < prevActiveCount) {
+        void fetchQuota(true);
+      }
     }
   } catch (err) {
     setError(String(err));
@@ -2622,8 +2636,17 @@ async function fetchQuota(force = false): Promise<void> {
       }
       dashQuotaPoolResyncInFlight = false;
       quotaData = data;
-      setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
+      setHtmlIfChanged("overview-quota", quotaCardRenderKey(), renderQuotaCard());
       if (activeTab === "accounts") renderDashboardCodexAccounts();
+      const activePoolEntry = accountPoolData?.accounts?.find((a) => a.is_active);
+      if (
+        data.available &&
+        typeof data.fetched_at === "number" &&
+        activePoolEntry &&
+        (!activePoolEntry.last_checked_at || data.fetched_at > activePoolEntry.last_checked_at)
+      ) {
+        void fetchDashboardAccountPool();
+      }
       if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
       renderDashboardAgyAlert();
       if (snapshot) updateOrbHero(snapshot);
@@ -3135,8 +3158,7 @@ root.addEventListener("click", async (event) => {
     accountsSubTab = "codex";
     renderShell();
     renderDashboardCodexAccounts();
-    void fetchDashboardAccountPool();
-    void fetchQuota(false);
+    void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
     return;
   }
   if (button.id === "dash-agy-alert-open") {
@@ -3179,9 +3201,11 @@ root.addEventListener("click", async (event) => {
     if (activeTab === "accounts") {
       if (accountsSubTab === "agy") void agyCtrl.fetchOverview(false);
       else {
-        void fetchDashboardAccountPool();
-        void fetchQuota(false);
+        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
       }
+    }
+    if (activeTab === "overview") {
+      void fetchQuota(isQuotaResetPassed(quotaData));
     }
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
     if (activeTab === "orchestration") {
@@ -3396,8 +3420,7 @@ root.addEventListener("click", async (event) => {
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
         fetchTelemetry(),
-        fetchQuota(true),
-        fetchDashboardAccountPool(),
+        fetchQuota(true).then(() => fetchDashboardAccountPool()),
         activeTab === "accounts" ? agyCtrl.fetchOverview(true) : Promise.resolve(),
         activeTab === "system" ? fetchSystem() : Promise.resolve(),
       ]);
@@ -3407,6 +3430,7 @@ root.addEventListener("click", async (event) => {
   if (button.id === "refresh-quota") {
     void runRefreshAction("refresh-quota", t("refreshing"), t("quotaRefresh"), ["overview-quota"], false, async () => {
       await fetchQuota(true);
+      await fetchDashboardAccountPool();
     });
     return;
   }
@@ -3603,6 +3627,16 @@ function scheduleDashTelemetryPoll(): void {
   }, delayMs);
 }
 
+const dashQuotaPollTimer = window.setInterval(() => {
+  if (!dashTornDown && !document.hidden && autoRefresh) {
+    void fetchQuota(isQuotaResetPassed(quotaData));
+    setHtmlIfChanged("overview-quota", quotaCardRenderKey(), renderQuotaCard());
+    if (activeTab === "accounts" && accountsSubTab === "codex") {
+      renderDashboardCodexAccounts();
+    }
+  }
+}, 30000);
+
 const dashTiboPollTimer = window.setInterval(() => {
   if (!dashTornDown && !document.hidden && prefsData.tibo_monitor_enabled !== false) {
     void fetchDashboardTiboStatus(false);
@@ -3612,6 +3646,7 @@ const dashTiboPollTimer = window.setInterval(() => {
 app.onteardown = async () => {
   dashTornDown = true;
   agyCtrl.dispose();
+  window.clearInterval(dashQuotaPollTimer);
   window.clearInterval(dashTiboPollTimer);
   if (dashTelemetryPollTimer !== null) {
     window.clearTimeout(dashTelemetryPollTimer);
@@ -3625,10 +3660,10 @@ scheduleDashTelemetryPoll();
 document.addEventListener("visibilitychange", () => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
     void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
+    void fetchQuota(isQuotaResetPassed(quotaData)).then(() => {
+      if (activeTab === "accounts") void fetchDashboardAccountPool();
+    });
     void agyCtrl.fetchOverview(true);
-    if (activeTab === "accounts") {
-      void fetchDashboardAccountPool();
-    }
     agyCtrl.syncPolling();
   } else {
     agyCtrl.stopPolling();

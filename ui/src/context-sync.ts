@@ -24,6 +24,7 @@ export type ContextSyncPrefsLike = {
   session_key?: string | null;
   has_session_override?: boolean;
   codex_enabled: boolean;
+  global_codex_enabled?: boolean;
   delegation_strategy: "balanced" | "codex_first";
   orchestration_note?: string;
 };
@@ -52,17 +53,21 @@ export function captureConfigSyncSnapshot(prefs: ContextSyncPrefsLike): ConfigSy
  * requires attaching a transient model-context pill so the model learns about it before
  * its next turn.
  *
- * - Turning Codex OFF never attaches a sticky pill (server hard-gating + Track C preflight
- *   enforce it, and the model would not call a Codex tool to auto-clear the pill).
- * - Turning Codex ON from OFF, or changing routing strategy / orchestration note while ON,
- *   attaches a transient pill that clears as soon as the model invokes a tool for the session.
+ * - Any codex_enabled change relative to the conversation's synced baseline attaches a
+ *   transient pill:
+ *   - false -> true: notify the model that Codex was enabled.
+ *   - true -> false: conversation previously joined/enabled Codex, so notify the model
+ *     once that Codex was disabled (auto-cleared when acknowledged via agy-codex-open-status).
+ *   - false -> true -> false (reverted before sending): matches baseline -> no pill.
+ * - While Codex is ON, changing delegation strategy or orchestration note also attaches a
+ *   transient pill that clears on the next tool call.
  */
 export function needsConfigSyncNotice(
   baseline: ConfigSyncSnapshot,
   current: ContextSyncPrefsLike,
 ): boolean {
+  if (Boolean(current.codex_enabled) !== baseline.codex_enabled) return true;
   if (!current.codex_enabled) return false;
-  if (!baseline.codex_enabled && current.codex_enabled) return true;
   const currentStrategy = current.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
   if (currentStrategy !== baseline.delegation_strategy) return true;
   if ((current.orchestration_note || "").trim() !== baseline.orchestration_note) return true;
@@ -96,7 +101,11 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
       }
       return { kind: "skip_stale" };
     }
-    if (isTempKey && input.prefs.has_session_override) {
+    const tempNeedsMigration =
+      isTempKey &&
+      input.prefs.has_session_override &&
+      (input.prefs.codex_enabled || input.prefs.global_codex_enabled === true);
+    if (tempNeedsMigration) {
       return { kind: "attach", reason: "temp_override", key };
     }
     if (

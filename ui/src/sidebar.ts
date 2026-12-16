@@ -31,6 +31,7 @@ import {
   FROSTED_BASE_CSS,
   installInFlightToolQueue,
   isQuotaFailureRecovered,
+  isQuotaResetPassed,
   normalizeExhaustedBehavior,
   normalizeResetCreditPolicy,
   openExternalLink,
@@ -1106,6 +1107,7 @@ function shouldAutoAttachUnboundSync(): boolean {
   return Boolean(
     prefsLoaded &&
       !currentSessionKey &&
+      prefsData.codex_enabled &&
       telemetryViewMode === "session" &&
       (prefsData.sidebar_default_view === "session" || hasUserToggledView),
   );
@@ -1144,7 +1146,11 @@ function buildUnboundAgyAlertText(agyAlert: NonNullable<ReturnType<AgyAccountsCo
   return ["[AGY Quota Alert | unbound=true]", buildAgyAlertLine(agyAlert).trim()].join("\n");
 }
 
-function buildModelContextText(key: string, p: UserPrefsPayload): string {
+function buildModelContextText(
+  key: string,
+  p: UserPrefsPayload,
+  opts: { includeDisableAck?: boolean } = {},
+): string {
   const maxFiles = p.routing_policy?.track_s?.max_files ?? 2;
   const maxLines = p.routing_policy?.track_s?.max_changed_lines ?? 80;
   const policyVer = p.routing_policy?.policy_version || "v2";
@@ -1208,21 +1214,25 @@ function buildModelContextText(key: string, p: UserPrefsPayload): string {
   const decisionLines = quotaDecisionsCtrl.getContextLines(key);
   const decisionSuffix = decisionLines.length ? `\n${decisionLines.join("\n")}` : "";
   const sessionToolsText = `${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.CODEX_ASK}, ${MCP_TOOLS.CODEX_RUN_TASK}, ${MCP_TOOLS.CODEX_START_TASK}, ${MCP_TOOLS.CODEX_REVIEW}, ${MCP_TOOLS.CODEX_GENERATE_IMAGE}, ${MCP_TOOLS.OPEN_STATUS}, and ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}`;
+  if (!p.codex_enabled && (p.has_session_override || opts.includeDisableAck)) {
+    const ackClause =
+      opts.includeDisableAck && !key.startsWith("conv-")
+        ? ` Call ${MCP_TOOLS.OPEN_STATUS}(session_key="${key}") once at the start of this turn (lightweight local sync, never launches codex.exe) to acknowledge disabling Codex and clear this notice.`
+        : "";
+    const disabledGuidance = agyExhausted
+      ? `This conversation has disabled Codex and AGY Gemini is exhausted.${ackClause} Follow the agy_quota directive above instead of running locally on Gemini. If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`
+      : `This conversation has disabled Codex.${ackClause} Do NOT call any Codex execution tools; complete tasks locally on Antigravity (subject to any agy_quota directive above). If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`;
+    return [
+      `[Codex Session Config | session_key=${key}]`,
+      `codex_enabled=false | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause}${agyLine}${decisionSuffix}`,
+      disabledGuidance,
+    ].join("\n");
+  }
   if (!p.has_session_override) {
     return [
       `[Codex Session Config | session_key=${key}]`,
       `prefs_scope=global | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause}${guardLine}${agyLine}${decisionSuffix}`,
       `This conversation follows AGY-Codex Hub global defaults. Read effective settings via ${MCP_TOOLS.CODEX_LIST_MODELS}(session_key="${key}", policy_only=true). Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
-    ].join("\n");
-  }
-  if (!p.codex_enabled) {
-    const disabledGuidance = agyExhausted
-      ? `This conversation has disabled Codex and AGY Gemini is exhausted. Follow the agy_quota directive above instead of running locally on Gemini. If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`
-      : `This conversation has disabled Codex. Do NOT call any Codex execution tools; complete tasks locally on Antigravity (subject to any agy_quota directive above). If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`;
-    return [
-      `[Codex Session Config | session_key=${key}]`,
-      `codex_enabled=false | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause}${agyLine}${decisionSuffix}`,
-      disabledGuidance,
     ].join("\n");
   }
   const modelSummary =
@@ -1299,7 +1309,9 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
             decision.reason === "unbound_sync"
               ? buildUnboundSyncContextText()
               : decision.key
-                ? buildModelContextText(decision.key, nextPrefs)
+                ? buildModelContextText(decision.key, nextPrefs, {
+                    includeDisableAck: decision.reason === "pending_config" && !nextPrefs.codex_enabled,
+                  })
                 : agyAlert
                   ? buildUnboundAgyAlertText(agyAlert)
                   : "";
@@ -1365,6 +1377,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
     quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
+    global_codex_enabled: typeof src.global_codex_enabled === "boolean" ? src.global_codex_enabled : undefined,
     global_quota_exhausted_behavior:
       src.global_quota_exhausted_behavior === "ask_user" ||
       src.global_quota_exhausted_behavior === "wait_for_reset" ||
@@ -2775,13 +2788,16 @@ function renderState(force = false): void {
     }
     if (
       snapshot.quota &&
-      !quotaData &&
+      (!quotaData || (snapshot.quota.fetched_at ?? 0) > (quotaData.fetched_at ?? 0)) &&
       (!accountPoolData?.active_account_id ||
         !snapshot.quota.account_id ||
         snapshot.quota.account_id === accountPoolData.active_account_id)
     ) {
       quotaData = snapshot.quota;
       renderHeaderPills();
+      if ((activeDrawer === "quota" || activeDrawer === "accounts") && !isEditingDrawer()) {
+        renderDrawer();
+      }
     }
     const activeCalls = snapshot.active_calls || [];
     const historyCalls = snapshot.history || [];
@@ -2806,13 +2822,16 @@ function renderState(force = false): void {
   }
   if (
     snapshot.quota &&
-    !quotaData &&
+    (!quotaData || (snapshot.quota.fetched_at ?? 0) > (quotaData.fetched_at ?? 0)) &&
     (!accountPoolData?.active_account_id ||
       !snapshot.quota.account_id ||
       snapshot.quota.account_id === accountPoolData.active_account_id)
   ) {
     quotaData = snapshot.quota;
     renderHeaderPills();
+    if ((activeDrawer === "quota" || activeDrawer === "accounts") && !isEditingDrawer()) {
+      renderDrawer();
+    }
   }
   const activeCalls = snapshot.active_calls || [];
   const historyCalls = snapshot.history || [];
@@ -2889,10 +2908,15 @@ async function fetchTelemetry(force = true): Promise<void> {
     if (!res?.isError) {
       const data = extractStructuredPayload<TelemetrySnapshot>(res);
       if (data) {
+        const prevActiveCount = snapshot?.active_calls?.length ?? 0;
         syncSessionMetadataFromSnapshot(data);
         snapshot = data;
         loadedOk = true;
         renderState();
+        const nextActiveCount = data.active_calls?.length ?? 0;
+        if (prevActiveCount > 0 && nextActiveCount < prevActiveCount) {
+          void fetchQuota(true);
+        }
       }
     }
   } catch {
@@ -3040,6 +3064,15 @@ async function fetchQuota(force = false): Promise<void> {
       }
       renderHeaderPills();
       renderState(true);
+      const activePoolEntry = accountPoolData?.accounts?.find((a) => a.is_active);
+      if (
+        data.available &&
+        typeof data.fetched_at === "number" &&
+        activePoolEntry &&
+        (!activePoolEntry.last_checked_at || data.fetched_at > activePoolEntry.last_checked_at)
+      ) {
+        void fetchAccountPool();
+      }
       if (prefsData.tibo_monitor_enabled !== false) {
         void fetchTiboStatus(false);
       }
@@ -3316,7 +3349,7 @@ async function savePrefs(
       } else if (options.strategyOnly || options.exhaustedOnly) {
         prefsLoadFailed = false;
         prefsData = normalized;
-        if (normalized.session_key) {
+        if (normalized.session_key && !(normalized.session_key.startsWith("conv-") && !normalized.has_session_override)) {
           hostBoundSessionKey = normalized.session_key;
           saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, normalized.session_key);
           if (!currentSessionKey) {
@@ -3354,7 +3387,7 @@ async function savePrefs(
           : null;
         prefsLoadFailed = false;
         prefsData = normalized;
-        if (normalized.session_key) {
+        if (normalized.session_key && !(normalized.session_key.startsWith("conv-") && !normalized.has_session_override)) {
           hostBoundSessionKey = normalized.session_key;
           saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, normalized.session_key);
           if (!currentSessionKey) {
@@ -4095,11 +4128,9 @@ root.addEventListener("click", async (event) => {
       renderHeaderPills();
       renderDrawer();
       if (nextTab === "quota") {
-        void fetchQuota(false);
-        void fetchAccountPool();
+        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
       } else {
-        void fetchAccountPool();
-        if (prefsData.codex_enabled) void fetchQuota(false);
+        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
       }
     }
     return;
@@ -4120,12 +4151,10 @@ root.addEventListener("click", async (event) => {
       void agyCtrl.fetchOverview(false);
     }
     if (activeDrawer === "accounts") {
-      void fetchAccountPool();
-      if (prefsData.codex_enabled) void fetchQuota(false);
+      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
     }
     if (activeDrawer === "quota") {
-      void fetchQuota(false);
-      void fetchAccountPool();
+      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
     }
     if (activeDrawer === "model") {
       void fetchPrefs(false).then(() => {
@@ -4144,6 +4173,14 @@ root.addEventListener("click", async (event) => {
   if (button.id === "sb-codex-toggle") {
     if (inFlightSessionSave) return;
     const nextEnabled = prefsData.codex_enabled !== true;
+    const globalEnabled = prefsData.global_codex_enabled === true;
+    if (hostBoundSessionKey?.startsWith("conv-") && nextEnabled === globalEnabled) {
+      await savePrefs(
+        { session_key: hostBoundSessionKey, reset_session_override: true },
+        { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
+      );
+      return;
+    }
     const sessionKey = hostBoundSessionKey || generateSessionKey();
     hostBoundSessionKey = sessionKey;
     saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, sessionKey);
@@ -4209,6 +4246,7 @@ root.addEventListener("click", async (event) => {
   if (button.id === "sb-refresh-quota") {
     triggerButtonSpin(button);
     await fetchQuota(true);
+    await fetchAccountPool();
     showToast(t("updated"));
     return;
   }
@@ -4438,12 +4476,10 @@ lifecycleTimers.push(
     renderStatusBanner(true);
   }, 6000),
   window.setInterval(() => {
-    if (!document.hidden && prefsData.codex_enabled) {
-      const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
-      const forceAfterReset = Boolean(resetsAt && Date.now() / 1000 >= resetsAt);
-      void fetchQuota(forceAfterReset);
+    if (!document.hidden) {
+      void fetchQuota(isQuotaResetPassed(quotaData));
     }
-  }, 60000),
+  }, 30000),
   window.setInterval(() => {
     if (!document.hidden && prefsData.tibo_monitor_enabled !== false) {
       void fetchTiboStatus(false);
@@ -4461,6 +4497,7 @@ window.addEventListener("focus", () => {
     if ((hasAppliedDefaultView || prefsLoaded) && telemetryViewMode === "all" && !snapshot) {
       void fetchTelemetry(false);
     }
+    void fetchQuota(isQuotaResetPassed(quotaData));
     if (!isEditingDrawer() && !hasActiveDrawerUnsavedChanges()) void fetchPrefs(false);
   }
 }, { signal: lifecycleAbort.signal });
@@ -4474,10 +4511,7 @@ document.addEventListener("visibilitychange", () => {
     }
     void agyCtrl.fetchOverview(true);
     agyCtrl.syncPolling();
-    if (prefsData.codex_enabled) {
-      const resetsAt = quotaData?.quota_guard?.paused ? quotaData.quota_guard.resets_at : null;
-      void fetchQuota(Boolean(resetsAt && Date.now() / 1000 >= resetsAt));
-    }
+    void fetchQuota(isQuotaResetPassed(quotaData));
     if (prefsData.tibo_monitor_enabled !== false) void fetchTiboStatus(false);
     if (!isEditingDrawer() && !hasActiveDrawerUnsavedChanges()) void fetchPrefs(false);
   } else {

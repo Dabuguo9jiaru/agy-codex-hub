@@ -80,6 +80,7 @@ class TestPreferences(ClientTestCase):
         defaults = {
             **{key: DEFAULT_PREFS[key] for key in fields},
             "primary_model": "gpt-6.2-sol", "effective_mode": "auto",
+            "global_codex_enabled": False,
             "global_quota_exhausted_behavior": "auto_handback",
             "prefs_scope": "global", "session_key": None,
             "has_session_override": False, "session_override_count": 0,
