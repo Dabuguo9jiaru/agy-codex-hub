@@ -5,8 +5,10 @@ import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS, stepKindIcon } from "./icons.js";
 import { renderLightMarkdown } from "./markdown.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import { formatPublicToolName, isCodexAskTool, MCP_TOOLS } from "./tool-names.js";
 import {
   applyThemeFromContext,
+  clampQuotaRaw,
   CODEX_MARK_SVG,
   confirmDialog,
   copyWithFeedback,
@@ -17,11 +19,14 @@ import {
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatQuotaPct,
   formatQuotaWindowTitle,
   formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
+  installInFlightToolQueue,
   isQuotaFailureRecovered,
+  normalizeExhaustedBehavior,
   normalizeResetCreditPolicy,
   openExternalLink,
   openFileInAuxPane,
@@ -247,11 +252,14 @@ body { padding: clamp(10px, 2vw, 20px); }
 .quota-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; }
 .quota-name { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); color: var(--fg-muted); }
 .quota-rem { font-size: var(--fg-fs-lg); font-weight: var(--fg-w-semibold); color: var(--fg-text); }
-.quota-bar { height: 6px; border-radius: 999px; overflow: hidden; background: var(--fg-surface); border: 1px solid var(--fg-border); }
+.quota-bar { height: 6px; border-radius: 999px; overflow: hidden; background: color-mix(in srgb, var(--fg-muted) 18%, transparent); }
 .quota-fill { height: 100%; border-radius: inherit; transition: width 320ms cubic-bezier(.22,1,.36,1); }
-.quota-fill.q-ok { background: var(--fg-bar-1); }
+.quota-fill.q-ok { background: var(--fg-ok); }
 .quota-fill.q-warn { background: var(--fg-warn); }
 .quota-fill.q-err { background: var(--fg-err); }
+.quota-rem.is-ok { color: var(--fg-ok); }
+.quota-rem.is-warn { color: var(--fg-warn); }
+.quota-rem.is-err { color: var(--fg-err); }
 .quota-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .quota-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 
@@ -374,11 +382,14 @@ body.is-timeline-view #history-pager { margin-top: auto; }
   margin-right: auto; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
   color: var(--fg-warn); display: inline-flex; align-items: center; gap: 5px;
 }
+.orch-toggle-cell.is-full { grid-column: 1 / -1; }
 .orch-toggle-cell .orch-seg { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.orch-toggle-cell .orch-seg-btn { padding: 5px 6px; gap: 4px; font-size: var(--fg-fs-xs); white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.orch-toggle-cell .orch-seg.is-3col { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.orch-toggle-cell .orch-seg-btn { padding: 5px 8px; gap: 4px; font-size: var(--fg-fs-xs); white-space: nowrap; min-width: 0; }
+.orch-toggle-cell .orch-seg.is-3col .orch-seg-btn { padding: 6px 6px; white-space: normal; line-height: 1.3; text-align: center; }
 .orch-toggle-cell .orch-desc { font-size: var(--fg-fs-xs); line-height: 1.5; }
 @container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } .orch-grid > .section { height: auto; } }
-@container (max-width: 440px) { .orch-toggle-grid { grid-template-columns: 1fr; } }
+@container (max-width: 560px) { .orch-toggle-grid { grid-template-columns: 1fr; } }
 .acc-sub-tabs {
   display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
   border-radius: 10px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
@@ -505,7 +516,7 @@ type ChartMetric = "calls" | "tokens";
 const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const DEFAULT_PREFS: UserPrefsPayload = {
-  codex_enabled: true,
+  codex_enabled: false,
   delegation_strategy: "balanced",
   mode: "auto",
   manual_model: "gpt-6.2-sol",
@@ -560,7 +571,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
   const src = raw || {};
   const stg = src.auto_effort_by_stage;
   return {
-    codex_enabled: src.codex_enabled !== false,
+    codex_enabled: Boolean(src.codex_enabled),
     delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
     mode: src.mode === "manual" ? "manual" : "auto",
     manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
@@ -576,7 +587,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     auto_check_update: Boolean(src.auto_check_update),
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
-    quota_exhausted_behavior: src.quota_exhausted_behavior === "ask_user" ? "ask_user" : "auto_handback",
+    quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
@@ -627,7 +638,11 @@ let lastRedeemError: string | null = null;
 let selectedCreditId = "";
 let tiboData: TiboMonitorPayload | null = null;
 let tiboChecking = false;
+let tiboPendingRefresh = false;
+let tiboPendingForce = false;
 let accountPoolData: AccountPoolPayload | null = null;
+let accountPoolReqSeq = 0;
+let quotaReqSeq = 0;
 let accountPoolError: string | null = null;
 let accountPoolLoading = false;
 let accountBusy = false;
@@ -650,6 +665,7 @@ let orbInstance: ParticleOrb | null = null;
 let activeOrbPhase: OrbState = "idle";
 
 const app = new App({ name: "AGY-Codex Hub", version: "2.5.0" }, {});
+installInFlightToolQueue(app, 3);
 const agyCtrl = new AgyAccountsController({
   app,
   surface: "dashboard",
@@ -657,15 +673,6 @@ const agyCtrl = new AgyAccountsController({
   isCodexEnabled: () => prefsLoaded && !prefsLoadFailed && prefsData.codex_enabled !== false,
   onStateChange: () => {
     renderDashboardAgyAlert();
-  },
-  onOffloadCodexFirst: async () => {
-    if (!prefsLoaded || prefsLoadFailed || prefsData.codex_enabled === false) return;
-    await saveDashboardPrefs(
-      {
-        delegation_strategy: "codex_first",
-      },
-      { strategyOnly: true, toastOnSuccess: t("agyOffloadSwitchedToast") },
-    );
   },
 });
 const style = document.createElement("style");
@@ -1042,14 +1049,12 @@ function renderDashboardAgyAlert(): void {
       h5: agyAlert.h5 === null ? "—" : `${agyAlert.h5}%`,
       w7: agyAlert.w7 === null ? "—" : `${agyAlert.w7}%`,
     });
-    const showOffload = agyAlert.canOffload && prefsData.delegation_strategy !== "codex_first";
     parts.push(`<div class="dash-agy-alert ${isErr ? "is-err" : ""}" role="status">
       <div class="dash-agy-alert-main">
         <span class="dash-agy-alert-title">${ICONS.bolt}<span>${escapeHtml(title)}</span></span>
         <span class="dash-agy-alert-meta mono tabular">${escapeHtml(metrics)}</span>
       </div>
       <div class="dash-agy-alert-actions">
-        ${showOffload ? `<button type="button" class="btn btn-primary" id="dash-agy-alert-offload" ${agyAlert.offloading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("agyOffloadShortBtn"))}</span></button>` : ""}
         <button type="button" class="btn btn-subtle" id="dash-agy-alert-open">${escapeHtml(t("agyHubOpenAccountsBtn"))}</button>
       </div>
     </div>`);
@@ -1082,10 +1087,11 @@ function renderDashboardAgyAlert(): void {
   }
 }
 
-function miniRingSvg(usedPct: number, toneColor: string): string {
+function miniRingSvg(remainingPct: number, toneColor: string): string {
   const r = 11;
   const c = 2 * Math.PI * r;
-  const offset = c * (1 - usedPct / 100);
+  const clamped = Math.max(0, Math.min(100, remainingPct));
+  const offset = c * (1 - clamped / 100);
   return `<svg class="quota-ring" viewBox="0 0 28 28" aria-hidden="true">
     <circle cx="14" cy="14" r="${r}" fill="none" stroke="var(--fg-border-strong)" stroke-width="2.5" opacity="0.45"/>
     <circle cx="14" cy="14" r="${r}" fill="none" stroke="${toneColor}" stroke-width="2.5"
@@ -1112,22 +1118,20 @@ function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
 
 function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, isWeekly: boolean): string {
   if (!win) return "";
-  const rem = Math.max(0, Math.min(100, win.remaining_percent));
-  const used = Math.max(0, Math.min(100, win.used_percent));
-  const toneClass = used >= 90 ? "q-err" : used >= 70 ? "q-warn" : "q-ok";
-  const toneColor = used >= 90 ? "var(--fg-err)" : used >= 70 ? "var(--fg-warn)" : "var(--fg-bar-1)";
+  const raw = clampQuotaRaw(win.remaining_percent) ?? 0;
+  const remTone = raw <= 0 ? "is-err" : raw <= 15 ? "is-warn" : "is-ok";
+  const ringColor = raw <= 0 ? "var(--fg-err)" : "var(--fg-ok)";
   const resetText = formatResetLabel(win.resets_at, isWeekly);
   return `
     <div class="quota-item">
-      ${miniRingSvg(used, toneColor)}
+      ${miniRingSvg(raw, ringColor)}
       <div class="quota-body">
         <div class="quota-top">
           <span class="quota-name">${escapeHtml(label)}</span>
-          <span class="quota-rem mono tabular">${escapeHtml(t("quotaRemaining", { pct: rem }))}</span>
+          <span class="quota-rem ${remTone} mono tabular">${escapeHtml(t("quotaRemaining", { pct: formatQuotaPct(raw) }))}</span>
         </div>
-        <div class="quota-bar"><div class="quota-fill ${toneClass}" style="width:${used}%"></div></div>
+        <div class="quota-bar"><div class="quota-fill q-ok" style="width:${raw}%"></div></div>
         <div class="quota-foot mono tabular">
-          <span>${escapeHtml(t("quotaUsed", { pct: used }))}</span>
           <span>${escapeHtml(resetText)}</span>
         </div>
       </div>
@@ -1222,8 +1226,6 @@ function syncOrchDraftFromDom(): void {
   if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
   const vr = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value;
   if (vr !== undefined && vr !== "" && Number.isFinite(Number(vr))) draftPrefs.reset_credit_policy.min_reset_credits_reserve = Number(vr);
-  const vg = (document.getElementById("d-guard-5h-pct") as HTMLInputElement | null)?.value;
-  if (vg !== undefined && vg !== "" && Number.isFinite(Number(vg))) draftPrefs.quota_guard_5h_min_remaining_percent = Number(vg);
   const tiboChk = document.getElementById("d-tibo-enable-chk") as HTMLInputElement | null;
   if (tiboChk) draftPrefs.tibo_monitor_enabled = tiboChk.checked;
   const cardSel = document.getElementById("d-credit-select") as HTMLSelectElement | null;
@@ -1236,7 +1238,8 @@ function renderDashboardCodexAccounts(): void {
   if (!host) return;
   host.innerHTML = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
     activeQuota: quotaData,
-    proactiveEarliestReset: Boolean(prefsData.account_proactive_earliest_reset),
+    proactiveEarliestReset: prefsData.account_rotation_enabled !== false,
+    bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
     error: accountPoolError,
     loading: accountPoolLoading,
   });
@@ -1246,7 +1249,6 @@ function isOrchLeftDirty(): boolean {
   if (!prefsLoaded) return false;
   if ((draftPrefs.codex_enabled !== false) !== (prefsData.codex_enabled !== false)) return true;
   if ((draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session")) return true;
-  if (draftPrefs.codex_enabled === false) return false;
   if (draftPrefs.delegation_strategy !== prefsData.delegation_strategy) return true;
   if ((draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback")) return true;
   if (draftPrefs.mode !== prefsData.mode) return true;
@@ -1270,8 +1272,6 @@ function isOrchLeftDirty(): boolean {
 function isOrchRightDirty(): boolean {
   if (!prefsLoaded) return false;
   return (
-    Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) !==
-      Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5) ||
     (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false) ||
     JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy)
   );
@@ -1347,10 +1347,9 @@ function renderOrchestration(): void {
       </div>`;
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
-  const isAskOnLimit = draftPrefs.quota_exhausted_behavior === "ask_user";
   const isEnabled = draftPrefs.codex_enabled !== false;
   const savedEnabled = prefsData.codex_enabled !== false;
-  const savedAskOnLimit = prefsData.quota_exhausted_behavior === "ask_user";
+  const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
   const savedStratLabel =
     prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
   const savedReasoningLabel =
@@ -1366,14 +1365,24 @@ function renderOrchestration(): void {
   const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
   const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
   const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
-  const policyVer = draftPrefs.routing_policy?.policy_version || "v1";
+  const policyVer = draftPrefs.routing_policy?.policy_version || "v2";
+  const balancedRequireBackend = draftPrefs.routing_policy?.strategy_rules?.balanced?.require_backend !== false;
+  const trackGateText =
+    !isCodexFirst && balancedRequireBackend
+      ? t("trackPolicyBalancedGate")
+      : t("trackPolicyCodexFirstGate");
   const enabledDirty = prefsLoaded && isEnabled !== savedEnabled;
   const viewDirty =
     prefsLoaded && (draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session");
   const stratDirty = prefsLoaded && draftPrefs.delegation_strategy !== prefsData.delegation_strategy;
-  const exhaustedDirty =
-    prefsLoaded &&
-    (draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback");
+  const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
+  const exhaustedDirty = prefsLoaded && exhaustedVal !== savedExhaustedVal;
+  const exhaustedDesc =
+    exhaustedVal === "ask_user"
+      ? t("sbExhaustedAskUserDesc")
+      : exhaustedVal === "wait_for_reset"
+        ? t("sbExhaustedWaitResetDesc")
+        : t("sbExhaustedAutoHandbackDesc");
   const leftDirty = isOrchLeftDirty();
   const rightDirty = isOrchRightDirty();
   const pendingTagHtml = `<span class="orch-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
@@ -1401,9 +1410,7 @@ function renderOrchestration(): void {
       </div>
       <p class="orch-desc">${escapeHtml(t("sbDefaultViewHint"))}</p>
     </div>
-    ${
-      isEnabled
-        ? `<div class="orch-toggle-cell ${stratDirty ? "is-dirty" : ""}">
+    <div class="orch-toggle-cell is-full ${stratDirty ? "is-dirty" : ""}">
       <div class="orch-toggle-head">
         <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
         ${stratDirty ? pendingTagHtml : ""}
@@ -1414,19 +1421,18 @@ function renderOrchestration(): void {
       </div>
       <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</p>
     </div>
-    <div class="orch-toggle-cell ${exhaustedDirty ? "is-dirty" : ""}">
+    <div class="orch-toggle-cell is-full ${exhaustedDirty ? "is-dirty" : ""}">
       <div class="orch-toggle-head">
         <div class="orch-subhead">${escapeHtml(t("sbExhaustedBehaviorTitle"))}</div>
         ${exhaustedDirty ? pendingTagHtml : ""}
       </div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${!isAskOnLimit ? "is-active" : ""}" data-orch-exhausted="auto_handback">${activeMark(!isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span></button>
-        <button type="button" class="orch-seg-btn ${isAskOnLimit ? "is-active" : ""}" data-orch-exhausted="ask_user">${activeMark(isAskOnLimit)}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span></button>
+      <div class="orch-seg is-3col" role="group" aria-label="${escapeHtml(t("sbExhaustedBehaviorTitle"))}">
+        <button type="button" class="orch-seg-btn ${exhaustedVal === "auto_handback" ? "is-active" : ""}" data-orch-exhausted="auto_handback">${activeMark(exhaustedVal === "auto_handback")}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span></button>
+        <button type="button" class="orch-seg-btn ${exhaustedVal === "wait_for_reset" ? "is-active" : ""}" data-orch-exhausted="wait_for_reset">${activeMark(exhaustedVal === "wait_for_reset")}<span>${escapeHtml(t("sbExhaustedWaitReset"))}</span></button>
+        <button type="button" class="orch-seg-btn ${exhaustedVal === "ask_user" ? "is-active" : ""}" data-orch-exhausted="ask_user">${activeMark(exhaustedVal === "ask_user")}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span></button>
       </div>
-      <p class="orch-desc">${escapeHtml(isAskOnLimit ? t("sbExhaustedAskUserDesc") : t("sbExhaustedAutoHandbackDesc"))}</p>
-    </div>`
-        : ""
-    }
+      <p class="orch-desc">${escapeHtml(exhaustedDesc)}</p>
+    </div>
   </div>`;
 
   const modelBlockDirty =
@@ -1442,22 +1448,19 @@ function renderOrchestration(): void {
           draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
           Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
           (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()));
-  const guardDirty =
-    prefsLoaded &&
-    Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) !==
-      Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
+  const guardPct = Math.max(0, Math.min(50, Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5)));
   const creditDirty =
     prefsLoaded && JSON.stringify(pol) !== JSON.stringify(prefsData.reset_credit_policy);
   const tiboDirty =
     prefsLoaded && (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false);
 
-  const strategyAndModelHtml = isEnabled
-    ? `
+  const strategyAndModelHtml = `
       <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
         <div style="display:flex;align-items:center;gap:6px;font-weight:var(--fg-w-semibold);font-size:var(--fg-fs-sm);color:var(--fg-text);">
           <span>${escapeHtml(t("trackPolicyTitle"))}</span>
           <span class="pill mono" style="font-size:var(--fg-fs-xs);padding:0 6px;">${escapeHtml(policyVer)}</span>
         </div>
+        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-text);">${escapeHtml(trackGateText)}</div>
         <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
         <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
       </div>
@@ -1471,8 +1474,7 @@ function renderOrchestration(): void {
           <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
         </div>
         ${modelFields}
-      </div>`
-    : "";
+      </div>`;
 
   const globalStatusHtml = `<div class="orch-status-bar">
     <span style="font-weight:600;color:var(--fg-subtle);">${escapeHtml(t("sbStatusGlobalPrefix"))}</span>
@@ -1481,7 +1483,13 @@ function renderOrchestration(): void {
       savedEnabled
         ? `<span class="orch-chip">${escapeHtml(t("sbStatusStrategy", { strategy: savedStratLabel }))}</span>
            <span class="orch-chip">${escapeHtml(savedReasoningLabel)}</span>
-           ${savedAskOnLimit ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedAskChip"))}</span>` : ""}`
+           ${
+             savedExhaustedVal === "ask_user"
+               ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
+               : savedExhaustedVal === "wait_for_reset"
+                 ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedWaitChip"))}</span>`
+                 : ""
+           }`
         : ""
     }
   </div>`;
@@ -1518,17 +1526,31 @@ function renderOrchestration(): void {
       }
       ${
         quotaData?.quota_guard?.paused
-          ? `<div class="guard-banner is-paused" role="status">${escapeHtml(t("sbQuotaGuardPausedBanner", {
-              rem: quotaData.quota_guard.primary_remaining_percent ?? 0,
-              pct: quotaData.quota_guard.threshold_percent ?? 5,
-              reset: quotaData.quota_guard.resets_at_iso || String(quotaData.quota_guard.resets_at || "—"),
-            }))}</div>`
+          ? (() => {
+              const g = quotaData.quota_guard;
+              const disp = g.disposition;
+              const waitingRotation = Boolean(g.can_rotate || disp?.action_required === "wait_rotation");
+              const askUser = disp?.action_required === "ask_user_choice";
+              const bannerText = waitingRotation
+                ? t("sbQuotaGuardRotateReady", { pct: g.threshold_percent ?? 5, next: g.next_available_account || "standby" })
+                : askUser
+                  ? t("sbQuotaGuardAskUserBanner", {
+                      rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
+                      pct: g.threshold_percent ?? 5,
+                      reset: g.resets_at_iso || String(g.resets_at || "—"),
+                    })
+                  : t("sbQuotaGuardPausedBanner", {
+                      rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
+                      pct: g.threshold_percent ?? 5,
+                      reset: g.resets_at_iso || String(g.resets_at || "—"),
+                    });
+              return `<div class="guard-banner is-paused" role="status">${escapeHtml(bannerText)}</div>`;
+            })()
           : ""
       }
       <div class="orch-credit-row">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           <span class="mono tabular" style="font-size:var(--fg-fs-base);font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
-          ${renderTiboSaysBadge(tiboData)}
         </div>
         <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
           <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
@@ -1573,16 +1595,13 @@ function renderOrchestration(): void {
             </div>`
           : ""
       }
-      <div class="orch-setting-block ${guardDirty ? "is-dirty" : ""}">
+      <div class="orch-setting-block">
         <div class="orch-toggle-head">
           <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
-          ${guardDirty ? pendingTagHtml : ""}
+          <span class="pill mono tabular">≤ ${guardPct}%</span>
         </div>
-        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5) }))}</p>
-        <div class="orch-field orch-field-inline">
-          <label for="d-guard-5h-pct">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</label>
-          <input id="d-guard-5h-pct" class="orch-input mono tabular" type="number" min="0" max="50" step="1" value="${Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5)}" />
-        </div>
+        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</p>
+        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</p>
       </div>
       <div class="orch-setting-block ${creditDirty ? "is-dirty" : ""}">
         <div class="orch-toggle-head">
@@ -1607,7 +1626,10 @@ function renderOrchestration(): void {
       <div class="orch-setting-block ${tiboDirty ? "is-dirty" : ""}">
         <div class="orch-toggle-head">
           <div class="orch-subhead">${escapeHtml(t("tiboMonitorTitle"))}</div>
-          ${tiboDirty ? pendingTagHtml : ""}
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            ${draftPrefs.tibo_monitor_enabled !== false ? renderTiboSaysBadge(tiboData) : ""}
+            ${tiboDirty ? pendingTagHtml : ""}
+          </div>
         </div>
         <label class="orch-check">
           <input type="checkbox" id="d-tibo-enable-chk" ${draftPrefs.tibo_monitor_enabled !== false ? "checked" : ""} />
@@ -1618,7 +1640,19 @@ function renderOrchestration(): void {
             ? `${renderTiboInsightsCard(tiboData)}
               ${
                 tiboData?.checked_at
-                  ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(tiboData.ok ? (tiboData.has_alert ? t("tiboAlertTag") : t("tiboNoAlert")) : t("tiboFetchFailed"))}</p>`
+                  ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
+                      tiboData.active_plan && !tiboData.active_plan.dismissed
+                        ? t("tiboAlertTag")
+                        : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
+                          ? t("tiboInferredAlertTag")
+                          : tiboData.unconfirmed_plan
+                            ? t("tiboUnconfirmedNotice")
+                            : tiboData.ok
+                              ? tiboData.scanned_recent_count
+                                ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
+                                : t("tiboNoAlert")
+                              : t("tiboFetchFailed")
+                    )}</p>`
                   : ""
               }
               <div class="controls" style="justify-content:flex-start;">
@@ -1704,7 +1738,7 @@ function renderLive(calls: TelemetryRecord[]): string {
       <article class="call">
         <div class="call-head">
           <div class="controls">
-            <span class="pill pill-run"><span class="dot dot-pulse"></span>${escapeHtml(call.tool)}</span>
+            <span class="pill pill-run"><span class="dot dot-pulse"></span>${escapeHtml(formatPublicToolName(call.tool))}</span>
             ${renderModelBadge(call.model)}${renderEffortPips(call.reasoning_effort)}
           </div>
           <div class="controls mono tabular call-meta">
@@ -2010,13 +2044,18 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
 
 function renderOverview(): void {
   if (!snapshot) return;
+  const activePoolAccId = accountPoolData?.active_account_id;
+  const snapQuota = snapshot.quota;
+  const snapMatchesActive =
+    !activePoolAccId || !snapQuota?.account_id || snapQuota.account_id === activePoolAccId;
   if (
-    snapshot.quota &&
+    snapQuota &&
+    snapMatchesActive &&
     (!quotaData ||
-      snapshot.quota.account_id !== quotaData.account_id ||
-      (snapshot.quota.fetched_at ?? 0) >= (quotaData.fetched_at ?? 0))
+      (quotaData.account_id && activePoolAccId && quotaData.account_id !== activePoolAccId) ||
+      (snapQuota.fetched_at ?? 0) > (quotaData.fetched_at ?? 0))
   ) {
-    quotaData = snapshot.quota;
+    quotaData = snapQuota;
     renderDashboardAgyAlert();
   }
   const { active_calls, stats, defaults } = snapshot;
@@ -2135,7 +2174,7 @@ function getFilteredHistory(): TelemetryRecord[] {
   return snapshot.history.filter((rec) => {
     if (modelFilter && rec.model !== modelFilter) return false;
     if (typeFilter === "task" && !rec.tool.includes("task")) return false;
-    if (typeFilter === "ask" && rec.tool !== "codex_ask") return false;
+    if (typeFilter === "ask" && !isCodexAskTool(rec.tool)) return false;
     if (typeFilter === "failed" && rec.status === "completed") return false;
     if (typeFilter === "files" && !(rec.changed_files && rec.changed_files.length)) return false;
     if (!q) return true;
@@ -2283,7 +2322,7 @@ function renderTimeline(): void {
           <summary>
             <div class="call-head">
               <div class="controls">
-                <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(rec.tool)}</span>
+                <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
                 ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
@@ -2518,7 +2557,7 @@ function setError(message: string): void {
 
 async function fetchTelemetry(): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_get_telemetry", arguments: { limit: 120 } });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: { limit: 120 } });
     const data = extractStructuredPayload<TelemetrySnapshot>(res);
     if (data) {
       snapshot = data;
@@ -2533,7 +2572,7 @@ async function fetchTelemetry(): Promise<void> {
 
 async function fetchHealth(): Promise<void> {
   try {
-    const res = await app.callServerTool({ name: "codex_app_health", arguments: {} });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_HEALTH, arguments: {} });
     const data = extractStructuredPayload<HealthPayload>(res);
     if (data) {
       healthData = data;
@@ -2545,14 +2584,47 @@ async function fetchHealth(): Promise<void> {
   }
 }
 
+let dashQuotaPoolResyncInFlight = false;
+
 async function fetchQuota(force = false): Promise<void> {
+  const reqSeq = ++quotaReqSeq;
   try {
-    const res = await app.callServerTool({ name: "codex_app_quota", arguments: { force } });
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_QUOTA, arguments: { force } });
+    if (reqSeq !== quotaReqSeq) return;
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
+      if (data.rotated_to_account_id && data.rotated_to_account_id !== data.account_id) {
+        quotaData = null;
+        setHtmlIfChanged("overview-quota", "empty", renderQuotaCard());
+        void fetchDashboardAccountPool().then((refreshed) => {
+          if (!refreshed) void fetchQuota(true);
+        });
+        return;
+      }
+      if (
+        accountPoolData?.active_account_id &&
+        data.account_id &&
+        data.account_id !== accountPoolData.active_account_id
+      ) {
+        quotaData = null;
+        setHtmlIfChanged("overview-quota", "empty", renderQuotaCard());
+        if (!dashQuotaPoolResyncInFlight) {
+          dashQuotaPoolResyncInFlight = true;
+          void fetchDashboardAccountPool()
+            .then((refreshed) => {
+              if (!refreshed) return fetchQuota(true);
+            })
+            .finally(() => {
+              dashQuotaPoolResyncInFlight = false;
+            });
+        }
+        return;
+      }
+      dashQuotaPoolResyncInFlight = false;
       quotaData = data;
       setHtmlIfChanged("overview-quota", JSON.stringify(quotaData), renderQuotaCard());
       if (activeTab === "accounts") renderDashboardCodexAccounts();
+      if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
       renderDashboardAgyAlert();
       if (snapshot) updateOrbHero(snapshot);
     }
@@ -2566,11 +2638,11 @@ async function fetchSystem(): Promise<void> {
   await Promise.all([
     fetchHealth(),
     app
-      .callServerTool({ name: "codex_app_models", arguments: {} })
+      .callServerTool({ name: MCP_TOOLS.CODEX_APP_MODELS, arguments: {} })
       .then((res) => { modelsData = extractStructuredPayload<ModelListPayload>(res); })
       .catch(() => {}),
     app
-      .callServerTool({ name: "codex_app_threads", arguments: { action: "list" } })
+      .callServerTool({ name: MCP_TOOLS.CODEX_APP_THREADS, arguments: { action: "list" } })
       .then((res) => { threadsData = extractStructuredPayload<ThreadListPayload>(res); })
       .catch(() => {}),
   ]);
@@ -2699,20 +2771,32 @@ root.addEventListener("click", async (event) => {
     renderDashboardCodexAccounts();
     try {
       const next = !(prefsData.account_rotation_enabled !== false);
-      await saveDashboardPrefs({ account_rotation_enabled: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+      await saveDashboardPrefs(
+        { account_rotation_enabled: next, account_proactive_earliest_reset: next },
+        { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") },
+      );
     } finally {
       accountBusy = false;
       renderDashboardCodexAccounts();
     }
     return;
   }
-  if (button.dataset.codexProactiveToggle === "d") {
-    if (accountBusy || prefsData.account_rotation_enabled === false) return;
+  if (button.dataset.codexBufferSave === "d") {
+    if (accountBusy) return;
+    const input = document.querySelector<HTMLInputElement>('[data-codex-buffer-input="d"]');
+    const rawStr = (input?.value ?? "").trim();
+    const raw = rawStr === "" ? Number.NaN : Number(rawStr);
+    if (!Number.isFinite(raw) || raw < 0 || raw > 50) {
+      showToast(t("agyToastAutoFailed"), true);
+      return;
+    }
     accountBusy = true;
     renderDashboardCodexAccounts();
     try {
-      const next = !Boolean(prefsData.account_proactive_earliest_reset);
-      await saveDashboardPrefs({ account_proactive_earliest_reset: next }, { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") });
+      await saveDashboardPrefs(
+        { quota_guard_5h_min_remaining_percent: raw },
+        { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") },
+      );
     } finally {
       accountBusy = false;
       renderDashboardCodexAccounts();
@@ -2739,7 +2823,7 @@ root.addEventListener("click", async (event) => {
     renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({
-        name: "codex_app_accounts_import",
+        name: MCP_TOOLS.CODEX_APP_ACCOUNTS_IMPORT,
         arguments: { browser_login: true },
       });
       const err = extractToolError(res);
@@ -2748,6 +2832,7 @@ root.addEventListener("click", async (event) => {
       } else {
         const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
         if (data?.pool) {
+          accountPoolReqSeq += 1;
           accountPoolData = data.pool;
           syncDashboardLoginPolling(data.pool);
         }
@@ -2766,11 +2851,12 @@ root.addEventListener("click", async (event) => {
     renderDashboardCodexAccounts();
     try {
       const res = await app.callServerTool({
-        name: "codex_app_accounts_import",
+        name: MCP_TOOLS.CODEX_APP_ACCOUNTS_IMPORT,
         arguments: { cancel_login: true },
       });
       const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
       if (data?.pool) {
+        accountPoolReqSeq += 1;
         accountPoolData = data.pool;
         syncDashboardLoginPolling(data.pool);
       }
@@ -2793,13 +2879,18 @@ root.addEventListener("click", async (event) => {
     accountBusy = true;
     renderDashboardCodexAccounts();
     try {
-      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: "__best__" } });
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_ACCOUNTS_SWITCH, arguments: { account_id: "__best__" } });
       const err = extractToolError(res);
       if (err) {
         showToast(err, true);
       } else {
         const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        accountPoolReqSeq += 1;
+        quotaReqSeq += 1;
         if (data?.pool) accountPoolData = data.pool;
+        if (quotaData?.account_id && data?.pool?.active_account_id && quotaData.account_id !== data.pool.active_account_id) {
+          quotaData = null;
+        }
         showToast(t("accSwitchedBestToast", { label: data?.active_account?.label || "" }));
         await fetchQuota(true);
         await fetchDashboardAccountPool();
@@ -2818,13 +2909,18 @@ root.addEventListener("click", async (event) => {
     accountBusy = true;
     renderDashboardCodexAccounts();
     try {
-      const res = await app.callServerTool({ name: "codex_app_accounts_switch", arguments: { account_id: accId } });
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_ACCOUNTS_SWITCH, arguments: { account_id: accId } });
       const err = extractToolError(res);
       if (err) {
         showToast(err, true);
       } else {
         const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
+        accountPoolReqSeq += 1;
+        quotaReqSeq += 1;
         if (data?.pool) accountPoolData = data.pool;
+        if (quotaData?.account_id && data?.pool?.active_account_id && quotaData.account_id !== data.pool.active_account_id) {
+          quotaData = null;
+        }
         showToast(t("accSwitchedToast", { label: data?.active_account?.label || accId }));
         await fetchQuota(true);
       }
@@ -2842,13 +2938,23 @@ root.addEventListener("click", async (event) => {
     accountBusy = true;
     renderDashboardCodexAccounts();
     try {
-      const res = await app.callServerTool({ name: "codex_app_accounts_remove", arguments: { account_id: accId } });
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_ACCOUNTS_REMOVE, arguments: { account_id: accId } });
       const err = extractToolError(res);
       if (err) showToast(err, true);
       else {
+        const prevActiveId = accountPoolData?.active_account_id;
         const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
-        if (data?.pool) accountPoolData = data.pool;
+        if (data?.pool) {
+          accountPoolReqSeq += 1;
+          accountPoolData = data.pool;
+        }
         showToast(t("accRemovedToast"));
+        const nextActiveId = data?.pool?.active_account_id;
+        if (nextActiveId && (prevActiveId !== nextActiveId || (quotaData?.account_id && quotaData.account_id !== nextActiveId))) {
+          quotaReqSeq += 1;
+          if (quotaData?.account_id && quotaData.account_id !== nextActiveId) quotaData = null;
+          await fetchQuota(true);
+        }
       }
     } catch (err) {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
@@ -2992,7 +3098,7 @@ root.addEventListener("click", async (event) => {
     renderSystem();
     try {
       const res = await app.callServerTool({
-        name: "codex_app_threads",
+        name: MCP_TOOLS.CODEX_APP_THREADS,
         arguments: { action: "prune_archived" },
       });
       const err = extractToolError(res);
@@ -3009,11 +3115,6 @@ root.addEventListener("click", async (event) => {
       pruneThreadsInFlight = false;
       renderSystem();
     }
-    return;
-  }
-  if (button.id === "dash-agy-alert-offload") {
-    await agyCtrl.triggerOffload();
-    renderDashboardAgyAlert();
     return;
   }
   if (button.id === "dash-codex-alert-open") {
@@ -3088,7 +3189,7 @@ root.addEventListener("click", async (event) => {
       renderOrchestration();
       if (!modelsData) void fetchSystem().then(() => renderOrchestration());
       void fetchPrefs();
-      if (!tiboData) void fetchDashboardTiboStatus(false);
+      if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
     }
     return;
   }
@@ -3129,7 +3230,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.orchExhausted) {
     syncOrchDraftFromDom();
-    draftPrefs.quota_exhausted_behavior = button.dataset.orchExhausted === "ask_user" ? "ask_user" : "auto_handback";
+    draftPrefs.quota_exhausted_behavior = normalizeExhaustedBehavior(button.dataset.orchExhausted);
     renderOrchestration();
     return;
   }
@@ -3179,7 +3280,6 @@ root.addEventListener("click", async (event) => {
     if (!prefsLoaded || prefsLoading || prefsLoadFailed) return;
     syncOrchDraftFromDom();
     const pol = draftPrefs.reset_credit_policy;
-    const guardPct = Number(draftPrefs.quota_guard_5h_min_remaining_percent ?? 5);
     const reserve = Number(pol.min_reset_credits_reserve);
     const scenarios = pol.scenarios.map((sc, idx) => ({
       id: sc.id || `sc-${idx + 1}`,
@@ -3200,17 +3300,12 @@ root.addEventListener("click", async (event) => {
           sc.conditions.length > 0 &&
           sc.conditions.every((c) => Number.isFinite(c.value) && c.value >= 0 && c.value <= 1000),
       );
-    if (
-      !validScenarios ||
-      !Number.isFinite(reserve) || reserve < 0 || reserve > 20 ||
-      !Number.isFinite(guardPct) || guardPct < 0 || guardPct > 50
-    ) {
+    if (!validScenarios || !Number.isFinite(reserve) || reserve < 0 || reserve > 20) {
       showToast(t("sbScenarioEmptyErr"));
       return;
     }
     await saveDashboardPrefs(
       {
-        quota_guard_5h_min_remaining_percent: Math.round(guardPct),
         tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
         reset_credit_policy: {
           allow_model_auto_use: Boolean(pol.allow_model_auto_use),
@@ -3225,18 +3320,16 @@ root.addEventListener("click", async (event) => {
   if (button.id === "d-save-model-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
     const sidebarView = draftPrefs.sidebar_default_view === "session" ? "session" : "all";
-    if (!draftPrefs.codex_enabled) {
-      await saveDashboardPrefs({ codex_enabled: false, sidebar_default_view: sidebarView });
-      return;
-    }
+    const enabledVal = draftPrefs.codex_enabled === true;
+    const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await saveDashboardPrefs({
-        codex_enabled: true,
+        codex_enabled: enabledVal,
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
-        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
+        quota_exhausted_behavior: exhaustedBehavior,
         mode: "manual",
         manual_model: m,
         manual_reasoning_effort: e,
@@ -3250,10 +3343,10 @@ root.addEventListener("click", async (event) => {
       const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
       const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
       await saveDashboardPrefs({
-        codex_enabled: true,
+        codex_enabled: enabledVal,
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
-        quota_exhausted_behavior: draftPrefs.quota_exhausted_behavior || "auto_handback",
+        quota_exhausted_behavior: exhaustedBehavior,
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
@@ -3356,7 +3449,7 @@ root.addEventListener("click", async (event) => {
       if (!confirmed) return;
       const liveBtn = document.getElementById("clear") as HTMLButtonElement | null;
       if (liveBtn) liveBtn.disabled = true;
-      const res = await app.callServerTool({ name: "codex_clear_telemetry", arguments: {} });
+      const res = await app.callServerTool({ name: MCP_TOOLS.APP_CLEAR_TELEMETRY, arguments: {} });
       const err = extractToolError(res);
       if (err) {
         showToast(err);
@@ -3401,7 +3494,7 @@ root.addEventListener("click", async (event) => {
         liveBtn.disabled = true;
         triggerButtonSpin(liveBtn);
       }
-      const res = await app.callServerTool({ name: "codex_app_threads", arguments: { action: "reset" } });
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_THREADS, arguments: { action: "reset" } });
       const err = extractToolError(res);
       if (err) {
         showToast(err);
@@ -3429,7 +3522,7 @@ root.addEventListener("click", async (event) => {
     button.textContent = t("cancelling");
     if (snapshot) renderOverview();
     try {
-      const res = await app.callServerTool({ name: "codex_cancel_task", arguments: { job_id: cancelJobId } });
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_CANCEL_TASK, arguments: { job_id: cancelJobId } });
       const err = extractToolError(res);
       if (err) {
         showToast(err);
@@ -3450,7 +3543,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.closeThread) {
     await app.callServerTool({
-      name: "codex_app_threads",
+      name: MCP_TOOLS.CODEX_APP_THREADS,
       arguments: { action: "close", thread_id: button.dataset.closeThread },
     });
     showToast(t("closedThreadToast"));
@@ -3510,9 +3603,16 @@ function scheduleDashTelemetryPoll(): void {
   }, delayMs);
 }
 
+const dashTiboPollTimer = window.setInterval(() => {
+  if (!dashTornDown && !document.hidden && prefsData.tibo_monitor_enabled !== false) {
+    void fetchDashboardTiboStatus(false);
+  }
+}, 30 * 60 * 1000);
+
 app.onteardown = async () => {
   dashTornDown = true;
   agyCtrl.dispose();
+  window.clearInterval(dashTiboPollTimer);
   if (dashTelemetryPollTimer !== null) {
     window.clearTimeout(dashTelemetryPollTimer);
     dashTelemetryPollTimer = null;
@@ -3544,10 +3644,24 @@ app.ontoolresult = (result) => {
   if (data) {
     snapshot = data;
     if (data.account_pool) {
+      const prevPoolAcc = accountPoolData?.active_account_id || null;
+      const nextPoolAcc = data.account_pool.active_account_id || null;
+      const activeChanged =
+        Boolean(nextPoolAcc) &&
+        ((Boolean(prevPoolAcc) && prevPoolAcc !== nextPoolAcc) ||
+          (Boolean(quotaData?.account_id) && quotaData?.account_id !== nextPoolAcc));
+      accountPoolReqSeq += 1;
       accountPoolData = data.account_pool;
       accountPoolError = null;
+      if (activeChanged) {
+        quotaReqSeq += 1;
+        quotaData = null;
+      }
       syncDashboardLoginPolling(data.account_pool);
       if (activeTab === "accounts") renderDashboardCodexAccounts();
+      if (activeChanged) {
+        void fetchQuota(true);
+      }
     }
     renderOverview();
     renderTimeline();
@@ -3577,7 +3691,7 @@ async function checkPluginUpdate(silent = false): Promise<void> {
   confirmUpdateOpen = false;
   renderSystem();
   try {
-    const res = await app.callServerTool({ name: "codex_app_check_update", arguments: { fetch: true } });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_CHECK_UPDATE, arguments: { fetch: true } });
     const data = extractStructuredPayload<UpdateStatusPayload>(res);
     if (data) {
       updateStatus = data;
@@ -3601,7 +3715,7 @@ async function applyPluginUpdate(): Promise<void> {
   applyingUpdate = true;
   renderSystem();
   try {
-    const res = await app.callServerTool({ name: "codex_app_apply_update", arguments: {} });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_APPLY_UPDATE, arguments: {} });
     const data = extractStructuredPayload<UpdateStatusPayload>(res);
     if (data) {
       updateStatus = data;
@@ -3632,7 +3746,7 @@ async function fetchPrefs(): Promise<void> {
   if (activeTab === "orchestration") renderOrchestration();
   try {
     const res = await app.callServerTool({
-      name: "codex_app_get_prefs",
+      name: MCP_TOOLS.APP_GET_PREFS,
       arguments: {},
     });
     if (seq !== prefsReqSeq) return;
@@ -3668,11 +3782,11 @@ async function fetchPrefs(): Promise<void> {
 
 async function saveDashboardPrefs(
   payload: Record<string, unknown>,
-  options: { accountOnly?: boolean; strategyOnly?: boolean; toastOnSuccess?: string } = {},
+  options: { accountOnly?: boolean; strategyOnly?: boolean; exhaustedOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
   try {
-    const res = await app.callServerTool({ name: "codex_app_set_prefs", arguments: payload });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_SET_PREFS, arguments: payload });
     if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
@@ -3697,6 +3811,10 @@ async function saveDashboardPrefs(
         prefsLoadFailed = false;
         prefsData.delegation_strategy = normalized.delegation_strategy;
         draftPrefs.delegation_strategy = normalized.delegation_strategy;
+      } else if (options.exhaustedOnly) {
+        prefsLoadFailed = false;
+        prefsData.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
+        draftPrefs.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
       } else {
         const keepRightDraft = activeTab === "orchestration" && isOrchRightDirty();
         const savedRightDraft = keepRightDraft
@@ -3763,36 +3881,58 @@ function syncDashboardLoginPolling(pool: AccountPoolPayload | null): void {
   }
 }
 
-async function fetchDashboardAccountPool(): Promise<void> {
+async function fetchDashboardAccountPool(): Promise<boolean> {
+  const reqSeq = ++accountPoolReqSeq;
   accountPoolLoading = true;
+  let triggeredQuotaRefresh = false;
   try {
-    const res = await app.callServerTool({ name: "codex_app_accounts_status", arguments: {} });
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_ACCOUNTS_STATUS, arguments: {} });
+    if (reqSeq !== accountPoolReqSeq) return false;
     const toolErr = extractToolError(res);
     if (toolErr) {
       accountPoolError = toolErr;
     } else {
       const data = extractStructuredPayload<AccountPoolPayload>(res);
       if (data) {
+        const prevPoolAcc = accountPoolData?.active_account_id || null;
+        const activeChanged =
+          Boolean(data.active_account_id) &&
+          ((Boolean(prevPoolAcc) && prevPoolAcc !== data.active_account_id) ||
+            (Boolean(quotaData?.account_id) && quotaData?.account_id !== data.active_account_id));
         accountPoolData = data;
         accountPoolError = null;
+        if (activeChanged) {
+          quotaReqSeq += 1;
+          quotaData = null;
+          triggeredQuotaRefresh = true;
+          void fetchQuota(true);
+        }
         syncDashboardLoginPolling(data);
       }
     }
   } catch (err) {
+    if (reqSeq !== accountPoolReqSeq) return false;
     accountPoolError = extractToolError(null, err) || "Unavailable";
   } finally {
-    accountPoolLoading = false;
-    if (activeTab === "accounts") renderDashboardCodexAccounts();
-    renderDashboardAgyAlert();
+    if (reqSeq === accountPoolReqSeq) {
+      accountPoolLoading = false;
+      if (activeTab === "accounts") renderDashboardCodexAccounts();
+      renderDashboardAgyAlert();
+    }
   }
+  return triggeredQuotaRefresh;
 }
 
 async function fetchDashboardTiboStatus(force = false): Promise<void> {
-  if (tiboChecking) return;
+  if (tiboChecking) {
+    tiboPendingRefresh = true;
+    tiboPendingForce = tiboPendingForce || force;
+    return;
+  }
   tiboChecking = true;
   if (activeTab === "orchestration") renderOrchestration();
   try {
-    const res = await app.callServerTool({ name: "codex_app_tibo_status", arguments: { force } });
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_STATUS, arguments: { force } });
     const data = extractStructuredPayload<TiboMonitorPayload>(res);
     if (data) tiboData = data;
   } catch {
@@ -3800,6 +3940,12 @@ async function fetchDashboardTiboStatus(force = false): Promise<void> {
   } finally {
     tiboChecking = false;
     if (activeTab === "orchestration") renderOrchestration();
+    if (tiboPendingRefresh) {
+      const nextForce = tiboPendingForce;
+      tiboPendingRefresh = false;
+      tiboPendingForce = false;
+      void fetchDashboardTiboStatus(nextForce);
+    }
   }
 }
 
@@ -3828,7 +3974,7 @@ async function redeemDashboardResetCredit(): Promise<void> {
     };
     if (selectedCreditId) args.credit_id = selectedCreditId;
     const res = await app.callServerTool({
-      name: "codex_app_consume_reset_credit",
+      name: MCP_TOOLS.CODEX_APP_CONSUME_RESET_CREDIT,
       arguments: args,
     });
     const toolErr = extractToolError(res);
@@ -3843,6 +3989,7 @@ async function redeemDashboardResetCredit(): Promise<void> {
     }
     const data = extractStructuredPayload<ConsumeResetCreditPayload>(res);
     if (data?.quota) {
+      quotaReqSeq += 1;
       quotaData = data.quota;
     } else {
       await fetchQuota(true);
@@ -3902,15 +4049,18 @@ root.addEventListener("change", (event) => {
       void (async () => {
         try {
           const res = await app.callServerTool({
-            name: "codex_app_accounts_remove",
+            name: MCP_TOOLS.CODEX_APP_ACCOUNTS_REMOVE,
             arguments: { account_id: accId, priority: pri },
           });
           const err = extractToolError(res);
           if (err) showToast(err, true);
           else {
             const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
-            if (data?.pool) accountPoolData = data.pool;
-            showToast(t("accRemovedToast"));
+            if (data?.pool) {
+              accountPoolReqSeq += 1;
+              accountPoolData = data.pool;
+            }
+            showToast(t("accPriorityUpdatedToast"));
           }
         } catch (err) {
           showToast(extractToolError(null, err) || t("sbSaveFailed"), true);

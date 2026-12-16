@@ -1,12 +1,14 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
+import { MCP_TOOLS } from "./tool-names.js";
 import {
   confirmDialog,
   copyWithFeedback,
   escapeHtml,
   extractStructuredPayload,
   formatClockTime,
+  formatCompactMonthDayTime,
   openExternalLink,
   showToast,
 } from "./shared.js";
@@ -30,6 +32,11 @@ export interface AgyQuotaWindow {
   remainingPct: number | null;
   resetAtMs: number | null;
   isResetPassed: boolean;
+  projectedNextResetAtMs?: number | null;
+  lastPassedResetAtMs?: number | null;
+  cyclesAdvanced?: number;
+  isProjected?: boolean;
+  needsCalibration?: boolean;
 }
 
 export interface AgyQuotaPool {
@@ -37,6 +44,21 @@ export interface AgyQuotaPool {
   label: string;
   fiveHour: AgyQuotaWindow | null;
   weekly: AgyQuotaWindow | null;
+}
+
+export type AgySwitchGroup =
+  | "active"
+  | "ready"
+  | "assumed_reset"
+  | "tail_fallback"
+  | "five_hour_limited"
+  | "weekly_exhausted"
+  | "unavailable";
+
+export interface AgyDirectRefreshPolicy {
+  eligible: boolean;
+  reason: string;
+  nextEligibleAtMs?: number | null;
 }
 
 export interface AgyAccountItem {
@@ -49,6 +71,9 @@ export interface AgyAccountItem {
   switchBlockReason: AgySwitchBlockReason;
   quotaUpdatedAtMs: number | null;
   pools: AgyQuotaPool[];
+  switchRank?: number;
+  switchGroup?: AgySwitchGroup;
+  directRefreshPolicy?: AgyDirectRefreshPolicy | null;
 }
 
 export interface AgySwitchState {
@@ -82,8 +107,18 @@ export interface AgyAutoSwitchCandidate {
   selectionReason: AgySelectionReason;
 }
 
+export interface AgyAutoSwitchFallbackCandidate extends AgyAutoSwitchCandidate {
+  weeklyRemainingPct: number;
+}
+
+export interface AgyAutoSwitchUpcomingReset {
+  accountId: string;
+  email: string;
+  weeklyResetAtMs: number;
+}
+
 export interface AgyAutoSwitchLastEvent {
-  trigger: "quota_blocked" | "proactive_earliest_reset";
+  trigger: "quota_blocked" | "low_quota_buffer" | "proactive_earliest_reset";
   atMs: number;
   targetEmail: string | null;
   outcome: "restart_scheduled" | "verified" | "blocked" | "failed";
@@ -93,10 +128,13 @@ export interface AgyAutoSwitchLastEvent {
 export interface AgyAutoSwitchState {
   enabled: boolean;
   proactiveEarliestReset: boolean;
+  lowQuotaThresholdPct?: number;
   status: AgyAutoSwitchStatus;
   reasonCode: string | null;
   cooldownUntilMs: number | null;
   nextCandidate: AgyAutoSwitchCandidate | null;
+  fallbackCandidate?: AgyAutoSwitchFallbackCandidate | null;
+  upcomingReset?: AgyAutoSwitchUpcomingReset | null;
   lastEvent: AgyAutoSwitchLastEvent | null;
 }
 
@@ -107,14 +145,25 @@ export interface AgyOffloadAdvice {
   hasEligibleStandby: boolean;
   secondaryPoolUsable: boolean;
   recommendedStrategy: "codex_first" | null;
+  thresholdPct?: number | null;
+  limitingPool?: "gemini" | "secondary" | null;
+  limitingWindow?: "5h" | "weekly" | null;
+  resetsAtMs?: number | null;
+  resetsAtIso?: string | null;
+  secondsUntilReset?: number | null;
+  resumeWaitSec?: number | null;
+  secondaryFiveHourPct?: number | null;
+  secondaryWeeklyPct?: number | null;
 }
 
 export interface AgyOverviewPayload {
   schemaVersion: 1;
+  engineMode?: "native";
   available: boolean;
   unavailableReason: string | null;
   viewerAvailable: boolean;
   viewerError: string | null;
+  viewerVersion?: string | null;
   directBackupQueryEnabled: boolean;
   codexBusy?: boolean;
   active: {
@@ -146,9 +195,17 @@ export interface AgySwitchPayload {
   rollback: "not_needed" | "reported_restored" | "unconfirmed";
 }
 
+export interface AgyRemovePayload {
+  schemaVersion: 1;
+  status: "removed" | "blocked" | "failed";
+  reason: string | null;
+  removedEmail: string | null;
+}
+
 export interface AgySetAutoSwitchPayload {
   schemaVersion: 1;
   autoSwitch: AgyAutoSwitchState;
+  directBackupQueryEnabled?: boolean;
 }
 
 export const AGY_ACCOUNTS_CSS = `
@@ -192,21 +249,79 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-banner-desc { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
 .agy-banner-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .agy-auto-card {
-  display: grid; gap: 8px; padding: 10px 12px;
+  display: grid; gap: 6px; padding: 9px 11px;
   border: 1px solid var(--fg-border); border-radius: var(--fg-radius-sm);
   background: var(--fg-surface-2);
 }
-.agy-auto-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
-.agy-auto-title { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); display: inline-flex; align-items: center; gap: 6px; }
+.agy-auto-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
+.agy-auto-head-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.agy-auto-title { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); display: inline-flex; align-items: center; gap: 5px; }
+.agy-auto-summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  padding-top: 4px; border-top: 1px solid color-mix(in srgb, var(--fg-border) 75%, transparent);
+}
+.agy-auto-chips { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.agy-adv-btn {
+  display: inline-flex; align-items: center; gap: 3px; flex: none;
+  height: 22px; padding: 0 8px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: 11px; font-weight: var(--fg-w-medium);
+  cursor: pointer; transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+.agy-adv-btn:hover { border-color: var(--fg-border-strong); color: var(--fg-text); }
+.agy-adv-btn.is-open {
+  color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface));
+}
+.agy-adv-panel {
+  display: grid; gap: 4px; padding-top: 6px;
+  border-top: 1px solid var(--fg-border);
+}
 .agy-toggle-row {
   display: flex; align-items: center; justify-content: space-between; gap: 10px;
   padding: 6px 0; border-top: 1px solid var(--fg-border);
 }
 .agy-toggle-row.is-disabled { opacity: 0.62; }
 .agy-toggle-row:first-of-type { border-top: 0; padding-top: 2px; }
+.agy-adv-panel .agy-toggle-row:first-child { border-top: 0; padding-top: 2px; }
 .agy-toggle-text { display: grid; gap: 2px; min-width: 0; }
+.agy-toggle-label-row { display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .agy-toggle-label { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); color: var(--fg-text); }
 .agy-toggle-desc { font-size: var(--fg-fs-xs); color: var(--fg-muted); line-height: 1.4; }
+.agy-exhausted-row {
+  display: grid; gap: 6px; padding: 7px 0 2px;
+  border-top: 1px solid var(--fg-border);
+}
+.agy-toggle-head-inline {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+}
+.agy-seg {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 2px;
+  border-radius: 8px; background: var(--fg-surface); border: 1px solid var(--fg-border);
+}
+.agy-seg-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  border: 1px solid transparent; border-radius: 6px; padding: 4px 8px;
+  font-family: var(--fg-sans); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  background: transparent; color: var(--fg-muted); cursor: pointer; white-space: nowrap;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+.agy-seg-btn:hover:not(.is-active):not(:disabled) { color: var(--fg-text); background: var(--fg-surface-2); }
+.agy-seg-btn.is-active {
+  background: color-mix(in srgb, var(--fg-accent) 13%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 44%, transparent);
+  color: var(--fg-accent); font-weight: var(--fg-w-semibold);
+}
+.agy-seg-btn:disabled { opacity: 0.6; cursor: wait; }
+.agy-inline-warn {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  padding: 5px 8px; border-radius: 7px; font-size: var(--fg-fs-xs); color: var(--fg-warn);
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 9%, var(--fg-surface));
+}
+.agy-mini-btn { height: 22px; padding: 0 8px; font-size: 11px; }
+.agy-meta-foot { font-size: 11px; color: var(--fg-subtle); padding-top: 2px; }
 .agy-switch {
   position: relative; flex: none; width: 38px; height: 22px; border-radius: 999px;
   border: 1px solid var(--fg-border-strong);
@@ -223,6 +338,15 @@ export const AGY_ACCOUNTS_CSS = `
   transition: transform 150ms ease;
 }
 .agy-switch[aria-checked="true"] .agy-switch-thumb { transform: translateX(16px); }
+.agy-buffer-controls { display: inline-flex; align-items: center; gap: 5px; flex: none; }
+.agy-buffer-input {
+  width: 54px; height: 25px; padding: 0 6px; border-radius: 7px; text-align: center;
+  border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-text);
+  font-size: var(--fg-fs-xs); font-family: var(--fg-mono);
+}
+.agy-buffer-input:focus { outline: none; border-color: var(--fg-accent); }
+.agy-buffer-unit { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
+.agy-buffer-save { height: 25px; padding: 0 8px; font-size: var(--fg-fs-xs); }
 .agy-auto-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); display: grid; gap: 3px; }
 .agy-grid {
   display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr);
@@ -264,6 +388,7 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-pill.is-warn { color: var(--fg-warn); border-color: color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface)); }
 .agy-pill.is-err { color: var(--fg-err); border-color: color-mix(in srgb, var(--fg-err) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-err) 11%, var(--fg-surface)); }
 .agy-pill.is-accent { color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); }
+.agy-pill.is-rank { font-weight: var(--fg-w-semibold); }
 .agy-quota-box {
   display: grid; gap: 6px; padding: 8px 9px; border-radius: var(--fg-radius-sm);
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
@@ -271,6 +396,11 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-pool-label { font-size: 10px; font-weight: var(--fg-w-semibold); letter-spacing: 0.04em; color: var(--fg-subtle); }
 .agy-win-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
 .agy-win { display: grid; gap: 3px; min-width: 0; }
+.agy-win.is-assumed-reset {
+  padding: 5px 7px; border-radius: var(--fg-radius-sm);
+  border: 1px dashed color-mix(in srgb, var(--fg-ok) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface));
+}
 .agy-win-top { display: flex; justify-content: space-between; align-items: baseline; gap: 4px; font-size: var(--fg-fs-xs); }
 .agy-win-name { color: var(--fg-muted); }
 .agy-win-pct { font-family: var(--fg-mono); font-weight: var(--fg-w-semibold); }
@@ -282,6 +412,7 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-bar-fill.is-warn { background: var(--fg-warn); }
 .agy-bar-fill.is-err { background: var(--fg-err); }
 .agy-win-reset { font-size: 11px; color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.agy-win.is-assumed-reset .agy-win-reset { color: var(--fg-ok); }
 .agy-secondary-strip {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
   padding: 5px 9px; border-radius: var(--fg-radius-sm);
@@ -289,6 +420,12 @@ export const AGY_ACCOUNTS_CSS = `
   font-size: 11px; color: var(--fg-muted);
 }
 .agy-secondary-vals { display: inline-flex; align-items: center; gap: 8px; font-family: var(--fg-mono); }
+.agy-sec-reset {
+  padding: 1px 6px; border-radius: 999px; color: var(--fg-ok);
+  border: 1px dashed color-mix(in srgb, var(--fg-ok) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface));
+  font-weight: var(--fg-w-semibold);
+}
 .agy-card-foot {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px;
   padding-top: 2px;
@@ -301,9 +438,35 @@ export const AGY_ACCOUNTS_CSS = `
 }
 `;
 
-function clampPct(val: number | null | undefined): number | null {
+function rawPct(val: number | null | undefined): number | null {
   if (typeof val !== "number" || !Number.isFinite(val)) return null;
-  return Math.max(0, Math.min(100, Math.round(val)));
+  return Math.max(0, Math.min(100, val));
+}
+
+function formatAgyPct(val: number | null | undefined): string {
+  const raw = rawPct(val);
+  if (raw === null) return "—";
+  if (raw <= 0) return "0";
+  if (raw < 5) {
+    const floored = Math.floor(raw * 100) / 100;
+    return floored <= 0 ? "<0.01" : String(floored);
+  }
+  return String(Math.round(raw));
+}
+
+function clampPct(val: number | null | undefined): number | null {
+  const raw = rawPct(val);
+  if (raw === null) return null;
+  if (raw > 0 && raw < 5) {
+    const floored = Math.floor(raw * 100) / 100;
+    return floored <= 0 ? 0.01 : floored;
+  }
+  return Math.round(raw);
+}
+
+function formatThresholdPct(val: number | null | undefined, fallback = 10): string {
+  const num = typeof val === "number" && Number.isFinite(val) ? Math.max(0, Math.min(50, val)) : fallback;
+  return String(num);
 }
 
 function pctToneClass(pct: number | null): string {
@@ -324,9 +487,17 @@ function formatDurationShort(ms: number): string {
   return zh ? `${remMins} 分钟` : `${remMins}m`;
 }
 
+function isWindowResetPassed(win: AgyQuotaWindow | null | undefined, nowMs = Date.now()): boolean {
+  if (!win) return false;
+  if (typeof win.resetAtMs === "number" && Number.isFinite(win.resetAtMs)) {
+    return win.resetAtMs <= nowMs;
+  }
+  return Boolean(win.isResetPassed);
+}
+
 function formatWindowReset(win: AgyQuotaWindow | null): string {
   if (!win) return t("agyResetUnknown");
-  if (win.isResetPassed) return t("agyResetPassed");
+  if (isWindowResetPassed(win)) return t("agyResetPassed");
   if (typeof win.resetAtMs !== "number" || !Number.isFinite(win.resetAtMs)) return t("agyResetUnknown");
   const diff = win.resetAtMs - Date.now();
   if (diff <= 0) return t("agyResetPassed");
@@ -352,40 +523,84 @@ function isGeminiWeeklyExhausted(acc: AgyAccountItem): boolean {
   const g = getGeminiPool(acc);
   const w = g?.weekly;
   if (!w) return false;
-  const pct = clampPct(w.remainingPct);
-  return pct !== null && pct <= 0 && !w.isResetPassed;
+  const pct = rawPct(w.remainingPct);
+  return pct !== null && pct <= 0 && !isWindowResetPassed(w);
 }
 
-function isGeminiEligible(acc: AgyAccountItem): boolean {
+const AGY_TAIL_WEEKLY_PCT = 5;
+
+function isGeminiTailAccount(acc: AgyAccountItem): boolean {
+  const g = getGeminiPool(acc);
+  const w = g?.weekly;
+  if (!w) return false;
+  return typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) && w.remainingPct > 0 && w.remainingPct < AGY_TAIL_WEEKLY_PCT;
+}
+
+function isGeminiEligible(acc: AgyAccountItem, bufferPct = 10): boolean {
   if (!acc.switchable) return false;
   const g = getGeminiPool(acc);
   const w = g?.weekly;
   if (!w) return false;
-  const wp = clampPct(w.remainingPct);
-  if (wp === null || wp <= 0) return false;
+  const wp = typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null;
+  if (wp === null || wp < AGY_TAIL_WEEKLY_PCT) return false;
   const fh = g?.fiveHour;
   if (fh) {
-    const fp = clampPct(fh.remainingPct);
-    if (fp !== null && fp <= 0 && !(typeof fh.resetAtMs === "number" && fh.resetAtMs <= Date.now())) {
+    const fp = typeof fh.remainingPct === "number" && Number.isFinite(fh.remainingPct) ? fh.remainingPct : null;
+    if (fp !== null && fp <= bufferPct && !isWindowResetPassed(fh)) {
       return false;
     }
   }
   return true;
 }
 
-function sortAccounts(accounts: AgyAccountItem[]): AgyAccountItem[] {
+function sortAccounts(accounts: AgyAccountItem[], bufferPct = 10): AgyAccountItem[] {
+  // Prefer backend canonical switchRank when present so UI order always matches real switch order.
+  if (accounts.length > 0 && accounts.every((a) => typeof a.switchRank === "number" && Number.isFinite(a.switchRank))) {
+    return [...accounts].sort((a, b) => {
+      const aActive = a.isActive ? 0 : 1;
+      const bActive = b.isActive ? 0 : 1;
+      if (aActive !== bActive) return aActive - bActive;
+      const aUnavail = !a.isActive && !a.switchable ? 1 : 0;
+      const bUnavail = !b.isActive && !b.switchable ? 1 : 0;
+      if (aUnavail !== bUnavail) return aUnavail - bUnavail;
+      return (a.switchRank as number) - (b.switchRank as number);
+    });
+  }
   const now = Date.now();
   const rankBucket = (acc: AgyAccountItem): number => {
     if (acc.isActive) return 0;
-    if (isGeminiEligible(acc)) return 1;
-    if (acc.switchable) return 2;
-    return 3;
+    if (!acc.switchable) return 6;
+    const g = getGeminiPool(acc);
+    const w = g?.weekly;
+    const fh = g?.fiveHour;
+    const wPassed = isWindowResetPassed(w, now);
+    const fhPassed = isWindowResetPassed(fh, now);
+    const hp = typeof fh?.remainingPct === "number" && Number.isFinite(fh.remainingPct) ? fh.remainingPct : null;
+    if (wPassed) {
+      const eff5h = fhPassed || typeof fh?.resetAtMs !== "number" ? 100 : (hp ?? 100);
+      return eff5h <= bufferPct && !fhPassed ? 4 : 2;
+    }
+    const wp = typeof w?.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null;
+    if (wp === null || hp === null) return 6;
+    const eff5h = fhPassed ? 100 : hp;
+    if (wp <= 0) return 5;
+    if (wp < AGY_TAIL_WEEKLY_PCT) return eff5h > bufferPct ? 3 : 4;
+    if (eff5h <= bufferPct) return 4;
+    return 1;
   };
-  const futureReset = (win: AgyQuotaWindow | null | undefined): number => {
+  const futureReset = (win: AgyQuotaWindow | null | undefined, allowProjected = false): number => {
+    if (allowProjected && win?.isProjected === true && typeof win.projectedNextResetAtMs === "number" && Number.isFinite(win.projectedNextResetAtMs) && win.projectedNextResetAtMs > now) {
+      return win.projectedNextResetAtMs;
+    }
     if (!win || typeof win.resetAtMs !== "number" || !Number.isFinite(win.resetAtMs) || win.resetAtMs <= now) {
       return Number.POSITIVE_INFINITY;
     }
     return win.resetAtMs;
+  };
+  const eff5h = (acc: AgyAccountItem): number => {
+    const fh = getGeminiPool(acc)?.fiveHour;
+    if (isWindowResetPassed(fh, now) || typeof fh?.resetAtMs !== "number") return 100;
+    return typeof fh.remainingPct === "number" && Number.isFinite(fh.remainingPct) ? fh.remainingPct : -1;
   };
   return [...accounts].sort((a, b) => {
     const ba = rankBucket(a);
@@ -393,6 +608,33 @@ function sortAccounts(accounts: AgyAccountItem[]): AgyAccountItem[] {
     if (ba !== bb) return ba - bb;
     const ga = getGeminiPool(a);
     const gb = getGeminiPool(b);
+    if (ba === 4) {
+      const fa = futureReset(ga?.fiveHour);
+      const fb = futureReset(gb?.fiveHour);
+      if (fa !== fb) return fa - fb;
+      const wa = futureReset(ga?.weekly, true);
+      const wb = futureReset(gb?.weekly, true);
+      if (wa !== wb) return wa - wb;
+      const eha = eff5h(a);
+      const ehb = eff5h(b);
+      if (eha !== ehb) return ehb - eha;
+      return a.accountId.localeCompare(b.accountId);
+    }
+    if (ba === 2) {
+      const wa = futureReset(ga?.weekly, true);
+      const wb = futureReset(gb?.weekly, true);
+      if (wa !== wb) return wa - wb;
+      const oa = typeof ga?.weekly?.resetAtMs === "number" && Number.isFinite(ga.weekly.resetAtMs) ? ga.weekly.resetAtMs : Number.POSITIVE_INFINITY;
+      const ob = typeof gb?.weekly?.resetAtMs === "number" && Number.isFinite(gb.weekly.resetAtMs) ? gb.weekly.resetAtMs : Number.POSITIVE_INFINITY;
+      if (oa !== ob) return oa - ob;
+      const fa = futureReset(ga?.fiveHour);
+      const fb = futureReset(gb?.fiveHour);
+      if (fa !== fb) return fa - fb;
+      const eha = eff5h(a);
+      const ehb = eff5h(b);
+      if (eha !== ehb) return ehb - eha;
+      return a.accountId.localeCompare(b.accountId);
+    }
     const wa = futureReset(ga?.weekly);
     const wb = futureReset(gb?.weekly);
     if (wa !== wb) return wa - wb;
@@ -402,8 +644,44 @@ function sortAccounts(accounts: AgyAccountItem[]): AgyAccountItem[] {
     const wpa = ga?.weekly?.remainingPct ?? -1;
     const wpb = gb?.weekly?.remainingPct ?? -1;
     if (wpa !== wpb) return wpb - wpa;
+    const eha = eff5h(a);
+    const ehb = eff5h(b);
+    if (eha !== ehb) return ehb - eha;
     return a.accountId.localeCompare(b.accountId);
   });
+}
+
+function formatRetryTimeLabel(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms <= 0) return "—";
+  const diff = ms - Date.now();
+  if (diff > 0 && diff < 24 * 3600 * 1000) {
+    return formatDurationShort(diff);
+  }
+  return formatCompactMonthDayTime(ms / 1000) || formatClockTime(ms / 1000);
+}
+
+function directRefreshPolicyTip(acc: AgyAccountItem, directEnabled: boolean): string {
+  const pol = acc.directRefreshPolicy;
+  if (!pol || pol.eligible) {
+    return !acc.isActive && !directEnabled ? t("agyRefreshDirectDisabledTip") : "";
+  }
+  switch (pol.reason) {
+    case "direct_query_disabled":
+      return t("agyRefreshDirectDisabledTip");
+    case "weekly_exhausted_waiting_reset":
+      return t("agyDirectWaitingResetTip", { time: formatRetryTimeLabel(pol.nextEligibleAtMs) });
+    case "weekly_exhausted_unknown_reset":
+      return t("agyDirectWaitingResetUnknownTip");
+    case "cycle_cache_valid":
+      return t("agyDirectCacheValidTip");
+    case "already_calibrated":
+      return t("agyDirectAlreadyCalibratedTip", { time: formatRetryTimeLabel(pol.nextEligibleAtMs) });
+    case "cooldown":
+    case "rate_limited_429":
+      return t("agyDirectCooldownTip", { time: formatRetryTimeLabel(pol.nextEligibleAtMs) });
+    default:
+      return t("agyToastRefreshBlocked");
+  }
 }
 
 function sourceLabel(src: AgyActiveSource): string {
@@ -446,6 +724,60 @@ function eventOutcomeText(outcome: AgyAutoSwitchLastEvent["outcome"]): string {
     case "blocked": return t("agyOutcomeBlocked");
     default: return t("agyOutcomeFailed");
   }
+}
+
+function switchBlockReasonMessage(reason: string | null | undefined): string {
+  switch (reason) {
+    case "restart_pending": return t("agySwitchBlockedRestartPending");
+    case "concurrent_in_flight": return t("agySwitchBlockedConcurrent");
+    case "desktop_executable_not_found": return t("agySwitchBlockedNoDesktop");
+    case "account_suspended": return t("agySwitchBlockedSuspended");
+    case "target_auth_invalid": return t("agySwitchBlockedAuthInvalid");
+    case "missing_target_refresh_token": return t("agySwitchBlockedMissingToken");
+    case "source_account_changed": return t("agySwitchBlockedSourceChanged");
+    case "switch_aborted": return t("agySwitchBlockedAborted");
+    case "switch_lock_busy": return t("agySwitchBlockedLockBusy");
+    case "generation_in_progress": return t("agySwitchBlockedGenInProgress");
+    case "invalid_confirmation_id": return t("agySwitchBlockedInvalidConfirm");
+    case "account_not_found": return t("agySwitchBlockedNotFound");
+    default: return t("agyToastSwitchBlocked");
+  }
+}
+
+const AGY_QUOTA_FRESH_MS = 5 * 60 * 1000;
+
+function getAccountQuotaConfidence(
+  acc: AgyAccountItem,
+  nowMs = Date.now(),
+): { label: string; tip: string; cls: string } | null {
+  const gemini = getGeminiPool(acc);
+  const assumedReset =
+    !acc.isActive &&
+    (isWindowResetPassed(gemini?.weekly, nowMs) || isWindowResetPassed(gemini?.fiveHour, nowMs));
+  if (assumedReset) {
+    return {
+      label: t("agyConfidenceAssumedReset"),
+      tip: t("agyConfidenceAssumedResetTip"),
+      cls: "is-accent",
+    };
+  }
+  const updatedAt = acc.quotaUpdatedAtMs;
+  if (typeof updatedAt === "number" && Number.isFinite(updatedAt) && updatedAt > 0) {
+    const ageMs = nowMs - updatedAt;
+    if (ageMs >= 0 && ageMs <= AGY_QUOTA_FRESH_MS) {
+      return {
+        label: t("agyConfidenceVerified"),
+        tip: t("agyConfidenceVerifiedTip"),
+        cls: "is-ok",
+      };
+    }
+    return {
+      label: t("agyConfidenceCached"),
+      tip: t("agyConfidenceCachedTip"),
+      cls: "is-warn",
+    };
+  }
+  return null;
 }
 
 function autoStatusMeta(auto: AgyAutoSwitchState): { label: string; cls: string } {
@@ -491,7 +823,6 @@ export interface AgyControllerOptions {
   isVisible: () => boolean;
   onStateChange?: () => void;
   isCodexEnabled?: () => boolean;
-  onOffloadCodexFirst?: () => Promise<void> | void;
 }
 
 export class AgyAccountsController {
@@ -500,7 +831,6 @@ export class AgyAccountsController {
   private readonly isVisible: () => boolean;
   private readonly onStateChange?: () => void;
   private readonly isCodexEnabled?: () => boolean;
-  private readonly onOffloadCodexFirst?: () => Promise<void> | void;
 
   public overview: AgyOverviewPayload | null = null;
   public loading = false;
@@ -509,12 +839,14 @@ export class AgyAccountsController {
   private hostEl: HTMLElement | null = null;
   private lastHtml = "";
   private pollTimer: number | null = null;
-  private inFlightOverview = false;
+  private inFlightOverviewPromise: Promise<boolean> | null = null;
+  private overviewReqSeq = 0;
   private refreshingAll = false;
   private busyAccountId: string | null = null;
   private switchingAccountId: string | null = null;
   private autoSwitchSaving = false;
-  private offloading = false;
+  private showAddGuide = false;
+  private showAdvanced = false;
   private lastSwitchHandoff: { targetEmail: string | null; handoffUrl: string | null } | null = null;
   private pollErrorCount = 0;
   private disposed = false;
@@ -525,7 +857,6 @@ export class AgyAccountsController {
     this.isVisible = options.isVisible;
     this.onStateChange = options.onStateChange;
     this.isCodexEnabled = options.isCodexEnabled;
-    this.onOffloadCodexFirst = options.onOffloadCodexFirst;
   }
 
   public mount(container: HTMLElement | null): void {
@@ -558,7 +889,23 @@ export class AgyAccountsController {
     const pendingRestart = this.overview?.switchState?.status === "restart_pending";
     const visible = this.isVisible();
     const baseMs = pendingRestart ? 3000 : visible ? 5000 : 60000;
-    const delayMs = Math.min(120000, baseMs * Math.pow(2, Math.min(3, this.pollErrorCount)));
+    let delayMs = Math.min(120000, baseMs * Math.pow(2, Math.min(3, this.pollErrorCount)));
+    if (this.pollErrorCount === 0 && this.overview?.accounts?.length) {
+      const nowMs = Date.now();
+      let earliestResetDelay = Number.POSITIVE_INFINITY;
+      for (const acc of this.overview.accounts) {
+        for (const pool of acc.pools) {
+          for (const win of [pool.fiveHour, pool.weekly]) {
+            if (win && typeof win.resetAtMs === "number" && Number.isFinite(win.resetAtMs) && win.resetAtMs > nowMs) {
+              earliestResetDelay = Math.min(earliestResetDelay, win.resetAtMs - nowMs + 4000);
+            }
+          }
+        }
+      }
+      if (Number.isFinite(earliestResetDelay)) {
+        delayMs = Math.min(delayMs, Math.max(1500, earliestResetDelay));
+      }
+    }
     this.pollTimer = window.setTimeout(() => {
       this.pollTimer = null;
       if (this.disposed) return;
@@ -568,56 +915,71 @@ export class AgyAccountsController {
     }, delayMs);
   }
 
-  public async fetchOverview(silent = false): Promise<void> {
-    if (this.disposed || this.inFlightOverview) return;
-    this.inFlightOverview = true;
+  public async fetchOverview(silent = false, options?: { force?: boolean }): Promise<boolean> {
+    if (this.disposed) return false;
+    if (!options?.force && this.inFlightOverviewPromise) {
+      return await this.inFlightOverviewPromise;
+    }
+    const reqSeq = ++this.overviewReqSeq;
     if (!silent && !this.overview) {
       this.loading = true;
       this.render();
     }
-    try {
-      const res = await this.app.callServerTool({
-        name: "codex_app_agy_overview",
-        arguments: { includeAutoSwitch: true },
-      });
-      if (this.disposed) return;
-      if (res?.isError) {
-        this.loadError = true;
-        this.pollErrorCount += 1;
-      } else {
-        const data = extractStructuredPayload<AgyOverviewPayload>(res);
-        if (data && data.schemaVersion === 1) {
-          this.overview = data;
-          this.loadError = false;
-          this.pollErrorCount = 0;
-          if (
-            data.switchState?.status === "failed" ||
-            data.switchState?.status === "verified" ||
-            (data.switchState?.status === "idle" &&
-              this.lastSwitchHandoff?.targetEmail &&
-              data.active?.email === this.lastSwitchHandoff.targetEmail)
-          ) {
-            this.lastSwitchHandoff = null;
-          }
+    let runPromise!: Promise<boolean>;
+    runPromise = (async () => {
+      let ok = false;
+      try {
+        const res = await this.app.callServerTool({
+          name: MCP_TOOLS.AGY_APP_OVERVIEW,
+          arguments: { includeAutoSwitch: true },
+        });
+        if (this.disposed || reqSeq !== this.overviewReqSeq) return false;
+        if (res?.isError) {
+          this.loadError = true;
+          this.pollErrorCount += 1;
         } else {
+          const data = extractStructuredPayload<AgyOverviewPayload>(res);
+          if (data && data.schemaVersion === 1) {
+            this.overview = data;
+            this.loadError = false;
+            this.pollErrorCount = 0;
+            ok = true;
+            if (
+              data.switchState?.status === "failed" ||
+              data.switchState?.status === "verified" ||
+              (data.switchState?.status === "idle" &&
+                this.lastSwitchHandoff?.targetEmail &&
+                data.active?.email === this.lastSwitchHandoff.targetEmail)
+            ) {
+              this.lastSwitchHandoff = null;
+            }
+          } else {
+            this.loadError = true;
+            this.pollErrorCount += 1;
+          }
+        }
+      } catch {
+        if (!this.disposed && reqSeq === this.overviewReqSeq) {
           this.loadError = true;
           this.pollErrorCount += 1;
         }
+      } finally {
+        if (this.inFlightOverviewPromise === runPromise) {
+          this.inFlightOverviewPromise = null;
+        }
+        if (reqSeq === this.overviewReqSeq) {
+          this.loading = false;
+          if (!this.disposed) {
+            this.onStateChange?.();
+            this.render();
+            this.syncPolling();
+          }
+        }
       }
-    } catch {
-      if (!this.disposed) {
-        this.loadError = true;
-        this.pollErrorCount += 1;
-      }
-    } finally {
-      this.inFlightOverview = false;
-      this.loading = false;
-      if (!this.disposed) {
-        this.onStateChange?.();
-        this.render();
-        this.syncPolling();
-      }
-    }
+      return ok;
+    })();
+    this.inFlightOverviewPromise = runPromise;
+    return await runPromise;
   }
 
   public async handleClick(button: HTMLButtonElement): Promise<boolean> {
@@ -638,16 +1000,53 @@ export class AgyAccountsController {
       if (accountId) await this.switchAccount(accountId);
       return true;
     }
+    if (action === "toggle-add-guide") {
+      this.showAddGuide = !this.showAddGuide;
+      this.render();
+      return true;
+    }
+    if (action === "toggle-advanced") {
+      this.showAdvanced = !this.showAdvanced;
+      this.render();
+      return true;
+    }
+    if (action === "dismiss-switch-banner") {
+      if (this.autoSwitchSaving) return true;
+      await this.dismissSwitchNotice();
+      return true;
+    }
+    if (action === "remove-account") {
+      const accountId = button.dataset.agyAccountId;
+      if (accountId) await this.removeAccount(accountId);
+      return true;
+    }
     if (action === "toggle-auto") {
       const auto = this.overview?.autoSwitch;
       if (!auto || this.autoSwitchSaving) return true;
       await this.updateAutoSwitch({ enabled: !auto.enabled });
       return true;
     }
-    if (action === "toggle-proactive") {
+    if (action === "toggle-direct-query") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      await this.updateAutoSwitch({ directBackupQueryEnabled: !this.overview.directBackupQueryEnabled });
+      return true;
+    }
+    if (action === "enable-direct-query") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      await this.updateAutoSwitch({ directBackupQueryEnabled: true });
+      return true;
+    }
+    if (action === "save-buffer") {
       const auto = this.overview?.autoSwitch;
-      if (!auto || !auto.enabled || this.autoSwitchSaving) return true;
-      await this.updateAutoSwitch({ proactiveEarliestReset: !auto.proactiveEarliestReset });
+      if (!auto || this.autoSwitchSaving) return true;
+      const input = this.hostEl?.querySelector<HTMLInputElement>("[data-agy-buffer-input]");
+      const rawStr = (input?.value ?? "").trim();
+      const raw = rawStr === "" ? Number.NaN : Number(rawStr);
+      if (!Number.isFinite(raw) || raw < 0 || raw > 50) {
+        showToast(t("agyToastAutoFailed"), true);
+        return true;
+      }
+      await this.updateAutoSwitch({ lowQuotaThresholdPct: raw });
       return true;
     }
     if (action === "open-chooser") {
@@ -664,19 +1063,6 @@ export class AgyAccountsController {
       }
       return true;
     }
-    if (action === "offload-codex-first") {
-      if (!this.onOffloadCodexFirst || this.offloading) return true;
-      if (this.isCodexEnabled && !this.isCodexEnabled()) return true;
-      this.offloading = true;
-      this.render();
-      try {
-        await this.onOffloadCodexFirst();
-      } finally {
-        this.offloading = false;
-        if (!this.disposed) this.render();
-      }
-      return true;
-    }
     return false;
   }
 
@@ -688,19 +1074,63 @@ export class AgyAccountsController {
       await this.fetchOverview(true);
       const ov = this.overview;
       if (ov && ov.available && ov.viewerAvailable) {
-        const targets = ov.accounts.filter((a) => a.isActive || ov.directBackupQueryEnabled);
-        for (const acc of targets) {
+        let updated = 0;
+        let cached = 0;
+        let waiting = 0;
+        let backoff = 0;
+        let failed = 0;
+        let skipped = 0;
+        for (const acc of ov.accounts) {
           if (this.disposed) break;
+          const pol = acc.directRefreshPolicy;
+          if (!acc.isActive) {
+            if (!ov.directBackupQueryEnabled) {
+              if (acc.quotaUpdatedAtMs) cached += 1;
+              else skipped += 1;
+              continue;
+            }
+            if (pol && !pol.eligible) {
+              if (pol.reason === "weekly_exhausted_waiting_reset" || pol.reason === "weekly_exhausted_unknown_reset") {
+                waiting += 1;
+              } else if (pol.reason === "cycle_cache_valid" || pol.reason === "already_calibrated") {
+                cached += 1;
+              } else if (pol.reason === "cooldown" || pol.reason === "rate_limited_429") {
+                backoff += 1;
+              } else {
+                skipped += 1;
+              }
+              continue;
+            }
+          }
           try {
-            await this.app.callServerTool({
-              name: "codex_app_agy_refresh_quota",
+            const res = await this.app.callServerTool({
+              name: MCP_TOOLS.AGY_APP_REFRESH_QUOTA,
               arguments: { accountId: acc.accountId },
             });
+            const data = !res?.isError ? extractStructuredPayload<AgyRefreshPayload>(res) : null;
+            if (!data || data.status === "failed") failed += 1;
+            else if (data.status === "updated") updated += 1;
+            else if (data.status === "unchanged" || data.reason === "cycle_cache_valid" || data.reason === "already_calibrated") cached += 1;
+            else if (data.reason === "weekly_exhausted_waiting_reset" || data.reason === "weekly_exhausted_unknown_reset") waiting += 1;
+            else if (data.status === "backoff" || data.reason === "cooldown") backoff += 1;
+            else skipped += 1;
           } catch {
-            // Continue refreshing remaining accounts safely.
+            failed += 1;
           }
         }
         await this.fetchOverview(true);
+        if (!this.disposed) {
+          const parts: string[] = [];
+          if (updated > 0) parts.push(t("agyRefreshSummaryUpdated", { n: updated }));
+          if (cached > 0) parts.push(t("agyRefreshSummaryCached", { n: cached }));
+          if (waiting > 0) parts.push(t("agyRefreshSummaryWaiting", { n: waiting }));
+          if (backoff > 0) parts.push(t("agyRefreshSummaryBackoff", { n: backoff }));
+          if (failed > 0) parts.push(t("agyRefreshSummaryFailed", { n: failed }));
+          if (skipped > 0) parts.push(t("agyRefreshSummarySkipped", { n: skipped }));
+          if (parts.length > 0) {
+            showToast(t("agyRefreshSummary", { parts: parts.join(" · ") }), failed > 0);
+          }
+        }
       }
     } finally {
       this.refreshingAll = false;
@@ -714,11 +1144,28 @@ export class AgyAccountsController {
     this.render();
     try {
       const res = await this.app.callServerTool({
-        name: "codex_app_agy_refresh_quota",
+        name: MCP_TOOLS.AGY_APP_REFRESH_QUOTA,
         arguments: { accountId },
       });
       if (this.disposed) return;
       const data = !res?.isError ? extractStructuredPayload<AgyRefreshPayload>(res) : null;
+      if (data?.account && this.overview) {
+        this.overviewReqSeq += 1;
+        this.overview = {
+          ...this.overview,
+          accounts: this.overview.accounts.map((acc) =>
+            acc.accountId === data.account?.accountId
+              ? {
+                  ...data.account,
+                  switchRank: data.account.switchRank ?? acc.switchRank,
+                  switchGroup: data.account.switchGroup ?? acc.switchGroup,
+                }
+              : acc,
+          ),
+        };
+        this.onStateChange?.();
+        this.render();
+      }
       if (!data) {
         showToast(t("agyToastRefreshFailed"), true);
       } else if (data.status === "updated") {
@@ -727,12 +1174,24 @@ export class AgyAccountsController {
         showToast(t("agyToastRefreshUnchanged"));
       } else if (data.status === "backoff") {
         showToast(t("agyToastRefreshBackoff"), true);
+      } else if (data.reason === "cooldown") {
+        showToast(t("agyToastRefreshCooldown"));
+      } else if (data.reason === "cycle_cache_valid") {
+        showToast(t("agyToastRefreshCacheValid"));
+      } else if (data.reason === "already_calibrated") {
+        showToast(t("agyToastRefreshAlreadyCalibrated"));
+      } else if (data.reason === "weekly_exhausted_waiting_reset") {
+        showToast(t("agyToastRefreshWeeklyExhausted", { time: formatRetryTimeLabel(data.retryAtMs) }));
+      } else if (data.reason === "weekly_exhausted_unknown_reset") {
+        showToast(t("agyToastRefreshWeeklyExhaustedUnknown"));
+      } else if (data.reason === "direct_query_disabled") {
+        showToast(t("agyToastRefreshDirectDisabled"), true);
       } else if (data.status === "blocked" || data.status === "skipped") {
         showToast(t("agyToastRefreshBlocked"), true);
       } else {
         showToast(t("agyToastRefreshFailed"), true);
       }
-      await this.fetchOverview(true);
+      await this.fetchOverview(true, { force: true });
     } catch {
       if (!this.disposed) showToast(t("agyToastRefreshFailed"), true);
     } finally {
@@ -741,26 +1200,105 @@ export class AgyAccountsController {
     }
   }
 
-  private async updateAutoSwitch(patch: { enabled?: boolean; proactiveEarliestReset?: boolean }): Promise<void> {
+  private async dismissSwitchNotice(): Promise<void> {
     if (this.autoSwitchSaving) return;
     this.autoSwitchSaving = true;
     this.render();
     try {
+      await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_SET_AUTO_SWITCH,
+        arguments: { dismissSwitchNotice: true },
+      });
+      if (!this.disposed) {
+        await this.fetchOverview(true, { force: true });
+      }
+    } catch {
+      // Ignore dismiss error cleanly.
+    } finally {
+      this.autoSwitchSaving = false;
+      if (!this.disposed) this.render();
+    }
+  }
+
+  private async removeAccount(accountId: string): Promise<void> {
+    if (this.busyAccountId || this.switchingAccountId) return;
+    const acc = this.overview?.accounts.find((a) => a.accountId === accountId);
+    const email = acc?.email || accountId;
+    const ok = await confirmDialog({
+      title: t("agyRemoveConfirmTitle"),
+      message: t("agyRemoveConfirmMsg", { email }),
+      confirmLabel: t("agyRemoveBtn"),
+      tone: "danger",
+    });
+    if (!ok || this.disposed) return;
+    this.busyAccountId = accountId;
+    this.render();
+    try {
       const res = await this.app.callServerTool({
-        name: "codex_app_agy_set_auto_switch",
+        name: MCP_TOOLS.AGY_APP_REMOVE_ACCOUNT,
+        arguments: { accountId },
+      });
+      if (this.disposed) return;
+      const data = !res?.isError ? extractStructuredPayload<AgyRemovePayload>(res) : null;
+      if (data?.status === "removed") {
+        showToast(t("agyToastRemoved"));
+        await this.fetchOverview(true, { force: true });
+      } else {
+        showToast(t("agyToastRemoveFailed"), true);
+      }
+    } catch {
+      if (!this.disposed) showToast(t("agyToastRemoveFailed"), true);
+    } finally {
+      this.busyAccountId = null;
+      if (!this.disposed) this.render();
+    }
+  }
+
+  private async updateAutoSwitch(patch: {
+    enabled?: boolean;
+    proactiveEarliestReset?: boolean;
+    lowQuotaThresholdPct?: number;
+    directBackupQueryEnabled?: boolean;
+  }): Promise<void> {
+    if (this.autoSwitchSaving) return;
+    this.autoSwitchSaving = true;
+    this.render();
+    let shouldRefreshOverview = false;
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_SET_AUTO_SWITCH,
         arguments: patch,
       });
       if (this.disposed) return;
       const data = !res?.isError ? extractStructuredPayload<AgySetAutoSwitchPayload>(res) : null;
       if (data?.autoSwitch && this.overview) {
-        const persistedOk =
-          data.autoSwitch.status !== "error" &&
-          data.autoSwitch.reasonCode !== "auto_switch_persistence_failed" &&
-          (patch.enabled === undefined || data.autoSwitch.enabled === patch.enabled) &&
-          (patch.proactiveEarliestReset === undefined ||
-            data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset);
+        const hasAutoFields =
+          patch.enabled !== undefined ||
+          patch.proactiveEarliestReset !== undefined ||
+          patch.lowQuotaThresholdPct !== undefined;
+        const directPersistedOk =
+          patch.directBackupQueryEnabled === undefined ||
+          data.directBackupQueryEnabled === patch.directBackupQueryEnabled;
+        const autoPersistedOk =
+          !hasAutoFields ||
+          (data.autoSwitch.status !== "error" &&
+            data.autoSwitch.reasonCode !== "auto_switch_persistence_failed" &&
+            (patch.enabled === undefined || data.autoSwitch.enabled === patch.enabled) &&
+            (patch.proactiveEarliestReset === undefined ||
+              data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset) &&
+            (patch.lowQuotaThresholdPct === undefined ||
+              data.autoSwitch.lowQuotaThresholdPct === patch.lowQuotaThresholdPct));
+        const persistedOk = directPersistedOk && autoPersistedOk;
         if (persistedOk) {
-          this.overview = { ...this.overview, autoSwitch: data.autoSwitch };
+          this.overviewReqSeq += 1;
+          this.overview = {
+            ...this.overview,
+            autoSwitch: data.autoSwitch,
+            ...(typeof data.directBackupQueryEnabled === "boolean"
+              ? { directBackupQueryEnabled: data.directBackupQueryEnabled }
+              : {}),
+          };
+          shouldRefreshOverview = patch.directBackupQueryEnabled === true;
         }
         showToast(persistedOk ? t("agyToastAutoSaved") : t("agyToastAutoFailed"), !persistedOk);
       } else {
@@ -773,6 +1311,9 @@ export class AgyAccountsController {
       if (!this.disposed) {
         this.onStateChange?.();
         this.render();
+        if (shouldRefreshOverview) {
+          void this.fetchOverview(true);
+        }
       }
     }
   }
@@ -784,8 +1325,12 @@ export class AgyAccountsController {
 
     let busyAcked = codexBusyConfirmed;
     if (!busyAcked) {
-      await this.fetchOverview(true);
+      const preflightOk = await this.fetchOverview(true, { force: true });
       if (this.disposed) return;
+      if (!preflightOk) {
+        showToast(t("agyToastSwitchBlocked"), true);
+        return;
+      }
       if (this.overview?.codexBusy) {
         const proceed = await confirmDialog({
           title: t("agyCodexBusyConfirmTitle"),
@@ -805,7 +1350,7 @@ export class AgyAccountsController {
       const args: Record<string, string> = { accountId };
       if (confirmationId) args.confirmationId = confirmationId;
       const res = await this.app.callServerTool({
-        name: "codex_app_agy_switch_account",
+        name: MCP_TOOLS.AGY_APP_SWITCH_ACCOUNT,
         arguments: args,
       });
       if (this.disposed) return;
@@ -825,7 +1370,7 @@ export class AgyAccountsController {
       } else if (data.status === "already_active") {
         showToast(t("agyToastSwitchAlready"));
       } else if (data.status === "blocked") {
-        showToast(t("agyToastSwitchBlocked"), true);
+        showToast(switchBlockReasonMessage(data.reason), true);
       } else {
         showToast(t("agyToastSwitchFailed"), true);
       }
@@ -833,8 +1378,9 @@ export class AgyAccountsController {
       if (!this.disposed) showToast(t("agyToastSwitchFailed"), true);
     } finally {
       this.switchingAccountId = null;
+      this.overviewReqSeq += 1;
       if (!this.disposed) {
-        await this.fetchOverview(true);
+        await this.fetchOverview(true, { force: true });
       }
     }
 
@@ -856,6 +1402,10 @@ export class AgyAccountsController {
     severity: "warn" | "err";
     h5: number | null;
     w7: number | null;
+    thresholdPct: number;
+    limitingWindow: "5h" | "weekly" | null;
+    resetsAtIso: string | null;
+    resumeWaitSec: number | null;
     secondaryPoolUsable: boolean;
     canOffload: boolean;
     offloading: boolean;
@@ -885,44 +1435,75 @@ export class AgyAccountsController {
         : null;
     const isWindowStale = (win: AgyQuotaWindow | null | undefined): boolean => {
       if (!win) return false;
-      if (win.isResetPassed) return true;
-      if (typeof win.resetAtMs === "number" && Number.isFinite(win.resetAtMs) && win.resetAtMs <= nowMs) {
+      if (typeof win.resetAtMs === "number" && Number.isFinite(win.resetAtMs)) {
+        if (win.resetAtMs > nowMs) return false;
         return updatedMs === null || updatedMs < win.resetAtMs;
       }
-      return false;
+      return Boolean(win.isResetPassed);
     };
-    const h5 = clampPct(adv.geminiFiveHourPct);
-    const w7 = clampPct(adv.geminiWeeklyPct);
-    const h5LowFresh = h5 !== null && h5 <= 15 && !isWindowStale(g?.fiveHour);
-    const w7LowFresh = w7 !== null && w7 <= 15 && !isWindowStale(g?.weekly);
+    const threshold =
+      typeof adv.thresholdPct === "number" && Number.isFinite(adv.thresholdPct)
+        ? adv.thresholdPct
+        : 10;
+    const h5Raw = rawPct(adv.geminiFiveHourPct);
+    const w7Raw = rawPct(adv.geminiWeeklyPct);
+    const h5 = clampPct(h5Raw);
+    const w7 = clampPct(w7Raw);
+    const h5LowFresh = h5Raw !== null && h5Raw <= threshold && !isWindowStale(g?.fiveHour);
+    const w7LowFresh = w7Raw !== null && w7Raw <= threshold && !isWindowStale(g?.weekly);
     if (!h5LowFresh && !w7LowFresh) return null;
-    const isExhausted = (h5LowFresh && h5 === 0) || (w7LowFresh && w7 === 0);
+    const isExhausted = (h5LowFresh && h5Raw <= 0) || (w7LowFresh && w7Raw <= 0);
+    const limitingWindow: "5h" | "weekly" | null =
+      adv.limitingWindow === "5h" || adv.limitingWindow === "weekly"
+        ? adv.limitingWindow
+        : w7LowFresh && (!h5LowFresh || (w7Raw !== null && h5Raw !== null && w7Raw <= h5Raw))
+          ? "weekly"
+          : h5LowFresh
+            ? "5h"
+            : null;
+    const fallbackWin = limitingWindow === "weekly" ? g?.weekly : limitingWindow === "5h" ? g?.fiveHour : null;
+    const isSafeResetMs = (val: unknown): val is number =>
+      typeof val === "number" &&
+      Number.isFinite(val) &&
+      val > nowMs &&
+      Math.abs(val) <= 8.64e15 &&
+      !Number.isNaN(new Date(val).getTime());
+    const fallbackResetMs = isSafeResetMs(fallbackWin?.resetAtMs) ? fallbackWin.resetAtMs : null;
+    const resetsAtMs =
+      adv.resetsAtMs === null
+        ? null
+        : isSafeResetMs(adv.resetsAtMs)
+          ? adv.resetsAtMs
+          : fallbackResetMs;
+    const resetsAtIso =
+      adv.resetsAtMs === null
+        ? null
+        : typeof adv.resetsAtIso === "string" && adv.resetsAtIso.trim()
+          ? adv.resetsAtIso.trim()
+          : resetsAtMs !== null
+            ? new Date(resetsAtMs).toISOString()
+            : null;
+    const resumeWaitSec =
+      adv.resetsAtMs === null
+        ? null
+        : typeof adv.resumeWaitSec === "number" && Number.isFinite(adv.resumeWaitSec) && adv.resumeWaitSec >= 30
+          ? Math.round(adv.resumeWaitSec)
+          : resetsAtMs !== null
+            ? Math.max(30, Math.round((resetsAtMs - nowMs) / 1000) + 30)
+            : null;
     return {
       status: isExhausted ? "exhausted_no_standby" : "low_no_standby",
       severity: isExhausted ? "err" : "warn",
       h5,
       w7,
+      thresholdPct: threshold,
+      limitingWindow,
+      resetsAtIso,
+      resumeWaitSec,
       secondaryPoolUsable: Boolean(adv.secondaryPoolUsable),
-      canOffload: Boolean(this.onOffloadCodexFirst && (!this.isCodexEnabled || this.isCodexEnabled())),
-      offloading: this.offloading,
+      canOffload: false,
+      offloading: false,
     };
-  }
-
-  public async triggerOffload(): Promise<void> {
-    if (!this.onOffloadCodexFirst || this.offloading) return;
-    if (this.isCodexEnabled && !this.isCodexEnabled()) return;
-    this.offloading = true;
-    this.onStateChange?.();
-    this.render(true);
-    try {
-      await this.onOffloadCodexFirst();
-    } finally {
-      this.offloading = false;
-      if (!this.disposed) {
-        this.onStateChange?.();
-        this.render(true);
-      }
-    }
   }
 
   public getTopBarSummary(): {
@@ -958,8 +1539,35 @@ export class AgyAccountsController {
     if (!el || this.disposed) return;
     const html = this.buildHtml();
     if (!force && html === this.lastHtml) return;
+    const prevScrollTop = el.scrollTop;
+    const activeInput =
+      document.activeElement instanceof HTMLInputElement &&
+      el.contains(document.activeElement) &&
+      document.activeElement.hasAttribute("data-agy-buffer-input")
+        ? document.activeElement
+        : null;
+    const savedInputValue = activeInput ? activeInput.value : null;
+    const savedSelStart = activeInput ? activeInput.selectionStart : null;
+    const savedSelEnd = activeInput ? activeInput.selectionEnd : null;
     this.lastHtml = html;
     el.innerHTML = html;
+    if (prevScrollTop > 0) {
+      el.scrollTop = prevScrollTop;
+    }
+    if (savedInputValue !== null) {
+      const nextInput = el.querySelector<HTMLInputElement>("[data-agy-buffer-input]");
+      if (nextInput && !nextInput.disabled) {
+        nextInput.value = savedInputValue;
+        nextInput.focus({ preventScroll: true });
+        if (savedSelStart !== null && savedSelEnd !== null) {
+          try {
+            nextInput.setSelectionRange(savedSelStart, savedSelEnd);
+          } catch {
+            // Number inputs may disallow selectionRange on some engines.
+          }
+        }
+      }
+    }
   }
 
   private buildHtml(): string {
@@ -997,14 +1605,20 @@ export class AgyAccountsController {
       </div>`;
     }
 
-    const activeEmail = ov.active?.email;
-    const srcCls = ov.active?.source === "host_live" ? "is-ok" : "";
     const bannerHtml = this.buildSwitchBannerHtml(ov);
     const offloadHtml = this.buildOffloadAdviceHtml(ov);
-    const autoHtml = ov.autoSwitch ? this.buildAutoSwitchHtml(ov.autoSwitch) : "";
-    const sorted = sortAccounts(ov.accounts);
+    const autoHtml = ov.autoSwitch ? this.buildAutoSwitchHtml(ov.autoSwitch, ov) : "";
+    const bufferPct = typeof ov.autoSwitch?.lowQuotaThresholdPct === "number" ? ov.autoSwitch.lowQuotaThresholdPct : 10;
+    const sorted = sortAccounts(ov.accounts, bufferPct);
+    let standbySeq = 0;
     const cardsHtml = sorted.length
-      ? `<div class="agy-grid">${sorted.map((acc) => this.buildAccountCardHtml(acc, ov)).join("")}</div>`
+      ? `<div class="agy-grid">${sorted
+          .map((acc) => {
+            const unavailable = !acc.isActive && (!acc.switchable || acc.switchGroup === "unavailable");
+            const order = acc.isActive || unavailable ? null : ++standbySeq;
+            return this.buildAccountCardHtml(acc, ov, order, unavailable);
+          })
+          .join("")}</div>`
       : `<div class="agy-unavail-box"><span class="muted">${escapeHtml(t("agyEmptyAccounts"))}</span></div>`;
 
     return `<div class="agy-root ${isWide ? "is-wide" : ""}">
@@ -1012,16 +1626,25 @@ export class AgyAccountsController {
         <div class="agy-head-left">
           <div class="agy-head-title-row">
             <span class="agy-head-title">${escapeHtml(t("agyTitle"))}</span>
-            <span class="agy-pill ${srcCls}">${escapeHtml(sourceLabel(ov.active?.source || "none"))}</span>
+            <span class="agy-pill mono tabular">${ov.accounts.length}</span>
             ${ov.codexBusy ? `<span class="agy-pill is-warn">${escapeHtml(t("agyAutoStatusCodexBusy"))}</span>` : ""}
           </div>
-          <div class="agy-head-sub">${escapeHtml(activeEmail ? t("agySubtitle", { email: activeEmail }) : t("agySubtitleNone"))}</div>
         </div>
-        <button type="button" class="btn btn-subtle" data-agy-action="refresh-all" ${this.refreshingAll ? "disabled" : ""}>
-          ${ICONS.refresh}<span>${escapeHtml(this.refreshingAll ? t("agyRefreshing") : t("agyRefreshAll"))}</span>
-        </button>
+        <div class="agy-card-actions">
+          <button type="button" class="btn btn-subtle" data-agy-action="toggle-add-guide">${escapeHtml(t("agyAddBtn"))}</button>
+          <button type="button" class="btn btn-subtle" data-agy-action="refresh-all" ${this.refreshingAll ? "disabled" : ""}>
+            ${ICONS.refresh}<span>${escapeHtml(this.refreshingAll ? t("agyRefreshing") : t("agyRefreshAll"))}</span>
+          </button>
+        </div>
       </div>
-      <div class="agy-iso-hint">${escapeHtml(t("agyCrossIsolationHint"))}</div>
+      ${this.showAddGuide ? `<div class="agy-banner is-info" role="status">
+        <div class="agy-banner-title">${escapeHtml(t("agyAddGuideTitle"))}</div>
+        <div class="agy-banner-desc">${escapeHtml(t("agyAddGuideDesc"))}</div>
+        <div class="agy-banner-actions">
+          <button type="button" class="btn btn-primary" data-agy-action="open-chooser" data-agy-url="https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fantigravity.google.com%2F">${ICONS.externalLink}<span>${escapeHtml(t("agyAddGuideOpenGoogle"))}</span></button>
+          <button type="button" class="btn btn-subtle" data-agy-action="toggle-add-guide">${escapeHtml(t("agyAddGuideDone"))}</button>
+        </div>
+      </div>` : ""}
       ${bannerHtml}
       ${offloadHtml}
       ${autoHtml}
@@ -1045,33 +1668,38 @@ export class AgyAccountsController {
     const secondaryTip = adv.secondaryPoolUsable
       ? `<div class="agy-banner-desc">${escapeHtml(t("agyOffloadSecondaryHint"))}</div>`
       : "";
-    const codexAvailable = !this.isCodexEnabled || this.isCodexEnabled();
-    const btnHtml =
-      this.onOffloadCodexFirst && codexAvailable
-        ? `<div class="agy-banner-actions">
-            <button type="button" class="btn btn-primary" data-agy-action="offload-codex-first" ${this.offloading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("agyOffloadBtn"))}</span></button>
-          </div>`
-        : "";
     return `<div class="agy-banner ${isExhausted ? "is-err" : "is-warn"}" role="status">
       <div class="agy-banner-title">${escapeHtml(title)}</div>
       <div class="agy-banner-desc">${escapeHtml(desc)}</div>
       ${secondaryTip}
-      ${btnHtml}
     </div>`;
   }
 
   private buildSwitchBannerHtml(ov: AgyOverviewPayload): string {
     const sw = ov.switchState;
     if (sw.status === "failed") {
-      const desc =
+      const rollbackNote =
         sw.rollback === "reported_restored"
           ? t("agyBannerRollbackRestored")
           : sw.rollback === "unconfirmed"
             ? t("agyBannerRollbackUnconfirmed")
-            : t("agyBannerFailedGeneric");
+            : "";
+      const desc =
+        sw.messageCode === "switch_wrong_account"
+          ? rollbackNote
+            ? `${t("agyBannerWrongAccount")} ${rollbackNote}`
+            : t("agyBannerWrongAccount")
+          : sw.messageCode === "switch_verify_timeout"
+            ? rollbackNote
+              ? `${t("agyBannerVerifyTimeout")} ${rollbackNote}`
+              : t("agyBannerVerifyTimeout")
+            : rollbackNote || t("agyBannerFailedGeneric");
       return `<div class="agy-banner is-err" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerFailedTitle"))}</div>
         <div class="agy-banner-desc">${escapeHtml(desc)}</div>
+        <div class="agy-banner-actions">
+          <button type="button" class="btn btn-subtle" data-agy-action="dismiss-switch-banner" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyDismissBannerBtn"))}</button>
+        </div>
       </div>`;
     }
     if (sw.status === "restart_pending" || this.lastSwitchHandoff) {
@@ -1096,25 +1724,78 @@ export class AgyAccountsController {
       return `<div class="agy-banner is-ok" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerVerifiedTitle", { email: sw.targetEmail }))}</div>
         <div class="agy-banner-desc">${escapeHtml(t("agyBannerVerifiedDesc"))}</div>
+        <div class="agy-banner-actions">
+          <button type="button" class="btn btn-subtle" data-agy-action="dismiss-switch-banner" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyDismissBannerBtn"))}</button>
+        </div>
       </div>`;
     }
     return "";
   }
 
-  private buildAutoSwitchHtml(auto: AgyAutoSwitchState): string {
+  private buildAutoSwitchHtml(auto: AgyAutoSwitchState, ov: AgyOverviewPayload): string {
     const status = autoStatusMeta(auto);
     const metaLines: string[] = [];
-    if (auto.reasonCode === "viewer_auto_switch_enabled") {
-      metaLines.push(`<div class="agy-banner is-warn">${escapeHtml(t("agyAutoYieldBanner"))}</div>`);
-    } else if (auto.reasonCode === "deferred_codex_busy") {
-      metaLines.push(`<div class="agy-banner is-warn">${escapeHtml(t("agyAutoCodexBusyBanner"))}</div>`);
-    }
+    const reasonBanner = (code: string | null): { tone: "warn" | "err" | "info"; text: string } | null => {
+      switch (code) {
+        case "viewer_auto_switch_enabled":
+          return { tone: "warn", text: t("agyAutoYieldBanner") };
+        case "deferred_codex_busy":
+          return { tone: "warn", text: t("agyAutoCodexBusyBanner") };
+        case "candidate_quota_stale":
+          return { tone: "warn", text: t("agyAutoReasonStale") };
+        case "active_account_missing_credential":
+          return { tone: "err", text: t("agyAutoReasonMissingCred") };
+        case "active_host_unavailable":
+          return { tone: "warn", text: t("agyAutoReasonHostUnavail") };
+        case "language_server_unavailable":
+          return { tone: "warn", text: t("agyAutoReasonLsUnavail") };
+        case "generation_in_progress":
+          return { tone: "info", text: t("agyAutoReasonGenInProgress") };
+        case "idle_required":
+          return { tone: "info", text: t("agyAutoReasonIdleRequired") };
+        case "idle_unverified":
+          return { tone: "warn", text: t("agyAutoReasonIdleUnverified") };
+        case "quota_block_unconfirmed":
+          return { tone: "info", text: t("agyAutoReasonUnconfirmed") };
+        case "low_quota_buffer":
+          return { tone: "info", text: t("agyAutoReasonBuffer") };
+        case "only_tail_fallback":
+          return { tone: "warn", text: t("agyAutoReasonTailOnly") };
+        case "auto_switch_persistence_failed":
+          return { tone: "err", text: t("agyAutoReasonPersistFailed") };
+        default:
+          return null;
+      }
+    };
+    const banner = reasonBanner(auto.reasonCode);
+    const alertBannerHtml = banner ? `<div class="agy-banner is-${banner.tone}">${escapeHtml(banner.text)}</div>` : "";
     if (auto.nextCandidate) {
+      const candAcc = ov.accounts.find(
+        (a) =>
+          a.accountId === auto.nextCandidate?.accountId ||
+          a.email.toLowerCase() === auto.nextCandidate?.email.toLowerCase(),
+      );
+      const candConf = candAcc ? getAccountQuotaConfidence(candAcc) : null;
+      const candConfBadge = candConf
+        ? ` <span class="agy-pill ${candConf.cls}" title="${escapeHtml(candConf.tip)}">${escapeHtml(candConf.label)}</span>`
+        : "";
       metaLines.push(
-        `<div>${escapeHtml(t("agyAutoNextCandidate", { email: auto.nextCandidate.email, reason: selectionReasonText(auto.nextCandidate.selectionReason) }))}</div>`,
+        `<div>${escapeHtml(t("agyAutoNextCandidate", { email: auto.nextCandidate.email, reason: selectionReasonText(auto.nextCandidate.selectionReason) }))}${candConfBadge}</div>`,
       );
     } else if (auto.enabled && auto.reasonCode !== "viewer_auto_switch_enabled") {
-      metaLines.push(`<div>${escapeHtml(t("agyAutoNoCandidate"))}</div>`);
+      metaLines.push(`<div>${escapeHtml(t("agyAutoNoNormalCandidate"))}</div>`);
+    }
+    if (auto.upcomingReset && typeof auto.upcomingReset.weeklyResetAtMs === "number") {
+      const diffMs = Math.max(0, auto.upcomingReset.weeklyResetAtMs - Date.now());
+      metaLines.push(
+        `<div>${escapeHtml(t("agyAutoUpcomingReset", { email: auto.upcomingReset.email, time: formatDurationShort(diffMs) }))}</div>`,
+      );
+    }
+    if (auto.fallbackCandidate) {
+      const fbPct = formatAgyPct(auto.fallbackCandidate.weeklyRemainingPct);
+      metaLines.push(
+        `<div>${escapeHtml(t("agyAutoFallbackCandidate", { email: auto.fallbackCandidate.email, pct: fbPct }))}</div>`,
+      );
     }
     if (auto.status === "cooldown" && typeof auto.cooldownUntilMs === "number") {
       metaLines.push(`<div>${escapeHtml(t("agyAutoCooldownUntil", { time: formatClockTime(auto.cooldownUntilMs / 1000) }))}</div>`);
@@ -1125,34 +1806,80 @@ export class AgyAccountsController {
       );
     }
 
+    const bufferPct = formatThresholdPct(auto.lowQuotaThresholdPct, 10);
+    const shortCand = auto.nextCandidate?.email ? auto.nextCandidate.email.split("@")[0] || auto.nextCandidate.email : null;
+    const summaryChips: string[] = [
+      `<span class="agy-pill mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>`,
+    ];
+    if (shortCand) {
+      summaryChips.push(
+        `<span class="agy-pill is-accent" title="${escapeHtml(auto.nextCandidate?.email || "")}">${escapeHtml(t("agyAutoNextShort", { name: shortCand }))}</span>`,
+      );
+    } else if (auto.fallbackCandidate) {
+      summaryChips.push(
+        `<span class="agy-pill is-warn" title="${escapeHtml(auto.fallbackCandidate.email)}">${escapeHtml(t("agyTailFallbackBadge"))}</span>`,
+      );
+    }
+
+    const advancedHtml = this.showAdvanced
+      ? `<div class="agy-adv-panel">
+          <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
+            <div class="agy-toggle-text">
+              <span class="agy-toggle-label">${escapeHtml(t("agyAutoBufferLabel"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyAutoBufferDesc"))}</span>
+            </div>
+            <div class="agy-buffer-controls">
+              <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-agy-buffer-input value="${bufferPct}" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""} />
+              <span class="agy-buffer-unit">%</span>
+              <button type="button" class="btn btn-subtle agy-buffer-save" data-agy-action="save-buffer" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
+            </div>
+          </div>
+          <div class="agy-toggle-row">
+            <div class="agy-toggle-text">
+              <div class="agy-toggle-label-row">
+                <span class="agy-toggle-label">${escapeHtml(t("agyDirectQueryLabel"))}</span>
+                <span class="agy-pill is-warn">${escapeHtml(t("agyRiskBadge"))}</span>
+              </div>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyDirectQueryDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${ov.directBackupQueryEnabled}" aria-label="${escapeHtml(t("agyDirectQueryLabel"))}" data-agy-action="toggle-direct-query" ${this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
+          ${metaLines.length ? `<div class="agy-auto-meta">${metaLines.join("")}</div>` : ""}
+          <div class="agy-meta-foot">${escapeHtml(t("agyFooterMetaNote", { source: sourceLabel(ov.active?.source || "none") }))}</div>
+        </div>`
+      : "";
+
     return `<section class="agy-auto-card">
       <div class="agy-auto-head">
-        <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("agyAutoTitle"))}</span></span>
-        <span class="agy-pill ${status.cls}">${escapeHtml(status.label)}</span>
-      </div>
-      <div class="agy-toggle-row">
-        <div class="agy-toggle-text">
-          <span class="agy-toggle-label">${escapeHtml(t("agyAutoEnableLabel"))}</span>
-          <span class="agy-toggle-desc">${escapeHtml(t("agyAutoEnableDesc"))}</span>
+        <div class="agy-auto-head-left">
+          <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("agyAutoTitle"))}</span></span>
+          <span class="agy-pill ${status.cls}">${escapeHtml(status.label)}</span>
         </div>
         <button type="button" class="agy-switch" role="switch" aria-checked="${auto.enabled}" aria-label="${escapeHtml(t("agyAutoEnableLabel"))}" data-agy-action="toggle-auto" ${this.autoSwitchSaving ? "disabled" : ""}>
           <span class="agy-switch-thumb"></span>
         </button>
       </div>
-      <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
-        <div class="agy-toggle-text">
-          <span class="agy-toggle-label">${escapeHtml(t("agyAutoProactiveLabel"))}</span>
-          <span class="agy-toggle-desc">${escapeHtml(t("agyAutoProactiveDesc"))}</span>
-        </div>
-        <button type="button" class="agy-switch" role="switch" aria-checked="${auto.proactiveEarliestReset}" aria-label="${escapeHtml(t("agyAutoProactiveLabel"))}" data-agy-action="toggle-proactive" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>
-          <span class="agy-switch-thumb"></span>
+      <div class="agy-toggle-desc">${escapeHtml(t("agyAutoEnableDesc", { pct: bufferPct }))}</div>
+      ${alertBannerHtml}
+      <div class="agy-auto-summary">
+        <div class="agy-auto-chips">${summaryChips.join("")}</div>
+        <button type="button" class="agy-adv-btn ${this.showAdvanced ? "is-open" : ""}" data-agy-action="toggle-advanced" aria-expanded="${this.showAdvanced}">
+          <span>${escapeHtml(this.showAdvanced ? t("agyAutoAdvancedHide") : t("agyAutoAdvancedBtn"))}</span>
+          <span aria-hidden="true">${this.showAdvanced ? "▴" : "▾"}</span>
         </button>
       </div>
-      ${metaLines.length ? `<div class="agy-auto-meta">${metaLines.join("")}</div>` : ""}
+      ${advancedHtml}
     </section>`;
   }
 
-  private buildAccountCardHtml(acc: AgyAccountItem, ov: AgyOverviewPayload): string {
+  private buildAccountCardHtml(
+    acc: AgyAccountItem,
+    ov: AgyOverviewPayload,
+    switchOrder: number | null,
+    isUnavailableForSwitch: boolean,
+  ): string {
     const gemini = getGeminiPool(acc);
     const secondary = getSecondaryPool(acc, gemini);
     const exhausted = isGeminiWeeklyExhausted(acc);
@@ -1162,36 +1889,49 @@ export class AgyAccountsController {
     const isSwitching = this.switchingAccountId === acc.accountId;
     const restartBlocked = ov.switchState?.status === "restart_pending" || ov.switchState?.rollback === "unconfirmed";
 
-    const renderWin = (label: string, win: AgyQuotaWindow | null | undefined): string => {
-      const pct = clampPct(win?.remainingPct);
-      const tone = pctToneClass(pct);
-      const width = pct === null ? 0 : pct;
-      return `<div class="agy-win">
+    const nowMs = Date.now();
+    const renderWin = (label: string, win: AgyQuotaWindow | null | undefined, allowAssumedReset: boolean): string => {
+      const assumedReset = allowAssumedReset && !acc.isActive && isWindowResetPassed(win, nowMs);
+      const raw = assumedReset ? null : rawPct(win?.remainingPct);
+      const tone = assumedReset ? "is-ok" : pctToneClass(raw);
+      const width = assumedReset ? 0 : (raw === null ? 0 : raw);
+      const pctLabel = assumedReset ? t("agyResetAssumed") : raw === null ? "—" : `${formatAgyPct(raw)}%`;
+      const projectedNext =
+        typeof win?.projectedNextResetAtMs === "number" && Number.isFinite(win.projectedNextResetAtMs) && win.projectedNextResetAtMs > nowMs
+          ? win.projectedNextResetAtMs
+          : null;
+      const resetFooter = assumedReset
+        ? projectedNext !== null
+          ? `<div class="agy-win-reset">${escapeHtml(t("agyResetProjectedNext", { time: formatCompactMonthDayTime(projectedNext / 1000) }))}</div>`
+          : ""
+        : `<div class="agy-win-reset">${escapeHtml(formatWindowReset(win || null))}</div>`;
+      return `<div class="agy-win ${assumedReset ? "is-assumed-reset" : ""}">
         <div class="agy-win-top">
           <span class="agy-win-name">${escapeHtml(label)}</span>
-          <span class="agy-win-pct ${tone} tabular">${pct === null ? "—" : `${pct}%`}</span>
+          <span class="agy-win-pct ${tone} tabular">${escapeHtml(pctLabel)}</span>
         </div>
-        <div class="agy-bar"><div class="agy-bar-fill ${tone}" style="width:${width}%"></div></div>
-        <div class="agy-win-reset">${escapeHtml(formatWindowReset(win || null))}</div>
+        ${assumedReset ? "" : `<div class="agy-bar"><div class="agy-bar-fill ${tone}" style="width:${width}%"></div></div>`}
+        ${resetFooter}
       </div>`;
     };
 
-    const sec5h = clampPct(secondary?.fiveHour?.remainingPct);
-    const secW = clampPct(secondary?.weekly?.remainingPct);
+    const sec5hAssumed = !acc.isActive && isWindowResetPassed(secondary?.fiveHour, nowMs);
+    const sec5hRaw = rawPct(secondary?.fiveHour?.remainingPct);
+    const secWRaw = rawPct(secondary?.weekly?.remainingPct);
     const secondaryHtml = secondary
       ? `<div class="agy-secondary-strip">
           <span class="agy-pool-label">${escapeHtml(t("agyPoolSecondary"))}</span>
           <span class="agy-secondary-vals tabular">
-            <span>5H ${sec5h === null ? "—" : `${sec5h}%`}</span>
+            <span class="${sec5hAssumed ? "agy-sec-reset" : ""}">5H ${escapeHtml(sec5hAssumed ? t("agyResetAssumed") : sec5hRaw === null ? "—" : `${formatAgyPct(sec5hRaw)}%`)}</span>
             <span>·</span>
-            <span>7D ${secW === null ? "—" : `${secW}%`}</span>
+            <span>7D ${escapeHtml(secWRaw === null ? "—" : `${formatAgyPct(secWRaw)}%`)}</span>
           </span>
         </div>`
       : "";
 
     let actionBtn = "";
     if (acc.isActive) {
-      actionBtn = `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>`;
+      actionBtn = "";
     } else if (!acc.switchable) {
       const blockText =
         acc.switchBlockReason === "missing_refresh_token"
@@ -1208,15 +1948,51 @@ export class AgyAccountsController {
       actionBtn = `<button type="button" class="${btnCls}" data-agy-action="switch" data-agy-account-id="${escapeHtml(acc.accountId)}" ${isBusy || restartBlocked || Boolean(this.switchingAccountId) ? "disabled" : ""}>${escapeHtml(btnText)}</button>`;
     }
 
+    const isNextCand =
+      !acc.isActive &&
+      Boolean(
+        ov.autoSwitch?.nextCandidate &&
+          (ov.autoSwitch.nextCandidate.accountId === acc.accountId ||
+            ov.autoSwitch.nextCandidate.email.toLowerCase() === acc.email.toLowerCase()),
+      );
+    const confidence = getAccountQuotaConfidence(acc, nowMs);
+    const refreshTip = directRefreshPolicyTip(acc, ov.directBackupQueryEnabled);
+    const weeklyExhaustedPaused =
+      !acc.isActive &&
+      (acc.directRefreshPolicy?.reason === "weekly_exhausted_waiting_reset" ||
+        acc.directRefreshPolicy?.reason === "weekly_exhausted_unknown_reset" ||
+        exhausted);
+    const updatedText = weeklyExhaustedPaused
+      ? `${formatUpdatedAge(acc.quotaUpdatedAtMs)} · ${t("agyDirectPausedExhausted")}`
+      : formatUpdatedAge(acc.quotaUpdatedAtMs);
+    const updatedHintId = `agy-upd-${acc.accountId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+
+    const isTail = !acc.isActive && !exhausted && (acc.switchGroup === "tail_fallback" || isGeminiTailAccount(acc));
+    let orderPillHtml = "";
+    if (!acc.isActive) {
+      if (isUnavailableForSwitch || switchOrder === null) {
+        orderPillHtml = `<span class="agy-pill is-rank" title="${escapeHtml(t("agySwitchOrderUnavailableTip"))}">${escapeHtml(t("agySwitchOrderUnavailable"))}</span>`;
+      } else if (isNextCand) {
+        orderPillHtml = `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: switchOrder }))}</span>`;
+      } else if (isTail) {
+        orderPillHtml = `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderFallbackTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderFallback", { n: switchOrder }))}</span>`;
+      } else {
+        const isEligibleTier = acc.switchGroup === "ready" || acc.switchGroup === "assumed_reset";
+        const toneCls = isEligibleTier ? "is-accent" : "";
+        orderPillHtml = `<span class="agy-pill ${toneCls} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: switchOrder }))}</span>`;
+      }
+    }
+
     return `<article class="agy-card ${acc.isActive ? "is-active" : ""}" data-agy-account="${escapeHtml(acc.accountId)}">
       <div class="agy-card-head">
         <div class="agy-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
         <div class="agy-card-ident">
           <div class="agy-card-name-row">
             <span class="agy-card-name">${escapeHtml(displayName)}</span>
+            ${acc.isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : orderPillHtml}
             ${acc.tierLabel ? `<span class="agy-pill is-accent">${escapeHtml(acc.tierLabel)}</span>` : ""}
-            ${acc.isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : ""}
-            ${!acc.isActive && exhausted ? `<span class="agy-pill is-err">${escapeHtml(t("agyWeeklyExhaustedBadge"))}</span>` : ""}
+            ${confidence ? `<span class="agy-pill ${confidence.cls}" title="${escapeHtml(confidence.tip)}">${escapeHtml(confidence.label)}</span>` : ""}
+            ${!acc.isActive && exhausted ? `<span class="agy-pill is-err">${escapeHtml(t("agyWeeklyExhaustedBadge"))}</span>` : isTail ? `<span class="agy-pill is-warn">${escapeHtml(t("agyTailFallbackBadge"))}</span>` : ""}
           </div>
           <div class="agy-card-email" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</div>
         </div>
@@ -1224,15 +2000,16 @@ export class AgyAccountsController {
       <div class="agy-quota-box">
         <div class="agy-pool-label">${escapeHtml(t("agyPoolGemini"))}</div>
         <div class="agy-win-pair">
-          ${renderWin(t("agyWin5h"), gemini?.fiveHour)}
-          ${renderWin(t("agyWinWeekly"), gemini?.weekly)}
+          ${renderWin(t("agyWin5h"), gemini?.fiveHour, true)}
+          ${renderWin(t("agyWinWeekly"), gemini?.weekly, true)}
         </div>
       </div>
       ${secondaryHtml}
       <div class="agy-card-foot">
-        <span class="agy-updated">${escapeHtml(formatUpdatedAge(acc.quotaUpdatedAtMs))}</span>
+        <span class="agy-updated" id="${escapeHtml(updatedHintId)}">${escapeHtml(updatedText)}</span>
         <div class="agy-card-actions">
-          <button type="button" class="btn btn-subtle" data-agy-action="refresh-one" data-agy-account-id="${escapeHtml(acc.accountId)}" ${isBusy || this.refreshingAll ? "disabled" : ""}>${escapeHtml(t("agyRefreshOne"))}</button>
+          ${!acc.isActive ? `<button type="button" class="btn btn-subtle" data-agy-action="remove-account" data-agy-account-id="${escapeHtml(acc.accountId)}" ${isBusy || this.refreshingAll ? "disabled" : ""}>${escapeHtml(t("agyRemoveBtn"))}</button>` : ""}
+          <button type="button" class="btn btn-subtle" data-agy-action="refresh-one" data-agy-account-id="${escapeHtml(acc.accountId)}" ${isBusy || this.refreshingAll ? "disabled" : ""} ${refreshTip ? `title="${escapeHtml(refreshTip)}" aria-describedby="${escapeHtml(updatedHintId)}"` : ""}>${escapeHtml(t("agyRefreshOne"))}</button>
           ${actionBtn}
         </div>
       </div>

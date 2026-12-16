@@ -18,6 +18,7 @@ from codex_mcp import client as client_module
 from codex_mcp.client import CodexAppServerClient
 from codex_mcp.jobs import JobManager
 from codex_mcp.telemetry import TelemetryStore
+from codex_mcp.tool_registry import public_name_for
 
 
 def tool_message(name, **args):
@@ -101,13 +102,19 @@ class TestJobManager(unittest.TestCase):
 class TestClientHandoff(unittest.TestCase):
     def setUp(self):
         self.cwd = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(Path(self.cwd) / "telemetry.jsonl"),
+            "CODEX_QUOTA_DECISIONS_DB": str(Path(self.cwd) / "decisions.db"),
+        }))
         self.client = CodexAppServerClient(sys.executable)
+        self.client.agy_quota_provider = lambda: {"status": "healthy"}
         self.client.telemetry = TelemetryStore(Path(self.cwd) / "telemetry.jsonl")
         self.client.account_pool = AccountPoolStore(Path(self.cwd) / "accounts.json")
         self.client._quota_cache_path = Path(self.cwd) / "quota-cache.json"
         self.client._quota_guard_path = Path(self.cwd) / "quota-guard.json"
         self.client._quota_cache = None
         self.client._quota_guard_state = None
+        self.client.set_prefs({"codex_enabled": True})
         self.addCleanup(self.client.shutdown)
 
     def _configure_accounts(self):
@@ -120,7 +127,7 @@ class TestClientHandoff(unittest.TestCase):
             "account_rotation_enabled": True,
         })
         self.client.switch_account("a")
-        self.client.account_pool.update_runtime("b", {"primary_remaining_percent": 50})
+        self.client.account_pool.update_runtime("b", {"primary_remaining_percent": 50, "secondary_remaining_percent": 60})
 
     @staticmethod
     def _low_quota():
@@ -145,16 +152,17 @@ class TestClientHandoff(unittest.TestCase):
                     stage="review", reason=reason, rotation_state="none", withdrawn_jobs=[],
                 )
                 self.assertEqual(result["recommended_choice"], expected)
-                self.assertEqual(result["resume_wait_sec"], seconds + 30 if seconds is not None else None)
+                self.assertEqual(result["resume_wait_sec"], seconds + 60 if seconds is not None else None)
                 self.assertEqual(result["available_choices"], [
-                    "handback_local", "wait_for_reset",
-                ] if seconds is not None else ["handback_local"])
+                    "handback_local", "wait_for_reset", "cancel_task",
+                ] if seconds is not None else ["handback_local", "cancel_task"])
                 self.assertEqual(result["owner"], "awaiting_user_choice")
 
     def test_rotation_actions_take_priority_over_local_fallback_policies(self):
         for rotation, action, owner, options in (
-            ("waiting_drain", "wait_rotation", "codex_rotating", ["wait_rotation", "handback_local"]),
-            ("ready_to_rotate", "wait_rotation", "codex_rotating", ["wait_rotation", "handback_local"]),
+            ("waiting_drain", "wait_rotation", "codex_rotating", ["wait_rotation"]),
+            ("ready_to_rotate", "wait_rotation", "codex_rotating", ["wait_rotation"]),
+            ("waiting_cooldown", "wait_rotation", "codex_rotating", ["wait_rotation"]),
             ("rotated", "retry_on_rotated_account", "codex", ["retry_on_rotated_account"]),
         ):
             for policy in ("ask_user", "auto_handback"):
@@ -167,6 +175,7 @@ class TestClientHandoff(unittest.TestCase):
                     self.assertEqual(result["recommended_choice"], action)
                     self.assertEqual(result["owner"], owner)
                     self.assertEqual(result["available_choices"], options)
+                    self.assertFalse(result["solo_antigravity_mode"])
 
     def test_quota_guard_withdrawal_uses_each_queued_jobs_session_policy(self):
         ask_session = "chat:choice"
@@ -246,7 +255,12 @@ class TestClientHandoff(unittest.TestCase):
             }),
         ):
             task = self.client.start_task(prompt="Check", cwd=self.cwd, sandbox="read-only", session_key=session)
-            status = self.client.task_status(task["job_id"], wait_sec=2)
+            # Polling may wake on progress before the quota decision is persisted.
+            self.client.job_manager.wait(task["job_id"], 10, until_terminal=True)
+            status = run_server.handle_message(
+                self.client, tool_message("codex-task-status", job_id=task["job_id"]),
+            )["structuredContent"]
+            self.assertEqual(status["tool"], "codex_start_task")
             self.assertEqual(status["status"], "failed")
             self.assertTrue(status["error"].startswith("CODEX_QUOTA_EXCEEDED:"))
             disposition = status["quota_disposition"]
@@ -286,7 +300,7 @@ class TestClientHandoff(unittest.TestCase):
         self.assertEqual(response["status"], "running")
         self.assertTrue(response["handed_off"])
         job_id = response["job_id"]
-        self.assertIn(f"job_id={job_id!r}", response["next_action"])
+        self.assertIn(f"Call codex-task-status(job_id={job_id!r}", response["next_action"])
         self.assertTrue(started.wait(2))
         self.assertFalse(self.client.task_status(job_id)["handback_to_antigravity"])
 
@@ -444,8 +458,9 @@ class TestClientHandoff(unittest.TestCase):
             "secondary": {"usedPercent": 30, "resetsAt": candidate_reset + reset_gap},
         }}
 
-    def test_live_quota_refresh_switches_at_twelve_hour_boundary_and_identifies_sample(self):
-        raw = self._configure_proactive()
+    def test_master_enables_rotation_for_one_second_lead_despite_legacy_flag(self):
+        raw = self._configure_proactive(reset_gap=1)
+        self.client.set_prefs({"account_proactive_earliest_reset": False})
         with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
             sample = self.client.get_rate_limits(force=True)
             self.assertEqual(sample["account_id"], "a")
@@ -461,13 +476,13 @@ class TestClientHandoff(unittest.TestCase):
             self.assertEqual(self.client.get_rate_limits(force=True)["account_id"], "b")
             self.assertEqual(self.client.get_cached_rate_limits()["account_id"], "b")
 
-    def test_proactive_vetoes_short_gap_stale_identity_busy_cooldown_and_disabled(self):
+    def test_proactive_vetoes_equal_reset_stale_identity_busy_cooldown_and_disabled(self):
         for veto in (
-            "short_gap", "stale", "generation", "in_flight", "running", "queued", "cooldown",
-            "master_off", "proactive_off", "unknown_weekly", "api_key", "paused",
+            "equal_reset", "stale", "generation", "in_flight", "running", "queued", "cooldown",
+            "master_off", "unknown_weekly", "api_key", "paused",
         ):
             with self.subTest(veto=veto):
-                raw = self._configure_proactive(reset_gap=12 * 3600 - (veto == "short_gap"))
+                raw = self._configure_proactive(reset_gap=0 if veto == "equal_reset" else 1)
                 with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
                     self.client._fetch_rate_limits_live()
                 job = None
@@ -480,9 +495,8 @@ class TestClientHandoff(unittest.TestCase):
                 elif veto in {"running", "queued"}:
                     job = self.client.job_manager.create_job("codex_start_task")
                     job["status"] = veto
-                elif veto in {"master_off", "proactive_off"}:
-                    pref = "account_rotation_enabled" if veto == "master_off" else "account_proactive_earliest_reset"
-                    self.client.set_prefs({pref: False})
+                elif veto == "master_off":
+                    self.client.set_prefs({"account_rotation_enabled": False})
                 elif veto == "unknown_weekly":
                     self.client.account_pool.update_runtime("b", {"secondary_remaining_percent": None})
                 elif veto == "api_key":
@@ -646,13 +660,142 @@ class TestClientHandoff(unittest.TestCase):
         self.assertEqual(status["auto_switch"]["status"], "cooldown")
         self.assertEqual(status["auto_switch"]["last_event"]["trigger"], "quota_blocked")
 
-        self.client.account_pool.update_runtime("a", {"paused": False, "primary_remaining_percent": 80})
+        self.client.account_pool.update_runtime("a", {"paused": False, "primary_remaining_percent": 80, "secondary_remaining_percent": 50})
         guard = self.client.evaluate_quota_guard(quota=self._low_quota())
-        self.assertFalse(guard["can_rotate"])
+        self.assertTrue(guard["can_rotate"])
+        self.assertTrue(guard["cooldown_active"])
+        self.assertEqual(guard["disposition"]["rotation_state"], "waiting_cooldown")
         status = self.client.get_accounts_status()
         self.assertEqual(status["active_account_id"], "b")
         event = status["auto_switch"]["last_event"]
         self.assertEqual((event["outcome"], event["reason_code"], event["target_account_id"]), ("blocked", "cooldown_active", "a"))
+
+    def test_low_buffer_during_cooldown_preserves_confirmed_usage_limit_and_tail(self):
+        self._configure_accounts()
+        pool = self.client.account_pool
+        pool.update_runtime("b", {"secondary_remaining_percent": 1})
+        now = int(time.time())
+        pool.mark_auto_rotated(now_ts=now)
+        queued = self.client.job_manager.create_job("codex_start_task", account_id="a")
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}):
+            error = self.client._handle_usage_limit_error("usage limit exceeded")
+        self.assertEqual(error.quota_disposition["rotation_state"], "waiting_cooldown")
+        low = {
+            "available": True, "fetched_at": now + 1, "ordinary_usage_allowed": True,
+            "primary": {"remaining_percent": 3, "resets_at": now + 3600},
+            "secondary": {"remaining_percent": 40, "resets_at": now + 86400},
+        }
+        guard = self.client.evaluate_quota_guard(quota=low)
+        self.assertEqual(guard["reason"], "usage_limit_exceeded")
+        self.assertEqual(guard["disposition"]["rotation_state"], "waiting_cooldown")
+        self.assertEqual(guard["next_available_account"], "b")
+        self.assertEqual(self.client._quota_guard_state["reason"], "usage_limit_exceeded")
+        self.assertEqual(self.client.task_status(queued.job_id)["status"], "running")
+        self.assertFalse(self.client.task_status(queued.job_id)["handback_to_antigravity"])
+        healthy = {**low, "primary": {"remaining_percent": 85}}
+        self.assertTrue(self.client.evaluate_quota_guard(quota={**healthy, "secondary": {}})["paused"])
+        self.assertTrue(self.client.evaluate_quota_guard(quota={**healthy, "ordinary_usage_allowed": False})["paused"])
+        self.assertFalse(self.client.evaluate_quota_guard(quota=healthy)["paused"])
+        self.assertIsNone(self.client._quota_guard_state)
+
+    def test_real_start_task_waits_for_cooldown_and_runs_once_on_standby(self):
+        self._configure_accounts()
+        now = int(time.time())
+        self.client.account_pool.mark_auto_rotated(now_ts=now - 59)
+        self.client._quota_cache = (time.monotonic(), self._low_quota())
+        waiting = threading.Event()
+        progress = self.client.job_manager.update_progress
+
+        def observe(job, **fields):
+            result = progress(job, **fields)
+            if "waiting_cooldown" in fields.get("progress_note", ""):
+                waiting.set()
+            return result
+
+        def execute(**kwargs):
+            self.assertEqual(self.client._current_job()["account_id"], "b")
+            return {"text": "ran on B"}
+
+        with (
+            mock.patch("codex_mcp.client.time.time", return_value=now) as clock,
+            mock.patch.object(self.client.job_manager, "update_progress", side_effect=observe),
+            mock.patch.object(self.client, "_execute_turn", side_effect=execute) as turn,
+        ):
+            task = self.client.start_task(prompt="Check", cwd=self.cwd, sandbox="read-only")
+            self.assertTrue(waiting.wait(3))
+            job_id = task["job_id"]
+            snapshot = self.client.job_manager.snapshot(job_id)
+            self.assertEqual(snapshot["status"], "running")
+            self.assertFalse(snapshot["claimed"])
+            self.assertFalse(snapshot["handback_to_antigravity"])
+            turn.assert_not_called()
+            clock.return_value = now + 1
+            result = self.client.job_manager.wait(job_id, 5, until_terminal=True)
+            self.assertEqual(result["status"], "completed", result.get("error"))
+            self.assertEqual(result["result"]["text"], "ran on B")
+            turn.assert_called_once()
+            self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+    def test_waiting_worker_can_cancel_or_resume_after_drain(self):
+        self._configure_accounts()
+        self.client._in_flight_turns = 1
+        self.client._quota_cache = (time.monotonic(), self._low_quota())
+        exited = threading.Event()
+        release_worker = self.client.job_manager.release_worker
+
+        def released(job):
+            release_worker(job)
+            exited.set()
+
+        with (
+            mock.patch.object(self.client.job_manager, "release_worker", side_effect=released),
+            mock.patch.object(self.client, "_execute_turn", return_value={"text": "ok"}) as turn,
+        ):
+            first = self.client.start_task(prompt="Cancel", cwd=self.cwd, sandbox="read-only")
+            self.client.cancel_task(first["job_id"])
+            self.assertTrue(exited.wait(3))
+            self.assertEqual(self.client.task_status(first["job_id"])["status"], "cancelled")
+            turn.assert_not_called()
+            second = self.client.start_task(prompt="Continue", cwd=self.cwd, sandbox="read-only")
+            self.client._rotate_after_drain(self.client._release_turn())
+            result = self.client.job_manager.wait(second["job_id"], 5, until_terminal=True)
+            self.assertEqual(result["status"], "completed", result.get("error"))
+            self.assertEqual(result["account_id"], "b")
+            turn.assert_called_once()
+
+    def test_cooldown_preserves_queued_work_and_retries_after_sixty_seconds(self):
+        self._configure_accounts()
+        now = int(time.time())
+        self.client.account_pool.mark_auto_rotated(now_ts=now)
+        job = self.client.job_manager.create_job("codex_start_task", account_id="a")
+        quota = self._low_quota()
+        with mock.patch.object(self.client, "withdraw_queued_jobs", wraps=self.client.withdraw_queued_jobs) as withdraw:
+            with mock.patch("codex_mcp.client.time.time", return_value=now + 59):
+                guard = self.client.evaluate_quota_guard(quota=quota)
+                self.assertTrue(guard["can_rotate"])
+                self.assertTrue(guard["cooldown_active"])
+                self.assertEqual(guard["next_available_account"], "b")
+                persisted = self.client.evaluate_quota_guard(quota={})
+                with self.assertRaises(client_module.QuotaBlockedError) as blocked:
+                    self.client._ensure_codex_enabled(self.client.get_prefs())
+                # A hard block can also wait on a tail standby without bypassing cooldown.
+                self.client.account_pool.update_runtime("b", {"secondary_remaining_percent": 1})
+                with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}):
+                    error = self.client._handle_usage_limit_error("usage limit exceeded")
+                self.assertIsNone(self.client._try_rotate_to_next_healthy_account())
+                for disposition in (guard["disposition"], persisted["disposition"],
+                                    blocked.exception.quota_disposition, error.quota_disposition):
+                    self.assertEqual(disposition["rotation_state"], "waiting_cooldown")
+                    self.assertEqual(disposition["action_required"], "wait_rotation")
+                    self.assertEqual(disposition["available_choices"], ["wait_rotation"])
+                    self.assertFalse(disposition["solo_antigravity_mode"])
+                    self.assertEqual(disposition["withdrawn_jobs"], [])
+                self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+                self.assertEqual(self.client.task_status(job.job_id)["status"], "running")
+                self.assertFalse(self.client.task_status(job.job_id)["handback_to_antigravity"])
+                withdraw.assert_not_called()
+            with mock.patch("codex_mcp.client.time.time", return_value=now + 60):
+                self.assertEqual(self.client._try_rotate_to_next_healthy_account()["to_account_id"], "b")
 
     def test_cancelled_jobs_keep_capacity_until_their_workers_exit(self):
         self.client.job_manager = JobManager(max_jobs=2, completed_ttl_sec=0)
@@ -922,39 +1065,41 @@ class TestServerDispatch(unittest.TestCase):
     def test_boundary_passes_request_receipt_time_for_every_handoff_tool(self):
         client = mock.Mock()
         client.run_with_handoff.return_value = {
-            "status": "running", "job_id": "test", "handed_off": True, "next_action": "Poll codex_task_status.",
+            "status": "running", "job_id": "test", "handed_off": True, "next_action": "Poll codex-task-status.",
         }
-        for tool in run_server.HANDOFF_TOOLS:
+        for internal_id in run_server.HANDOFF_TOOLS:
+            tool = public_name_for(internal_id)
             with self.subTest(tool=tool):
                 response = run_server.handle_message(
                     client, tool_message(tool, cwd=".", prompt="Check"), request_received_at=42.0,
                 )
                 invocation = client.run_with_handoff.call_args
-                self.assertEqual(invocation.args[0], tool)
+                self.assertEqual(invocation.args[0], internal_id)
+                self.assertEqual(invocation.kwargs["metadata"]["resume_spec"]["tool"], internal_id)
                 self.assertEqual(invocation.kwargs["request_received_at"], 42.0)
                 self.assertTrue(response["content"][0]["text"].startswith(f"[Codex Handoff | Tool: {tool}"))
-        schema = next(tool["inputSchema"] for tool in run_server.TOOLS if tool["name"] == "codex_task_status")
+        schema = next(tool["inputSchema"] for tool in run_server.TOOLS if tool["name"] == "codex-task-status")
         self.assertEqual(schema["properties"]["wait_sec"],
                          {"type": "number", "minimum": 0, "maximum": 140, "default": 0})
 
     def test_fast_lane_classification(self):
         for tool in (
-            "codex_open_status", "codex_open_monitor", "codex_get_telemetry", "codex_app_get_prefs",
-            "codex_app_set_prefs", "codex_cancel_task",
-            "codex_clear_telemetry", "codex_task_status",
+            "agy-codex-open-status", "agy-codex-app-get-telemetry", "agy-codex-app-get-prefs",
+            "agy-codex-app-set-prefs", "codex-cancel-task",
+            "agy-codex-app-clear-telemetry", "codex-task-status",
         ):
             with self.subTest(tool=tool):
                 self.assertTrue(run_server._uses_fast_lane(tool_message(tool)))
         for tool in (
-            "codex_ask", "codex_run_task", "codex_review", "codex_generate_image", "codex_start_task",
-            "codex_app_health", "codex_app_quota", "codex_app_check_update", "codex_app_apply_update",
-            "codex_list_models", "codex_app_models",
+            "codex-ask", "codex-run-task", "codex-review", "codex-generate-image", "codex-start-task",
+            "agy-codex-app-health", "codex-app-quota", "agy-codex-app-check-update", "agy-codex-app-apply-update",
+            "codex-list-models", "codex-app-models", "agy-codex-open-monitor", "codex-app-tibo-dismiss",
         ):
             with self.subTest(tool=tool):
                 self.assertFalse(run_server._uses_fast_lane(tool_message(tool)))
-        self.assertTrue(run_server._uses_fast_lane(tool_message("codex_task_status", wait_sec=0)))
-        self.assertFalse(run_server._uses_fast_lane(tool_message("codex_task_status", wait_sec=1)))
-        self.assertTrue(run_server._uses_fast_lane(tool_message("codex_app_health", ui_bundle="sidebar")))
+        self.assertTrue(run_server._uses_fast_lane(tool_message("codex-task-status", wait_sec=0)))
+        self.assertFalse(run_server._uses_fast_lane(tool_message("codex-task-status", wait_sec=1)))
+        self.assertTrue(run_server._uses_fast_lane(tool_message("agy-codex-app-health", ui_bundle="sidebar")))
 
     def test_main_dispatches_fast_requests_while_work_pool_is_full_and_wakes_at_eof(self):
         manager = JobManager()
@@ -978,13 +1123,13 @@ class TestServerDispatch(unittest.TestCase):
 
         def lines():
             for index in range(8):
-                message = tool_message("codex_task_status", job_id=job.job_id, wait_sec=140)
+                message = tool_message("codex-task-status", job_id=job.job_id, wait_sec=140)
                 yield json.dumps({**message, "id": index}).encode("utf-8") + b"\n"
             work_ready.wait(timeout=5)
-            message = tool_message("codex_ask", prompt="Check")
+            message = tool_message("codex-ask", prompt="Check")
             yield json.dumps({**message, "id": "handoff"}).encode("utf-8") + b"\n"
             self.assertTrue(handoff_ready.wait(5))
-            message = tool_message("codex_task_status", job_id=job.job_id)
+            message = tool_message("codex-task-status", job_id=job.job_id)
             yield json.dumps({**message, "id": "fast"}).encode("utf-8") + b"\n"
             self.assertTrue(fast_ready.wait(5))
 
@@ -1021,7 +1166,7 @@ class TestServerDispatch(unittest.TestCase):
             rejected.set()
 
         def lines():
-            message = tool_message("codex_run_task", prompt="Edit", cwd=".")
+            message = tool_message("codex-run-task", prompt="Edit", cwd=".")
             for index in range(8):
                 yield json.dumps({**message, "id": index}).encode("utf-8")
             occupied.wait(timeout=5)

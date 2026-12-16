@@ -11,7 +11,7 @@ from codex_mcp.git_audit import _git_root, _has_glob, _path_for_comparison, norm
 from codex_mcp.prefs import DEFAULT_PREFS, PREFS_UPDATE_SCHEMA, validate_session_key
 
 
-ROUTING_POLICY_VERSION = "v1"
+ROUTING_POLICY_VERSION = "v2"
 TRACK_S_MAX_FILES = 2
 TRACK_S_MAX_CHANGED_LINES = 80
 QUOTA_GUARD_5H_PAUSE_PERCENT = 5
@@ -20,10 +20,24 @@ EXECUTION_TRACKS = ("direct", "dual_plan")
 _ROUTING_POLICY = {
     "policy_version": ROUTING_POLICY_VERSION,
     "simple_owner": "antigravity",
+    "strategy_rules": {
+        "balanced": {
+            "require_backend": True,
+            "frontend_only_owner": "antigravity",
+            "complexity_scope": "backend",
+            "unknown_scope": "inspect_locally",
+        },
+        "codex_first": {
+            "require_backend": False,
+            "complexity_scope": "whole_task",
+        },
+    },
     "quota_guard": {
+        "scope": "codex_only",
         "window": "5h",
         "pause_below_or_equal_percent": QUOTA_GUARD_5H_PAUSE_PERCENT,
         "auto_resume_after_reset": True,
+        "resume_delay_sec": 60,
         "fallback_owner": "antigravity",
         "exhausted_behavior_default": DEFAULT_PREFS["quota_exhausted_behavior"],
         "supported_exhausted_behaviors": PREFS_UPDATE_SCHEMA["properties"]["quota_exhausted_behavior"]["enum"],
@@ -58,6 +72,84 @@ _ROUTING_POLICY = {
 
 def get_routing_policy() -> dict[str, Any]:
     return deepcopy(_ROUTING_POLICY)
+
+
+def decide_route(
+    *,
+    delegation_strategy: str = "balanced",
+    involves_backend: bool | str = "unknown",
+    files_count: int = 0,
+    changed_lines: int = 0,
+    single_goal: bool = True,
+    clear_single_path: bool = True,
+    zero_contract_or_arch_change: bool = True,
+    low_risk_only: bool = True,
+    explicit_codex_direct: bool = False,
+    explicit_codex_request: bool = False,
+) -> dict[str, Any]:
+    """Pass backend-only counts and complexity flags for balanced, whole-task inputs for codex_first."""
+    if delegation_strategy not in ("balanced", "codex_first"):
+        raise ValueError(f"Invalid delegation_strategy: {delegation_strategy!r}")
+    if not isinstance(involves_backend, bool) and involves_backend != "unknown":
+        raise ValueError(f"Invalid involves_backend: {involves_backend!r}")
+    for name, value in (("files_count", files_count), ("changed_lines", changed_lines)):
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise ValueError(f"{name} must be a non-negative integer")
+    for name, value in (
+        ("single_goal", single_goal),
+        ("clear_single_path", clear_single_path),
+        ("zero_contract_or_arch_change", zero_contract_or_arch_change),
+        ("low_risk_only", low_risk_only),
+        ("explicit_codex_direct", explicit_codex_direct),
+        ("explicit_codex_request", explicit_codex_request),
+    ):
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} must be a boolean")
+
+    triggers = []
+    result = {
+        "policy_version": ROUTING_POLICY_VERSION,
+        "delegation_strategy": delegation_strategy,
+        "involves_backend": involves_backend,
+        "triggers": triggers,
+    }
+    if delegation_strategy == "balanced" and not explicit_codex_request:
+        if involves_backend is False:
+            return {
+                **result, "route": "local", "owner": "antigravity", "track": "local",
+                "require_codex": False, "reason": "frontend_only_local",
+            }
+        if involves_backend == "unknown":
+            return {
+                **result, "route": "inspect_locally", "owner": "antigravity", "track": "inspect",
+                "require_codex": False, "reason": "backend_involvement_unknown",
+            }
+
+    if not single_goal:
+        triggers.append("multi_goal")
+    if files_count > TRACK_S_MAX_FILES or changed_lines > TRACK_S_MAX_CHANGED_LINES:
+        triggers.append("exceeds_file_or_line_budget")
+    if not clear_single_path:
+        triggers.append("cross_module_or_unclear_scope")
+    if not zero_contract_or_arch_change:
+        triggers.append("contract_or_arch_change")
+    if not low_risk_only:
+        triggers.append("high_risk_or_protected_area")
+
+    if triggers:
+        return {
+            **result, "route": "dual_plan", "owner": "codex_collaborative", "track": "track_c",
+            "require_codex": True, "reason": "track_c_complex",
+        }
+    if explicit_codex_direct:
+        return {
+            **result, "route": "direct", "owner": "codex", "track": "track_s",
+            "require_codex": True, "reason": "explicit_codex_direct",
+        }
+    return {
+        **result, "route": "local", "owner": "antigravity", "track": "track_s",
+        "require_codex": False, "reason": "track_s_simple_local",
+    }
 
 
 _BLIND_PLAN_ANCHORING = re.compile(

@@ -23,7 +23,12 @@
       "properties": {
         "remainingPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
         "resetAtMs": { "type": ["number", "null"] },
-        "isResetPassed": { "type": "boolean" }
+        "isResetPassed": { "type": "boolean" },
+        "projectedNextResetAtMs": { "type": ["number", "null"] },
+        "lastPassedResetAtMs": { "type": ["number", "null"] },
+        "cyclesAdvanced": { "type": "integer", "minimum": 0 },
+        "isProjected": { "type": "boolean" },
+        "needsCalibration": { "type": "boolean" }
       }
     },
     "quotaPool": {
@@ -66,6 +71,44 @@
         "pools": {
           "type": "array",
           "items": { "$ref": "#/definitions/quotaPool" }
+        },
+        "switchRank": { "type": "integer", "minimum": 0 },
+        "switchGroup": {
+          "type": "string",
+          "enum": [
+            "active",
+            "ready",
+            "assumed_reset",
+            "tail_fallback",
+            "five_hour_limited",
+            "weekly_exhausted",
+            "unavailable"
+          ]
+        },
+        "directRefreshPolicy": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["eligible", "reason", "nextEligibleAtMs"],
+          "properties": {
+            "eligible": { "type": "boolean" },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "active_host",
+                "direct_query_disabled",
+                "weekly_exhausted_waiting_reset",
+                "weekly_exhausted_unknown_reset",
+                "cycle_cache_valid",
+                "weekly_reset_due",
+                "initial_unknown",
+                "already_calibrated",
+                "cooldown",
+                "rate_limited_429",
+                "account_unavailable"
+              ]
+            },
+            "nextEligibleAtMs": { "type": ["number", "null"] }
+          }
         }
       }
     },
@@ -90,6 +133,29 @@
         }
       }
     },
+    "autoSwitchFallbackCandidate": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["accountId", "email", "weeklyResetAtMs", "fiveHourResetAtMs", "selectionReason", "weeklyRemainingPct"],
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1 },
+        "email": { "type": "string", "minLength": 1 },
+        "weeklyResetAtMs": { "type": ["number", "null"] },
+        "fiveHourResetAtMs": { "type": ["number", "null"] },
+        "selectionReason": { "$ref": "#/definitions/autoSwitchCandidate/properties/selectionReason" },
+        "weeklyRemainingPct": { "type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 5 }
+      }
+    },
+    "autoSwitchUpcomingReset": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["accountId", "email", "weeklyResetAtMs"],
+      "properties": {
+        "accountId": { "type": "string", "minLength": 1 },
+        "email": { "type": "string", "minLength": 1 },
+        "weeklyResetAtMs": { "type": "number" }
+      }
+    },
     "autoSwitchLastEvent": {
       "type": ["object", "null"],
       "additionalProperties": false,
@@ -97,7 +163,7 @@
       "properties": {
         "trigger": {
           "type": "string",
-          "enum": ["quota_blocked", "proactive_earliest_reset"]
+          "enum": ["quota_blocked", "low_quota_buffer", "proactive_earliest_reset"]
         },
         "atMs": { "type": "number" },
         "targetEmail": { "type": ["string", "null"] },
@@ -117,7 +183,10 @@
         "status",
         "reasonCode",
         "cooldownUntilMs",
+        "lowQuotaThresholdPct",
         "nextCandidate",
+        "fallbackCandidate",
+        "upcomingReset",
         "lastEvent"
       ],
       "properties": {
@@ -137,7 +206,10 @@
         },
         "reasonCode": { "type": ["string", "null"] },
         "cooldownUntilMs": { "type": ["number", "null"] },
+        "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
         "nextCandidate": { "$ref": "#/definitions/autoSwitchCandidate" },
+        "fallbackCandidate": { "$ref": "#/definitions/autoSwitchFallbackCandidate" },
+        "upcomingReset": { "$ref": "#/definitions/autoSwitchUpcomingReset" },
         "lastEvent": { "$ref": "#/definitions/autoSwitchLastEvent" }
       }
     }
@@ -194,6 +266,7 @@
           "schemaVersion",
           "viewerAvailable",
           "viewerError",
+          "viewerVersion",
           "directBackupQueryEnabled",
           "active",
           "accounts",
@@ -201,8 +274,14 @@
         ],
         "properties": {
           "schemaVersion": { "const": 1 },
+          "engineMode": { "type": "string", "enum": ["native"] },
           "viewerAvailable": { "type": "boolean" },
           "viewerError": { "type": ["string", "null"] },
+          "viewerVersion": {
+            "type": ["string", "null"],
+            "maxLength": 32,
+            "pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$"
+          },
           "directBackupQueryEnabled": { "type": "boolean" },
           "active": {
             "type": "object",
@@ -234,7 +313,35 @@
                 "type": "string",
                 "enum": ["not_needed", "reported_restored", "unconfirmed"]
               },
-              "messageCode": { "type": ["string", "null"] }
+              "messageCode": {
+                "type": ["string", "null"],
+                "enum": [
+                  null,
+                  "account_not_found",
+                  "account_suspended",
+                  "target_auth_invalid",
+                  "missing_target_refresh_token",
+                  "concurrent_in_flight",
+                  "restart_pending",
+                  "generation_in_progress",
+                  "switch_lock_busy",
+                  "source_account_changed",
+                  "switch_aborted",
+                  "auto_switch_aborted",
+                  "idle_unverified",
+                  "idle_required",
+                  "deferred_codex_busy",
+                  "language_server_unavailable",
+                  "quota_block_recovered",
+                  "target_not_eligible",
+                  "switch_wrong_account",
+                  "switch_verify_timeout",
+                  "switch_failed",
+                  "worker_stage_failed",
+                  "desktop_executable_not_found",
+                  "viewer_unavailable"
+                ]
+              }
             }
           },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
@@ -254,7 +361,16 @@
               "geminiWeeklyPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
               "hasEligibleStandby": { "type": "boolean" },
               "secondaryPoolUsable": { "type": "boolean" },
-              "recommendedStrategy": { "type": ["string", "null"], "enum": ["codex_first", null] }
+              "recommendedStrategy": { "type": ["string", "null"], "enum": ["codex_first", null] },
+              "thresholdPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+              "limitingPool": { "type": ["string", "null"], "enum": ["gemini", "secondary", null] },
+              "limitingWindow": { "type": ["string", "null"], "enum": ["5h", "weekly", null] },
+              "resetsAtMs": { "type": ["number", "null"], "minimum": 0 },
+              "resetsAtIso": { "type": ["string", "null"] },
+              "secondsUntilReset": { "type": ["integer", "null"], "minimum": 0 },
+              "resumeWaitSec": { "type": ["integer", "null"], "minimum": 30 },
+              "secondaryFiveHourPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+              "secondaryWeeklyPct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
             }
           }
         }
@@ -262,7 +378,7 @@
     },
     "refresh_quota": {
       "title": "Refresh Account Quota",
-      "description": "Refresh quota for a single saved account using antigravity-context-viewer while respecting direct-query policy and backoff.",
+      "description": "Refresh quota for a single saved account using the native AGY engine while respecting direct-query policy and backoff.",
       "meta": {
         "ui": {
           "visibility": ["app"]
@@ -333,7 +449,42 @@
             "type": "string",
             "enum": ["restart_scheduled", "already_active", "confirmation_required", "blocked", "failed"]
           },
-          "reason": { "type": ["string", "null"] },
+          "reason": {
+            "type": ["string", "null"],
+            "enum": [
+              null,
+              "already_active",
+              "active_account_missing_credential",
+              "invalid_confirmation_id",
+              "account_not_found",
+              "account_suspended",
+              "target_auth_invalid",
+              "missing_target_refresh_token",
+              "concurrent_in_flight",
+              "restart_pending",
+              "generation_in_progress",
+              "switch_lock_busy",
+              "source_account_changed",
+              "target_not_eligible",
+              "auto_switch_aborted",
+              "deferred_codex_busy",
+              "language_server_unavailable",
+              "desktop_executable_not_found",
+              "worker_stage_failed",
+              "switch_aborted",
+              "switch_wrong_account",
+              "switch_verify_timeout",
+              "switch_failed",
+              "viewer_unavailable",
+              "disabled_by_env",
+              "node_not_found",
+              "node_version_unsupported",
+              "viewer_not_found",
+              "viewer_invalid",
+              "bridge_unavailable",
+              "duplicate_owner"
+            ]
+          },
           "targetEmail": { "type": ["string", "null"] },
           "handoffUrl": { "type": ["string", "null"] },
           "confirmationId": { "type": ["string", "null"] },
@@ -346,7 +497,7 @@
     },
     "set_auto_switch": {
       "title": "Configure Auto Switch",
-      "description": "Enable or disable automatic account switching and proactive earliest-reset switching.",
+      "description": "Configure smart account switching and its five-hour quota buffer.",
       "meta": {
         "ui": {
           "visibility": ["app"]
@@ -358,7 +509,10 @@
         "minProperties": 1,
         "properties": {
           "enabled": { "type": "boolean" },
-          "proactiveEarliestReset": { "type": "boolean" }
+          "proactiveEarliestReset": { "type": "boolean" },
+          "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
+          "directBackupQueryEnabled": { "type": "boolean" },
+          "dismissSwitchNotice": { "type": "boolean" }
         }
       },
       "outputSchema": {
@@ -367,7 +521,42 @@
         "required": ["schemaVersion", "autoSwitch"],
         "properties": {
           "schemaVersion": { "const": 1 },
-          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" }
+          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "directBackupQueryEnabled": { "type": "boolean" }
+        }
+      }
+    },
+    "remove_account": {
+      "title": "Remove Saved AGY Account",
+      "description": "Remove a non-active saved AGY account from the local native account store.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["accountId"],
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "status", "reason", "removedEmail"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["removed", "blocked", "failed"]
+          },
+          "reason": {
+            "type": ["string", "null"],
+            "enum": [null, "account_not_found", "cannot_remove_active", "disabled_by_env", "bridge_unavailable", "duplicate_owner"]
+          },
+          "removedEmail": { "type": ["string", "null"] }
         }
       }
     }

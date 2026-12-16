@@ -1,0 +1,829 @@
+"""In-process AGY service orchestrating native accounts, quota refresh, smart auto-switch, and staged restarts."""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import math
+from pathlib import Path
+import re
+import threading
+import time
+from typing import Any, Callable
+from urllib.parse import urlencode
+from uuid import uuid4
+
+from .accounts import NativeAccountsManager, default_data_dir, evaluate_direct_refresh_policy, extract_weekly_bucket
+from .auto_switch import (
+    DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
+    AutoSwitchController,
+    is_fresh_account,
+    project_weekly_window,
+    select_auto_switch_candidate,
+    sort_accounts_by_switch_order,
+)
+from .credentials import normalize_email
+from .host_api import connect_local_host, probe_language_server
+from .launcher import relaunch_desktop_host, resolve_desktop_executable, resolve_desktop_host_pid
+
+_CONFIRMATION_TTL_MS = 120_000
+_MAX_EPOCH_MS = 8_640_000_000_000_000
+_SOURCE_FIELDS = (
+    ("host_live", "hostEmail"),
+    ("os_credential", "osEmail"),
+    ("desktop_db", "dbEmail"),
+    ("cli", "cliEmail"),
+)
+_POOL_LABELS = (
+    ("shared_gemini_main", "Gemini"),
+    ("shared_3p_pool", "Claude / GPT"),
+)
+_UNSAFE_TEXT_RE = re.compile(
+    r"[\x00-\x1f\x7f/\\:=]|\b(?:oauth|access[_ -]?token|refresh[_ -]?token|bearer|token|secret|password|stack trace)\b"
+    r"|\bya29\.|\b1\/\/|[\w-]{40}",
+    re.I,
+)
+_ACCOUNT_ID_RE = re.compile(r"^[a-z\d_.@+-]{1,256}$", re.I | re.ASCII)
+
+
+def _finite(val: Any) -> float | None:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val):
+        return float(val)
+    return None
+
+
+def _safe_label(val: Any) -> str | None:
+    if isinstance(val, str) and 0 < len(val) <= 120 and not _UNSAFE_TEXT_RE.search(val):
+        return val
+    return None
+
+
+def _safe_account_id(val: Any) -> str | None:
+    if (
+        isinstance(val, str)
+        and _ACCOUNT_ID_RE.fullmatch(val)
+        and not val.lower().startswith(("1//", "sk-", "ya29.", "eyj"))
+        and (len(val) <= 64 or "@" in val)
+    ):
+        return val
+    return None
+
+
+def _handoff_url(email: str) -> str:
+    return "https://accounts.google.com/AccountChooser?" + urlencode({
+        "Email": email,
+        "continue": "https://antigravity.google.com/",
+    })
+
+
+def _find_bucket(pool: dict[str, Any], *keys: str) -> dict[str, Any] | None:
+    def _matches(bucket: Any) -> bool:
+        return isinstance(bucket, dict) and (bucket.get("windowKey") in keys or bucket.get("windowShort") in keys)
+
+    for cand in pool.get("buckets") or ():
+        if _matches(cand):
+            return cand
+    if _matches(pool.get("primaryBucket")):
+        return pool["primaryBucket"]
+    if _matches(pool):
+        return pool
+    return None
+
+
+def _project_window(
+    bucket: dict[str, Any] | None,
+    now_ms: float,
+    *,
+    is_weekly: bool = False,
+    last_calibrated_reset_at_ms: float | None = None,
+) -> dict[str, Any] | None:
+    if not isinstance(bucket, dict):
+        return None
+    frac = _finite(bucket.get("remainingFraction"))
+    pct = _finite(bucket.get("remainingPct"))
+    if pct is None and frac is not None:
+        pct = frac * 100.0
+    reset_at = _finite(bucket.get("resetAtMs"))
+    if reset_at is None:
+        raw_iso = bucket.get("resetTimeIso") or bucket.get("resetTime")
+        if isinstance(raw_iso, str) and raw_iso.strip():
+            try:
+                dt = datetime.fromisoformat(raw_iso[:-1] + "+00:00" if raw_iso.endswith("Z") else raw_iso)
+                reset_at = dt.timestamp() * 1000.0
+            except ValueError:
+                reset_at = None
+    out: dict[str, Any] = {
+        "remainingPct": min(100.0, max(0.0, pct)) if pct is not None else None,
+        "resetAtMs": reset_at,
+        "isResetPassed": bool(reset_at <= now_ms) if reset_at is not None else bool(bucket.get("isResetPassed") is True),
+    }
+    if is_weekly:
+        proj_input = dict(bucket)
+        proj_input["resetAtMs"] = reset_at
+        proj = project_weekly_window(
+            proj_input,
+            now_ms,
+            last_calibrated_reset_at_ms=last_calibrated_reset_at_ms,
+        )
+        out.update(proj)
+    return out
+
+
+def _project_account(
+    record: dict[str, Any],
+    active_email: str | None,
+    now_ms: float,
+    *,
+    include_cred: bool = False,
+    allow_direct: bool | None = None,
+) -> dict[str, Any] | None:
+    email = normalize_email(record.get("email"))
+    account_id = _safe_account_id(record.get("accountId")) or _safe_account_id(record.get("accountScopeKey"))
+    if not email or not account_id:
+        return None
+    is_active = email == normalize_email(active_email)
+    has_refresh = bool(record.get("hasRefreshToken") is True or (record.get("credential") or {}).get("refreshToken"))
+    block_reason: str | None = None
+    if is_active:
+        block_reason = "already_active"
+    elif record.get("suspended"):
+        block_reason = "suspended"
+    elif record.get("authInvalid"):
+        block_reason = "auth_invalid"
+    elif not has_refresh:
+        block_reason = "missing_refresh_token"
+
+    last_cal = _finite(record.get("lastCalibratedResetAtMs"))
+    pools: list[dict[str, Any]] = []
+    raw_pools = (record.get("quotaSnapshot") or {}).get("pools") if isinstance(record.get("quotaSnapshot"), dict) else None
+    anchors = record.get("weeklyAnchors") if isinstance(record.get("weeklyAnchors"), dict) else {}
+    for pool_key, label in _POOL_LABELS:
+        found = next((p for p in (raw_pools or ()) if isinstance(p, dict) and p.get("poolKey") == pool_key), None)
+        weekly_bucket = extract_weekly_bucket(record, pool_key)
+        if found is None and weekly_bucket is None and pool_key not in anchors:
+            continue
+        pools.append({
+            "poolKey": pool_key,
+            "label": label,
+            "fiveHour": _project_window(_find_bucket(found, "5h"), now_ms) if found is not None else None,
+            "weekly": _project_window(
+                weekly_bucket,
+                now_ms,
+                is_weekly=True,
+                last_calibrated_reset_at_ms=last_cal,
+            ),
+        })
+
+    out: dict[str, Any] = {
+        "accountId": account_id,
+        "email": email,
+        "name": _safe_label(record.get("name")),
+        "tierLabel": _safe_label(record.get("tierName") or record.get("tierId")),
+        "isActive": is_active,
+        "switchable": block_reason is None,
+        "switchBlockReason": block_reason,
+        "quotaUpdatedAtMs": _finite(record.get("lastQuotaUpdatedAtMs")),
+        "pools": pools,
+    }
+    if allow_direct is not None:
+        pol = evaluate_direct_refresh_policy(
+            record,
+            is_active=is_active,
+            allow_direct=allow_direct,
+            now_ms=now_ms,
+            backoff_until_ms=_finite(record.get("backoffUntilMs")) or 0.0,
+        )
+        out["directRefreshPolicy"] = {
+            "eligible": bool(pol["eligible"]),
+            "reason": str(pol["reason"]),
+            "nextEligibleAtMs": pol.get("nextEligibleAtMs"),
+        }
+    if include_cred:
+        out["hasRefreshToken"] = has_refresh
+    return out
+
+
+def _project_active(detected: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    det_email = normalize_email(detected.get("email"))
+    email = det_email or normalize_email(state.get("activeAccountEmail"))
+    if not email:
+        return {"email": None, "source": "none"}
+    sources = detected.get("sources") if isinstance(detected.get("sources"), dict) else {}
+    for src_name, field_name in _SOURCE_FIELDS:
+        if det_email and normalize_email(sources.get(field_name)) == det_email:
+            return {"email": email, "source": src_name}
+    return {"email": email, "source": "store_cached"}
+
+
+def _project_switch_state(state: dict[str, Any]) -> dict[str, Any]:
+    last = (state.get("switchStatus") or {}).get("lastResult")
+    target = normalize_email(state.get("pendingRestartTargetEmail")) or normalize_email(last.get("toEmail") if isinstance(last, dict) else "")
+    if state.get("pendingRestartTargetEmail") or (isinstance(last, dict) and last.get("restartPending")):
+        return {"status": "restart_pending", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None}
+    if isinstance(last, dict) and last.get("ok") is True and last.get("verifiedEffective") is True:
+        return {"status": "verified", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None}
+    if isinstance(last, dict) and last.get("ok") is False:
+        rb = "reported_restored" if last.get("rolledBack") is True else ("unconfirmed" if last.get("rolledBack") is False else "not_needed")
+        code = last.get("reason") or "switch_failed"
+        return {"status": "failed", "targetEmail": target or None, "rollback": rb, "messageCode": code}
+    return {"status": "idle", "targetEmail": None, "rollback": "not_needed", "messageCode": None}
+
+
+def _safe_reset_ms(window: dict[str, Any] | None, now_ms: float) -> int | None:
+    if not isinstance(window, dict):
+        return None
+    val = _finite(window.get("resetAtMs"))
+    if val is None or val <= now_ms or abs(val) > _MAX_EPOCH_MS:
+        return None
+    return int(round(val))
+
+
+def _project_offload_advice(
+    active: dict[str, Any],
+    accounts: list[dict[str, Any]],
+    now_ms: float,
+    max_age_ms: float,
+    *,
+    direct_backup_query_enabled: bool,
+    low_quota_threshold_pct: float,
+) -> dict[str, Any]:
+    fresh = [acc for acc in accounts if is_fresh_account(acc, now_ms, max_age_ms)]
+    active_acc = next((acc for acc in fresh if acc.get("isActive")), None)
+    gemini = next((p for p in (active_acc.get("pools") if active_acc else ()) if p.get("poolKey") == "shared_gemini_main"), None)
+    secondary = next((p for p in (active_acc.get("pools") if active_acc else ()) if p.get("poolKey") == "shared_3p_pool"), None)
+
+    g5 = _finite((gemini.get("fiveHour") or {}).get("remainingPct")) if gemini else None
+    g7 = _finite((gemini.get("weekly") or {}).get("remainingPct")) if gemini else None
+    s5 = _finite((secondary.get("fiveHour") or {}).get("remainingPct")) if secondary else None
+    s7 = _finite((secondary.get("weekly") or {}).get("remainingPct")) if secondary else None
+
+    has_standby = select_auto_switch_candidate(
+        accounts,
+        active.get("email"),
+        now_ms,
+        direct_backup_query_enabled=direct_backup_query_enabled,
+        low_quota_threshold_pct=low_quota_threshold_pct,
+        max_candidate_age_ms=max_age_ms,
+    ) is not None
+
+    def _usable(win: dict[str, Any] | None) -> bool:
+        pct = _finite(win.get("remainingPct")) if isinstance(win, dict) else None
+        return pct is not None and (pct > 0 or win.get("isResetPassed") is True)
+
+    secondary_usable = bool(secondary and _usable(secondary.get("fiveHour")) and _usable(secondary.get("weekly")))
+
+    status = "unknown"
+    limiting_pool: str | None = None
+    limiting_window: str | None = None
+    resets_at_ms: int | None = None
+    resets_at_iso: str | None = None
+    seconds_until_reset: int | None = None
+    resume_wait_sec: int | None = None
+
+    active_5h = gemini.get("fiveHour") if (gemini and isinstance(gemini.get("fiveHour"), dict) and g5 is not None and not gemini["fiveHour"].get("isResetPassed")) else None
+    active_7d = gemini.get("weekly") if (gemini and isinstance(gemini.get("weekly"), dict) and g7 is not None and not gemini["weekly"].get("isResetPassed")) else None
+    known = [float(w["remainingPct"]) for w in (active_5h, active_7d) if w is not None]
+    if known:
+        lowest = min(known)
+        if lowest <= low_quota_threshold_pct:
+            exhausted = lowest <= 0
+            status = "standby_available" if has_standby else ("exhausted_no_standby" if exhausted else "low_no_standby")
+            limiting_pool = "gemini"
+            five_ex = active_5h is not None and float(active_5h["remainingPct"]) <= 0
+            week_ex = active_7d is not None and float(active_7d["remainingPct"]) <= 0
+            r5 = _safe_reset_ms(active_5h, now_ms)
+            r7 = _safe_reset_ms(active_7d, now_ms)
+            picked_reset: int | None = None
+            if five_ex and week_ex:
+                if r5 is not None and r7 is not None:
+                    limiting_window, picked_reset = ("5h", r5) if r5 > r7 else ("weekly", r7)
+                else:
+                    limiting_window, picked_reset = "weekly", None
+            elif week_ex:
+                limiting_window, picked_reset = "weekly", r7
+            elif five_ex:
+                limiting_window, picked_reset = "5h", r5
+            else:
+                weekly_limiting = active_7d is not None and (active_5h is None or float(active_7d["remainingPct"]) <= float(active_5h["remainingPct"]))
+                limiting_window, picked_reset = ("weekly", r7) if weekly_limiting else ("5h", r5)
+            if picked_reset is not None:
+                resets_at_ms = picked_reset
+                resets_at_iso = datetime.fromtimestamp(picked_reset / 1000.0, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                seconds_until_reset = max(0, int(round((picked_reset - now_ms) / 1000.0)))
+                resume_wait_sec = max(30, seconds_until_reset + 30)
+        else:
+            status = "healthy"
+
+    return {
+        "status": status,
+        "geminiFiveHourPct": g5,
+        "geminiWeeklyPct": g7,
+        "hasEligibleStandby": has_standby,
+        "secondaryPoolUsable": secondary_usable,
+        "recommendedStrategy": None,
+        "thresholdPct": low_quota_threshold_pct,
+        "limitingPool": limiting_pool,
+        "limitingWindow": limiting_window,
+        "resetsAtMs": resets_at_ms,
+        "resetsAtIso": resets_at_iso,
+        "secondsUntilReset": seconds_until_reset,
+        "resumeWaitSec": resume_wait_sec,
+        "secondaryFiveHourPct": s5,
+        "secondaryWeeklyPct": s7,
+    }
+
+
+class AgyService:
+    """Native in-process AGY service backing `agy-app-*` MCP tools and background auto-switching."""
+
+    def __init__(
+        self,
+        *,
+        data_dir: Path | str | None = None,
+        is_codex_busy: Callable[[], bool] = lambda: False,
+        reserve_restart: Callable[[str], bool] | None = None,
+        release_restart: Callable[[str], None] | None = None,
+        accounts_manager: NativeAccountsManager | None = None,
+        connect_host_fn: Callable[[], Any] | None = None,
+        resolve_executable_fn: Callable[[], str] | None = None,
+        get_host_pid_fn: Callable[[str | None], int | None] | None = None,
+        relaunch_fn: Callable[..., dict[str, Any]] | None = None,
+        now_ms_fn: Callable[[], int] | None = None,
+        max_candidate_age_ms: float = 300_000,
+    ) -> None:
+        self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
+        self._is_codex_busy = is_codex_busy
+        self._reserve_restart = reserve_restart
+        self._release_restart = release_restart
+        self._connect_host = connect_host_fn or connect_local_host
+        self._resolve_executable = resolve_executable_fn or resolve_desktop_executable
+        self._get_host_pid = get_host_pid_fn or resolve_desktop_host_pid
+        self._relaunch = relaunch_fn or relaunch_desktop_host
+        self._now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
+        self._max_candidate_age_ms = max_candidate_age_ms
+
+        self.manager = accounts_manager or NativeAccountsManager(
+            data_dir=self.data_dir,
+            connect_host_fn=self._connect_host,
+            get_host_pid_fn=lambda: self._get_host_pid(None),
+            now_ms_fn=self._now_ms,
+        )
+        self._op_lock = threading.RLock()
+        self._manual_busy = False
+        self._confirmations: dict[str, dict[str, Any]] = {}
+        self._staged_restarts: dict[str, dict[str, Any]] = {}
+
+        self.auto_switch = AutoSwitchController(
+            data_dir=self.data_dir,
+            read_overview=self._automation_view,
+            probe_trajectories=self._probe_trajectories,
+            read_host_quota=self._read_host_quota_account,
+            commit_switch=self._commit_auto_switch,
+            is_manual_busy=lambda: self._manual_busy,
+            is_codex_busy=self._is_codex_busy,
+            on_needs_refresh=self._calibrate_single_assumed_reset_candidate,
+            now_ms_fn=self._now_ms,
+            max_candidate_age_ms=self._max_candidate_age_ms,
+        )
+
+    def start_background(self) -> None:
+        self.auto_switch.start()
+
+    def close(self) -> None:
+        self.auto_switch.close()
+        with self._op_lock:
+            for release_id in list(self._staged_restarts):
+                self._abort_staged_restart(release_id)
+
+    def _calibrate_single_assumed_reset_candidate(self) -> None:
+        """On-demand low-risk calibration: verify AT MOST ONE top-ranked reset-passed standby."""
+        state = self.manager.get_overview_state()
+        if state.get("directBackupQueryEnabled") is not True:
+            return
+        active_email = state.get("activeAccountEmail")
+        now = float(self._now_ms())
+        threshold = float(self.auto_switch._config.get("lowQuotaThresholdPct", DEFAULT_LOW_QUOTA_THRESHOLD_PCT))
+        projected = [
+            acc
+            for rec in state.get("accounts") or ()
+            if (acc := _project_account(rec, active_email, now, allow_direct=True)) is not None
+        ]
+        ordered = sort_accounts_by_switch_order(projected, active_email, now, low_quota_threshold_pct=threshold)
+        if any(a.get("switchGroup") == "ready" for a in ordered):
+            return
+        for cand in ordered:
+            if cand.get("switchGroup") != "assumed_reset":
+                continue
+            pol = cand.get("directRefreshPolicy") or {}
+            if pol.get("eligible") is True and pol.get("reason") == "weekly_reset_due":
+                self.manager.refresh_account_quota(cand["email"], manual=False, force=False)
+                return
+
+    def _automation_view(self) -> dict[str, Any]:
+        detected = self.manager.detect_current_active_account()
+        state = self.manager.get_overview_state()
+        active = _project_active(detected, state)
+        now = float(self._now_ms())
+        direct_enabled = state.get("directBackupQueryEnabled") is True
+        threshold = float(self.auto_switch._config.get("lowQuotaThresholdPct", DEFAULT_LOW_QUOTA_THRESHOLD_PCT))
+        accounts = [
+            acc
+            for rec in state.get("accounts") or ()
+            if (acc := _project_account(rec, active["email"], now, include_cred=True, allow_direct=direct_enabled)) is not None
+        ]
+        accounts = sort_accounts_by_switch_order(accounts, active["email"], now, low_quota_threshold_pct=threshold)
+        return {
+            "active": active,
+            "accounts": accounts,
+            "directBackupQueryEnabled": direct_enabled,
+            "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
+        }
+
+    def _probe_trajectories(self, **kwargs: Any) -> dict[str, Any]:
+        client = self._connect_host()
+        return probe_language_server(client, **kwargs)
+
+    def _read_host_quota_account(self, view: dict[str, Any]) -> dict[str, Any] | None:
+        active_email = normalize_email((view.get("active") or {}).get("email"))
+        if not active_email:
+            return None
+        self.manager.refresh_account_quota(active_email, manual=False, force=True)
+        state = self.manager.get_overview_state()
+        rec = next((r for r in state.get("accounts") or () if normalize_email(r.get("email")) == active_email), None)
+        return _project_account(rec, active_email, float(self._now_ms())) if rec else None
+
+    def _commit_auto_switch(self, req: dict[str, Any]) -> dict[str, Any]:
+        check_id = f"agy-auto-{uuid4().hex[:12]}"
+        reserved = False
+        if self._reserve_restart is not None:
+            if self._reserve_restart(check_id) is not True:
+                return {"status": "blocked", "reason": "deferred_codex_busy"}
+            reserved = True
+        elif self._is_codex_busy():
+            return {"status": "blocked", "reason": "deferred_codex_busy"}
+
+        try:
+            res, release_id = self._perform_switch(
+                req["accountId"],
+                trigger="auto",
+                pre_commit_check=req.get("check"),
+                on_commit=req.get("onCommit"),
+            )
+            if res.get("status") == "restart_scheduled" and release_id:
+                self.finish_restart(release_id, go=True)
+            return res
+        finally:
+            if reserved and self._release_restart is not None:
+                self._release_restart(check_id)
+
+    def _perform_switch(
+        self,
+        account_id: str,
+        *,
+        confirmation_id: str | None = None,
+        trigger: str = "manual",
+        pre_commit_check: Callable[[Callable[[], dict[str, Any]], str], str | None] | None = None,
+        on_commit: Callable[[], bool] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        now = self._now_ms()
+        for cid, entry in list(self._confirmations.items()):
+            if entry["expiresAtMs"] <= now:
+                self._confirmations.pop(cid, None)
+
+        state = self.manager.get_overview_state()
+        target_rec = next(
+            (r for r in state.get("accounts") or () if r.get("accountScopeKey") == account_id or normalize_email(r.get("email")) == normalize_email(account_id)),
+            None,
+        )
+        if target_rec is None:
+            return self._switch_result("blocked", "account_not_found"), None
+        target_email = normalize_email(target_rec.get("email"))
+
+        active_email = normalize_email(state.get("activeAccountEmail"))
+        if target_email == active_email:
+            return self._switch_result("already_active", "already_active", targetEmail=target_email, handoffUrl=_handoff_url(target_email)), None
+
+        confirmed_without_backup = False
+        if confirmation_id:
+            entry = self._confirmations.pop(confirmation_id, None)
+            if not entry or entry["accountId"] != target_rec["accountScopeKey"] or entry["expiresAtMs"] <= now:
+                return self._switch_result("blocked", "invalid_confirmation_id", targetEmail=target_email), None
+            confirmed_without_backup = True
+
+        executable = self._resolve_executable()
+        if not executable or (executable != "antigravity" and not Path(executable).exists()):
+            return self._switch_result("failed", "desktop_executable_not_found", targetEmail=target_email), None
+
+        host_pid = self._get_host_pid(executable)
+        release_id = str(uuid4())
+
+        def _pre_check_wrapper(phase: str) -> dict[str, Any] | None:
+            if pre_commit_check is None:
+                return None
+            reason = pre_commit_check(self._automation_view, phase)
+            if reason:
+                return {"ok": False, "deferred": reason in {"generation_in_progress", "idle_unverified", "idle_required"}, "reason": reason}
+            return None
+
+        staged_called = False
+
+        def _stage_restart() -> dict[str, Any]:
+            nonlocal staged_called
+            staged_called = True
+            self._staged_restarts[release_id] = {
+                "execPath": executable,
+                "delayMs": 0 if trigger == "auto" else 600,
+                "targetEmail": target_email,
+                "trigger": trigger,
+            }
+            return {"ok": True}
+
+        switch_res = self.manager.switch_active_account(
+            target_email,
+            trigger=trigger,
+            warn_if_active_unrecoverable=(trigger == "manual"),
+            confirm_without_backup=confirmed_without_backup,
+            pre_commit_check=_pre_check_wrapper,
+            restart_client=_stage_restart,
+            host_pid=host_pid,
+        )
+
+        if switch_res.get("requiresConfirm"):
+            new_cid = str(uuid4())
+            self._confirmations[new_cid] = {
+                "accountId": target_rec["accountScopeKey"],
+                "expiresAtMs": now + _CONFIRMATION_TTL_MS,
+            }
+            return self._switch_result(
+                "confirmation_required",
+                "active_account_missing_credential",
+                targetEmail=target_email,
+                confirmationId=new_cid,
+            ), None
+
+        if switch_res.get("ok") and switch_res.get("restartPending") and staged_called:
+            if release_id in self._staged_restarts:
+                self._staged_restarts[release_id]["fromEmail"] = switch_res.get("fromEmail") or active_email or ""
+                self._staged_restarts[release_id]["preSnapshot"] = switch_res.get("preSnapshot")
+            if on_commit is not None:
+                on_commit()
+            else:
+                self.auto_switch.record_commit(target_email)
+            return self._switch_result(
+                "restart_scheduled",
+                None,
+                targetEmail=target_email,
+                handoffUrl=_handoff_url(target_email),
+            ), release_id
+
+        self._staged_restarts.pop(release_id, None)
+        reason = switch_res.get("reason") or "switch_failed"
+        rb = "reported_restored" if switch_res.get("rolledBack") is True else ("unconfirmed" if switch_res.get("rolledBack") is False else "not_needed")
+        blocked_reasons = {
+            "account_not_found", "account_suspended", "target_auth_invalid", "missing_target_refresh_token",
+            "concurrent_in_flight", "restart_pending", "generation_in_progress", "switch_lock_busy",
+            "source_account_changed", "deferred_codex_busy", "idle_required", "idle_unverified",
+            "quota_block_recovered", "target_not_eligible",
+        }
+        status = "blocked" if reason in blocked_reasons else "failed"
+        return self._switch_result(status, reason, targetEmail=target_email, rollback=rb), None
+
+    def _switch_result(self, status: str, reason: str | None = None, **fields: Any) -> dict[str, Any]:
+        return {
+            "schemaVersion": 1,
+            "status": status,
+            "reason": reason,
+            "targetEmail": None,
+            "handoffUrl": None,
+            "confirmationId": None,
+            "rollback": "not_needed",
+            **fields,
+        }
+
+    def finish_restart(self, release_id: str, *, go: bool) -> bool:
+        with self._op_lock:
+            staged = self._staged_restarts.pop(release_id, None)
+        if staged is None:
+            return False
+        if not go:
+            rolled_back = False
+            pre_snap = staged.get("preSnapshot")
+            if pre_snap is not None:
+                try:
+                    rb = self.manager.cred_store.restore_snapshot(pre_snap)
+                    self.manager._invalidate_os_cache()
+                    rolled_back = bool(rb.get("ok"))
+                except Exception:
+                    rolled_back = False
+            self.manager._record_switch_failure(
+                str(staged.get("fromEmail") or ""),
+                staged["targetEmail"],
+                self._now_ms(),
+                staged.get("trigger") or "manual",
+                "switch_aborted",
+                rolled_back,
+            )
+            return True
+        res = self._relaunch(
+            state_dir=self.data_dir,
+            exec_path=staged["execPath"],
+            delay_ms=staged["delayMs"],
+        )
+        return bool(res.get("ok"))
+
+    def _abort_staged_restart(self, release_id: str) -> None:
+        staged = self._staged_restarts.pop(release_id, None)
+        if staged is not None:
+            rolled_back = False
+            pre_snap = staged.get("preSnapshot")
+            if pre_snap is not None:
+                try:
+                    rb = self.manager.cred_store.restore_snapshot(pre_snap)
+                    self.manager._invalidate_os_cache()
+                    rolled_back = bool(rb.get("ok"))
+                except Exception:
+                    rolled_back = False
+            self.manager._record_switch_failure(
+                str(staged.get("fromEmail") or ""),
+                staged["targetEmail"],
+                self._now_ms(),
+                staged.get("trigger") or "manual",
+                "switch_aborted",
+                rolled_back,
+            )
+
+    # --- Public Tool Handlers ---
+
+    def get_overview(self, *, include_auto_switch: bool = False) -> dict[str, Any]:
+        with self._op_lock:
+            detected = self.manager.detect_current_active_account()
+            state = self.manager.get_overview_state()
+            active = _project_active(detected, state)
+            now = float(self._now_ms())
+            direct_enabled = state.get("directBackupQueryEnabled") is True
+            threshold = float(self.auto_switch._config.get("lowQuotaThresholdPct", DEFAULT_LOW_QUOTA_THRESHOLD_PCT))
+            accounts = [
+                acc
+                for rec in state.get("accounts") or ()
+                if (acc := _project_account(rec, active["email"], now, allow_direct=direct_enabled)) is not None
+            ]
+            active_acc = next((a for a in accounts if a["isActive"]), None)
+            if active["source"] == "host_live" and active["email"] and (
+                active_acc is None or not is_fresh_account(active_acc, now, 60_000)
+            ):
+                if self.manager.refresh_account_quota(active["email"], manual=False, force=False).get("ok"):
+                    now = float(self._now_ms())
+                    state = self.manager.get_overview_state()
+                    accounts = [
+                        acc
+                        for rec in state.get("accounts") or ()
+                        if (acc := _project_account(rec, active["email"], now, allow_direct=direct_enabled)) is not None
+                    ]
+            accounts = sort_accounts_by_switch_order(accounts, active["email"], now, low_quota_threshold_pct=threshold)
+
+            auto_accounts = [
+                acc
+                for rec in state.get("accounts") or ()
+                if (acc := _project_account(rec, active["email"], now, include_cred=True, allow_direct=direct_enabled)) is not None
+            ]
+            auto_accounts = sort_accounts_by_switch_order(auto_accounts, active["email"], now, low_quota_threshold_pct=threshold)
+            auto_view = {
+                "active": active,
+                "accounts": auto_accounts,
+                "directBackupQueryEnabled": direct_enabled,
+                "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
+            }
+            self.auto_switch.observe_overview(auto_view)
+            auto_state = self.auto_switch.state(auto_view)
+            offload = _project_offload_advice(
+                active,
+                accounts,
+                now,
+                self._max_candidate_age_ms,
+                direct_backup_query_enabled=direct_enabled,
+                low_quota_threshold_pct=auto_state["lowQuotaThresholdPct"],
+            )
+            payload: dict[str, Any] = {
+                "schemaVersion": 1,
+                "engineMode": "native",
+                "viewerAvailable": True,
+                "viewerError": None,
+                "viewerVersion": None,
+                "directBackupQueryEnabled": direct_enabled,
+                "active": active,
+                "accounts": accounts,
+                "switchState": _project_switch_state(state),
+                "offloadAdvice": offload,
+            }
+            if include_auto_switch:
+                payload["autoSwitch"] = auto_state
+            return payload
+
+    def refresh_quota(self, *, account_id: str) -> dict[str, Any]:
+        with self._op_lock:
+            self._manual_busy = True
+            try:
+                res = self.manager.refresh_account_quota(account_id, manual=True, force=True)
+                state = self.manager.get_overview_state()
+                active_email = state.get("activeAccountEmail")
+                now = float(self._now_ms())
+                rec = next(
+                    (
+                        r
+                        for r in state.get("accounts") or ()
+                        if r.get("accountScopeKey") == account_id or normalize_email(r.get("email")) == normalize_email(account_id)
+                    ),
+                    None,
+                )
+                projected = _project_account(
+                    rec,
+                    active_email,
+                    now,
+                    allow_direct=state.get("directBackupQueryEnabled") is True,
+                ) if rec else None
+                if res.get("ok"):
+                    status = "updated" if res.get("updated") else "unchanged"
+                    reason = None
+                elif res.get("blockedByPolicy"):
+                    status, reason = "blocked", "direct_query_disabled"
+                elif res.get("rateLimited"):
+                    status, reason = "backoff", "rate_limited_429"
+                elif res.get("skippedByPolicy"):
+                    status, reason = "skipped", res.get("reason") or "cycle_cache_valid"
+                elif res.get("staleDiscarded"):
+                    status, reason = "skipped", "stale_discarded"
+                else:
+                    reason = res.get("reason") or "refresh_failed"
+                    status = "blocked" if reason in {"account_not_found", "account_suspended", "auth_invalid", "missing_target_refresh_token"} else "failed"
+                return {
+                    "schemaVersion": 1,
+                    "accountId": projected["accountId"] if projected else "",
+                    "status": status,
+                    "reason": reason,
+                    "retryAtMs": _finite(res.get("retryAtMs")),
+                    "account": projected,
+                }
+            finally:
+                self._manual_busy = False
+
+    def switch_account(self, *, account_id: str, confirmation_id: str | None = None) -> tuple[dict[str, Any], str | None]:
+        with self._op_lock:
+            self._manual_busy = True
+            try:
+                return self._perform_switch(account_id, confirmation_id=confirmation_id, trigger="manual")
+            finally:
+                self._manual_busy = False
+
+    def set_auto_switch(self, args: dict[str, Any]) -> dict[str, Any]:
+        with self._op_lock:
+            direct_saved: bool | None = None
+            if isinstance(args.get("directBackupQueryEnabled"), bool):
+                res = self.manager.save_settings({"directBackupQueryEnabled": args["directBackupQueryEnabled"]})
+                direct_saved = res.get("directBackupQueryEnabled") is True
+            if args.get("dismissSwitchNotice") is True:
+                self.manager.dismiss_switch_notice()
+            patch: dict[str, Any] = {}
+            if isinstance(args.get("enabled"), bool):
+                patch["enabled"] = args["enabled"]
+            elif isinstance(args.get("proactiveEarliestReset"), bool):
+                patch["enabled"] = args["proactiveEarliestReset"]
+            if "lowQuotaThresholdPct" in args:
+                patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
+            auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
+            out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
+            if direct_saved is not None:
+                out["directBackupQueryEnabled"] = direct_saved
+            return out
+
+    def remove_account(self, *, account_id: str) -> dict[str, Any]:
+        with self._op_lock:
+            res = self.manager.remove_account(account_id)
+            if res.get("ok"):
+                return {
+                    "schemaVersion": 1,
+                    "status": "removed",
+                    "reason": None,
+                    "removedEmail": res.get("removedEmail"),
+                }
+            reason = res.get("reason") or "account_not_found"
+            return {
+                "schemaVersion": 1,
+                "status": "blocked",
+                "reason": reason,
+                "removedEmail": None,
+            }
+
+    def call(self, method: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
+        if method == "get_overview":
+            return self.get_overview(include_auto_switch=args.get("includeAutoSwitch") is True), None
+        if method == "refresh_quota":
+            return self.refresh_quota(account_id=str(args.get("accountId") or "")), None
+        if method == "switch_account":
+            return self.switch_account(
+                account_id=str(args.get("accountId") or ""),
+                confirmation_id=args.get("confirmationId"),
+            )
+        if method == "set_auto_switch":
+            return self.set_auto_switch(args), None
+        if method == "remove_account":
+            return self.remove_account(account_id=str(args.get("accountId") or "")), None
+        raise ValueError(f"Unknown AGY method: {method}")

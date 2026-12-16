@@ -11,17 +11,29 @@ import re
 import sys
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from codex_mcp import CodexAppServerClient, __version__
 from codex_mcp.agy_bridge import AgyBridge, RestartRelease
-from codex_mcp.agy_tools import METHODS as AGY_METHODS, TOOLS as AGY_TOOLS, call_tool as call_agy_tool
+from codex_mcp.agy_sessions import resolve_session_titles
+from codex_mcp.agy_tools import TOOLS as AGY_TOOLS, call_tool as call_agy_tool
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, validate_session_key
 from codex_mcp.routing import EXECUTION_TRACKS, get_routing_policy
+from codex_mcp.tool_registry import (
+    AGY_INTERNAL_TOOLS,
+    FAST_INTERNAL_TOOLS as FAST_TOOLS,
+    HANDOFF_INTERNAL_TOOLS as HANDOFF_TOOLS,
+    INTERNAL_TO_PUBLIC,
+    TOOL_SPECS,
+    LegacyToolNameError,
+    public_name_for,
+    require_public_tool_name,
+    resolve_public_tool_name,
+)
 from codex_mcp.updater import apply_update, check_for_updates
 
 
-SERVER_INFO = {"name": "codex-mcp", "version": __version__}
+SERVER_INFO = {"name": "agy-codex-hub", "version": __version__}
 REPO_ROOT = Path(__file__).resolve().parent
 
 CARD_URI = "ui://codex/card.html"
@@ -30,13 +42,8 @@ DASHBOARD_URI = "ui://codex/dashboard.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
 MAX_STRUCTURED_BYTES = 512 * 1024
-HANDOFF_TOOLS = {"codex_ask", "codex_run_task", "codex_review", "codex_generate_image"}
-FAST_TOOLS = {
-    "codex_get_telemetry", "codex_open_status", "codex_open_monitor",
-    "codex_app_get_prefs", "codex_app_set_prefs",
-    "codex_cancel_task", "codex_clear_telemetry", "codex_app_accounts_status",
-    "codex_app_adopt_session", "codex_app_tibo_dismiss",
-}
+AGY_QUOTA_ALERT_TOOLS = HANDOFF_TOOLS | {"codex_start_task"}
+_AGY_PROVIDER_LOCK = threading.Lock()
 
 RESOURCES: list[dict[str, Any]] = [
     {
@@ -55,16 +62,22 @@ RESOURCES: list[dict[str, Any]] = [
     },
 ]
 
-TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "codex_list_models",
+_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "codex_list_models": {
         "description": (
             "List locally available OpenAI Codex models, supported reasoning efforts, "
             "configured default model/effort, user orchestration preferences, and detected codex.exe path."
         ),
         "inputSchema": {
             "type": "object",
-            "properties": {"session_key": {"type": "string"}},
+            "properties": {
+                "session_key": {"type": "string"},
+                "policy_only": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Return preferences and routing policy without starting Codex or fetching live quota or models.",
+                },
+            },
             "additionalProperties": False,
         },
         "annotations": {
@@ -72,8 +85,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_ask",
+    "codex_ask": {
         "description": (
             "Ask local Codex a read-only question, architectural second opinion, "
             "root-cause diagnosis, or code review. Always returns the exact Codex model "
@@ -106,8 +118,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_run_task",
+    "codex_run_task": {
         "description": (
             "Delegate a coding task to local Codex sequentially in the given workspace cwd "
             "(defaults to sandbox='workspace-write'). Returns the exact Codex model and "
@@ -159,11 +170,10 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_start_task",
+    "codex_start_task": {
         "description": (
             "Start a long-running local Codex coding task asynchronously in the background. "
-            "Returns job_id immediately so progress can be polled via codex_task_status."
+            f"Returns job_id immediately so progress can be polled via {public_name_for('codex_task_status')}."
         ),
         "inputSchema": {
             "type": "object",
@@ -210,8 +220,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_review",
+    "codex_review": {
         "description": (
             "Run an isolated read-only final review in a brand-new thread against explicit acceptance criteria. "
             "Automatically collects git status, git diff, and untracked file previews, and returns structured "
@@ -247,8 +256,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_generate_image",
+    "codex_generate_image": {
         "description": (
             "Optional Codex image generation wrapper for workflow Step 3 (reference image) or Step 7 (illustration). "
             "Writes generated variants into <cwd>/<output_dir> and reports created files or fallback hint to Antigravity image-generator."
@@ -278,8 +286,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_task_status",
+    "codex_task_status": {
         "description": "Check a Codex job or optionally wait for its final result.",
         "inputSchema": {
             "type": "object",
@@ -295,8 +302,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_cancel_task",
+    "codex_cancel_task": {
         "description": "Cancel a running async Codex background job.",
         "inputSchema": {
             "type": "object",
@@ -311,8 +317,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": True,
         },
     },
-    {
-        "name": "codex_manage_threads",
+    "codex_manage_threads": {
         "description": "List tracked Codex threads, prune idle threads from archived or deleted conversations, close a tracked thread, or reset the persistent app-server process.",
         "inputSchema": {
             "type": "object",
@@ -328,8 +333,7 @@ TOOLS: list[dict[str, Any]] = [
             "destructiveHint": False,
         },
     },
-    {
-        "name": "codex_open_monitor",
+    "codex_open_monitor": {
         "description": "Open the full global AGY-Codex Hub dashboard showing 5h/weekly quota, model usage, tokens, 7-day trends, and call history.",
         "inputSchema": {
             "type": "object",
@@ -351,16 +355,19 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
-    {
-        "name": "codex_open_status",
-        "description": "Open the minimalist right-pane Codex execution status monitor showing only live task progress and steps.",
+    "codex_open_status": {
+        "description": "Open the minimalist right-pane Codex execution status monitor showing only live task progress and steps. Pass enable_codex=true with session_key to opt this conversation into Codex execution and follow its records.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "session_key": {"type": "string"},
                 "adopt_session_key": {"type": "string"},
+                "enable_codex": {"type": "boolean"},
             },
-            "dependentRequired": {"adopt_session_key": ["session_key"]},
+            "dependentRequired": {
+                "adopt_session_key": ["session_key"],
+                "enable_codex": ["session_key"],
+            },
             "additionalProperties": False,
         },
         "annotations": {
@@ -376,8 +383,7 @@ TOOLS: list[dict[str, Any]] = [
             },
         },
     },
-    {
-        "name": "codex_get_telemetry",
+    "codex_get_telemetry": {
         "description": "App-only tool: fetch current Codex active calls, summary stats, and call history.",
         "inputSchema": {
             "type": "object",
@@ -385,6 +391,8 @@ TOOLS: list[dict[str, Any]] = [
                 "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 60},
                 "session_key": {"type": "string"},
                 "session_only": {"type": "boolean", "default": False},
+                "auto_resolve_session": {"type": "boolean", "default": False},
+                "select_session": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -392,10 +400,8 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": True,
             "destructiveHint": False,
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_clear_telemetry",
+    "codex_clear_telemetry": {
         "description": "App-only tool: clear persisted Codex call telemetry history.",
         "inputSchema": {
             "type": "object",
@@ -406,10 +412,8 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": False,
             "destructiveHint": True,
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_health",
+    "codex_app_health": {
         "description": "App-only tool: inspect official local Codex protocol health, auth mode, binary path, and UI bundle status (or read chunked UI script for live hot-reload).",
         "inputSchema": {
             "type": "object",
@@ -423,10 +427,8 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": True,
             "destructiveHint": False,
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_quota",
+    "codex_app_quota": {
         "description": "App-only tool: fetch official 5-hour and weekly Codex subscription rate limits via account/rateLimits/read.",
         "inputSchema": {
             "type": "object",
@@ -440,10 +442,8 @@ TOOLS: list[dict[str, Any]] = [
             "readOnlyHint": True,
             "destructiveHint": False,
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_use_reset_credit",
+    "codex_use_reset_credit": {
         "description": (
             "Use an official Codex reset credit if the user's automatic-use policy allows it. "
             "Set dry_run to check eligibility without spending a credit."
@@ -459,8 +459,7 @@ TOOLS: list[dict[str, Any]] = [
         },
         "annotations": {"destructiveHint": True, "idempotentHint": False},
     },
-    {
-        "name": "codex_app_consume_reset_credit",
+    "codex_app_consume_reset_credit": {
         "description": "Redeem an official Codex reset credit on the user's request.",
         "inputSchema": {
             "type": "object",
@@ -472,10 +471,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"destructiveHint": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_get_prefs",
+    "codex_app_get_prefs": {
         "description": "Read the user's Codex model, orchestration and reset-credit preferences.",
         "inputSchema": {
             "type": "object",
@@ -483,10 +480,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_set_prefs",
+    "codex_app_set_prefs": {
         "description": "Update the user's Codex model, orchestration and reset-credit preferences.",
         "inputSchema": {
             **PREFS_UPDATE_SCHEMA,
@@ -496,10 +491,8 @@ TOOLS: list[dict[str, Any]] = [
                 "reset_session_override": {"type": "boolean"},
             },
         },
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_check_update",
+    "codex_app_check_update": {
         "description": "Check whether the agy-codex-hub git repository has newer commits upstream.",
         "inputSchema": {
             "type": "object",
@@ -509,17 +502,13 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_apply_update",
+    "codex_app_apply_update": {
         "description": "Safely fast-forward update agy-codex-hub when the local git worktree is clean.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"destructiveHint": False, "idempotentHint": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_tibo_status",
+    "codex_app_tibo_status": {
         "description": "App-only tool: check Tibo (@thsottiaux) X posts for Codex rate-limit reset announcements.",
         "inputSchema": {
             "type": "object",
@@ -529,10 +518,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_tibo_dismiss",
+    "codex_app_tibo_dismiss": {
         "description": "App-only tool: dismiss a specific Tibo (@thsottiaux) reset announcement alert.",
         "inputSchema": {
             "type": "object",
@@ -543,10 +530,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_adopt_session",
+    "codex_app_adopt_session": {
         "description": "App-only tool: migrate a temporary conv-* sidebar session override onto a permanent conversation key.",
         "inputSchema": {
             "type": "object",
@@ -558,17 +543,13 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_accounts_status",
+    "codex_app_accounts_status": {
         "description": "App-only tool: inspect multi-account Codex rotation pool status and per-account 5h reset timers.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_accounts_import",
+    "codex_app_accounts_import": {
         "description": "App-only tool: add a Codex account via browser OAuth (`codex login`), or import from CODEX_HOME, auth.json, or current login.",
         "inputSchema": {
             "type": "object",
@@ -583,10 +564,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_accounts_switch",
+    "codex_app_accounts_switch": {
         "description": "App-only tool: switch the active Codex account profile or rotate to next healthy account (pass account_id='__next__').",
         "inputSchema": {
             "type": "object",
@@ -598,10 +577,8 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-    {
-        "name": "codex_app_accounts_remove",
+    "codex_app_accounts_remove": {
         "description": "App-only tool: remove, enable/disable, or update priority of a Codex account profile in the rotation pool.",
         "inputSchema": {
             "type": "object",
@@ -614,14 +591,79 @@ TOOLS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True},
-        "_meta": {"ui": {"visibility": ["app"]}},
     },
-]
+    "codex_app_quota_decisions": {
+        "description": "App-only tool: list persisted pending/waiting/recovered quota-interrupt decisions and live availability for the sidebar offline decision card.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session_key": {"type": "string"},
+                "include_resolved": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True},
+    },
+    "codex_app_resolve_quota_decision": {
+        "description": "App-only tool: atomically commit a user's quota-interrupt choice (wait_for_reset, handback_local, offload_to_codex, switch_secondary_pool, cancel_task, or dismiss) from the sidebar.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string", "minLength": 1},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "wait_for_reset", "handback_local", "offload_to_codex",
+                        "switch_secondary_pool", "cancel_task", "dismiss",
+                    ],
+                },
+                "expected_revision": {"type": "integer", "minimum": 1},
+                "session_key": {"type": "string"},
+            },
+            "required": ["decision_id", "action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": False},
+    },
+    "codex_resolve_quota_decision": {
+        "description": "Atomically commit the user's quota-interrupt choice from chat so the server and AGY-Codex Status sidebar share a single source of truth (each interrupt applies once).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "decision_id": {"type": "string", "minLength": 1},
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "wait_for_reset", "handback_local", "offload_to_codex",
+                        "switch_secondary_pool", "cancel_task", "dismiss",
+                    ],
+                },
+                "expected_revision": {"type": "integer", "minimum": 1},
+                "session_key": {"type": "string"},
+            },
+            "required": ["decision_id", "action"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": False},
+    },
+}
+_TOOL_SCHEMAS["codex_app_models"] = _TOOL_SCHEMAS["codex_list_models"]
+_TOOL_SCHEMAS["codex_app_threads"] = _TOOL_SCHEMAS["codex_manage_threads"]
 
-for public_name, app_name in (("codex_list_models", "codex_app_models"), ("codex_manage_threads", "codex_app_threads")):
-    public_tool = next(tool for tool in TOOLS if tool["name"] == public_name)
-    TOOLS.append({**public_tool, "name": app_name, "_meta": {"ui": {"visibility": ["app"]}}})
-TOOLS.extend(AGY_TOOLS)
+
+def _build_tools() -> list[dict[str, Any]]:
+    app_only = {spec.internal_id for spec in TOOL_SPECS if spec.app_only}
+    tools = []
+    for internal_id, schema in _TOOL_SCHEMAS.items():
+        tool = {"name": public_name_for(internal_id), **schema}
+        if internal_id in app_only:
+            tool["_meta"] = {"ui": {"visibility": ["app"]}}
+        tools.append(tool)
+    tools.extend(AGY_TOOLS)
+    return tools
+
+
+TOOLS = _build_tools()
 
 
 def _default_open_world_hint() -> bool:
@@ -634,7 +676,7 @@ def _apply_default_tool_annotations(tools: list[dict[str, Any]]) -> None:
     for tool in tools:
         tool["annotations"] = {
             **tool.get("annotations", {}),
-            "openWorldHint": open_world and tool["name"] in execution_tools,
+            "openWorldHint": open_world and resolve_public_tool_name(tool["name"]) in execution_tools,
         }
 
 
@@ -693,15 +735,96 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     return bounded
 
 
+def _quota_choice_directive(disposition: dict[str, Any]) -> str:
+    action = disposition.get("action_required")
+    if action == "wait_for_reset":
+        wait_sec = disposition.get("resume_wait_sec")
+        resets_iso = disposition.get("resets_at_iso") or "unknown"
+        return (
+            f"\nAuto-wait policy active (resets_at={resets_iso}, resume_wait_sec={wait_sec}, includes +60s quota refresh buffer). "
+            f"Call schedule(DurationSeconds={wait_sec}, Prompt=<self-contained resume brief>) and end your turn with no further tool calls "
+            "so Reactive Wakeup automatically continues the task after quota resets without requiring the user to reply."
+        )
+    if action != "ask_user_choice":
+        return ""
+    source = str(disposition.get("source") or "codex").upper()
+    choices = json.dumps(disposition["available_choices"], ensure_ascii=False, separators=(",", ":"))
+    return f"\nCall ask_question (source={source}) with the listed available_choices {choices} instead of silently falling back or retrying."
+
+
+def _format_quota_disposition(disposition: dict[str, Any]) -> str:
+    header = (
+        f"[Quota Disposition | Source: {disposition.get('source', 'codex')} | "
+        f"Action: {disposition.get('action_required')} | Policy: {disposition.get('policy')}]"
+    )
+    payload = json.dumps(disposition, ensure_ascii=False, separators=(",", ":"))
+    return f"{header}\n{payload}{_quota_choice_directive(disposition)}"
+
+
+def _cached_agy_quota_provider(
+    bridge: AgyBridge, *, ttl_sec: float = 15.0,
+) -> Callable[[], dict[str, Any] | None]:
+    lock = threading.Lock()
+    cached: dict[str, Any] | None = None
+    expires_at = 0.0
+    refreshing = False
+
+    def refresh() -> None:
+        nonlocal cached, expires_at, refreshing
+        updated = False
+        advice = None
+        try:
+            result, _ = call_agy_tool(public_name_for("codex_app_agy_overview"), {}, busy=False, bridge=bridge)
+            overview = result["structuredContent"]
+            if overview.get("viewerAvailable") is True and isinstance(overview.get("offloadAdvice"), dict):
+                advice = overview["offloadAdvice"]
+                updated = True
+        except Exception:
+            pass
+        finally:
+            with lock:
+                if updated:
+                    cached = advice
+                expires_at = time.monotonic() + ttl_sec
+                refreshing = False
+
+    def read() -> dict[str, Any] | None:
+        nonlocal cached, expires_at, refreshing
+        with lock:
+            if time.monotonic() < expires_at:
+                return dict(cached) if cached is not None else None
+            # Expired availability cannot authorize handback while refresh is pending or fails.
+            if cached is not None and cached.get("status") != "exhausted_no_standby":
+                cached = {"status": "unknown"}
+            snapshot = dict(cached) if cached is not None else None
+            if not refreshing:
+                refreshing = True
+                try:
+                    threading.Thread(target=refresh, name="agy-quota-cache", daemon=True).start()
+                except RuntimeError:
+                    expires_at = time.monotonic() + ttl_sec
+                    refreshing = False
+            return snapshot
+
+    return read
+
+
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
+    quota = data.get("quota_disposition")
+    agy_quota = data.get("agy_quota_disposition")
     if tool_name == "codex_task_status":
+        job_tool = data.get("tool") or "unknown"
         header = (
-            f"[Codex Job | Tool: {data.get('tool') or 'unknown'} | Job: {data['job_id']} | "
+            f"[Codex Job | Tool: {INTERNAL_TO_PUBLIC.get(job_tool, job_tool)} | Job: {data['job_id']} | "
             f"Status: {data['status']} | Progress: {data.get('progress_note') or 'pending'}]"
         )
+        if quota:
+            header = header[:-1] + f" | QuotaAction: {quota['action_required']} | Policy: {quota['policy']}]"
+        if agy_quota:
+            header = header[:-1] + f" | AGY Quota Alert: {agy_quota['status']} (action={agy_quota['action_required']})]"
     elif data.get("handed_off") and tool_name in HANDOFF_TOOLS:
         header = (
-            f"[Codex Handoff | Tool: {tool_name} | Job: {data['job_id']} | Status: running | "
+            f"[Codex Handoff | Tool: {public_name_for(tool_name)} | Job: {data['job_id']} | Status: running | "
             f"Model: {data.get('model') or 'pending'} | Thread: {data.get('thread_id') or 'pending'}]"
         )
     elif tool_name in {"codex_list_models", "codex_app_models"}:
@@ -710,6 +833,8 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
             f"Default Reasoning: {data.get('configured_default_reasoning_effort') or 'unknown'} | "
             f"Binary: {data.get('codex_exe')}]"
         )
+        if agy_quota:
+            header = header[:-1] + f" | AGY Quota: {agy_quota['status']} (action={agy_quota['action_required']})]"
     elif tool_name in {"codex_manage_threads", "codex_app_threads"}:
         header = f"[Codex Threads Action: {data.get('action')}]"
     elif tool_name == "codex_open_status":
@@ -724,11 +849,18 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         guard_suffix = ""
         if guard.get("paused"):
             guard_suffix = f" | QuotaGuard: PAUSED(5h<={guard.get('threshold_percent', 5)}%, resets_at={guard.get('resets_at_iso') or guard.get('resets_at')})"
-        return (
+        if agy_quota:
+            guard_suffix += (
+                f" | AGYQuota: {agy_quota['status']}(action={agy_quota['action_required']}, "
+                f"resets_at={agy_quota['resets_at_iso'] or 'unknown'})"
+            )
+        header = (
             f"[AGY-Codex Status | Session: {session_key} | Enabled: {enabled_str} | Mode: {mode} | "
             f"Active: {len(active)} | Today: {stats.get('today_calls', 0)} | "
             f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}{guard_suffix}]"
         )
+        dispositions = (guard.get("disposition"), agy_quota)
+        return "\n".join([header, *(_format_quota_disposition(item) for item in dispositions if item)])
     elif tool_name == "codex_open_monitor":
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
@@ -771,6 +903,17 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         header = f"[Codex Accounts | Active: {pool.get('active_account_id') or 'default'} | Healthy: {pool.get('healthy_accounts', 0)}/{pool.get('total_accounts', 1)}]"
     elif tool_name in {"codex_app_get_prefs", "codex_app_set_prefs", "codex_app_adopt_session"}:
         header = f"[Codex Preferences | Mode: {data.get('effective_mode')} | Model: {data.get('primary_model')}]"
+    elif tool_name == "codex_app_quota_decisions":
+        header = (
+            f"[Quota Decisions | Active: {data.get('active_count', 0)} | "
+            f"CodexHealthy: {data.get('codex_healthy')} | AGY: {data.get('agy_status') or 'unknown'}]"
+        )
+    elif tool_name in {"codex_app_resolve_quota_decision", "codex_resolve_quota_decision"}:
+        dec = data.get("decision") or {}
+        header = (
+            f"[Quota Decision Resolve | Outcome: {data.get('outcome')} | "
+            f"ID: {dec.get('decision_id') or 'none'} | State: {dec.get('state') or 'unknown'}]"
+        )
     elif tool_name == "codex_review":
         verdict = str(data.get("verdict") or "unknown").upper()
         rnd = data.get("review_round", 1)
@@ -804,8 +947,16 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         if isinstance(qw, dict) and qw.get("used_percent") is not None:
             header = header[:-1] + f" | 5h Quota Warning: {qw['used_percent']}% used]"
 
+    if agy_quota and tool_name in AGY_QUOTA_ALERT_TOOLS:
+        header = header[:-1] + f" | AGY Quota Alert: {agy_quota['status']} (action={agy_quota['action_required']})]"
     compact = {k: v for k, v in data.items() if k != "steps"}
-    return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}"
+    if isinstance(compact.get("tool"), str):
+        compact["tool"] = INTERNAL_TO_PUBLIC.get(compact["tool"], compact["tool"])
+    directives = [
+        text for item in (quota, agy_quota)
+        if isinstance(item, dict) and (text := _quota_choice_directive(item))
+    ]
+    return f"{header}\n{json.dumps(compact, ensure_ascii=False, separators=(',', ':'))}{''.join(directives)}"
 
 
 _UI_SCRIPT_RE = re.compile(r"<script\b[^>]*>([\s\S]*?)</script>", re.IGNORECASE)
@@ -894,11 +1045,39 @@ def _optional_str_list(args: dict[str, Any], key: str, *, allow_blank: bool = Fa
     return [x.strip() for x in raw]
 
 
+def _record_sidebar_binding(client: CodexAppServerClient, session_key: str | None) -> None:
+    if session_key and not session_key.startswith("conv-"):
+        client.record_last_bound_session(session_key)
+
+
+def _sidebar_telemetry(
+    client: CodexAppServerClient, *, limit: int, session_key: str | None, session_only: bool, binding_mode: str,
+) -> dict[str, Any]:
+    snap = client.get_telemetry(limit=limit, session_key=session_key, session_only=session_only)
+    title = None
+    if session_key:
+        title = (snap.get("session_titles") or {}).get(session_key) or resolve_session_titles([session_key]).get(session_key)
+    return {
+        **snap,
+        "resolved_session_key": session_key,
+        "binding_mode": binding_mode,
+        "session_title": title,
+        "recent_sessions": client.list_recent_sidebar_sessions(limit=8, include_key=session_key),
+    }
+
+
 def _call_tool(
     client: CodexAppServerClient, name: str, args: dict[str, Any], *, request_received_at: float | None = None,
 ) -> dict[str, Any]:
+    name = require_public_tool_name(name)
     if name in {"codex_list_models", "codex_app_models"}:
-        return client.list_models(session_key=_optional_session_key(args))
+        policy_only = _optional_bool(args, "policy_only")
+        session_key = _optional_session_key(args)
+        if name == "codex_list_models" and not policy_only:
+            _record_sidebar_binding(client, session_key)
+        return client.list_models(session_key=session_key, policy_only=policy_only)
+    if name in HANDOFF_TOOLS or name in {"codex_start_task", "codex_resolve_quota_decision"}:
+        _record_sidebar_binding(client, _optional_session_key(args))
     if name == "codex_ask":
         blind = _optional_bool(args, "blind_plan")
         if blind and "prompt" in args:
@@ -995,22 +1174,56 @@ def _call_tool(
         if name == "codex_open_status":
             session_key = _optional_session_key(args)
             adopt_key = _optional_session_key(args, "adopt_session_key")
-            if adopt_key is not None:
-                if session_key is None:
-                    raise ValueError("adopt_session_key requires session_key.")
-                prefs = client.adopt_session_override(adopt_key, session_key)
+            has_enable_codex = "enable_codex" in args
+            enable_codex = _optional_bool(args, "enable_codex") if has_enable_codex else None
+            if session_key is not None:
+                prefs = (
+                    client.adopt_session_override(adopt_key, session_key)
+                    if adopt_key else client.get_prefs(session_key=session_key)
+                )
+                if enable_codex is not None:
+                    prefs = client.set_prefs({"codex_enabled": enable_codex}, session_key=session_key)
+                _record_sidebar_binding(client, session_key)
+                binding_mode = "explicit"
+                session_only = True
             else:
-                prefs = client.get_prefs(session_key=session_key)
-            snapshot = client.get_telemetry(limit=limit, session_key=session_key, session_only=True)
-            return {
+                if adopt_key is not None:
+                    raise ValueError("adopt_session_key requires session_key.")
+                if has_enable_codex:
+                    raise ValueError("enable_codex requires session_key.")
+                prefs = client.get_prefs()
+                session_only = prefs.get("sidebar_default_view") != "all"
+                binding_mode = "unbound"
+            snapshot = _sidebar_telemetry(
+                client, limit=limit, session_key=session_key, session_only=session_only, binding_mode=binding_mode,
+            )
+            result = {
                 **snapshot,
                 "session_key": session_key,
                 "prefs": {**prefs, "routing_policy": get_routing_policy()},
                 "account_pool": client.get_accounts_status(),
             }
+            if enable_codex is True:
+                result["codex_activated"] = True
+            guard = (snapshot.get("quota") or {}).get("quota_guard")
+            disposition = client.agy_quota_disposition(session_key, prefs=prefs, guard=guard)
+            if isinstance(disposition, dict):
+                result["agy_quota_disposition"] = disposition
+            return result
         if name == "codex_get_telemetry":
-            return client.get_telemetry(
-                limit=limit, session_key=_optional_session_key(args), session_only=_optional_bool(args, "session_only")
+            session_key = _optional_session_key(args)
+            session_only = _optional_bool(args, "session_only")
+            auto_resolve = _optional_bool(args, "auto_resolve_session")
+            select_session = _optional_bool(args, "select_session")
+            if select_session:
+                _record_sidebar_binding(client, session_key)
+            binding_mode = "explicit" if session_key else "unbound"
+            if session_only and not session_key and auto_resolve:
+                session_key, _ = client.resolve_sidebar_session()
+                if session_key:
+                    binding_mode = "auto_restored"
+            return _sidebar_telemetry(
+                client, limit=limit, session_key=session_key, session_only=session_only, binding_mode=binding_mode,
             )
         return {**client.get_telemetry(limit=limit), "account_pool": client.get_accounts_status()}
     if name == "codex_clear_telemetry":
@@ -1047,8 +1260,9 @@ def _call_tool(
         session_key = _optional_session_key(args)
         adopt_key = _optional_session_key(args, "adopt_session_key")
         if session_key is None or adopt_key is None:
-            raise ValueError("codex_app_adopt_session requires both session_key and adopt_session_key.")
+            raise ValueError(f"{public_name_for(name)} requires both session_key and adopt_session_key.")
         prefs = client.adopt_session_override(adopt_key, session_key)
+        _record_sidebar_binding(client, session_key)
         return {**prefs, "routing_policy": get_routing_policy()}
     if name == "codex_app_accounts_status":
         return client.get_accounts_status()
@@ -1067,10 +1281,10 @@ def _call_tool(
         acc_id = str(args.get("account_id") or "")
         force_flag = bool(_optional_bool(args, "force"))
         if acc_id == "__next__":
-            return client.rotate_next_account(force=force_flag)
+            return client.rotate_next_account(force=force_flag, require_auth=True, manual_pin=True)
         if acc_id == "__best__":
-            return client.switch_to_best_account(force=force_flag)
-        return client.switch_account(acc_id, force=force_flag)
+            return client.switch_to_best_account(force=force_flag, require_auth=True, manual_pin=True)
+        return client.switch_account(acc_id, force=force_flag, require_auth=True, manual_pin=True)
     if name == "codex_app_accounts_remove":
         acc_id = str(args.get("account_id") or "")
         has_enabled = "enabled" in args and args["enabled"] is not None
@@ -1102,7 +1316,25 @@ def _call_tool(
         return check_for_updates(REPO_ROOT, fetch=True if fetch_flag is None else fetch_flag)
     if name == "codex_app_apply_update":
         return apply_update(REPO_ROOT)
-    raise LookupError(f"Unknown tool: {name}")
+    if name == "codex_app_quota_decisions":
+        include_resolved = bool(_optional_bool(args, "include_resolved"))
+        return client.list_quota_decisions(
+            session_key=_optional_session_key(args), include_resolved=include_resolved,
+        )
+    if name in {"codex_app_resolve_quota_decision", "codex_resolve_quota_decision"}:
+        decision_id = _require_str(args, "decision_id")
+        action = _require_str(args, "action")
+        raw_rev = args.get("expected_revision")
+        if raw_rev is not None and (isinstance(raw_rev, bool) or not isinstance(raw_rev, int) or raw_rev < 1):
+            raise ValueError("Parameter 'expected_revision' must be a positive integer.")
+        resolved_by = "sidebar" if name == "codex_app_resolve_quota_decision" else "chat"
+        return client.resolve_quota_decision(
+            decision_id, action,
+            expected_revision=raw_rev,
+            resolved_by=resolved_by,
+            session_key=_optional_session_key(args),
+        )
+    raise LookupError(f"Unknown tool: {public_name_for(name)}")
 
 
 def handle_message(
@@ -1140,11 +1372,17 @@ def handle_message(
             ]
         }
     if method == "tools/call":
-        name = params.get("name")
-        if isinstance(name, str) and name in AGY_METHODS:
+        public_name = params.get("name") if isinstance(params, dict) else None
+        if not isinstance(public_name, str):
+            raise ValueError("Invalid tools/call parameters.")
+        try:
+            name = require_public_tool_name(public_name)
+        except LegacyToolNameError as exc:
+            return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
+        if name in AGY_INTERNAL_TOOLS:
             try:
                 result, release = call_agy_tool(
-                    name, params.get("arguments", {}), busy=client.has_active_codex_work(), bridge=agy_bridge,
+                    public_name, params.get("arguments", {}), busy=client.has_active_codex_work(), bridge=agy_bridge,
                 )
             except ValueError:
                 return {"isError": True, "content": [{"type": "text", "text": "Invalid AGY tool arguments."}]}
@@ -1157,8 +1395,14 @@ def handle_message(
                 restart_releases.append(release)
             return result
         args = params.get("arguments") or {}
-        if not isinstance(name, str) or not isinstance(args, dict):
+        if not isinstance(args, dict):
             raise ValueError("Invalid tools/call parameters.")
+        if agy_bridge is not None and (
+            name not in {"codex_list_models", "codex_app_models"} or args.get("policy_only", False) is False
+        ):
+            with _AGY_PROVIDER_LOCK:
+                if client.agy_quota_provider is None:
+                    client.agy_quota_provider = _cached_agy_quota_provider(agy_bridge)
         try:
             if name in HANDOFF_TOOLS:
                 sandbox = "read-only"
@@ -1167,7 +1411,7 @@ def handle_message(
                 elif name == "codex_generate_image":
                     sandbox = "workspace-write"
                 data = client.run_with_handoff(
-                    name, lambda: _call_tool(client, name, args),
+                    name, lambda: _call_tool(client, public_name, args),
                     request_received_at=request_received_at,
                     metadata={
                         **{key: args.get(key) for key in (
@@ -1175,12 +1419,25 @@ def handle_message(
                             "allowed_paths", "forbidden_paths",
                         )},
                         "session_key": _optional_session_key(args),
-                        "prompt": args.get("prompt") or args.get("acceptance_criteria"),
+                        "prompt": args.get("prompt") or args.get("user_request") or args.get("acceptance_criteria"),
                         "sandbox": sandbox,
+                        "resume_spec": {"tool": name, "args": dict(args)},
                     },
                 )
             else:
-                data = _call_tool(client, name, args, request_received_at=request_received_at)
+                data = _call_tool(client, public_name, args, request_received_at=request_received_at)
+            if name in AGY_QUOTA_ALERT_TOOLS and "agy_quota_disposition" not in data:
+                disposition = client.agy_quota_disposition(_optional_session_key(args))
+                if isinstance(disposition, dict):
+                    data = {**data, "agy_quota_disposition": disposition}
+            elif (
+                name == "codex_task_status"
+                and "agy_quota_disposition" not in data
+                and (data.get("quota_disposition") or data.get("status") in {"failed", "withdrawn_to_antigravity"})
+            ):
+                disposition = client.agy_quota_disposition(data.get("session_key"))
+                if isinstance(disposition, dict):
+                    data = {**data, "agy_quota_disposition": disposition}
             return {
                 "content": [{"type": "text", "text": _format_tool_output(name, data)}],
                 "structuredContent": _bound_structured_content(data),
@@ -1188,8 +1445,25 @@ def handle_message(
         except (RuntimeError, ValueError, FileNotFoundError) as exc:
             error = str(exc)
             result = {"isError": True, "content": [{"type": "text", "text": error}]}
+            structured: dict[str, Any] = {}
+            extra_sections: list[str] = []
             if (disposition := getattr(exc, "quota_disposition", None)) is not None:
-                result["structuredContent"] = {"error": error, "quota_disposition": disposition}
+                structured["error"] = error
+                structured["quota_disposition"] = disposition
+                extra_sections.append(_format_quota_disposition(disposition))
+            if name in AGY_QUOTA_ALERT_TOOLS and (disposition is not None or isinstance(exc, RuntimeError)):
+                try:
+                    agy_disp = client.agy_quota_disposition(_optional_session_key(args))
+                except Exception:
+                    agy_disp = None
+                if isinstance(agy_disp, dict):
+                    structured.setdefault("error", error)
+                    structured["agy_quota_disposition"] = agy_disp
+                    extra_sections.append(_format_quota_disposition(agy_disp))
+            if structured:
+                result["structuredContent"] = structured
+            if extra_sections:
+                result["content"][0]["text"] += "\n\n" + "\n\n".join(extra_sections)
             return result
 
     raise LookupError(f"Unknown MCP method: {method}")
@@ -1225,7 +1499,7 @@ def _uses_fast_lane(message: dict[str, Any]) -> bool:
     params = message.get("params")
     if not isinstance(params, dict) or not isinstance(params.get("name"), str):
         return True
-    name = params["name"]
+    name = resolve_public_tool_name(params["name"])
     if name in FAST_TOOLS:
         return True
     args = params.get("arguments")
@@ -1267,6 +1541,8 @@ def main(argv: list[str] | None = None) -> int:
         reserve_restart=client.reserve_agy_restart_window,
         release_restart=client.release_agy_restart_window,
     )
+    agy_quota_provider = _cached_agy_quota_provider(agy_bridge)
+    client.agy_quota_provider = agy_quota_provider
     with (
         ThreadPoolExecutor(max_workers=6, thread_name_prefix="mcp-fast") as fast_pool,
         ThreadPoolExecutor(max_workers=8, thread_name_prefix="mcp-work") as work_pool,
@@ -1275,6 +1551,8 @@ def main(argv: list[str] | None = None) -> int:
     ):
         try:
             agy_bridge.start_background()
+            agy_quota_provider()
+            client.start_recovery_watcher_if_needed()
             for raw_line in sys.stdin.buffer:
                 request_received_at = time.monotonic()
                 line = raw_line.strip()
@@ -1297,8 +1575,11 @@ def main(argv: list[str] | None = None) -> int:
 
                 if message.get("method") == "tools/call":
                     params = message.get("params")
-                    name = params.get("name") if isinstance(params, dict) else None
-                    if isinstance(name, str) and name in AGY_METHODS:
+                    name = resolve_public_tool_name(params.get("name")) if isinstance(params, dict) else None
+                    if name is None:
+                        # Reject stale and unknown names even when execution lanes are saturated.
+                        _dispatch_request(client, message, request_received_at)
+                    elif name in AGY_INTERNAL_TOOLS:
                         if agy_slots.acquire(blocking=False):
                             future = agy_pool.submit(_dispatch_request, client, message, request_received_at, agy_bridge)
                             future.add_done_callback(lambda _: agy_slots.release())
@@ -1309,7 +1590,7 @@ def main(argv: list[str] | None = None) -> int:
                                     "type": "text", "text": "AGY lane is full. Retry shortly.",
                                 }]},
                             })
-                    elif isinstance(name, str) and name in HANDOFF_TOOLS:
+                    elif name in HANDOFF_TOOLS:
                         if not handoff_slots.acquire(blocking=False):
                             _write_stdout({
                                 "jsonrpc": "2.0", "id": message["id"],

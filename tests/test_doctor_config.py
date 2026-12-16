@@ -14,8 +14,8 @@ from codex_mcp.doctor import collect_config_warnings
 
 
 CORE_TOOLS = [
-    "codex_list_models", "codex_ask", "codex_run_task", "codex_start_task",
-    "codex_review", "codex_task_status", "codex_open_status",
+    "codex-list-models", "codex-ask", "codex-run-task", "codex-start-task",
+    "codex-review", "codex-task-status", "agy-codex-open-status",
 ]
 SECRET = "private-test-token"
 
@@ -45,7 +45,7 @@ class TestDoctorConfig(unittest.TestCase):
         self.write_json(self.config, {"mcpServers": {
             "codex": {"disabled": True, "env": {"TOKEN": SECRET}},
             "codex-dev": {"enabled": False},
-            "codex-mcp": {"disabledTools": ["codex_ask", "unrelated_tool"]},
+            "codex-mcp": {"disabledTools": ["codex-ask", "unrelated_tool"]},
             "unrelated": {"disabled": True, "args": ["other.py", "not_run_server.py"]},
         }})
         self.write_json(self.project_config, {"mcpServers": {
@@ -57,16 +57,45 @@ class TestDoctorConfig(unittest.TestCase):
         for fragments in [
             ("'codex'", "disabled"),
             ("'codex-dev'", "disabled"),
-            ("'codex-mcp'", "disabledTools", "codex_ask"),
-            ("'codex_local'", "enabledTools", "codex_open_status"),
+            ("'codex-mcp'", "disabledTools", "codex-ask"),
+            ("'codex_local'", "enabledTools", "agy-codex-open-status"),
             ("'custom-bridge'", "disabled"),
         ]:
             self.assertTrue(any(all(part in warning for part in fragments) for warning in warnings), warnings)
         self.assertNotIn(SECRET, " ".join(warnings))
         self.assertNotIn("unrelated", " ".join(warnings))
 
+    def test_legacy_filters_identify_custom_servers_and_do_not_satisfy_core_allowlist(self) -> None:
+        self.write_json(self.config, {"mcpServers": {
+            "old-allow": {"enabledTools": [*CORE_TOOLS[:-1], "codex_open_status"]},
+            "old-block": {"disabledTools": ["codex_ask"]},
+            "legacy-only": {"enabledTools": ["codex_review"]},
+        }})
+        warnings = collect_config_warnings()
+        for server, key, old, new in (
+            ("old-allow", "enabledTools", "codex_open_status", "agy-codex-open-status"),
+            ("old-block", "disabledTools", "codex_ask", "codex-ask"),
+            ("legacy-only", "enabledTools", "codex_review", "codex-review"),
+        ):
+            self.assertTrue(any(all(part in w for part in (server, key, old, new)) for w in warnings), warnings)
+        self.assertTrue(any("old-allow" in w and "omits core" in w and "agy-codex-open-status" in w for w in warnings))
+
+    def test_hub_server_names_are_recognized_without_script_args(self) -> None:
+        for name in ("agy-codex-hub", "Agy-Codex-Hub", "agy_codex_hub"):
+            with self.subTest(name=name):
+                self.write_json(self.config, {"mcpServers": {
+                    name: {"disabled": True},
+                    "agy-codex-hubspot": {"disabled": True},
+                    "agy-codex-hub-metrics": {"disabled": True, "args": ["metrics.js"]},
+                    "codex-other": {"disabled": True, "args": ["metrics.js"]},
+                    "codex_metrics": {"disabled": True, "args": ["metrics.js"]},
+                }})
+                warnings = collect_config_warnings()
+                self.assertEqual(len(warnings), 1)
+                self.assertIn(f"MCP server {name!r} is disabled", warnings[0])
+
     def test_explicit_config_paths_are_deduplicated(self) -> None:
-        self.write_json(self.config, {"mcpServers": {"codex-local": {"disabled": True}}})
+        self.write_json(self.config, {"mcpServers": {"agy-codex-hub": {"disabled": True}}})
         self.assertEqual(len(collect_config_warnings(config_paths=[self.config, str(self.config)])), 1)
 
     def test_hook_path_with_spaces_is_checked_without_exposing_command(self) -> None:

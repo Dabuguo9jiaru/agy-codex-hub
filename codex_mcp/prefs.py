@@ -19,7 +19,7 @@ from codex_mcp.git_audit import _git_root
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
 DEFAULT_PREFS = {
     "schema_version": 3,
-    "codex_enabled": True,
+    "codex_enabled": False,
     "delegation_strategy": "balanced",
     "mode": "auto",
     "manual_model": DEFAULT_PRIMARY_MODEL,
@@ -34,7 +34,7 @@ DEFAULT_PREFS = {
     "quota_exhausted_behavior": "auto_handback",
     "tibo_monitor_enabled": True,
     "account_rotation_enabled": True,
-    "account_proactive_earliest_reset": False,
+    "account_proactive_earliest_reset": True,
     "codex_accounts": [],
     "orchestration_note": "",
     "reset_credit_policy": {
@@ -136,7 +136,7 @@ PREFS_UPDATE_SCHEMA = {
         "auto_check_update": {"type": "boolean"},
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
-        "quota_exhausted_behavior": {"type": "string", "enum": ["auto_handback", "ask_user"]},
+        "quota_exhausted_behavior": {"type": "string", "enum": ["auto_handback", "wait_for_reset", "ask_user"]},
         "tibo_monitor_enabled": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
@@ -340,6 +340,7 @@ def _load_prefs(path: Path) -> dict[str, Any]:
         elif "codex_enabled" in saved:
             raise ValueError("Unknown preference: prefs.codex_enabled")
     prefs = _merge(deepcopy(DEFAULT_PREFS), saved, PREFS_UPDATE_SCHEMA, "prefs")
+    prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
     if legacy_projects is not None:
         prefs["project_overrides"] = legacy_projects
     overrides = prefs["session_overrides"]
@@ -365,6 +366,7 @@ def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str
     return {
         **deepcopy({key: session_prefs[key] for key in SESSION_PREF_FIELDS}),
         **deepcopy({key: prefs[key] for key in ACCOUNT_PREF_FIELDS}),
+        "global_quota_exhausted_behavior": prefs["quota_exhausted_behavior"],
         "prefs_scope": "session" if override is not None else "global",
         "session_key": session_key,
         "has_session_override": override is not None,
@@ -451,6 +453,7 @@ def write_prefs(
             del overrides[key]
         elif key is None:
             _merge(prefs, updates, PREFS_UPDATE_SCHEMA, "prefs")
+            prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
         else:
             if not updates:
                 return _effective_prefs(prefs, key)

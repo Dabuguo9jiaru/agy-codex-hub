@@ -43,6 +43,9 @@ class ExecutionJob(dict):
             if isinstance(paths, list):
                 self[key] = list(paths)
         self["done_event"] = threading.Event()
+        self.resume_spec: dict[str, Any] | None = (
+            dict(metadata["resume_spec"]) if isinstance(metadata.get("resume_spec"), dict) else None
+        )
 
     @property
     def job_id(self) -> str:
@@ -211,21 +214,28 @@ class JobManager:
                     continue
                 details = {"resets_at": resets_at, "resets_at_iso": resets_at_iso}
                 disposition = build_disposition(job) if build_disposition else None
-                ask_user = disposition is not None and disposition["policy"] == "ask_user"
+                action = disposition["action_required"] if disposition is not None else "handback_local"
+                pause_without_handback = action in {"ask_user_choice", "wait_for_reset"}
                 summary = {
                     "job_id": job_id, "tool": job.get("tool"),
-                    "status": "failed" if ask_user else "withdrawn_to_antigravity",
-                    "handback_to_antigravity": not ask_user,
+                    "status": "failed" if pause_without_handback else "withdrawn_to_antigravity",
+                    "handback_to_antigravity": not pause_without_handback,
                 }
                 session_key = job.get("session_key")
                 if disposition is not None:
                     disposition["withdrawn_jobs"] = [summary] if session_key is not None else []
                     details["quota_disposition"] = disposition
-                if ask_user:
+                if action == "ask_user_choice":
                     self._finish(
                         job, "failed", **details, progress_note="awaiting user choice (Codex quota guard)",
                         error=f"CODEX_QUOTA_HANDBACK: Job {job_id} paused before execution ({reason}); "
                         "ask the user how to proceed.",
+                    )
+                elif action == "wait_for_reset":
+                    self._finish(
+                        job, "failed", **details, progress_note="waiting for Codex quota reset (+60s buffer)",
+                        error=f"CODEX_QUOTA_PAUSED: Job {job_id} paused before execution ({reason}); "
+                        f"auto-resume scheduled after quota reset (resets_at={resets_at_iso or resets_at}).",
                     )
                 else:
                     error = (

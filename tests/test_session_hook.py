@@ -11,34 +11,38 @@ from examples.hooks.inject_session_key import PASS_THROUGH, SESSION_KEY_TOOLS, p
 HOOK_DIR = Path(__file__).resolve().parents[1] / "examples" / "hooks"
 CONVERSATION_ID = "Session-123._:abc"
 SESSION_TOOLS = (
-    "codex_list_models",
-    "codex_ask",
-    "codex_run_task",
-    "codex_start_task",
-    "codex_review",
-    "codex_generate_image",
-    "codex_open_status",
+    "codex-list-models",
+    "codex-ask",
+    "codex-run-task",
+    "codex-start-task",
+    "codex-review",
+    "codex-generate-image",
+    "agy-codex-open-status",
+    "agy-codex-resolve-quota-decision",
 )
 REJECTING_TOOLS = (
-    "codex_task_status",
-    "codex_cancel_task",
-    "codex_manage_threads",
-    "codex_use_reset_credit",
+    "codex-task-status",
+    "codex-cancel-task",
+    "codex-manage-threads",
+    "codex-use-reset-credit",
 )
-CODEX_SERVER_ALIASES = ("codex", "codex-dev", "codex-mcp", "CODEX", "Codex-Dev", "cOdEx-McP")
+CODEX_SERVER_ALIASES = (
+    "agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp",
+    "Agy-Codex-Hub", "CODEX", "Codex-Dev", "cOdEx-McP",
+)
 UNRELATED_SERVERS = ("codex_metrics", "codex-other", "team-codex", "team_codex", "codex_team_codex")
 WHITESPACE_IDS = (" abc", "abc ", " abc ", " \tSession-123\r\n", "abc\n")
 MISSING = object()
 
 
-def lazy_call(tool="codex_ask", server="codex", arguments=MISSING):
+def lazy_call(tool="codex-ask", server="agy-codex-hub", arguments=MISSING):
     args = {"ToolName": tool, "ServerName": server}
     if arguments is not MISSING:
         args["Arguments"] = arguments
     return direct_call("call_mcp_tool", args)
 
 
-def direct_call(name="codex_ask", args=MISSING):
+def direct_call(name="codex-ask", args=MISSING):
     tool_call = {"name": name}
     if args is not MISSING:
         tool_call["args"] = args
@@ -67,19 +71,19 @@ class SessionHookPayloadTests(unittest.TestCase):
                 self.assertEqual(process_hook_payload(lazy_call(tool)), lazy_rewrite())
                 self.assertEqual(process_hook_payload(direct_call(tool)), direct_rewrite())
                 self.assertEqual(
-                    process_hook_payload(direct_call(f"mcp_codex_{tool}")), direct_rewrite()
+                    process_hook_payload(direct_call(f"mcp_agy-codex-hub_{tool}")), direct_rewrite()
                 )
 
     def test_codex_server_aliases(self):
         for server in CODEX_SERVER_ALIASES:
             with self.subTest(server=server):
                 self.assertEqual(process_hook_payload(lazy_call(server=server)), lazy_rewrite())
-                eager_call = direct_call(f"mcp_{server}_codex_ask")
+                eager_call = direct_call(f"mcp_{server}_codex-ask")
                 self.assertEqual(process_hook_payload(eager_call), direct_rewrite())
 
     def test_rejecting_app_and_other_tools_pass_through(self):
         self.assertEqual(PASS_THROUGH, {"decision": "ask"})
-        for tool in (*REJECTING_TOOLS, "codex_app_health", "codex_open_monitor", "other_tool"):
+        for tool in (*REJECTING_TOOLS, "agy-codex-app-health", "agy-codex-open-monitor", "other_tool"):
             for payload in (lazy_call(tool), direct_call(tool), direct_call(f"mcp_codex_{tool}")):
                 with self.subTest(payload=payload):
                     self.assertEqual(process_hook_payload(payload), PASS_THROUGH)
@@ -88,7 +92,7 @@ class SessionHookPayloadTests(unittest.TestCase):
         for server in (*UNRELATED_SERVERS, "github", "unknown", "notcodex", "codexish", "team-codex-test", ""):
             with self.subTest(server=server):
                 self.assertEqual(process_hook_payload(lazy_call(server=server)), PASS_THROUGH)
-                self.assertEqual(process_hook_payload(direct_call(f"mcp_{server}_codex_ask")), PASS_THROUGH)
+                self.assertEqual(process_hook_payload(direct_call(f"mcp_{server}_codex-ask")), PASS_THROUGH)
         for server in (None, 1, [], {}):
             with self.subTest(server=server):
                 self.assertEqual(process_hook_payload(lazy_call(server=server)), PASS_THROUGH)
@@ -108,7 +112,7 @@ class SessionHookPayloadTests(unittest.TestCase):
 
     def test_direct_rewrite_only_overwrites_session_key(self):
         args = {"session_key": None, "adopt_session_key": "older-session", "cwd": "/workspace"}
-        payload = direct_call("mcp_codex_codex_ask", args)
+        payload = direct_call("mcp_agy-codex-hub_codex-ask", args)
         self.assertEqual(process_hook_payload(payload), direct_rewrite())
         self.assertIsNone(args["session_key"])
 
@@ -158,8 +162,8 @@ class SessionHookPayloadTests(unittest.TestCase):
         for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN"):
             raw_payloads = (
                 lazy_call_with_float_literal(literal),
-                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"codex_ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
-                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"mcp_codex_codex_ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
+                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"codex-ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
+                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"mcp_codex_codex-ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
             )
             for raw in raw_payloads:
                 with self.subTest(literal=literal, raw=raw):
@@ -211,15 +215,15 @@ class SessionHookCLITests(unittest.TestCase):
     def test_cli_passes_through_ineligible_calls(self):
         payloads = [lazy_call(tool) for tool in REJECTING_TOOLS]
         for server in UNRELATED_SERVERS:
-            payloads.extend((lazy_call(server=server), direct_call(f"mcp_{server}_codex_ask")))
+            payloads.extend((lazy_call(server=server), direct_call(f"mcp_{server}_codex-ask")))
         payloads.extend((
             lazy_call(server="github"),
-            direct_call("mcp_unknown_codex_ask"),
+            direct_call("mcp_unknown_codex-ask"),
             lazy_call(arguments={"session_key": "explicit"}),
             direct_call(args={"session_key": False}),
             lazy_call(arguments=[]),
             direct_call(args="{}"),
-            {"toolCall": {"name": "codex_ask"}},
+            {"toolCall": {"name": "codex-ask"}},
             {**direct_call(), "conversationId": "invalid/id"},
             {**direct_call(), "conversationId": " abc "},
         ))
@@ -228,7 +232,7 @@ class SessionHookCLITests(unittest.TestCase):
                 self.assert_hook_output(json.dumps(payload).encode(), PASS_THROUGH)
 
     def test_cli_passes_through_bad_stdin(self):
-        invalid_json = b'{"conversationId":"abc","toolCall":{"name":"codex_ask"},"extra":NaN}'
+        invalid_json = b'{"conversationId":"abc","toolCall":{"name":"codex-ask"},"extra":NaN}'
         for stdin in (b"", b"{", b"\xff", b"[]", b"null", b'"text"', invalid_json):
             with self.subTest(stdin=stdin):
                 self.assert_hook_output(stdin, PASS_THROUGH)
@@ -237,8 +241,8 @@ class SessionHookCLITests(unittest.TestCase):
         for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN"):
             raw_payloads = (
                 lazy_call_with_float_literal(literal),
-                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"codex_ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
-                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"mcp_codex_codex_ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
+                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"codex-ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
+                f'{{"conversationId":"{CONVERSATION_ID}","toolCall":{{"name":"mcp_codex_codex-ask","args":{{"timeout_sec":{literal}}}}}}}'.encode("utf-8"),
             )
             for raw in raw_payloads:
                 with self.subTest(literal=literal, raw=raw):
@@ -251,18 +255,18 @@ class SessionHookTemplateTests(unittest.TestCase):
         self.assertEqual(set(config), {"codex-session-key"})
         group = config["codex-session-key"]
         self.assertIs(group["enabled"], True)
-        self.assertEqual(group["PreToolUse"], [{
-            "matcher": "call_mcp_tool|mcp_(?i:codex|codex-dev|codex-mcp)_codex_.*|codex_.*",
-            "hooks": [{
-                "type": "command",
-                "command": 'python "/absolute/path/to/agy-codex-hub/examples/hooks/inject_session_key.py"',
-                "timeout": 5,
-            }],
+        entry, = group["PreToolUse"]
+        matcher = re.compile(entry["matcher"])
+        self.assertEqual(entry["hooks"], [{
+            "type": "command",
+            "command": 'python "/absolute/path/to/agy-codex-hub/examples/hooks/inject_session_key.py"',
+            "timeout": 5,
         }])
-        matcher = re.compile(group["PreToolUse"][0]["matcher"])
-        for name in ("call_mcp_tool", "codex_ask", *(f"mcp_{server}_codex_ask" for server in CODEX_SERVER_ALIASES)):
+        prefixed = (f"mcp_{server}_{tool}" for server in CODEX_SERVER_ALIASES for tool in SESSION_TOOLS)
+        for name in ("call_mcp_tool", *SESSION_TOOLS, *prefixed):
             with self.subTest(name=name):
                 self.assertIsNotNone(matcher.fullmatch(name))
-        for name in ("mcp_github_create_issue", *(f"mcp_{server}_codex_ask" for server in UNRELATED_SERVERS)):
+        unrelated = (f"mcp_{server}_codex-ask" for server in UNRELATED_SERVERS)
+        for name in ("codex_ask", "mcp_codex_codex_ask", "mcp_github_create_issue", *unrelated):
             with self.subTest(name=name):
                 self.assertIsNone(matcher.fullmatch(name))

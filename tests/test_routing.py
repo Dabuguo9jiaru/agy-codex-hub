@@ -13,9 +13,10 @@ from codex_mcp.client import CodexAppServerClient
 import codex_mcp.git_audit as git_audit
 from codex_mcp.git_audit import capture_git_baseline, compute_git_delta, get_git_status_map
 from codex_mcp.routing import (
-    audit_track_compliance, get_routing_policy, validate_and_build_blind_plan_prompt, validate_direct_scope,
+    audit_track_compliance, decide_route, get_routing_policy, validate_and_build_blind_plan_prompt, validate_direct_scope,
 )
 from codex_mcp.telemetry import TelemetryStore
+from codex_mcp.tool_registry import resolve_public_tool_name
 import run_server
 
 
@@ -119,15 +120,29 @@ class TestBlindPlanValidation(unittest.TestCase):
 class TestRoutingPolicy(unittest.TestCase):
     def test_policy_structure_and_independent_copies(self):
         expected = {
-            "policy_version": "v1",
+            "policy_version": "v2",
             "simple_owner": "antigravity",
+            "strategy_rules": {
+                "balanced": {
+                    "require_backend": True,
+                    "frontend_only_owner": "antigravity",
+                    "complexity_scope": "backend",
+                    "unknown_scope": "inspect_locally",
+                },
+                "codex_first": {
+                    "require_backend": False,
+                    "complexity_scope": "whole_task",
+                },
+            },
             "quota_guard": {
+                "scope": "codex_only",
                 "window": "5h",
                 "pause_below_or_equal_percent": 5,
                 "auto_resume_after_reset": True,
+                "resume_delay_sec": 60,
                 "fallback_owner": "antigravity",
                 "exhausted_behavior_default": "auto_handback",
-                "supported_exhausted_behaviors": ["auto_handback", "ask_user"],
+                "supported_exhausted_behaviors": ["auto_handback", "wait_for_reset", "ask_user"],
             },
             "track_s": {
                 "mode": "all_required",
@@ -153,6 +168,7 @@ class TestRoutingPolicy(unittest.TestCase):
         }
         policy = get_routing_policy()
         self.assertEqual(policy, expected)
+        policy["strategy_rules"]["balanced"]["require_backend"] = False
         policy["track_s"]["max_files"] = 99
         policy["track_c"]["triggers"].clear()
         self.assertEqual(get_routing_policy(), expected)
@@ -201,7 +217,7 @@ class TestRoutingPolicy(unittest.TestCase):
     def test_track_audit(self):
         base = {"is_git_repo": True, "total_changed_files": 2, "total_changed_lines": 80}
         self.assertEqual(audit_track_compliance("direct", base), {
-            "policy_version": "v1", "declared_track": "direct", "effective_track": "direct",
+            "policy_version": "v2", "declared_track": "direct", "effective_track": "direct",
             "status": "ok", "exceeded": False, "requires_review": False,
             "changed_files_count": 2, "changed_lines_count": 80, "reason_codes": [],
         })
@@ -229,6 +245,115 @@ class TestRoutingPolicy(unittest.TestCase):
             self.assertEqual(result["reason_codes"], [])
             self.assertFalse(result["exceeded"])
             self.assertIs(result["requires_review"], bool(files))
+
+
+class TestDecideRoute(unittest.TestCase):
+    def test_balanced_checks_backend_before_complexity_or_direct(self):
+        for backend, route, track, reason in (
+            (False, "local", "local", "frontend_only_local"),
+            ("unknown", "inspect_locally", "inspect", "backend_involvement_unknown"),
+        ):
+            expected = {
+                "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": backend,
+                "route": route, "owner": "antigravity", "track": track, "require_codex": False,
+                "reason": reason, "triggers": [],
+            }
+            with self.subTest(backend=backend):
+                self.assertEqual(decide_route(involves_backend=backend, explicit_codex_direct=True), expected)
+                self.assertEqual(decide_route(
+                    involves_backend=backend, files_count=100, changed_lines=10_000, single_goal=False,
+                    clear_single_path=False, zero_contract_or_arch_change=False, low_risk_only=False,
+                ), expected)
+                if backend == "unknown":
+                    self.assertEqual(decide_route(), expected)
+
+    def test_backend_track_s_inclusive_limits_and_explicit_direct(self):
+        inputs = {"involves_backend": True, "files_count": 2, "changed_lines": 80}
+        self.assertEqual(decide_route(**inputs), {
+            "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
+            "route": "local", "owner": "antigravity", "track": "track_s", "require_codex": False,
+            "reason": "track_s_simple_local", "triggers": [],
+        })
+        self.assertEqual(decide_route(**inputs, explicit_codex_direct=True), {
+            "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
+            "route": "direct", "owner": "codex", "track": "track_s", "require_codex": True,
+            "reason": "explicit_codex_direct", "triggers": [],
+        })
+
+    def test_backend_track_c_triggers_override_direct(self):
+        for changes, trigger in (
+            ({"files_count": 2, "changed_lines": 81}, "exceeds_file_or_line_budget"),
+            ({"files_count": 3, "changed_lines": 20}, "exceeds_file_or_line_budget"),
+            ({"single_goal": False}, "multi_goal"),
+            ({"clear_single_path": False}, "cross_module_or_unclear_scope"),
+            ({"zero_contract_or_arch_change": False}, "contract_or_arch_change"),
+            ({"low_risk_only": False}, "high_risk_or_protected_area"),
+        ):
+            with self.subTest(changes=changes):
+                inputs = {"files_count": 1, "changed_lines": 1, **changes}
+                self.assertEqual(decide_route(involves_backend=True, explicit_codex_direct=True, **inputs), {
+                    "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
+                    "route": "dual_plan", "owner": "codex_collaborative", "track": "track_c",
+                    "require_codex": True, "reason": "track_c_complex", "triggers": [trigger],
+                })
+
+    def test_mixed_task_uses_backend_counts_for_balanced_and_whole_task_for_codex_first(self):
+        backend = [20, 30]
+        frontend = [200, 300]
+        for strategy, lines, track in (
+            ("balanced", backend, "track_s"),
+            ("codex_first", backend + frontend, "track_c"),
+        ):
+            with self.subTest(strategy=strategy):
+                result = decide_route(
+                    delegation_strategy=strategy, involves_backend=True,
+                    files_count=len(lines), changed_lines=sum(lines),
+                )
+                self.assertEqual(result["track"], track)
+
+    def test_codex_first_frontend_collects_all_triggers_in_order(self):
+        self.assertEqual(decide_route(
+            delegation_strategy="codex_first", involves_backend=False, files_count=3, changed_lines=81,
+            single_goal=False, clear_single_path=False, zero_contract_or_arch_change=False, low_risk_only=False,
+        ), {
+            "policy_version": "v2", "delegation_strategy": "codex_first", "involves_backend": False,
+            "route": "dual_plan", "owner": "codex_collaborative", "track": "track_c",
+            "require_codex": True, "reason": "track_c_complex",
+            "triggers": [
+                "multi_goal", "exceeds_file_or_line_budget", "cross_module_or_unclear_scope",
+                "contract_or_arch_change", "high_risk_or_protected_area",
+            ],
+        })
+
+    def test_explicit_request_bypasses_only_the_backend_gate(self):
+        for backend in (False, "unknown"):
+            with self.subTest(backend=backend):
+                args = {"involves_backend": backend, "explicit_codex_request": True}
+                self.assertEqual(decide_route(**args)["reason"], "track_s_simple_local")
+                self.assertEqual(decide_route(**args, explicit_codex_direct=True)["route"], "direct")
+                self.assertEqual(decide_route(**args, changed_lines=81)["route"], "dual_plan")
+
+    def test_boolean_flags_are_strict_before_backend_gate(self):
+        for name in (
+            "single_goal", "clear_single_path", "zero_contract_or_arch_change",
+            "low_risk_only", "explicit_codex_direct", "explicit_codex_request",
+        ):
+            for backend in (False, "unknown", True):
+                for value in ("false", 0, 1, None, [], {}):
+                    with self.subTest(name=name, backend=backend, value=value):
+                        with self.assertRaisesRegex(ValueError, f"^{name} must be a boolean$"):
+                            decide_route(involves_backend=backend, **{name: value})
+
+    def test_invalid_inputs_rejected_before_backend_gate(self):
+        for name, values in (
+            ("delegation_strategy", ("other", None, [])),
+            ("involves_backend", (0, 1, None, "true", "false", "")),
+            ("files_count", (-1, True, False, 1.0, "1", None)),
+            ("changed_lines", (-1, True, False, 1.0, "1", None)),
+        ):
+            for value in values:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    decide_route(**{name: value})
 
 
 class TestGitTrackMetrics(unittest.TestCase):
@@ -516,6 +641,7 @@ class TestExecutionTrack(unittest.TestCase):
         self.cwd = self.enterContext(TemporaryDirectory())
         self.client = CodexAppServerClient()
         self.client.telemetry = TelemetryStore(Path(self.cwd) / "calls.jsonl")
+        self.client.set_prefs({"codex_enabled": True})
         self.addCleanup(self.client.shutdown)
 
     def test_v3_preferences_and_policy_surfaces(self):
@@ -528,13 +654,13 @@ class TestExecutionTrack(unittest.TestCase):
         self.assertNotIn("routing_policy", json.dumps(saved))
         policy = get_routing_policy()
         self.assertEqual(self.client.list_models(key)["routing_policy"], policy)
-        self.assertEqual(run_server._call_tool(self.client, "codex_app_get_prefs", {"session_key": key}),
+        self.assertEqual(run_server._call_tool(self.client, "agy-codex-app-get-prefs", {"session_key": key}),
                          {**effective_prefs, "routing_policy": policy})
-        self.assertEqual(run_server._call_tool(self.client, "codex_open_status", {"session_key": key})["prefs"],
+        self.assertEqual(run_server._call_tool(self.client, "agy-codex-open-status", {"session_key": key})["prefs"],
                          {**effective_prefs, "routing_policy": policy})
 
     def test_set_prefs_transport_includes_policy_and_runtime_version(self):
-        result = run_server._call_tool(self.client, "codex_app_set_prefs", {"mode": "manual"})
+        result = run_server._call_tool(self.client, "agy-codex-app-set-prefs", {"mode": "manual"})
         self.assertEqual(result, {**self.client.get_prefs(), "routing_policy": get_routing_policy()})
         with (run_server.REPO_ROOT / "pyproject.toml").open("rb") as metadata:
             project_version = tomllib.load(metadata)["project"]["version"]
@@ -543,7 +669,7 @@ class TestExecutionTrack(unittest.TestCase):
 
     def test_read_only_direct_still_preflights_both_entry_points(self):
         (Path(self.cwd) / "folder").mkdir()
-        for tool in ("codex_run_task", "codex_start_task"):
+        for tool in ("codex-run-task", "codex-start-task"):
             for paths in (["folder"], ["*.py"], ["  "], ["a", "b", "c"]):
                 with self.subTest(tool=tool, paths=paths):
                     with self.assertRaisesRegex(ValueError, "^TRACK_ESCALATION_REQUIRED:"):
@@ -626,7 +752,7 @@ class TestExecutionTrack(unittest.TestCase):
 
     def test_task_tool_schemas_declare_optional_execution_track(self):
         for tool in run_server.TOOLS:
-            if tool["name"] in {"codex_run_task", "codex_start_task"}:
+            if tool["name"] in {"codex-run-task", "codex-start-task"}:
                 schema = tool["inputSchema"]
                 self.assertNotIn("execution_track", schema["required"])
                 self.assertEqual(schema["properties"]["execution_track"], {
@@ -635,7 +761,7 @@ class TestExecutionTrack(unittest.TestCase):
 
     def test_preflight_rejects_both_entry_points_before_execution(self):
         with mock.patch.object(self.client, "_execute_turn") as turn:
-            for name in ("codex_run_task", "codex_start_task"):
+            for name in ("codex-run-task", "codex-start-task"):
                 args = {"prompt": "test", "cwd": self.cwd, "allowed_paths": ["a", "b", "c"]}
                 with self.subTest(name=name):
                     with self.assertRaisesRegex(ValueError, "^TRACK_ESCALATION_REQUIRED:"):
@@ -658,10 +784,10 @@ class TestExecutionTrack(unittest.TestCase):
             return {"text": "completed", "cwd": self.cwd}
 
         cases = [
-            ("codex_run_task", "direct", "escalated", ["EXCEEDED_MAX_LINES"], True),
-            ("codex_start_task", "direct", "escalated", ["EXCEEDED_MAX_LINES"], True),
-            ("codex_start_task", "dual_plan", "dual_plan", [], True),
-            ("codex_run_task", None, None, [], False),
+            ("codex-run-task", "direct", "escalated", ["EXCEEDED_MAX_LINES"], True),
+            ("codex-start-task", "direct", "escalated", ["EXCEEDED_MAX_LINES"], True),
+            ("codex-start-task", "dual_plan", "dual_plan", [], True),
+            ("codex-run-task", None, None, [], False),
         ]
         with (
             mock.patch.object(self.client, "_resolve_execution_options", return_value=("model", None)),
@@ -675,7 +801,7 @@ class TestExecutionTrack(unittest.TestCase):
                     if expected_track is not None:
                         args["execution_track"] = expected_track
                     result = run_server._call_tool(self.client, tool, args)
-                    if tool == "codex_start_task":
+                    if tool == "codex-start-task":
                         deadline = time.monotonic() + 5
                         job = self.client.task_status(result["job_id"])
                         while job["status"] == "running" and time.monotonic() < deadline:
@@ -690,7 +816,7 @@ class TestExecutionTrack(unittest.TestCase):
                         self.assertEqual(result["track_audit"]["reason_codes"], reasons)
                         self.assertIs(result["track_audit"]["requires_review"], review)
                     record = json.loads(self.client.telemetry.path.read_text(encoding="utf-8").splitlines()[-1])
-                    self.assertEqual(record["tool"], tool)
+                    self.assertEqual(record["tool"], resolve_public_tool_name(tool))
                     self.assertEqual(record["execution_track"], effective)
                     self.assertEqual(record["track_reasons"], reasons)
 

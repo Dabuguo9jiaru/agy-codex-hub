@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+from datetime import datetime
 import json
 import math
 from pathlib import Path
@@ -11,14 +12,10 @@ from typing import Any
 from urllib.parse import urlencode
 
 from .agy_bridge import AgyBridge, BridgeUnavailable, RestartRelease, switcher_disabled
+from .tool_registry import TOOL_SPECS
 
 
-METHODS = {
-    "codex_app_agy_overview": "get_overview",
-    "codex_app_agy_refresh_quota": "refresh_quota",
-    "codex_app_agy_switch_account": "switch_account",
-    "codex_app_agy_set_auto_switch": "set_auto_switch",
-}
+METHODS = {spec.public_name: spec.agy_method for spec in TOOL_SPECS if spec.agy_method}
 UNAVAILABLE = (
     "disabled_by_env", "node_not_found", "node_version_unsupported", "viewer_not_found",
     "viewer_invalid", "bridge_unavailable", "duplicate_owner",
@@ -50,12 +47,14 @@ def _tool(name: str, method: str) -> dict[str, Any]:
 TOOLS = [_tool(name, method) for name, method in METHODS.items()]
 _REASONS = frozenset("""
     active_account_missing_credential active_host_unavailable viewer_auto_switch_enabled
-    candidate_quota_stale no_eligible_candidates generation_in_progress idle_required idle_unverified
+    low_quota_buffer only_tail_fallback candidate_quota_stale no_eligible_candidates generation_in_progress idle_required idle_unverified
     quota_block_unconfirmed quota_block_recovered source_account_changed target_not_eligible
     auto_switch_aborted auto_switch_persistence_failed concurrent_in_flight restart_pending
     switch_lock_busy desktop_executable_not_found worker_stage_failed switch_failed viewer_unavailable
+    switch_wrong_account switch_verify_timeout cannot_remove_active
     language_server_unavailable deferred_codex_busy switch_aborted account_not_found account_suspended
     target_auth_invalid missing_target_refresh_token already_active invalid_confirmation_id
+    weekly_exhausted_waiting_reset weekly_exhausted_unknown_reset cycle_cache_valid already_calibrated cooldown
     rate_limited_429 direct_query_disabled refresh_blocked stale_discarded auth_invalid refresh_failed
 """.split()) | frozenset(UNAVAILABLE)
 _SUMMARIES = {
@@ -63,6 +62,7 @@ _SUMMARIES = {
     "refresh_quota": "AGY quota refresh result.",
     "switch_account": "AGY account switch result.",
     "set_auto_switch": "AGY auto-switch settings.",
+    "remove_account": "AGY account removal result.",
 }
 _UNSAFE_LABEL = re.compile(
     r"[\x00-\x1f\x7f/\\:=]|\b(?:oauth|access[_ -]?token|refresh[_ -]?token|bearer|token|secret|password|stack trace)\b"
@@ -71,6 +71,11 @@ _UNSAFE_LABEL = re.compile(
 _EMAIL = re.compile(r"[\w.+%-]+@[\w.-]+\.[a-z\d-]{2,}", re.I | re.ASCII)
 _ID = re.compile(r"[a-z\d_.@+-]{1,256}", re.I | re.ASCII)
 _UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}")
+_VIEWER_VERSION = re.compile(
+    r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)"
+    r"(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?$",
+    re.ASCII,
+)
 
 
 def _object(value: Any) -> dict:
@@ -89,6 +94,10 @@ def _email(value: Any) -> str | None:
     return value if isinstance(value, str) and len(value) <= 254 and _EMAIL.fullmatch(value) else None
 
 
+def _viewer_version(value: Any) -> str | None:
+    return value if isinstance(value, str) and len(value) <= 32 and _VIEWER_VERSION.fullmatch(value) else None
+
+
 def _account_id(value: Any) -> str | None:
     return value if (
         isinstance(value, str) and _ID.fullmatch(value)
@@ -101,14 +110,29 @@ def _label(value: Any) -> str | None:
     return value if isinstance(value, str) and 0 < len(value) <= 120 and not _UNSAFE_LABEL.search(value) else None
 
 
+def _epoch_ms(value: Any) -> int | None:
+    ms = _number(value)
+    return int(ms) if ms is not None and 0 <= ms <= _MAX_EPOCH_MS else None
+
+
 def _window(value: Any) -> dict | None:
     if not isinstance(value, dict):
         return None
     pct = _number(value.get("remainingPct"))
-    return {
+    out = {
         "remainingPct": min(100, max(0, pct)) if pct is not None else None,
-        "resetAtMs": _number(value.get("resetAtMs")), "isResetPassed": value.get("isResetPassed") is True,
+        "resetAtMs": _epoch_ms(value.get("resetAtMs")), "isResetPassed": value.get("isResetPassed") is True,
     }
+    for key in ("projectedNextResetAtMs", "lastPassedResetAtMs"):
+        if key in value:
+            out[key] = _epoch_ms(value[key])
+    cycles = value.get("cyclesAdvanced")
+    if type(cycles) is int and cycles >= 0:
+        out["cyclesAdvanced"] = cycles
+    for key in ("isProjected", "needsCalibration"):
+        if isinstance(value.get(key), bool):
+            out[key] = value[key]
+    return out
 
 
 def _account(value: Any) -> dict | None:
@@ -126,7 +150,7 @@ def _account(value: Any) -> dict | None:
                     "poolKey": pool_key, "label": label,
                     "fiveHour": _window(pool.get("fiveHour")), "weekly": _window(pool.get("weekly")),
                 })
-    return {
+    out = {
         "accountId": account_id, "email": email, "name": _label(value.get("name")),
         "tierLabel": _label(value.get("tierLabel")), "isActive": value.get("isActive") is True,
         "switchable": value.get("switchable") is True, "switchBlockReason": _enum(
@@ -135,9 +159,41 @@ def _account(value: Any) -> dict | None:
         "quotaUpdatedAtMs": _number(value.get("quotaUpdatedAtMs")), "pools": pools,
     }
 
+    fields = _DEFINITIONS["account"]["properties"]
+    rank = value.get("switchRank")
+    if type(rank) is int and rank >= 0:
+        out["switchRank"] = rank
+    group = _enum(value.get("switchGroup"), fields.get("switchGroup", {}).get("enum", ()))
+    if group:
+        out["switchGroup"] = group
+    policy = _object(value.get("directRefreshPolicy"))
+    if policy and "directRefreshPolicy" in fields:
+        reason = _enum(policy.get("reason"), fields["directRefreshPolicy"]["properties"]["reason"]["enum"])
+        if reason and isinstance(policy.get("eligible"), bool):
+            out["directRefreshPolicy"] = {
+                "eligible": policy["eligible"], "reason": reason,
+                "nextEligibleAtMs": _epoch_ms(policy.get("nextEligibleAtMs")),
+            }
+    return out
+
 
 def _field_enum(definition: str, field: str, value: Any, fallback=None):
     return _enum(value, _DEFINITIONS[definition]["properties"][field]["enum"], fallback)
+
+
+_ISO_UTC = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$")
+_MAX_EPOCH_MS = 8_640_000_000_000_000
+_MAX_WAIT_SEC = 365 * 24 * 3600
+
+
+def _valid_iso_timestamp(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not _ISO_UTC.fullmatch(raw):
+        return None
+    try:
+        datetime.fromisoformat(raw[:-1] + "+00:00" if raw.endswith("Z") else raw)
+    except ValueError:
+        return None
+    return raw
 
 
 def _offload_advice(value: dict, fields: dict) -> dict:
@@ -146,35 +202,73 @@ def _offload_advice(value: dict, fields: dict) -> dict:
         "status": status,
         "hasEligibleStandby": value.get("hasEligibleStandby") is True,
         "secondaryPoolUsable": value.get("secondaryPoolUsable") is True,
-        "recommendedStrategy": _enum(value.get("recommendedStrategy"), fields["recommendedStrategy"]["enum"])
-        if status in {"low_no_standby", "exhausted_no_standby"} else None,
+        "recommendedStrategy": None,
     }
     for key in ("geminiFiveHourPct", "geminiWeeklyPct"):
         pct = _number(value.get(key))
         advice[key] = min(100, max(0, pct)) if pct is not None else None
+    for key in ("thresholdPct", "secondaryFiveHourPct", "secondaryWeeklyPct"):
+        if key in value:
+            pct = _number(value.get(key))
+            advice[key] = min(100, max(0, pct)) if pct is not None else None
+    for key in ("limitingPool", "limitingWindow"):
+        if key in value:
+            advice[key] = _enum(value.get(key), fields[key]["enum"])
+    if "resetsAtMs" in value:
+        raw_ms = _number(value.get("resetsAtMs"))
+        advice["resetsAtMs"] = int(raw_ms) if raw_ms is not None and 0 <= raw_ms <= _MAX_EPOCH_MS else None
+    if "resetsAtIso" in value:
+        advice["resetsAtIso"] = _valid_iso_timestamp(value.get("resetsAtIso"))
+    if "secondsUntilReset" in value:
+        raw_sec = _number(value.get("secondsUntilReset"))
+        advice["secondsUntilReset"] = int(raw_sec) if raw_sec is not None and 0 <= raw_sec <= _MAX_WAIT_SEC else None
+    if "resumeWaitSec" in value:
+        raw_wait = _number(value.get("resumeWaitSec"))
+        advice["resumeWaitSec"] = int(raw_wait) if raw_wait is not None and 30 <= raw_wait <= _MAX_WAIT_SEC + 30 else None
     return advice
+
+
+def _candidate(value: Any, *, tail: bool = False) -> dict | None:
+    candidate = _object(value)
+    account_id, email = _account_id(candidate.get("accountId")), _email(candidate.get("email"))
+    selection = _field_enum("autoSwitchCandidate", "selectionReason", candidate.get("selectionReason"))
+    if not account_id or not email or not selection:
+        return None
+    result = {
+        "accountId": account_id, "email": email, "selectionReason": selection,
+        "weeklyResetAtMs": _number(candidate.get("weeklyResetAtMs")),
+        "fiveHourResetAtMs": _number(candidate.get("fiveHourResetAtMs")),
+    }
+    if tail:
+        weekly = _number(candidate.get("weeklyRemainingPct"))
+        if weekly is None or not 0 < weekly < 5:
+            return None
+        result["weeklyRemainingPct"] = weekly
+    return result
 
 
 def _auto(value: Any, unavailable: str | None = None) -> dict:
     value = _object(value)
-    candidate = _object(value.get("nextCandidate"))
-    account_id, email = _account_id(candidate.get("accountId")), _email(candidate.get("email"))
-    selection = _field_enum("autoSwitchCandidate", "selectionReason", candidate.get("selectionReason"))
+    threshold = _number(value.get("lowQuotaThresholdPct"))
+    upcoming = _object(value.get("upcomingReset"))
+    account_id, email = _account_id(upcoming.get("accountId")), _email(upcoming.get("email"))
+    reset = _number(upcoming.get("weeklyResetAtMs"))
     event = _object(value.get("lastEvent"))
     trigger = _field_enum("autoSwitchLastEvent", "trigger", event.get("trigger"))
     outcome = _field_enum("autoSwitchLastEvent", "outcome", event.get("outcome"))
     at = _number(event.get("atMs"))
     return {
         "enabled": value.get("enabled") is True,
-        "proactiveEarliestReset": value.get("proactiveEarliestReset") is True,
+        "proactiveEarliestReset": value.get("enabled") is True,
+        "lowQuotaThresholdPct": threshold if threshold is not None and 0 <= threshold <= 50 else 10,
         "status": _field_enum("autoSwitchState", "status", value.get("status"), "error" if unavailable else "disabled"),
         "reasonCode": unavailable or _enum(value.get("reasonCode"), _REASONS),
         "cooldownUntilMs": _number(value.get("cooldownUntilMs")),
-        "nextCandidate": {
-            "accountId": account_id, "email": email, "selectionReason": selection,
-            "weeklyResetAtMs": _number(candidate.get("weeklyResetAtMs")),
-            "fiveHourResetAtMs": _number(candidate.get("fiveHourResetAtMs")),
-        } if account_id and email and selection else None,
+        "nextCandidate": _candidate(value.get("nextCandidate")),
+        "fallbackCandidate": _candidate(value.get("fallbackCandidate"), tail=True),
+        "upcomingReset": {
+            "accountId": account_id, "email": email, "weeklyResetAtMs": reset,
+        } if account_id and email and reset is not None and 0 < reset <= _MAX_EPOCH_MS else None,
         "lastEvent": {
             "trigger": trigger, "outcome": outcome, "atMs": at, "targetEmail": _email(event.get("targetEmail")),
             "reasonCode": _enum(event.get("reasonCode"), _REASONS),
@@ -198,6 +292,8 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         accounts = view.get("accounts")
         result.update(
             available=available, unavailableReason=reason, viewerAvailable=available, viewerError=reason,
+            viewerVersion=_viewer_version(view.get("viewerVersion")),
+            engineMode="native",
             directBackupQueryEnabled=view.get("directBackupQueryEnabled") is True, codexBusy=busy,
             active={"email": email, "source": _enum(
                 active.get("source"), fields["active"]["properties"]["source"]["enum"], "none",
@@ -208,7 +304,7 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
                 "status": _enum(state.get("status"), fields["switchState"]["properties"]["status"]["enum"], "idle"),
                 "targetEmail": _email(state.get("targetEmail")),
                 "rollback": _enum(state.get("rollback"), fields["switchState"]["properties"]["rollback"]["enum"], "not_needed"),
-                "messageCode": _enum(state.get("messageCode"), _REASONS),
+                "messageCode": _enum(state.get("messageCode"), fields["switchState"]["properties"]["messageCode"]["enum"]),
             },
         )
         if args.get("includeAutoSwitch") is True:
@@ -219,7 +315,19 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
             )
         return result
     if method == "set_auto_switch":
-        return {**result, "autoSwitch": _auto(data.get("autoSwitch"), unavailable)}
+        result["autoSwitch"] = _auto(data.get("autoSwitch"), unavailable)
+        if isinstance(data.get("directBackupQueryEnabled"), bool):
+            result["directBackupQueryEnabled"] = data["directBackupQueryEnabled"]
+        return result
+    if method == "remove_account":
+        status = _enum(data.get("status"), fields["status"]["enum"], "failed")
+        reason = unavailable or _enum(data.get("reason"), _REASONS)
+        return {
+            **result,
+            "status": status,
+            "reason": reason,
+            "removedEmail": _email(data.get("removedEmail")),
+        }
     status = _enum(data.get("status"), fields["status"]["enum"], "failed")
     reason = unavailable or _enum(data.get("reason"), _REASONS)
     if method == "refresh_quota":
@@ -258,6 +366,10 @@ def call_tool(name: str, args: Any, *, busy: bool, bridge: AgyBridge | None
         raise ValueError("Invalid AGY tool arguments.")
     for key, value in args.items():
         field = schema["properties"][key]
+        if field["type"] == "number" and (
+            _number(value) is None or value < field.get("minimum", -math.inf) or value > field.get("maximum", math.inf)
+        ):
+            raise ValueError("Invalid AGY tool arguments.")
         if field["type"] == "boolean" and type(value) is not bool:
             raise ValueError("Invalid AGY tool arguments.")
         if field["type"] == "string" and (

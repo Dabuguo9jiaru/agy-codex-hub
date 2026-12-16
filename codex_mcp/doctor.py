@@ -9,11 +9,10 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .tool_registry import CORE_DOCTOR_PUBLIC_TOOLS, is_legacy_tool_name, public_name_for
 
-_CORE_TOOLS = (
-    "codex_list_models", "codex_ask", "codex_run_task", "codex_start_task",
-    "codex_review", "codex_task_status", "codex_open_status",
-)
+
+_CORE_TOOLS = sorted(CORE_DOCTOR_PUBLIC_TOOLS)
 _HOOK_SCRIPT = "inject_session_key.py"
 # Keep Windows backslashes intact and accept whitespace escaped in a POSIX argument.
 _COMMAND_ARG = re.compile(r'''"([^"]*)"|'([^']*)'|((?:\\[ \t]|[^\s"';&|<>])+)''')
@@ -31,15 +30,27 @@ def _filename(path: str) -> str:
     return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
+_KNOWN_SERVER_NAMES = frozenset({
+    "agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp",
+})
+
+
 def _is_codex_server(name: str, server: dict[str, Any]) -> bool:
-    name = name.lower()
-    if name == "codex" or name.startswith(("codex-", "codex_")):
+    if name.lower() in _KNOWN_SERVER_NAMES:
         return True
     args = server.get("args")
-    return isinstance(args, list) and any(
+    if isinstance(args, list) and any(
         isinstance(arg, str) and _filename(arg.strip().strip("\"'")) == "run_server.py"
         for arg in args
-    )
+    ):
+        return True
+    for key in ("enabledTools", "disabledTools"):
+        tools = server.get(key)
+        if isinstance(tools, list) and any(
+            tool in _CORE_TOOLS or is_legacy_tool_name(tool) for tool in tools if isinstance(tool, str)
+        ):
+            return True
+    return False
 
 
 def _server_warnings(path: Path) -> Iterable[str]:
@@ -52,6 +63,12 @@ def _server_warnings(path: Path) -> Iterable[str]:
         location = f"{path}: MCP server {name!r}"
         if server.get("disabled") is True or server.get("enabled") is False:
             yield f"{location} is disabled. Clear any disabled=true and enabled=false settings."
+        for key in ("enabledTools", "disabledTools"):
+            tools = server.get(key)
+            if isinstance(tools, list):
+                for tool in tools:
+                    if is_legacy_tool_name(tool):
+                        yield f"{location} uses renamed tool {tool!r} in {key}. Replace it with {public_name_for(tool)!r}."
         disabled_tools = server.get("disabledTools")
         if isinstance(disabled_tools, list):
             blocked = [tool for tool in _CORE_TOOLS if tool in disabled_tools]

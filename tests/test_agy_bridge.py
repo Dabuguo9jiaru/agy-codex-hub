@@ -13,26 +13,13 @@ import unittest
 from unittest import mock
 
 import run_server
-from codex_mcp import CodexAppServerClient, agy_bridge
+from codex_mcp import CodexAppServerClient, agy_bridge, agy_tools
 from codex_mcp.agy_bridge import AgyBridge
-
-
-AGY_SOURCE = Path(agy_bridge.__file__).with_name("agy")
-VIEWER_FIXTURE = Path(__file__).parent / "agy" / "fixtures" / "viewer"
-
-
-def supported_node_on_path():
-    try:
-        with mock.patch.dict(os.environ, {"CODEX_AGY_NODE": ""}):
-            agy_bridge._resolve_node()
-    except agy_bridge.BridgeUnavailable:
-        return False
-    return True
 
 
 def message(tool, **args):
     return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-        "name": f"codex_app_agy_{tool}", "arguments": args,
+        "name": f"agy-app-{tool}", "arguments": args,
     }}
 
 
@@ -40,6 +27,10 @@ class TestAvailability(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(Path(self.temp.name) / "telemetry.jsonl"),
+            "CODEX_QUOTA_DECISIONS_DB": str(Path(self.temp.name) / "decisions.db"),
+        }))
         self.bridge = AgyBridge(lambda: False, data_dir=Path(self.temp.name))
         self.addCleanup(self.bridge.close)
         self.client = mock.Mock()
@@ -92,6 +83,7 @@ class TestAvailability(unittest.TestCase):
         )["structuredContent"]
         self.assertFalse(response["available"])
         self.assertFalse(response["viewerAvailable"])
+        self.assertIsNone(response["viewerVersion"])
         self.assertEqual(response["unavailableReason"], reason)
         self.assertEqual(response["viewerError"], reason)
         self.assertEqual(response["accounts"], [])
@@ -104,27 +96,10 @@ class TestAvailability(unittest.TestCase):
         self.assertEqual(response["autoSwitch"]["reasonCode"], reason)
         self.assertEqual(run_server.handle_message(self.client, {"method": "ping"}), {})
 
-    @mock.patch.dict(os.environ, {"CODEX_AGY_SWITCHER": "on", "CODEX_AGY_NODE": "my-node.exe"})
-    @mock.patch.object(agy_bridge.shutil, "which", return_value=None)
-    def test_missing_node(self, which):
-        self.assert_unavailable("node_not_found")
-        which.assert_called_once_with("my-node.exe")
-
-    @mock.patch.dict(os.environ, {"CODEX_AGY_SWITCHER": "on", "CODEX_AGY_NODE": ""})
-    @mock.patch.object(agy_bridge.shutil, "which", return_value="node")
-    @mock.patch.object(agy_bridge, "run_noninteractive")
-    def test_unsupported_node(self, run, which):
-        run.return_value = subprocess.CompletedProcess(["node", "--version"], 0, stdout="v22.3.99\n")
-        self.assert_unavailable("node_version_unsupported")
-        which.assert_called_once_with("node")
-        self.assertEqual(run.call_args.args[0], ["node", "--version"])
-
     @mock.patch.dict(os.environ, {"CODEX_AGY_SWITCHER": " OFF "})
-    @mock.patch.object(agy_bridge.shutil, "which")
-    def test_disabled_by_env(self, which):
+    def test_disabled_by_env(self):
         self.bridge.start_background()
         self.assert_unavailable("disabled_by_env")
-        which.assert_not_called()
 
     def test_codex_busy_checks_jobs_and_turns(self):
         client = CodexAppServerClient()
@@ -138,40 +113,15 @@ class TestAvailability(unittest.TestCase):
             client._in_flight_turns = 1
         self.assertTrue(client.has_active_codex_work())
 
-    def test_bridge_restart_reservation_blocks_jobs_and_cleans_up_on_release_and_disconnect(self):
+    def test_in_process_restart_reservation_blocks_jobs_until_released(self):
         client = CodexAppServerClient()
         self.addCleanup(client.shutdown)
-        busy = mock.Mock(return_value=True)
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=None)
-        with (
-            mock.patch.object(agy_bridge.subprocess, "Popen", return_value=proc),
-            mock.patch.object(agy_bridge.threading, "Thread"),
-        ):
-            connection = agy_bridge._Connection(
-                "node", Path(self.temp.name), busy, client.reserve_agy_restart_window, client.release_agy_restart_window,
-            )
-
-        def messages():
-            def message(method, check_id, **fields):
-                return json.dumps({"method": method, "generation": connection.generation, "checkId": check_id, **fields})
-
-            yield message("codex_busy_query", "commit", reserve=True)
-            yield message("codex_restart_release", "wrong-token")
-            with self.assertRaisesRegex(RuntimeError, "AGY Desktop restart"):
-                client.run_with_handoff("codex_ask", lambda: {}, handoff_sec=0)
-            yield message("codex_restart_release", "commit")
-            client._admit_job(client.get_prefs())
-            yield message("codex_busy_query", "disconnect", reserve=True)
-            with self.assertRaisesRegex(RuntimeError, "AGY Desktop restart"):
-                client._admit_job(client.get_prefs())
-
-        proc.stdout = messages()
-        connection._read()
-        replies = [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
-        self.assertEqual([(reply["checkId"], reply["codexBusy"]) for reply in replies], [
-            ("commit", False), ("disconnect", False),
-        ])
-        busy.assert_not_called()
+        self.assertTrue(client.reserve_agy_restart_window("commit"))
+        client.release_agy_restart_window("wrong-token")
+        with self.assertRaisesRegex(RuntimeError, "AGY Desktop restart"):
+            client.run_with_handoff("codex_ask", lambda: {}, handoff_sec=0)
+        client.release_agy_restart_window("commit")
+        client._admit_job(client.get_prefs())
         self.assertEqual(client.run_with_handoff("codex_ask", lambda: {"text": "ok"}, handoff_sec=0), {"text": "ok"})
 
     def test_projection_drops_raw_errors_oauth_paths_and_private_release_fields(self):
@@ -203,9 +153,125 @@ class TestAvailability(unittest.TestCase):
             "status": "already_active", "targetEmail": "ok@example.test",
             "handoffUrl": "https://accounts.google.com/AccountChooser?access_token=OAuth-secret",
         }, None)
-        reply = run_server.handle_message(self.client, message("switch_account", accountId="backup"), agy_bridge=sidecar)
+        reply = run_server.handle_message(self.client, message("switch-account", accountId="backup"), agy_bridge=sidecar)
         self.assertIsNone(reply["structuredContent"]["handoffUrl"])
         self.assertNotIn("OAuth-secret", json.dumps(reply))
+
+    def test_projection_filters_unknown_policy_and_preserves_skip_reasons(self):
+        account = {"accountId": "b", "email": "b@example.test", "switchRank": True, "switchGroup": "private",
+                   "directRefreshPolicy": {"eligible": True, "reason": "private"}}
+        projected = agy_tools._account(account)
+        self.assertNotIn("switchRank", projected)
+        self.assertNotIn("switchGroup", projected)
+        self.assertNotIn("directRefreshPolicy", projected)
+        for reason in ("weekly_exhausted_waiting_reset", "weekly_exhausted_unknown_reset", "cycle_cache_valid",
+                       "already_calibrated", "cooldown", "stale_discarded"):
+            data = agy_tools._project("refresh_quota", {"status": "skipped", "reason": reason, "retryAtMs": 123},
+                                      {"accountId": "b"}, False, None)
+            self.assertEqual((data["status"], data["reason"], data["retryAtMs"]), ("skipped", reason, 123))
+
+    def test_overview_only_projects_safe_versions_from_available_viewers(self):
+        bridge = mock.Mock()
+        for available, version, expected in (
+            (True, "1.0.28", "1.0.28"),
+            (True, "1.0.28-beta.1", "1.0.28-beta.1"),
+            (True, "1.0.28-rc.10", "1.0.28-rc.10"),
+            (True, "1.0.0-" + "a" * 26, "1.0.0-" + "a" * 26),
+            (True, "1.0.0-" + "a" * 27, None),
+            (True, "01.0.28", None),
+            (True, "1.0.28-beta..1", None),
+            (True, "1.0.28-01", None),
+            (True, "1.0", None),
+            (True, "1.0.28\n", None),
+            (True, "1.0.28-../../private", None),
+            (True, 123, None),
+            (False, "1.0.28", None),
+        ):
+            with self.subTest(available=available, version=version):
+                bridge.call.return_value = ({"viewerAvailable": available, "viewerVersion": version}, None)
+                reply, _ = agy_tools.call_tool("agy-app-overview", {}, busy=False, bridge=bridge)
+                self.assertEqual(reply["structuredContent"]["viewerVersion"], expected)
+
+    def test_switch_failure_codes_are_filtered_in_overview_and_switch_result(self):
+        bridge = mock.Mock()
+        for code, expected in (
+            ("switch_wrong_account", "switch_wrong_account"),
+            ("switch_verify_timeout", "switch_verify_timeout"),
+            ("arbitrary_error", None),
+        ):
+            with self.subTest(code=code):
+                bridge.call.return_value = ({
+                    "viewerAvailable": True, "switchState": {"status": "failed", "messageCode": code},
+                }, None)
+                reply, _ = agy_tools.call_tool("agy-app-overview", {}, busy=False, bridge=bridge)
+                self.assertEqual(reply["structuredContent"]["switchState"]["messageCode"], expected)
+                bridge.call.return_value = ({"status": "failed", "reason": code}, None)
+                reply, _ = agy_tools.call_tool(
+                    "agy-app-switch-account", {"accountId": "backup"}, busy=False, bridge=bridge,
+                )
+                self.assertEqual(reply["structuredContent"]["reason"], expected)
+
+    def test_set_auto_switch_accepts_direct_backup_query_alone_or_with_settings(self):
+        for args in (
+            {"directBackupQueryEnabled": True},
+            {"directBackupQueryEnabled": False, "enabled": True},
+            {"directBackupQueryEnabled": True, "lowQuotaThresholdPct": 15},
+            {"directBackupQueryEnabled": True, "enabled": False, "lowQuotaThresholdPct": 15},
+        ):
+            with self.subTest(args=args):
+                bridge = mock.Mock()
+                value = args["directBackupQueryEnabled"]
+                bridge.call.return_value = ({"directBackupQueryEnabled": value}, None)
+                reply, _ = agy_tools.call_tool("agy-app-set-auto-switch", args, busy=False, bridge=bridge)
+                bridge.call.assert_called_once_with("set_auto_switch", args)
+                self.assertIs(reply["structuredContent"]["directBackupQueryEnabled"], value)
+
+    def test_set_auto_switch_requires_boolean_direct_backup_query(self):
+        bridge = mock.Mock()
+        tool = "agy-app-set-auto-switch"
+        for value in (1, 0, "true", None):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                agy_tools.call_tool(tool, {"directBackupQueryEnabled": value}, busy=False, bridge=bridge)
+        bridge.call.assert_not_called()
+        for raw in ({}, {"directBackupQueryEnabled": 1}, {"directBackupQueryEnabled": "true"}):
+            with self.subTest(raw=raw):
+                bridge.call.return_value = (raw, None)
+                reply, _ = agy_tools.call_tool(tool, {"directBackupQueryEnabled": True}, busy=False, bridge=bridge)
+                self.assertNotIn("directBackupQueryEnabled", reply["structuredContent"])
+
+    def test_smart_switch_threshold_and_closed_projections(self):
+        bridge = mock.Mock()
+        tool = "agy-app-set-auto-switch"
+        for value in (-1, 51, True, "10", float("nan"), float("inf"), -float("inf")):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                agy_tools.call_tool(tool, {"lowQuotaThresholdPct": value}, busy=False, bridge=bridge)
+        bridge.call.assert_not_called()
+        fallback = {
+            "accountId": "tail", "email": "lizhouya1123@icloud.com", "weeklyRemainingPct": 4.9,
+            "selectionReason": "only_candidate", "weeklyResetAtMs": 2000, "fiveHourResetAtMs": None,
+        }
+        upcoming = {"accountId": "reset", "email": "guet.gemini@gmail.com", "weeklyResetAtMs": 1000}
+        for value in (0, 10, 22.5, 50):
+            bridge.call.return_value = ({"autoSwitch": {
+                "enabled": True, "lowQuotaThresholdPct": value, "reasonCode": "only_tail_fallback",
+                "fallbackCandidate": {**fallback, "credential": "secret"},
+                "upcomingReset": {**upcoming, "extra": "secret"},
+                "lastEvent": {"trigger": "low_quota_buffer", "reasonCode": "low_quota_buffer",
+                              "outcome": "verified", "atMs": 123},
+            }}, None)
+            reply, _ = agy_tools.call_tool(tool, {"lowQuotaThresholdPct": value}, busy=False, bridge=bridge)
+            state = reply["structuredContent"]["autoSwitch"]
+            self.assertEqual(state["lowQuotaThresholdPct"], value)
+            self.assertEqual(state["fallbackCandidate"], fallback)
+            self.assertEqual(state["upcomingReset"], upcoming)
+            self.assertEqual(state["reasonCode"], "only_tail_fallback")
+            self.assertEqual(state["lastEvent"]["trigger"], "low_quota_buffer")
+        invalid = agy_tools._auto({
+            "fallbackCandidate": {**fallback, "weeklyRemainingPct": 5},
+            "upcomingReset": {**upcoming, "weeklyResetAtMs": float("inf")},
+        })
+        self.assertIsNone(invalid["fallbackCandidate"])
+        self.assertIsNone(invalid["upcomingReset"])
 
     def test_offload_advice_projection_is_closed_and_sanitized(self):
         sidecar = mock.Mock()
@@ -220,7 +286,7 @@ class TestAvailability(unittest.TestCase):
         reply = run_server.handle_message(self.client, message("overview"), agy_bridge=sidecar)
         self.assertEqual(reply["structuredContent"]["offloadAdvice"], {
             "status": "low_no_standby", "geminiFiveHourPct": 12.5, "geminiWeeklyPct": 100,
-            "hasEligibleStandby": False, "secondaryPoolUsable": True, "recommendedStrategy": "codex_first",
+            "hasEligibleStandby": False, "secondaryPoolUsable": True, "recommendedStrategy": None,
         })
         sidecar.call.return_value[0]["offloadAdvice"].update(
             status="secret-status", geminiFiveHourPct=float("nan"), geminiWeeklyPct=True,
@@ -231,6 +297,158 @@ class TestAvailability(unittest.TestCase):
             "status": "unknown", "geminiFiveHourPct": None, "geminiWeeklyPct": None,
             "hasEligibleStandby": False, "secondaryPoolUsable": False, "recommendedStrategy": None,
         })
+        sidecar.call.return_value = ({
+            "viewerAvailable": True,
+            "offloadAdvice": {
+                "status": "low_no_standby", "geminiFiveHourPct": 8, "geminiWeeklyPct": 60,
+                "hasEligibleStandby": False, "secondaryPoolUsable": True, "recommendedStrategy": "codex_first",
+                "thresholdPct": 10, "limitingPool": "gemini", "limitingWindow": "5h",
+                "resetsAtMs": 1_800_000_000_000, "resetsAtIso": "2027-01-15T08:00:00.000Z",
+                "secondsUntilReset": 600, "resumeWaitSec": 630,
+                "secondaryFiveHourPct": 95, "secondaryWeeklyPct": 140,
+                "secretField": "dropped",
+            },
+        }, None)
+        reply = run_server.handle_message(self.client, message("overview"), agy_bridge=sidecar)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"], {
+            "status": "low_no_standby", "geminiFiveHourPct": 8, "geminiWeeklyPct": 60,
+            "hasEligibleStandby": False, "secondaryPoolUsable": True, "recommendedStrategy": None,
+            "thresholdPct": 10, "limitingPool": "gemini", "limitingWindow": "5h",
+            "resetsAtMs": 1_800_000_000_000, "resetsAtIso": "2027-01-15T08:00:00.000Z",
+            "secondsUntilReset": 600, "resumeWaitSec": 630,
+            "secondaryFiveHourPct": 95, "secondaryWeeklyPct": 100,
+        })
+        sidecar.call.return_value = ({
+            "viewerAvailable": True,
+            "offloadAdvice": {
+                "status": "low_no_standby", "geminiFiveHourPct": 5, "geminiWeeklyPct": 50,
+                "hasEligibleStandby": False, "secondaryPoolUsable": False, "recommendedStrategy": "codex_first",
+                "resetsAtMs": 9_999_999_999_999_999, "resetsAtIso": "2026-99-99T00:00:00.000Z",
+                "secondsUntilReset": 99_999_999, "resumeWaitSec": 10,
+            },
+        }, None)
+        reply = run_server.handle_message(self.client, message("overview"), agy_bridge=sidecar)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"]["resetsAtMs"], None)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"]["resetsAtIso"], None)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"]["secondsUntilReset"], None)
+        self.assertEqual(reply["structuredContent"]["offloadAdvice"]["resumeWaitSec"], None)
+
+    def test_agy_quota_provider_is_nonblocking_single_flight_and_caches_only_advice(self):
+        entered, release = threading.Event(), threading.Event()
+        raw = {
+            "viewerAvailable": True,
+            "active": {"email": "private@example.test"},
+            "offloadAdvice": {
+                "status": "exhausted_no_standby", "geminiFiveHourPct": 0, "credential": "secret",
+            },
+        }
+
+        def overview(*_):
+            entered.set()
+            release.wait(5)
+            return raw, None
+
+        sidecar = mock.Mock()
+        sidecar.call.side_effect = overview
+        provider = run_server._cached_agy_quota_provider(sidecar)
+        thread = threading.Thread
+        workers = []
+
+        def capture_thread(**kwargs):
+            worker = thread(**kwargs)
+            workers.append(worker)
+            return worker
+
+        with mock.patch.object(run_server.threading, "Thread", side_effect=capture_thread):
+            try:
+                self.assertIsNone(provider())
+                self.assertTrue(entered.wait(2))
+                self.assertIsNone(provider())
+                sidecar.call.assert_called_once_with("get_overview", {})
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+        advice = provider()
+        self.assertEqual(advice["status"], "exhausted_no_standby")
+        self.assertNotIn("secret", json.dumps(advice))
+        self.assertNotIn("private@example.test", json.dumps(advice))
+        advice["status"] = "healthy"
+        self.assertEqual(provider()["status"], "exhausted_no_standby")
+        sidecar.call.assert_called_once()
+
+    def test_agy_quota_provider_returns_stale_snapshot_while_refreshing(self):
+        entered, release = threading.Event(), threading.Event()
+        calls = 0
+
+        def overview(*_):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return {"viewerAvailable": True, "offloadAdvice": {"status": "exhausted_no_standby"}}, None
+            entered.set()
+            release.wait(5)
+            return {"viewerAvailable": True, "offloadAdvice": {"status": "healthy"}}, None
+
+        sidecar = mock.Mock()
+        sidecar.call.side_effect = overview
+        provider = run_server._cached_agy_quota_provider(sidecar, ttl_sec=0.01)
+        thread = threading.Thread
+        workers = []
+
+        def capture_thread(**kwargs):
+            worker = thread(**kwargs)
+            workers.append(worker)
+            return worker
+
+        with mock.patch.object(run_server.threading, "Thread", side_effect=capture_thread):
+            try:
+                self.assertIsNone(provider())
+                workers[-1].join(5)
+                self.assertEqual(provider()["status"], "exhausted_no_standby")
+                time.sleep(0.03)
+                # Cache expired: stale value is preserved while refresh runs in background.
+                stale = provider()
+                self.assertEqual(stale["status"], "exhausted_no_standby")
+                self.assertTrue(entered.wait(2))
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(5)
+        self.assertEqual(provider()["status"], "healthy")
+
+    def test_expired_agy_advice_only_preserves_exhaustion_on_refresh_failure(self):
+        thread = threading.Thread
+        for initial in ("healthy", "standby_available", "low_no_standby", "exhausted_no_standby"):
+            with self.subTest(initial=initial):
+                workers = []
+
+                def capture_thread(**kwargs):
+                    worker = thread(**kwargs)
+                    workers.append(worker)
+                    return worker
+
+                sidecar = mock.Mock()
+                sidecar.call.side_effect = [
+                    ({"viewerAvailable": True, "offloadAdvice": {"status": initial}}, None),
+                    RuntimeError("transient bridge failure"),
+                    RuntimeError("still unavailable"),
+                ]
+                provider = run_server._cached_agy_quota_provider(sidecar, ttl_sec=15)
+                expected = initial if initial == "exhausted_no_standby" else "unknown"
+                with (
+                    mock.patch.object(run_server.threading, "Thread", side_effect=capture_thread),
+                    mock.patch.object(run_server.time, "monotonic", return_value=100) as clock,
+                ):
+                    self.assertIsNone(provider())
+                    workers[-1].join(5)
+                    self.assertEqual(provider()["status"], initial)
+                    for stamp in (116, 132):
+                        clock.return_value = stamp
+                        self.assertEqual(provider()["status"], expected)
+                        workers[-1].join(5)
+                        self.assertEqual(provider()["status"], expected)
+                    self.assertEqual(sidecar.call.call_count, 3)
 
     def test_refresh_quota_never_echoes_an_unverified_account_id(self):
         sidecar = mock.Mock()
@@ -243,7 +461,7 @@ class TestAvailability(unittest.TestCase):
             with self.subTest(status=result.get("status", "unavailable")):
                 sidecar.call.return_value = result, None
                 reply = run_server.handle_message(
-                    self.client, message("refresh_quota", accountId=opaque), agy_bridge=bridge,
+                    self.client, message("refresh-quota", accountId=opaque), agy_bridge=bridge,
                 )
                 self.assertEqual(reply["structuredContent"]["accountId"], "")
                 self.assertNotIn(opaque, json.dumps(reply))
@@ -257,7 +475,7 @@ class TestAvailability(unittest.TestCase):
                     "account": {"accountId": account_id, "email": "saved@example.test"},
                 }, None)
                 reply = run_server.handle_message(
-                    self.client, message("refresh_quota", accountId=account_id), agy_bridge=sidecar,
+                    self.client, message("refresh-quota", accountId=account_id), agy_bridge=sidecar,
                 )
                 expected = "acct_1234" if account_id == "acct_1234" else ""
                 self.assertEqual(reply["structuredContent"]["accountId"], expected)
@@ -265,147 +483,156 @@ class TestAvailability(unittest.TestCase):
                     self.assertNotIn(account_id, json.dumps(reply))
 
 
-@unittest.skipUnless(supported_node_on_path(), "Node >= 22.4.0 is required for fixture integration tests")
-class TestSidecar(unittest.TestCase):
+class TestNativeInProcessBridge(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.directory = Path(self.temp.name)
         self.data = self.directory / "data"
-        self.log = self.directory / "events.log"
-        self.log.touch()
-        settings = mock.patch.dict(os.environ, {
-            "CODEX_AGY_SWITCHER": "on", "CODEX_AGY_NODE": "",
-            "AGY_CONTEXT_VIEWER_DIR": str(VIEWER_FIXTURE.resolve()),
-            "AGY_SWITCHER_RESTART_DELAY_MS": "0", "AGY_SWITCHER_RESTART_GO_TIMEOUT_MS": "5000",
-            "SWITCHER_TEST_LOG": str(self.log), "SWITCHER_TEST_MODE": "normal",
-        })
-        settings.start()
-        self.addCleanup(settings.stop)
+        self.home = self.directory / "home"
+        self.home.mkdir()
+        self.fake_exe = self.directory / "Antigravity.exe"
+        self.fake_exe.write_text("fake", encoding="utf-8")
+        self.events_log: list[str] = []
         self.busy = threading.Event()
         self.client = mock.Mock()
         self.client.has_active_codex_work.side_effect = self.busy.is_set
-        self.bridge = AgyBridge(self.client.has_active_codex_work, data_dir=self.data)
+
+        from codex_mcp.agy.accounts import NativeAccountsManager
+        from codex_mcp.agy.credentials import SystemCredentialStore
+        from codex_mcp.agy.service import AgyService
+
+        def make_service(**kwargs):
+            cred = SystemCredentialStore(home_dir=self.home, disable_os_keyring=True)
+
+            class FakeHost:
+                def rpc(self_h, method, body=None, timeout_sec=8.0):
+                    if method == "GetUserStatus":
+                        return {"userStatus": {"email": "first@example.test", "name": "First"}}
+                    if method == "RetrieveUserQuotaSummary":
+                        return {"groups": [{"groupId": "gemini", "displayName": "Gemini", "buckets": [
+                            {"bucketId": "g5", "window": "5h", "remainingFraction": 0.5, "resetTime": "2099-01-01T05:00:00Z"},
+                            {"bucketId": "g7", "window": "weekly", "remainingFraction": 0.8, "resetTime": "2099-01-07T00:00:00Z"},
+                        ]}]}
+                    if method == "GetAllCascadeTrajectories":
+                        return {"trajectorySummaries": {}}
+                    return {}
+
+            mgr = NativeAccountsManager(
+                data_dir=kwargs["data_dir"],
+                credential_store=cred,
+                connect_host_fn=lambda: FakeHost(),
+                get_host_pid_fn=lambda: 1234,
+                disable_legacy_migration=True,
+            )
+            store = mgr._load_store()
+            store["activeAccountEmail"] = "first@example.test"
+            store["accounts"] = {
+                "first@example.test": {
+                    "email": "first@example.test", "accountScopeKey": "first", "name": "First",
+                    "oauthSlot": "classic", "credential": {"accessToken": "at1", "refreshToken": "rt1"},
+                    "lastQuotaUpdatedAtMs": int(time.time() * 1000),
+                    "quotaSnapshot": {"pools": [{"poolKey": "shared_gemini_main", "buckets": [
+                        {"windowKey": "5h", "remainingFraction": 0.5, "remainingPct": 50.0, "resetAtMs": int(time.time() * 1000) + 7200_000, "isResetPassed": False},
+                        {"windowKey": "weekly", "remainingFraction": 0.8, "remainingPct": 80.0, "resetAtMs": int(time.time() * 1000) + 5 * 86400_000, "isResetPassed": False},
+                    ]}]},
+                },
+                "backup+test@example.test": {
+                    "email": "backup+test@example.test", "accountScopeKey": "backup", "name": "Backup",
+                    "oauthSlot": "unified", "credential": {"accessToken": "at2", "refreshToken": "rt2"},
+                    "lastQuotaUpdatedAtMs": int(time.time() * 1000),
+                    "quotaSnapshot": {"pools": [{"poolKey": "shared_gemini_main", "buckets": [
+                        {"windowKey": "5h", "remainingFraction": 1.0, "remainingPct": 100.0, "resetAtMs": int(time.time() * 1000) + 18000_000, "isResetPassed": False},
+                        {"windowKey": "weekly", "remainingFraction": 0.9, "remainingPct": 90.0, "resetAtMs": int(time.time() * 1000) + 2 * 86400_000, "isResetPassed": False},
+                    ]}]},
+                },
+            }
+            mgr._save_store(store)
+
+            def fake_relaunch(**r_kwargs):
+                self.events_log.append("mock-relaunch")
+                return {"ok": True, "relaunching": True}
+
+            return AgyService(
+                data_dir=kwargs["data_dir"],
+                is_codex_busy=kwargs["is_codex_busy"],
+                reserve_restart=kwargs.get("reserve_restart"),
+                release_restart=kwargs.get("release_restart"),
+                accounts_manager=mgr,
+                connect_host_fn=lambda: FakeHost(),
+                resolve_executable_fn=lambda: str(self.fake_exe),
+                get_host_pid_fn=lambda _exe=None: 1234,
+                relaunch_fn=fake_relaunch,
+            )
+
+        self.make_service = make_service
+        self.bridge = AgyBridge(self.client.has_active_codex_work, data_dir=self.data, service_factory=make_service)
         self.addCleanup(self.bridge.close)
-
-    def events(self):
-        return [json.loads(line)["event"] for line in self.log.read_text(encoding="utf-8").splitlines()]
-
-    def eventually(self, predicate):
-        deadline = time.monotonic() + 4
-        while time.monotonic() < deadline:
-            if predicate():
-                return
-            time.sleep(0.02)
-        self.assertTrue(predicate())
 
     def overview(self, bridge=None):
         return run_server.handle_message(
             self.client, message("overview", includeAutoSwitch=True), agy_bridge=bridge or self.bridge,
         )["structuredContent"]
 
-    def assert_unconfirmed_abort(self, bridge=None):
-        self.assertEqual(self.overview(bridge)["switchState"], {
-            "status": "failed", "targetEmail": "backup+test@example.test",
-            "rollback": "unconfirmed", "messageCode": "switch_aborted",
-        })
-        blocked = run_server.handle_message(
-            self.client, message("switch_account", accountId="first"), agy_bridge=bridge or self.bridge,
-        )["structuredContent"]
-        self.assertEqual(blocked["status"], "blocked")
-        self.assertEqual(blocked["reason"], "switch_aborted")
-        self.assertEqual(blocked["rollback"], "unconfirmed")
-
-    def test_missing_viewer_returns_valid_overview(self):
-        module = self.directory / "project" / "codex_mcp" / "agy_bridge.py"
-        shutil.copytree(AGY_SOURCE, module.with_name("agy"))
-        with mock.patch.object(agy_bridge, "__file__", str(module)), mock.patch.dict(os.environ, {
-            "USERPROFILE": str(self.directory), "HOME": str(self.directory),
-        }):
-            del os.environ["AGY_CONTEXT_VIEWER_DIR"]
-            view = self.overview()
-        self.assertFalse(view["available"])
-        self.assertFalse(view["viewerAvailable"])
-        self.assertEqual(view["unavailableReason"], "viewer_not_found")
-        self.assertEqual(view["viewerError"], "viewer_not_found")
-        self.assertEqual(view["accounts"], [])
-        self.assertEqual(view["active"], {"email": None, "source": "none"})
-        self.assertEqual(view["switchState"]["status"], "idle")
-
     def test_profile_owner_lock_released_on_shutdown(self):
-        peer = AgyBridge(self.busy.is_set, data_dir=self.data)
+        peer = AgyBridge(self.busy.is_set, data_dir=self.data, service_factory=self.make_service)
         self.addCleanup(peer.close)
-        self.assertTrue(self.overview()["available"])
+        view = self.overview()
+        self.assertTrue(view["available"])
+        self.assertEqual(view["engineMode"], "native")
+        self.assertIsNone(view["viewerVersion"])
         self.assertEqual(self.overview(peer)["unavailableReason"], "duplicate_owner")
         self.bridge.close()
         self.assertTrue(self.overview(peer)["available"])
 
-    def test_persisted_auto_switch_starts_in_background_and_gets_live_codex_busy_state(self):
-        self.data.mkdir()
+    def test_persisted_auto_switch_starts_in_background_and_respects_codex_busy(self):
+        self.data.mkdir(parents=True, exist_ok=True)
         (self.data / "switcher-config.json").write_text('{"enabled": true}', encoding="utf-8")
         self.busy.set()
-        with mock.patch.dict(os.environ, {"SWITCHER_TEST_MODE": "auto-switch"}):
-            self.bridge.start_background()
-            self.eventually(lambda: self.client.has_active_codex_work.call_count > 0)
+        self.bridge.start_background()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline and self.client.has_active_codex_work.call_count == 0:
+            time.sleep(0.02)
         view = self.overview()
         self.assertTrue(view["codexBusy"])
         self.assertTrue(view["autoSwitch"]["enabled"])
         self.assertEqual(view["autoSwitch"]["reasonCode"], "deferred_codex_busy")
-        self.assertEqual(self.events(), [])
-        connection = self.bridge._connection
-        self.bridge.close()
-        self.assertEqual(connection.proc.poll(), 0)
-        self.assertFalse(self.bridge._background.is_alive())
+        self.assertEqual(self.events_log, [])
 
-    def test_response_flush_precedes_go_and_released_worker_survives_shutdown(self):
+    def test_response_flush_precedes_relaunch_and_broken_stdout_aborts(self):
         flush_entered = threading.Event()
         flush_gate = threading.Event()
 
         class HeldFlush(io.BytesIO):
-            def write(self, data):
-                return super().write(data[:max(1, len(data) // 2)])
-
             def flush(self):
                 flush_entered.set()
-                if not flush_gate.wait(10):
+                if not flush_gate.wait(5):
                     raise AssertionError("flush gate timed out")
 
         output = HeldFlush()
-        finish_restart = self.bridge.finish_restart
-
-        def check_lock_and_finish(release, *, go):
-            self.assertTrue(run_server._STDOUT_LOCK.acquire(blocking=False))
-            run_server._STDOUT_LOCK.release()
-            return finish_restart(release, go=go)
-
         with (
-            mock.patch.dict(os.environ, {"AGY_SWITCHER_RESTART_DELAY_MS": "1500"}),
             mock.patch.object(run_server.sys, "stdout", SimpleNamespace(buffer=output)),
-            mock.patch.object(self.bridge, "finish_restart", side_effect=check_lock_and_finish) as finish,
+            mock.patch.object(self.bridge, "finish_restart", wraps=self.bridge.finish_restart) as finish,
             ThreadPoolExecutor(max_workers=1) as threads,
         ):
             future = threads.submit(
-                run_server._dispatch_request, self.client, message("switch_account", accountId="backup"),
+                run_server._dispatch_request, self.client, message("switch-account", accountId="backup"),
                 None, self.bridge,
             )
             try:
-                self.assertTrue(flush_entered.wait(8))
-                self.assertEqual(self.events(), ["switch-called", "worker-ready"])
+                self.assertTrue(flush_entered.wait(5))
+                self.assertEqual(self.events_log, [])
                 finish.assert_not_called()
                 reply = json.loads(output.getvalue())
                 self.assertEqual(reply["result"]["structuredContent"]["status"], "restart_scheduled")
-                self.assertNotIn("releaseId", json.dumps(reply))
             finally:
                 flush_gate.set()
-            future.result(timeout=8)
+            future.result(timeout=5)
             finish.assert_called_once()
             self.assertTrue(finish.call_args.kwargs["go"])
-            self.assertNotIn(finish.call_args.args[0].release_id, json.dumps(reply))
-            self.bridge.close()
-        self.eventually(lambda: "mock-relaunch" in self.events())
-        self.assertEqual(self.events(), ["switch-called", "worker-ready", "worker-received-go", "mock-relaunch"])
+        self.assertEqual(self.events_log, ["mock-relaunch"])
 
-    def test_broken_stdout_aborts_worker(self):
+    def test_broken_stdout_aborts_staged_restart(self):
         output = io.BytesIO()
         with (
             mock.patch.object(output, "flush", side_effect=BrokenPipeError),
@@ -414,25 +641,24 @@ class TestSidecar(unittest.TestCase):
         ):
             with self.assertRaises(BrokenPipeError):
                 run_server._dispatch_request(
-                    self.client, message("switch_account", accountId="backup"), agy_bridge=self.bridge,
+                    self.client, message("switch-account", accountId="backup"), agy_bridge=self.bridge,
                 )
         finish.assert_called_once()
         self.assertFalse(finish.call_args.kwargs["go"])
-        self.assertFalse(self.bridge.finish_restart(finish.call_args.args[0], go=True))
-        self.assert_unconfirmed_abort()
-        self.bridge.close()
-        self.assertEqual(self.events(), ["switch-called", "worker-ready"])
+        self.assertEqual(self.events_log, [])
+        self.assertEqual(self.overview()["switchState"]["messageCode"], "switch_aborted")
 
-    def test_shutdown_aborts_an_unreleased_restart(self):
-        result, release = self.bridge.call("switch_account", {"accountId": "backup"})
-        self.assertEqual(result["status"], "restart_scheduled")
-        self.assertIsNotNone(release)
-        self.assertNotIn("releaseId", result)
-        connection = self.bridge._connection
-        self.bridge.close()
-        self.assertEqual(connection.proc.poll(), 0)
-        self.assertFalse(self.bridge.finish_restart(release, go=True))
-        reopened = AgyBridge(self.busy.is_set, data_dir=self.data)
-        self.addCleanup(reopened.close)
-        self.assert_unconfirmed_abort(reopened)
-        self.assertEqual(self.events(), ["switch-called", "worker-ready"])
+    def test_remove_account_blocks_active_and_removes_standby(self):
+        blocked = run_server.handle_message(
+            self.client, message("remove-account", accountId="first"), agy_bridge=self.bridge,
+        )["structuredContent"]
+        self.assertEqual(blocked["status"], "blocked")
+        self.assertEqual(blocked["reason"], "cannot_remove_active")
+
+        removed = run_server.handle_message(
+            self.client, message("remove-account", accountId="backup"), agy_bridge=self.bridge,
+        )["structuredContent"]
+        self.assertEqual(removed["status"], "removed")
+        self.assertEqual(removed["removedEmail"], "backup+test@example.test")
+        emails = [a["email"] for a in self.overview()["accounts"]]
+        self.assertEqual(emails, ["first@example.test"])

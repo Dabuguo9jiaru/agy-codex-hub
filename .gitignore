@@ -18,6 +18,8 @@ codex-mcp-quota-cache.json
 codex-mcp-quota-guard.json
 codex-mcp-tibo-cache.json
 codex-mcp-account-pool.json
+codex-mcp-quota-decisions.db*
+codex-mcp-sidebar-state.json
 
 # Local dev backups & acceptance sandboxes
 .backup-global-config/

@@ -10,7 +10,7 @@
 [![CI](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml/badge.svg)](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20(Zero%20Deps)-3776ab?style=flat-square)](https://www.python.org/)
 [![Protocol](https://img.shields.io/badge/Protocol-Official%20codex%20app--server-10b981?style=flat-square)](https://openai.com/codex/)
-[![MCP Apps](https://img.shields.io/badge/MCP-34%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
+[![MCP Apps](https://img.shields.io/badge/MCP-37%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 
 </div>
@@ -18,7 +18,7 @@
 > [!NOTE]
 > **Project Identity & Naming Unification (v2.5.0)**
 > - **Unified Brand & Repo**: Repository and global dashboard are **AGY-Codex Hub (`agy-codex-hub`)**, and the right auxiliary pane is **AGY-Codex Status**.
-> - **Backward-Compatible Protocol Identifiers**: MCP `serverInfo.name` remains `codex-mcp`, and all `codex_*` tool names and `ui://codex/*` resource URIs stay 100% backward-compatible.
+> - **Tool names have changed.** Update tool lists, rules, skills and hooks for `agy-codex-hub`, then reload Antigravity. Calls using old names return the replacement name. Existing jobs, telemetry, quota decisions and `ui://codex/*` resources remain compatible.
 
 ---
 
@@ -47,22 +47,22 @@
 | Control Layer | Options | Behavior & Use Case |
 | :--- | :--- | :--- |
 | **Codex Model Switch** | **Enable / Disable** | Hard-blocks all 5 execution tools with `CODEX_DISABLED` when off (never spawns `codex.exe`); when on, Antigravity Low-tier sessions short-circuit automatically |
-| **Task Complexity Boundary (Server Policy `v1`)** | **Track S (Simple)** / **Track C (Large · Multi · Complex)** | **ALL required for Simple** (single goal · ≤ 2 files · ≤ 80 changed lines · clear single path · zero contract/arch change · low risk) → executes locally on Antigravity under both strategies; **ANY trigger escalates to Complex** → blind dual-plan synthesis first, enforced by `execution_track` pre-checks & `git_audit` |
-| **Task Routing Strategy** | **Efficiency-First** (Default) | Simple tasks run locally; complex tasks run blind dual-plan synthesis → Antigravity writes UI/copy while Codex implements backend/logic/tests → Antigravity verifies & `codex_review` audits |
-| **Task Routing Strategy** | **Codex-First** | Simple tasks run locally (explicit override can route direct to Codex); complex tasks delegate all coding/refactoring/testing to Codex with Antigravity verification & isolated `codex_review` |
-| **Quota Exhausted Behavior** | **Auto Handback** (Default) / **Ask User** | When no Codex account remains or 5h guard pauses, defaults to stage-aware local handback without redundant work; `Ask User` prompts to hand back locally or schedule automatic resume after quota reset |
-| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default · v3) / **Fixed Model** | Tiered mode maps effort across **Plan (`codex_ask`)**, **Execute (`codex_run_task`/`start_task`)**, and **Review (`codex_review`)** with optional review model, high-cost guard & planner note; Fixed mode locks one model/effort globally |
+| **Task Complexity Boundary (Server Policy `v2`)** | **Track S (Simple)** / **Track C (Large · Multi · Complex)** | **Backend-prerequisite gate under `balanced`** (frontend-only tasks of any size run locally on Antigravity; unknown scope is inspected locally first; only backend work enters Track S/C scoped to backend edits & cross-end contracts). **ALL required for Simple** (single goal · ≤ 2 files · ≤ 80 changed lines · clear single path · zero contract/arch change · low risk) → executes locally on Antigravity; **ANY trigger escalates to Complex** → blind dual-plan synthesis first, enforced by `execution_track`, `git_audit`, and zero-spawn `policy_only` lookup |
+| **Task Routing Strategy** | **Efficiency-First** (Default) | Frontend-only tasks (no backend code) run completely locally on Antigravity with zero Codex calls; only backend-involving tasks enter size triage: simple backend edits stay local, while complex backend/contract tasks run blind dual-plan synthesis → Antigravity writes UI/copy while Codex implements backend/logic/tests → Antigravity verifies & `codex-review` audits |
+| **Task Routing Strategy** | **Codex-First** | Whole-task triage (frontend or backend): simple tasks run locally (explicit override can route direct to Codex); complex tasks delegate all coding/refactoring/testing to Codex with Antigravity verification & isolated `codex-review` |
+| **When Codex Quota Runs Out** | **Hand Back to AGY** (Default) / **Wait for Reset** / **Ask in Chat** | Codex accounts only (in Model Routing & Hub Orchestration; does not affect AGY's own quota alerts): Hand Back to AGY immediately continues in Antigravity solo mode (skips dual-plan & review); Wait for Reset schedules an automatic resume +1 min after quota reset with zero manual reply; Ask in Chat prompts between the two and auto-continues once ready |
+| **Model & Reasoning Configuration** | **Tiered Orchestration** (Default · v3) / **Fixed Model** | Tiered mode maps effort across **Plan (`codex-ask`)**, **Execute (`codex-run-task`/`codex-start-task`)**, and **Review (`codex-review`)** with optional review model, high-cost guard & planner note; Fixed mode locks one model/effort globally |
 
 ### 4. Blind Dual-Plan Hard Guardrails, Isolated Review & 140s Soft Handoff
-- **Blind Dual-Plan Guardrail (`codex_ask(blind_plan=True)`)**: Server-side guardrail blocks Plan A leakage, leading prompts, and cross-session transcript reads so Antigravity and Codex produce genuinely independent plans.
-- **Isolated Read-Only Code Review (`codex_review`)**: Always spawns a brand-new read-only thread (max 2 rounds), inspecting staged + unstaged diffs and untracked previews and returning structured `verdict` / `blockers` / `suggestions`.
+- **Blind Dual-Plan Guardrail (`codex-ask(blind_plan=True)`)**: Server-side guardrail blocks Plan A leakage, leading prompts, and cross-session transcript reads so Antigravity and Codex produce genuinely independent plans.
+- **Isolated Read-Only Code Review (`codex-review`)**: Always spawns a brand-new read-only thread (max 2 rounds), inspecting staged + unstaged diffs and untracked previews and returning structured `verdict` / `blockers` / `suggestions`.
 - **Directory-Whitelist Parallel Write Isolation**: `allowed_paths` and `forbidden_paths` with git-root normalized locks allow safe parallel writes across disjoint directories.
-- **Unified JobManager & 140s Soft Handoff**: Long synchronous calls seamlessly hand off to background jobs after 140s (avoiding Antigravity's 180s hard MCP timeout) with zero-busy-wait event-driven polling via `codex_task_status`.
+- **Unified JobManager & 140s Soft Handoff**: Long synchronous calls seamlessly hand off to background jobs after 140s (avoiding Antigravity's 180s hard MCP timeout) with zero-busy-wait event-driven polling via `codex-task-status`.
 
 ### 5. Official Reset-Credit Management & Tibo Monitor
 - Direct native `account/rateLimitResetCredit/consume` RPC (zero reverse engineering):
-  - **Manual Redeem (`codex_app_consume_reset_credit`)**: 2-step UI confirmation + persisted UUID idempotency key + active-account verification.
-  - **Policy-Gated Auto Redeem (`codex_use_reset_credit`)**: Multi-scenario OR rules with `P1..P9` priority sorting, reserve floor, fail-closed checks, and `dry_run` preview.
+  - **Manual Redeem (`codex-app-consume-reset-credit`)**: 2-step UI confirmation + persisted UUID idempotency key + active-account verification.
+  - **Policy-Gated Auto Redeem (`codex-use-reset-credit`)**: Multi-scenario OR rules with `P1..P9` priority sorting, reserve floor, fail-closed checks, and `dry_run` preview.
   - **Tibo (`@thsottiaux`) Monitor**: Optional reset announcement tracking with inline alert & quick quota refresh.
 
 ### 6. Realtime Session Mapping, Thread Lifecycle & Adaptive Pagination
@@ -104,7 +104,7 @@ flowchart LR
     end
 
     subgraph MCP["AGY-Codex Hub / agy-codex-hub (Zero-Dep Python)"]
-        SRV["run_server.py<br/>34 MCP Tools + SEP-1865 Apps"]
+        SRV["run_server.py<br/>37 MCP Tools + SEP-1865 Apps"]
         PKG["codex_mcp/ Package<br/>client · jobs · routing · prefs · account_pool<br/>agy_bridge · agy_sessions · git_audit · doctor · telemetry"]
     end
 
@@ -152,7 +152,7 @@ Automatic Dark/Light host theme synchronization (zero flash) with instant **`EN 
 git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git
 ```
 
-Add the `"codex"` server to `~/.gemini/config/mcp_config.json` (copy the full 34-tool approval list from [examples/mcp_config.json](./examples/mcp_config.json)), then run the built-in self-check:
+Add the `"agy-codex-hub"` server to `~/.gemini/config/mcp_config.json` (copy the full 37-tool approval list from [examples/mcp_config.json](./examples/mcp_config.json)), then run the built-in self-check:
 
 ```powershell
 # Self-check (includes mcp_config.json and hooks.json diagnostics)
@@ -169,50 +169,53 @@ python run_server.py --update
 Copy the bundled governance rule and skill into your Antigravity global config directory:
 - Rule: [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - Skill: [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
-- PreToolUse Hook (optional, automatic `session_key` fallback): Merge `codex-session-key` from [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json` using the absolute path to `examples/hooks/inject_session_key.py` (injects host `conversationId` only when `session_key` is missing/blank on the 7 session-scoped tools of `codex` / `codex-dev` / `codex-mcp`).
+- PreToolUse Hook (optional, automatic `session_key` fallback): Merge `codex-session-key` from [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json` using the absolute path to `examples/hooks/inject_session_key.py` (injects host `conversationId` only when `session_key` is missing/blank on the 8 session-scoped tools of `agy-codex-hub` / `agy_codex_hub` / `codex` / `codex-dev` / `codex-mcp`).
 
 Restart Antigravity to load the server and rules.
 
 ---
 
-## MCP Tools Overview (34 Tools)
+## MCP Tools Overview (37 Tools)
 
 | Tool | Category | Visibility | Description |
 | :--- | :--- | :--- | :--- |
-| `codex_list_models` | Query | Model | Lists local official Codex models, reasoning efforts, defaults, `user_prefs`, and `quota_guard` state |
-| `codex_ask` | Read-only / Plan | Model | Read-only advice, root-cause diagnosis, and blind dual-plan (`blind_plan=True` anti-anchoring guardrail) |
-| `codex_run_task` | Sync Task | Model | Runs a coding task in `cwd` with `execution_track`, `allowed_paths`/`forbidden_paths` locks, and 140s soft handoff |
-| `codex_start_task` | Async Task | Model | Starts a long-running background task and returns `job_id` immediately |
-| `codex_review` | Review | Model | Runs an isolated brand-new read-only review returning structured `verdict`, `blockers`, `suggestions` (max 2 rounds) |
-| `codex_generate_image` | Image | Model | Optional Codex image generation wrapper with quota-aware fallback hint |
-| `codex_task_status` | Status | Model | Event-driven polling for async/handed-off job progress, model, elapsed time, and final result |
-| `codex_cancel_task` | Control | Model + App | Cancels a running background job |
-| `codex_manage_threads` | Threads | Model | Lists active threads, prunes deleted/archived idle threads (`prune_archived`), closes threads, or resets `app-server` |
-| `codex_open_monitor` | Dashboard | Model + Global | Opens full global **AGY-Codex Hub** |
-| `codex_open_status` | Sidebar | Model + Right | Opens right-pane **AGY-Codex Status** |
-| `codex_use_reset_credit` | Reset Credit | Model | Policy-gated reset-credit consumption via official RPC (`dry_run` supported) |
-| `codex_get_telemetry` | Telemetry | App-only | Polls live active calls, 7-day stats, history, and resolved session titles (0 LLM tokens) |
-| `codex_clear_telemetry` | Telemetry | App-only | Clears persisted local telemetry history |
-| `codex_app_health` | Health | App-only | Reports official transport, config/hook diagnostics, and UI bundle hot-reload status |
-| `codex_app_quota` | Quota | App-only | Reads official 5h/7d rate limits and `quota_guard` state (60s + SWR disk cache) |
-| `codex_app_models` | Models | App-only | Feeds local model matrix and supported efforts to Hub & Status dropdowns |
-| `codex_app_threads` | Threads | App-only | Powers paginated thread listing, archived cleanup, close, and reset from the UI |
-| `codex_app_get_prefs` | Prefs | App-only | Loads global or per-conversation routing, model, and reset-credit preferences |
-| `codex_app_set_prefs` | Prefs | App-only | Saves updated orchestration, rotation, and reset-credit preferences from the UI |
-| `codex_app_consume_reset_credit` | Reset Credit | App-only | Manual UI-confirmed reset-credit redemption with idempotency key and account binding |
-| `codex_app_tibo_status` | Alerts | App-only | Checks Tibo (`@thsottiaux`) X posts for official Codex rate-limit reset announcements |
-| `codex_app_tibo_dismiss` | Alerts | App-only | Dismisses a specific Tibo reset announcement alert |
-| `codex_app_adopt_session` | Session | App-only | Migrates a temporary `conv-*` sidebar override onto a permanent conversation key |
-| `codex_app_accounts_status` | Codex Accounts | App-only | Inspects multi-account Codex rotation pool, per-account quotas, and auto-switch status |
-| `codex_app_accounts_import` | Codex Accounts | App-only | Adds a Codex account via browser OAuth (`codex login`) or imports from local auth files |
-| `codex_app_accounts_switch` | Codex Accounts | App-only | Switches the active Codex account profile or rotates to the next healthy account (`__next__`) |
-| `codex_app_accounts_remove` | Codex Accounts | App-only | Removes, enables/disables, or updates priority of a Codex account profile |
-| `codex_app_check_update` | Update Check | App-only | Compares local git HEAD with upstream commits (manual by default) |
-| `codex_app_apply_update` | Safe Update | App-only | Runs `git pull --ff-only` when the worktree is clean |
-| `codex_app_agy_overview` | AGY Accounts | App-only | Returns active desktop AGY account, sanitized quota pools, auto-switch, and offload advice |
-| `codex_app_agy_refresh_quota` | AGY Accounts | App-only | Refreshes quota for a single saved AGY account respecting policy and backoff |
-| `codex_app_agy_switch_account` | AGY Accounts | App-only | Switches desktop Antigravity credentials and schedules a detached restart after response delivery |
-| `codex_app_agy_set_auto_switch` | AGY Accounts | App-only | Configures AGY quota-block auto-switch and proactive earliest-weekly-reset switching |
+| `codex-list-models` | Query | Model | Lists local official Codex models, reasoning efforts, defaults, `user_prefs`, `routing_policy`, and `quota_guard` state (supports `policy_only=true` cache-only lookup without spawning `codex.exe` or side effects) |
+| `codex-ask` | Read-only / Plan | Model | Read-only advice, root-cause diagnosis, and blind dual-plan (`blind_plan=True` anti-anchoring guardrail) |
+| `codex-run-task` | Sync Task | Model | Runs a coding task in `cwd` with `execution_track`, `allowed_paths`/`forbidden_paths` locks, and 140s soft handoff |
+| `codex-start-task` | Async Task | Model | Starts a long-running background task and returns `job_id` immediately |
+| `codex-review` | Review | Model | Runs an isolated brand-new read-only review returning structured `verdict`, `blockers`, `suggestions` (max 2 rounds) |
+| `codex-generate-image` | Image | Model | Optional Codex image generation wrapper with quota-aware fallback hint |
+| `codex-task-status` | Status | Model | Event-driven polling for async/handed-off job progress, model, elapsed time, and final result |
+| `codex-cancel-task` | Control | Model + App | Cancels a running background job |
+| `codex-manage-threads` | Threads | Model | Lists active threads, prunes deleted/archived idle threads (`prune_archived`), closes threads, or resets `app-server` |
+| `agy-codex-open-monitor` | Dashboard | Model + Global | Opens full global **AGY-Codex Hub** |
+| `agy-codex-open-status` | Sidebar | Model + Right | Opens right-pane **AGY-Codex Status** |
+| `agy-codex-resolve-quota-decision` | Quota | Model | Records a quota choice from chat and synchronizes it with the sidebar |
+| `codex-use-reset-credit` | Reset Credit | Model | Policy-gated reset-credit consumption via official RPC (`dry_run` supported) |
+| `agy-codex-app-get-telemetry` | Telemetry | App-only | Polls live active calls, 7-day stats, history, and resolved session titles (0 LLM tokens) |
+| `agy-codex-app-clear-telemetry` | Telemetry | App-only | Clears persisted local telemetry history |
+| `agy-codex-app-health` | Health | App-only | Reports official transport, config/hook diagnostics, and UI bundle hot-reload status |
+| `codex-app-quota` | Quota | App-only | Reads official 5h/7d rate limits and `quota_guard` state (60s + SWR disk cache) |
+| `agy-codex-app-quota-decisions` | Quota | App-only | Lists saved quota decisions and available actions for the sidebar |
+| `agy-codex-app-resolve-quota-decision` | Quota | App-only | Records a quota choice from the sidebar and synchronizes it with chat |
+| `codex-app-models` | Models | App-only | Feeds local model matrix and supported efforts to Hub & Status dropdowns |
+| `codex-app-threads` | Threads | App-only | Powers paginated thread listing, archived cleanup, close, and reset from the UI |
+| `agy-codex-app-get-prefs` | Prefs | App-only | Loads global or per-conversation routing, model, and reset-credit preferences |
+| `agy-codex-app-set-prefs` | Prefs | App-only | Saves updated orchestration, rotation, and reset-credit preferences from the UI |
+| `codex-app-consume-reset-credit` | Reset Credit | App-only | Manual UI-confirmed reset-credit redemption with idempotency key and account binding |
+| `codex-app-tibo-status` | Alerts | App-only | Checks Tibo (`@thsottiaux`) X posts for official Codex rate-limit reset announcements |
+| `codex-app-tibo-dismiss` | Alerts | App-only | Dismisses a specific Tibo reset announcement alert |
+| `agy-codex-app-adopt-session` | Session | App-only | Migrates a temporary `conv-*` sidebar override onto a permanent conversation key |
+| `codex-app-accounts-status` | Codex Accounts | App-only | Inspects multi-account Codex rotation pool, per-account quotas, and auto-switch status |
+| `codex-app-accounts-import` | Codex Accounts | App-only | Adds a Codex account via browser OAuth (`codex login`) or imports from local auth files |
+| `codex-app-accounts-switch` | Codex Accounts | App-only | Switches the active Codex account profile or rotates to the next healthy account (`__next__`) |
+| `codex-app-accounts-remove` | Codex Accounts | App-only | Removes, enables/disables, or updates priority of a Codex account profile |
+| `agy-codex-app-check-update` | Update Check | App-only | Compares local git HEAD with upstream commits (manual by default) |
+| `agy-codex-app-apply-update` | Safe Update | App-only | Runs `git pull --ff-only` when the worktree is clean |
+| `agy-app-overview` | AGY Accounts | App-only | Returns active desktop AGY account, sanitized quota pools, auto-switch, and offload advice |
+| `agy-app-refresh-quota` | AGY Accounts | App-only | Refreshes quota for a single saved AGY account respecting policy and backoff |
+| `agy-app-switch-account` | AGY Accounts | App-only | Switches desktop Antigravity credentials and schedules a detached restart after response delivery |
+| `agy-app-set-auto-switch` | AGY Accounts | App-only | Configures AGY quota-block auto-switch and proactive earliest-weekly-reset switching |
 
 ---
 

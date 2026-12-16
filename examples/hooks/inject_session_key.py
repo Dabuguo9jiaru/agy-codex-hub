@@ -6,15 +6,16 @@ import sys
 from typing import Any
 
 
-CODEX_SERVERS = frozenset({"codex", "codex-dev", "codex-mcp"})
+CODEX_SERVERS = frozenset({"agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp"})
 SESSION_KEY_TOOLS = frozenset({
-    "codex_list_models",
-    "codex_ask",
-    "codex_run_task",
-    "codex_start_task",
-    "codex_review",
-    "codex_generate_image",
-    "codex_open_status",
+    "codex-list-models",
+    "codex-ask",
+    "codex-run-task",
+    "codex-start-task",
+    "codex-review",
+    "codex-generate-image",
+    "agy-codex-open-status",
+    "agy-codex-resolve-quota-decision",
 })
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 
@@ -24,6 +25,18 @@ PASS_THROUGH: dict[str, Any] = {"decision": "ask"}
 
 def _is_codex_server(name: Any) -> bool:
     return isinstance(name, str) and name.lower() in CODEX_SERVERS
+
+
+def _strip_mcp_server_prefix(name: str) -> str | None:
+    if not name.startswith("mcp_"):
+        return None
+    rest = name[4:]
+    rest_lower = rest.lower()
+    for server in sorted(CODEX_SERVERS, key=len, reverse=True):
+        prefix = f"{server}_"
+        if rest_lower.startswith(prefix):
+            return rest[len(prefix):]
+    return None
 
 
 def _is_session_key_tool(name: Any) -> bool:
@@ -66,10 +79,10 @@ def process_hook_payload(payload: Any) -> dict[str, Any]:
         overwrite = {"Arguments": {**inner_args, "session_key": conversation_id}}
     else:
         if name.startswith("mcp_"):
-            server, delimiter, tool_suffix = name[4:].rpartition("_codex_")
-            if not delimiter or not _is_codex_server(server):
+            stripped = _strip_mcp_server_prefix(name)
+            if not stripped:
                 return dict(PASS_THROUGH)
-            name = "codex_" + tool_suffix
+            name = stripped
         if not _is_session_key_tool(name) or not _needs_session_key(args):
             return dict(PASS_THROUGH)
         overwrite = {"session_key": conversation_id}

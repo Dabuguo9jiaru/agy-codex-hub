@@ -152,6 +152,7 @@ class TestThreadLifecycle(AntigravityFixture):
         super().setUp()
         self.client = CodexAppServerClient()
         self.addCleanup(self.client.shutdown)
+        self.client.set_prefs({"codex_enabled": True})
         (self.root / "conversations").mkdir()
 
     def track(self, tid, key, last_used=None):
@@ -291,8 +292,8 @@ class TestThreadLifecycle(AntigravityFixture):
         })
 
     def test_thread_tool_schemas_accept_prune_archived(self):
-        names = {"codex_manage_threads", "codex_app_threads"}
+        names = {"codex-manage-threads", "codex-app-threads"}
         tools = {tool["name"]: tool for tool in run_server.TOOLS}
         for name in names:
             self.assertIn("prune_archived", tools[name]["inputSchema"]["properties"]["action"]["enum"])
-        self.assertIn("AGY-Codex Hub", tools["codex_open_monitor"]["description"])
+        self.assertIn("AGY-Codex Hub", tools["agy-codex-open-monitor"]["description"])

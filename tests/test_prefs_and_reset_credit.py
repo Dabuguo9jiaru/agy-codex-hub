@@ -14,6 +14,7 @@ from unittest import mock
 import uuid
 
 from codex_mcp import CodexAppServerClient
+from codex_mcp import tibo_monitor as tibo
 from codex_mcp.prefs import (
     DEFAULT_PREFS,
     ACCOUNT_PREF_FIELDS,
@@ -62,10 +63,15 @@ class TestPreferences(ClientTestCase):
         self.client.set_prefs({"quota_exhausted_behavior": "ask_user"})
         self.assertEqual(self.client.get_prefs("chat:new")["quota_exhausted_behavior"], "ask_user")
         self.assertEqual(self.client.get_prefs("chat:legacy")["quota_exhausted_behavior"], "auto_handback")
+        self.assertEqual(self.client.get_prefs("chat:legacy")["global_quota_exhausted_behavior"], "ask_user")
         self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:legacy")
         self.client.set_prefs({"quota_exhausted_behavior": "auto_handback"})
         self.assertEqual(self.client.get_prefs("chat:legacy")["quota_exhausted_behavior"], "ask_user")
+        self.assertEqual(self.client.get_prefs("chat:legacy")["global_quota_exhausted_behavior"], "auto_handback")
+        self.assertNotIn("global_quota_exhausted_behavior", json.loads(self.prefs_path.read_text(encoding="utf-8")))
         self.assertEqual(self.client.get_prefs("chat:new")["quota_exhausted_behavior"], "auto_handback")
+        self.client.set_prefs({"quota_exhausted_behavior": "wait_for_reset"}, session_key="chat:wait")
+        self.assertEqual(self.client.get_prefs("chat:wait")["quota_exhausted_behavior"], "wait_for_reset")
         with self.assertRaises(ValueError):
             self.client.set_prefs({"quota_exhausted_behavior": "pause_everything"})
 
@@ -74,6 +80,7 @@ class TestPreferences(ClientTestCase):
         defaults = {
             **{key: DEFAULT_PREFS[key] for key in fields},
             "primary_model": "gpt-6.2-sol", "effective_mode": "auto",
+            "global_quota_exhausted_behavior": "auto_handback",
             "prefs_scope": "global", "session_key": None,
             "has_session_override": False, "session_override_count": 0,
         }
@@ -135,17 +142,25 @@ class TestPreferences(ClientTestCase):
                 self.assertEqual(self.client.get_prefs()["sidebar_default_view"], view)
                 self.assertEqual(self.client.get_prefs(session_key=key)["sidebar_default_view"], view)
 
-    def test_proactive_auto_switch_preference_is_global_and_survives_master_disable(self) -> None:
+    def test_global_smart_switch_always_normalizes_legacy_preference(self) -> None:
         for version in (1, 2, 3):
-            with self.subTest(version=version):
-                self.prefs_path.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
-                self.assertIs(self.client.get_prefs()["account_rotation_enabled"], True)
-                self.assertIs(self.client.get_prefs()["account_proactive_earliest_reset"], False)
-        self.client.set_prefs({"account_proactive_earliest_reset": True})
-        self.client.set_prefs({"account_rotation_enabled": False})
-        prefs = read_prefs(self.prefs_path, session_key="chat:one")
-        self.assertIs(prefs["account_rotation_enabled"], False)
-        self.assertIs(prefs["account_proactive_earliest_reset"], True)
+            self.prefs_path.write_text(json.dumps({"schema_version": version}), encoding="utf-8")
+            self.assertIs(self.client.get_prefs()["account_proactive_earliest_reset"], True)
+        for version in (2, 3):
+            for enabled in (False, True):
+                with self.subTest(version=version, enabled=enabled):
+                    conflict = {"account_rotation_enabled": enabled, "account_proactive_earliest_reset": not enabled}
+                    self.prefs_path.write_text(json.dumps({"schema_version": version, **conflict}), encoding="utf-8")
+                    prefs = read_prefs(self.prefs_path, session_key="chat:one")
+                    self.assertIs(prefs["account_proactive_earliest_reset"], enabled)
+                    for patch in (conflict, {"account_proactive_earliest_reset": not enabled}):
+                        updated = self.client.set_prefs(patch)
+                        self.assertIs(updated["account_proactive_earliest_reset"], enabled)
+                        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+                        self.assertIs(saved["account_proactive_earliest_reset"], enabled)
+                    toggled = self.client.set_prefs({"account_rotation_enabled": not enabled})
+                    self.assertIs(toggled["account_proactive_earliest_reset"], not enabled)
+        self.client.set_prefs({"account_rotation_enabled": True})
         with self.assertRaisesRegex(ValueError, "globally"):
             self.client.set_prefs({"account_proactive_earliest_reset": False}, session_key="chat:one")
         with self.assertRaises(ValueError):
@@ -172,7 +187,7 @@ class TestPreferences(ClientTestCase):
                 original = json.dumps(legacy)
                 self.prefs_path.write_text(original, encoding="utf-8")
                 prefs = read_prefs(self.prefs_path)
-                self.assertIs(prefs["codex_enabled"], True)
+                self.assertIs(prefs["codex_enabled"], False)
                 self.assertEqual(prefs["session_override_count"], 0)
                 self.assertEqual(prefs["auto_effort_by_stage"], expected)
                 self.assertEqual(prefs["auto_primary_model"], "legacy-sol")
@@ -201,7 +216,7 @@ class TestPreferences(ClientTestCase):
         })
         self.prefs_path.write_text(original, encoding="utf-8")
         prefs = read_prefs(self.prefs_path, session_key="legacy-session")
-        self.assertIs(prefs["codex_enabled"], True)
+        self.assertIs(prefs["codex_enabled"], False)
         self.assertEqual(prefs["session_override_count"], 0)
         self.assertNotIn("session_overrides", prefs)
         self.assertNotIn("project_overrides", prefs)
@@ -319,7 +334,7 @@ class TestPreferences(ClientTestCase):
     def test_session_follows_global_until_first_write_and_after_reset(self) -> None:
         key, other = "chat:one", "chat:two"
         initial = self.client.get_prefs(f" {key} ")
-        self.assertIs(initial["codex_enabled"], True)
+        self.assertIs(initial["codex_enabled"], False)
         self.assertEqual(initial["session_key"], key)
         self.assertEqual(initial["prefs_scope"], "global")
         self.assertEqual(self.client.set_prefs({}, session_key=key), initial)
@@ -437,7 +452,9 @@ class TestPreferences(ClientTestCase):
         # Existing permanent override is preserved while stale temporary conv-* entry is cleaned up.
         source_stale = "conv-stale"
         target_existing = "chat:existing"
-        existing_prefs = write_prefs(self.prefs_path, {"orchestration_note": "KeepMe"}, session_key=target_existing)
+        existing_prefs = write_prefs(
+            self.prefs_path, {"orchestration_note": "KeepMe", "codex_enabled": True}, session_key=target_existing
+        )
         write_prefs(self.prefs_path, {"orchestration_note": "Temp", "codex_enabled": False}, session_key=source_stale)
         preserved = adopt_session_override(self.prefs_path, source_key=source_stale, target_key=target_existing)
         self.assertEqual(preserved["orchestration_note"], existing_prefs["orchestration_note"])
@@ -570,6 +587,7 @@ prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[2]}, sessio
         })
 
     def test_list_models_exposes_current_preferences(self) -> None:
+        self.client.set_prefs({"codex_enabled": True})
         self.rpc.side_effect = None
         self.rpc.return_value = {"data": [{"id": "gpt-6.2-sol"}]}
         for note in ("First", "Updated"):
@@ -585,6 +603,7 @@ prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[2]}, sessio
 class TestPreferenceResolution(ClientTestCase):
     def setUp(self) -> None:
         super().setUp()
+        self.client.set_prefs({"codex_enabled": True})
         self.enterContext(mock.patch.object(self.client, "_execute_turn", side_effect=self._fake_turn))
         self.cwd = str(self.root)
         self.session_key = "chat:one"
@@ -818,6 +837,7 @@ class TestPreferenceResolution(ClientTestCase):
 class TestResetCredits(ClientTestCase):
     def setUp(self) -> None:
         super().setUp()
+        self.client.set_prefs({"codex_enabled": True})
         self.quota = {
             "available": True,
             "reset_credits_available": 2,
@@ -1239,76 +1259,707 @@ class TestResetCredits(ClientTestCase):
             self.client._ensure_codex_enabled(self.client.get_prefs())
 
 
-class TestTiboResetMonitor(unittest.TestCase):
-    def test_syndication_rss_classification_and_dismiss(self) -> None:
-        from codex_mcp.tibo_monitor import TiboResetMonitor, classify_reset_post
+class TestTiboResetMonitor(ClientTestCase):
+    published = 1796105580  # 2026-12-01 06:13 UTC, still November 30 in Pacific time
+    noise = (
+        "All right, we’re locking in. Only things being worked on are simplifications, more efficiency "
+        "for more usage, groundbreaking features or new models. Sometimes you have to invest ahead of "
+        "the curve, but feedback is clear that you all want things to get simpler. On it."
+    )
 
-        self.assertTrue(classify_reset_post("We just rolled out a global Codex rate limit reset for Plus users!"))
-        self.assertTrue(classify_reset_post("Granting banked reset credits for weekly usage limits."))
-        self.assertFalse(classify_reset_post("Shipping a small UI typography tweak today."))
+    def setUp(self):
+        super().setUp()
+        self.client.set_prefs({"codex_enabled": True})
+        self.clock = self.enterContext(mock.patch("codex_mcp.tibo_monitor.time.time", return_value=self.published))
+        self.path = self.root / "tibo-cache.json"
+        self.feed = mock.Mock(return_value="[]")
+        self.reload()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            cache_path = Path(tmp) / "tibo-cache.json"
-            rss_body = f"""<?xml version="1.0" encoding="UTF-8"?>
-            <rss version="2.0"><channel>
-              <item>
-                <title>Global Codex rate limit reset is live now for all Plus and Pro accounts!</title>
-                <link>https://xcancel.com/thsottiaux/status/1999999999999</link>
-                <guid>1999999999999</guid>
-                <pubDate>Tue, 08 Dec 2026 18:00:00 GMT</pubDate>
-              </item>
-              <item>
-                <title>Great coffee this morning</title>
-                <link>https://xcancel.com/thsottiaux/status/1999999999998</link>
-                <guid>1999999999998</guid>
-                <pubDate>Tue, 08 Dec 2026 17:00:00 GMT</pubDate>
-              </item>
-            </channel></rss>"""
+    def reload(self):
+        self.mon = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
 
-            def fake_fetch(_url: str, _timeout: float) -> str:
-                return rss_body
+    def post(self, text, pid="1", **kwargs):
+        return {"id": pid, "author_handle": "thsottiaux", "published_at": self.published, "text": text, **kwargs}
 
-            with mock.patch("codex_mcp.tibo_monitor.time.time", return_value=1796754000):
-                mon = TiboResetMonitor(cache_path, fetcher=fake_fetch)
-                status = mon.get_status(enabled=True, force=True)
-                self.assertTrue(status["ok"])
+    def refresh(self, *posts):
+        self.feed.return_value = json.dumps(posts)
+        return self.mon.get_status(force=True)
+
+    def test_irrelevant_and_legacy_migration(self):
+        noise = self.post(self.noise, "2106610099720720811")
+        self.assertEqual(tibo.classify_reset_post(self.noise), [])
+        self.assertEqual(tibo.extract_reset_event(noise)["kind"], "irrelevant")
+        self.path.write_text(json.dumps({
+            "checked_at": self.published, "ok": True, "posts": [noise],
+            "last_known_reset": noise, "reset_history_timestamps": [self.published], "dismissed_ids": ["7"],
+        }), encoding="utf-8")
+        self.reload()
+        status = self.mon.get_status()
+        self.feed.assert_not_called()
+        self.assertFalse(status["has_alert"])
+        self.assertEqual(status["plan_status"], "quiet")
+        self.assertEqual(status["poll_interval_hours"], 0.5)
+        self.assertEqual(status["prediction_basis"], "disabled")
+        self.assertFalse(status["prediction_overdue"])
+        for key in ("last_reset_at", "last_reset_source", "predicted_next_reset_at",
+                    "predicted_next_reset_iso", "avg_interval_days"):
+            self.assertIsNone(status[key])
+        cache = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(cache["schema_version"], 2)
+        self.assertEqual(cache["dismissed_ids"], ["7"])
+        self.assertIsNone(cache["last_known_reset"])
+        self.assertFalse(cache.get("reset_history_timestamps"))
+
+    def test_exact_approximate_and_unknown(self):
+        for i, (text, precision, iso) in enumerate((
+            ("Codex weekly reset will land at 6pm PST", "exact", "2026-12-02T02:00:00+00:00"),
+            ("Global reset tomorrow around 4pm PST", "approximate", "2026-12-02T00:00:00+00:00"),
+            ("Tomorrow, we reset again", "unknown", None),
+            ("We will reset weekly limits by EOD", "unknown", None),
+        )):
+            with self.subTest(text=text):
+                status = self.refresh(self.post(text, str(i)))
+                self.assertEqual(status["has_alert"], bool(iso))
+                self.assertEqual(status["plan_status"], "scheduled" if iso else "unconfirmed")
+                self.assertEqual(status["plan_status"], status["tibo_says"])
+                self.assertIsNone(status["unconfirmed_plan" if iso else "active_plan"])
+                plan = status["active_plan"] or status["unconfirmed_plan"]
+                self.assertEqual(plan["time_precision"], precision)
+                self.assertEqual(plan["scheduled_iso"], iso)
+                self.assertTrue(plan["time_phrase"])
+                self.assertIsNone(status["last_reset_at"])
+                if iso:
+                    self.assertEqual(plan["source_timezone"], "PST")
+                    self.assertTrue(tibo.classify_reset_post(text))
+
+    def test_clock_forms_and_windows_fallback(self):
+        for phrase, expected in (
+            ("in 2 hours", "2026-12-01T08:13:00"),
+            ("in 5 hours", "2026-12-01T11:13:00"),
+            ("in 35 minutes", "2026-12-01T06:48:00"),
+            ("today at 12:30 UTC", "2026-12-01T12:30:00"),
+            ("tonight at 11pm PST", "2026-12-01T07:00:00"),
+            ("Monday at 9am HKT", "2026-12-07T01:00:00"),
+            ("2026-12-03T19:45:00+05:30", "2026-12-03T14:15:00"),
+            ("Dec 4, 2026 at 12pm UTC-3", "2026-12-04T15:00:00"),
+            ("tomorrow ~4pm PT", "2026-12-02T00:00:00"),
+            ("July 4, 2027 at 4pm PT", "2027-07-04T23:00:00"),
+        ):
+            with self.subTest(phrase=phrase), mock.patch.object(tibo, "ZoneInfo", side_effect=tibo.ZoneInfoNotFoundError):
+                event = tibo.extract_reset_event(self.post("Global reset " + phrase))
+                self.assertEqual(event["scope"], "global")
+                self.assertEqual(event["scheduled_iso"], expected + "+00:00")
+                self.assertEqual(event["time_precision"], "approximate" if "~" in phrase else "exact")
+
+    def test_fixed_zone_offsets(self):
+        for zone, offset in {
+            "PST": -8, "PDT": -7, "UTC": 0, "GMT": 0, "EST": -5, "EDT": -4, "CST": -6, "CDT": -5,
+            "CET": 1, "CEST": 2, "JST": 9, "SGT": 8, "HKT": 8,
+        }.items():
+            with self.subTest(zone=zone):
+                event = tibo.extract_reset_event(self.post(f"Weekly limits reset on 2026-12-04 at 12pm ({zone})"))
+                self.assertEqual(event["kind"], "scheduled")
+                self.assertEqual(event["source_timezone"], zone)
+                self.assertEqual(event["scheduled_iso"], f"2026-12-04T{12 - offset:02d}:00:00+00:00")
+
+    def test_excluded_posts(self):
+        for text, kind in (
+            ("Granting banked reset credits for weekly usage limits.", "banked_credit"),
+            ("Either ship a new model or do a global reset at 6pm PST", "conditional"),
+            ("No reset tomorrow at 6pm PST", "cancelled"),
+            ("We are not doing a weekly reset at 6pm PST", "cancelled"),
+            ("There will be no global rate limit reset at 6pm PST", "cancelled"),
+            ("Codex will reset your password tomorrow at 6pm PST", "irrelevant"),
+            ("Global reset at 6pm PST?", "conditional"),
+            ("5-hour Codex limit reset tomorrow at 6pm PST", "scheduled"),
+            ("Shipping a small UI typography tweak today.", "irrelevant"),
+        ):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual(event["kind"], kind)
+                if "5-hour" in text:
+                    self.assertEqual(event["scope"], "five_hour")
+                self.assertEqual(tibo.classify_reset_post(text), [])
+                self.assertFalse(self.refresh(self.post(text))["has_alert"])
+
+    def test_completed_is_history_only(self):
+        text = "We have reset usage limits for all Codex users."
+        self.assertTrue(tibo.classify_reset_post(text))
+        self.assertTrue(tibo.classify_reset_post("We just rolled out a global Codex rate limit reset for Plus users!"))
+        self.feed.return_value = f"""<rss><channel><item><title>{text}</title>
+            <link>https://xcancel.com/thsottiaux/status/123</link>
+            <pubDate>Tue, 01 Dec 2026 06:00:00 GMT</pubDate></item></channel></rss>"""
+        status = self.mon.get_status()
+        self.assertFalse(status["has_alert"])
+        self.assertEqual(status["latest_reset_post"]["kind"], "completed")
+        self.assertEqual(status["last_reset_url"], "https://x.com/thsottiaux/status/123")
+        self.assertEqual(status["last_reset_source"], "official_post")
+        self.assertEqual(status["last_reset_iso"], "2026-12-01T06:00:00+00:00")
+        self.assertEqual(self.refresh(self.post(self.noise))["last_reset_text"], text)
+
+    def test_plan_survives_lookback_dismissal_and_expires(self):
+        status = self.refresh(self.post("Codex weekly reset in 48 hours"))
+        self.assertTrue(status["has_alert"])
+        self.assertFalse(self.mon.get_status(enabled=False)["has_alert"])
+        self.clock.return_value += 25 * 3600
+        self.reload()
+        status = self.refresh(self.post(self.noise, "2"))
+        self.assertEqual(status["scanned_recent_count"], 0)
+        self.assertTrue(status["has_alert"])
+        self.assertFalse(self.mon.dismiss("1")["has_alert"])
+        self.reload()
+        status = self.mon.get_status()
+        self.assertTrue(status["active_plan"]["dismissed"])
+        self.assertFalse(status["has_alert"])
+        self.clock.return_value = status["active_plan"]["scheduled_at"]
+        self.assertIsNone(self.mon.get_status()["active_plan"])
+
+    def test_supersession_and_cancellation_survive_stale_mirror(self):
+        self.clock.return_value += 60
+        old = self.post("Global reset in 12 hours")
+        update = self.post("Global reset in 8 hours", "2", published_at=self.published + 10)
+        self.assertEqual(self.refresh(update, old)["active_plan"]["id"], "2")
+        cancel = self.post("Weekly reset cancelled", "3", published_at=self.published + 20)
+        self.assertIsNone(self.refresh(cancel)["active_plan"])
+        self.reload()
+        self.assertFalse(self.refresh(old, update)["has_alert"])
+
+    def test_markdown_author_body_and_snowflake(self):
+        pid = "2106610099720720811"
+        url = "https://x.com/thsottiaux/status/" + pid
+        text = "Global reset tomorrow at 6pm PST"
+        posts = tibo.parse_feed_payload(
+            f"[]({url}) Tibo @thsottiaux\n[·]({url}) {text}\n824 119 5.1K 466K *\n"
+            f"[2h](https://x.com/ChatGPT/status/23) ChatGPT @ChatGPT {text}\n"
+            f"[2h](https://x.com/thsottiaux/status/24) ChatGPT @ChatGPT 2h {text}\n"
+        )
+        self.assertEqual(len(posts), 3)
+        self.assertTrue(posts[0]["author_verified"])
+        self.assertTrue(posts[0]["text"].endswith(text))
+        self.assertEqual(posts[0]["published_at"], ((int(pid) >> 22) + 1288834974657) // 1000)
+        self.assertEqual(posts[1]["url"], "https://x.com/ChatGPT/status/23")
+        for post in posts[1:]:
+            self.assertFalse(post["author_verified"])
+            self.assertEqual(post["author_handle"], "ChatGPT")
+        status = self.refresh(*posts[1:], self.post(text, "12", published_at=None))
+        self.assertFalse(status["has_alert"])
+        self.assertEqual(status["scanned_recent_count"], 2)
+
+    def test_other_feeds_check_author_and_fallback(self):
+        pid = "2106610099720720811"
+        text = "Global reset in 6 hours"
+        tweet = {"id_str": pid, "full_text": text, "user": {"screen_name": "ChatGPT"}}
+        data = {"props": {"pageProps": {"timeline": {"entries": [{"content": {"tweet": tweet}}]}}}}
+        for body in (
+            f'<script id="__NEXT_DATA__">{json.dumps(data)}</script>',
+            f"<feed><entry><title>{text}</title><link href='https://nitter.net/ChatGPT/status/{pid}'/></entry></feed>",
+            json.dumps([tweet]),
+        ):
+            with self.subTest(body=body):
+                post, = tibo.parse_feed_payload(body)
+                self.assertFalse(post["author_verified"])
+                self.assertEqual(post["url"], "https://x.com/ChatGPT/status/" + pid)
+                self.assertIsNotNone(post["published_at"])
+        self.assertFalse(self.refresh(self.post(text, author_handle=None))["has_alert"])
+
+    def observe(self, remaining, *, account="A", due=3 * 86400, credits=1, manual=False):
+        return self.mon.observe_quota(
+            account_id=account, account_label="Work", observed_at=self.clock.return_value,
+            secondary={"remaining_percent": remaining, "resets_at": self.published + due},
+            reset_credits_available=credits, was_manual_reset_credit=manual,
+        )
+
+    def test_silent_reset_dismissal_and_history(self):
+        self.assertIsNone(self.observe(45))
+        self.reload()
+        event = self.observe(100, due=7 * 86400)
+        self.assertEqual(event, {
+            "id": f"inferred:A:{self.published}", "kind": "inferred_from_quota",
+            "account_id": "A", "account_label": "Work", "detected_at": self.published,
+            "detected_iso": "2026-12-01T06:13:00+00:00",
+            "prev_weekly_remaining_percent": 45, "curr_weekly_remaining_percent": 100,
+            "prev_weekly_resets_at": self.published + 3 * 86400,
+            "curr_weekly_resets_at": self.published + 7 * 86400,
+            "hours_before_normal_reset": 72.0, "dismissed": False,
+        })
+        status = self.mon.get_status()
+        self.assertTrue(status["has_alert"])
+        self.assertEqual(status["plan_status"], "inferred_reset")
+        self.assertEqual(status["inferred_reset"], event)
+        self.assertEqual(status["last_reset_source"], "inferred_quota")
+        self.assertEqual(status["last_reset_at"], self.published)
+        self.assertFalse(self.mon.dismiss(event["id"])["has_alert"])
+        self.reload()
+        self.assertTrue(self.mon.get_status()["inferred_reset"]["dismissed"])
+        self.clock.return_value += 86400
+        status = self.mon.get_status()
+        self.assertIsNone(status["inferred_reset"])
+        self.assertTrue(status["last_inferred_reset"]["dismissed"])
+        self.assertEqual(status["last_reset_iso"], event["detected_iso"])
+        status = self.refresh(self.post("We have reset usage limits", published_at=self.clock.return_value))
+        self.assertEqual(status["last_reset_source"], "official_post")
+
+    def test_silent_reset_exclusions_and_thresholds(self):
+        for account, initial, final, due, manual, credits in (
+            ("expired", 45, 100, 0, False, 1),
+            ("near", 45, 100, 3599, False, 1),
+            ("manual", 45, 100, 7200, True, 1),
+            ("spent", 45, 100, 7200, False, 0),
+            ("too small", 98, 99.5, 7200, False, 1),
+            ("not full", 20, 99.4, 7200, False, 1),
+            ("already full", 99, 100, 7200, False, 1),
+        ):
+            with self.subTest(account=account):
+                self.observe(initial, account=account, due=due)
+                self.assertIsNone(self.observe(final, account=account, manual=manual, credits=credits))
+        self.observe(30, account="A", due=3600)
+        self.assertIsNone(self.observe(100, account="B"))
+        self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
+        self.assertIsNotNone(self.observe(99.5, account="A"))
+
+    def test_duplicate_wave_and_hour(self):
+        self.observe(45)
+        first = self.observe(100)
+        self.reload()
+        self.clock.return_value += 100
+        self.observe(30, due=4 * 86400)
+        self.assertIsNone(self.observe(100))
+        self.clock.return_value += 3600
+        self.observe(45)
+        self.assertIsNone(self.observe(100))
+        self.assertEqual(self.mon.get_status()["inferred_reset"], first)
+        self.observe(30, due=4 * 86400)
+        self.assertIsNotNone(self.observe(100))
+
+    def test_same_second_resets_surface_each_undismissed_account(self):
+        for first, second in (("A", "B"), ("B", "A")):
+            with self.subTest(dismissed=first):
+                self.path = self.root / f"dismiss-{first}.json"
+                self.reload()
+                for aid in ("A", "B"):
+                    self.observe(45, account=aid)
+                    self.observe(100, account=aid)
+                self.assertEqual(self.mon.get_status()["inferred_reset"]["account_id"], "B")
+                status = self.mon.dismiss(f"inferred:{first}:{self.published}")
                 self.assertTrue(status["has_alert"])
-                self.assertEqual(status["latest_reset_post"]["id"], "1999999999999")
-                self.assertEqual(status["latest_reset_post"]["url"], "https://x.com/thsottiaux/status/1999999999999")
-                self.assertEqual(status["tibo_says"], "reset_now")
-                self.assertIsNotNone(status["last_reset_at"])
-                self.assertIsNotNone(status["predicted_next_reset_at"])
-                self.assertEqual(status["prediction_basis"], "cadence_estimate")
-                self.assertGreater(status["predicted_next_reset_at"], status["last_reset_at"])
-                self.assertTrue(status["reset_explanation_zh"])
-                self.assertEqual(status["lookback_hours"], 24)
-                self.assertEqual(status["poll_interval_hours"], 3.0)
-                self.assertEqual(status["scanned_recent_count"], 2)
+                self.assertEqual(status["inferred_reset"]["account_id"], second)
+                self.assertEqual(status["last_inferred_reset"]["account_id"], "B")
+                self.assertEqual(status["last_inferred_reset"]["dismissed"], first == "B")
+                self.assertFalse(self.mon.dismiss(status["inferred_reset"]["id"])["has_alert"])
 
-                # Verify r.jina.ai Markdown timeline parser works when RSS/syndication fail.
-                from codex_mcp.tibo_monitor import parse_feed_payload
+    def test_independent_alerts_and_disabled_status(self):
+        self.observe(45)
+        inferred = self.observe(100)
+        status = self.refresh(self.post("Global reset in 12 hours"))
+        self.assertEqual(status["plan_status"], "scheduled")
+        self.assertTrue(status["has_alert"])
+        disabled = self.mon.get_status(enabled=False)
+        self.assertEqual(disabled["plan_status"], "disabled")
+        self.assertFalse(disabled["has_alert"])
+        self.assertTrue(self.mon.dismiss("1")["has_alert"])
+        both = self.mon.dismiss(inferred["id"])
+        self.assertFalse(both["has_alert"])
+        self.assertEqual(both.keys(), status.keys())
 
-                md_body = (
-                    "Posts\n[2h](https://x.com/thsottiaux/status/2000000000001) "
-                    "Rolling out a Codex weekly rate limit reset right now!\n"
-                    "[5h](https://x.com/thsottiaux/status/2000000000002) Nice weekend.\n"
+    def test_missing_baseline_time_and_out_of_order_reads(self):
+        self.mon.observe_quota(account_id="A", secondary={"remaining_percent": 45})
+        self.assertIsNone(self.observe(100))
+        self.clock.return_value -= 60
+        self.observe(30)
+        self.clock.return_value += 120
+        self.assertIsNone(self.observe(100))
+        self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
+
+    def quota(self, used):
+        return {"rateLimits": {
+            "primary": {"usedPercent": 5, "resetsAt": self.published + 3600},
+            "secondary": {"usedPercent": used, "resetsAt": self.published + 3 * 86400},
+        }, "rateLimitResetCredits": {"availableCount": 2}}
+
+    def test_excluded_scopes_cannot_create_or_revoke_weekly_plan(self):
+        five = "We will reset only 5h limits, not weekly, tomorrow at 6pm PST"
+        self.assertEqual(tibo.extract_reset_event(self.post(five))["scope"], "five_hour")
+        for text in (five, "We will reset the daily limits at 6pm UTC",
+                     "Hourly usage reset in 2 hours", "Monthly Codex reset tomorrow at 4pm PT"):
+            with self.subTest(text=text):
+                self.assertFalse(tibo.classify_reset_post(text))
+                self.assertFalse(self.refresh(self.post(text))["has_alert"])
+        self.assertTrue(self.refresh(self.post("Global reset in 24 hours"))["has_alert"])
+        for window in ("daily", "24h", "24-hour", "24 hours", "1-day", "1d"):
+            with self.subTest(window=window):
+                status = self.refresh(self.post(f"No {window} reset today", "2"))
+                self.assertEqual(status["active_plan"]["id"], "1")
+
+    def test_unaffected_weekly_limits_do_not_expand_five_hour_scope(self):
+        for note in ("weekly limits are unaffected", "weekly quota is unchanged",
+                     "weekly limits will be excluded", "weekly quotas remain unaffected",
+                     "weekly limits are not affected"):
+            with self.subTest(note=note):
+                post = self.post(f"We will reset the 5h limits at 6pm PT, {note}.")
+                self.assertEqual(tibo.extract_reset_event(post)["scope"], "five_hour")
+                self.assertFalse(self.refresh(post)["has_alert"])
+
+    def test_repost_text_cannot_authenticate_a_post(self):
+        text = "Reposted by @thsottiaux Global reset in 4 hours"
+        row = self.post(text, author_handle=None)
+        rss = f"<rss><channel><item><guid>1</guid><title>{text}</title></item></channel></rss>"
+        for post in (tibo.parse_json_feed(json.dumps([row]))[0], tibo.parse_rss_or_atom(rss)[0]):
+            self.assertFalse(post["author_verified"])
+            self.assertFalse(post["url"])
+        self.assertFalse(self.refresh(row)["has_alert"])
+
+    def test_mentions_are_not_author_proof_or_repost_headers(self):
+        message = "Global reset in 2 hours"
+        rows = [
+            self.post("@thsottiaux " + message, author_handle=None),
+            self.post("@someone " + message, "2", author_handle=None, url="https://x.com/thsottiaux/status/2"),
+            self.post("@someone " + message, "3"),
+            self.post("RT @other " + message, "4"),
+            self.post("Retweeted @other " + message, "5"),
+        ]
+        parsed = tibo.parse_json_feed(json.dumps(rows))
+        self.assertEqual([p["author_verified"] for p in parsed], [False, True, True, False, False])
+        self.assertFalse(self.refresh(rows[0], *rows[3:])["has_alert"])
+        self.assertTrue(self.refresh(rows[1])["has_alert"])
+
+    def test_legacy_synthetic_author_links_are_discarded(self):
+        def legacy(pid, text):
+            return self.post(text, pid, url=f"https://x.com/thsottiaux/status/{pid}")
+
+        completed = legacy("1", "We have reset weekly usage limits")
+        self.path.write_text(json.dumps({
+            "schema_version": 1, "checked_at": self.published, "ok": True, "dismissed_ids": ["9"],
+            "posts": [completed, legacy("2", "Global reset in 2 hours"), legacy("3", "Weekly reset by EOD")],
+            "last_known_reset": completed, "reset_history_timestamps": [self.published],
+        }), encoding="utf-8")
+        self.reload()
+        status = self.mon.get_status()
+        self.assertFalse(status["has_alert"])
+        self.assertIsNone(status["last_reset_at"])
+        cache = json.loads(self.path.read_text(encoding="utf-8"))
+        self.assertEqual(cache["dismissed_ids"], ["9"])
+        for key in ("posts", "active_plans", "unconfirmed_plan", "last_known_reset"):
+            self.assertFalse(cache[key])
+
+    def test_snowflake_beats_cached_relative_age(self):
+        pid = (self.published * 1000 - 1288834974657) << 22
+        for age in ("2h", "45m", "1d"):
+            self.feed.return_value = f"[{age}](https://x.com/thsottiaux/status/{pid}) Global reset in 3 hours"
+            self.clock.return_value += 1200
+            plan = self.mon.get_status(force=True)["active_plan"]
+            self.assertEqual(plan["published_at"], self.published)
+            self.assertEqual(plan["scheduled_at"], self.published + 10800)
+            self.assertEqual(json.loads(self.path.read_text())["plan_revision"][0], self.published)
+
+    def test_time_zone_names_seasonal_offsets_and_unknown_zone(self):
+        with mock.patch.object(tibo, "ZoneInfo", side_effect=tibo.ZoneInfoNotFoundError):
+            for name, winter, summer in (
+                ("ET", 17, 16), ("Eastern time", 17, 16), ("CT", 18, 17), ("Central time", 18, 17),
+                ("MT", 19, 18), ("Mountain time", 19, 18), ("PT", 20, 19), ("Pacific time", 20, 19),
+                ("BST", 11, 11), ("AEST", 2, 2), ("AEDT", 1, 1), ("IST", 6.5, 6.5),
+            ):
+                for month, hour in ((1, winter), (7, summer)):
+                    with self.subTest(name=name, month=month):
+                        date = f"2027-{month:02d}-10"
+                        event = tibo.extract_reset_event(self.post(f"Global reset on {date} at 12pm {name}"))
+                        minute = "30" if hour == 6.5 else "00"
+                        self.assertEqual(event["scheduled_iso"], f"{date}T{int(hour):02d}:{minute}:00+00:00")
+        for zone in ("XYZ", "Mars time", "(ZZT)"):
+            status = self.refresh(self.post(f"Weekly reset tomorrow at 6pm {zone}"))
+            self.assertFalse(status["has_alert"])
+            self.assertIsNone(status["unconfirmed_plan"]["scheduled_at"])
+
+    def test_reset_clause_and_reschedule_destination(self):
+        status = self.refresh(self.post("We will reset weekly limits by EOD. More details at 10am PT."))
+        self.assertFalse(status["has_alert"])
+        self.assertEqual(status["unconfirmed_plan"]["time_precision"], "unknown")
+        for phrase in ("Moving the weekly reset", "Weekly reset moved", "Weekly reset rescheduled"):
+            status = self.refresh(self.post(phrase + " from 4pm to 6pm PT"))
+            self.assertEqual(status["active_plan"]["scheduled_iso"], "2026-12-02T02:00:00+00:00")
+
+    def test_preposition_before_explicit_timezone(self):
+        status = self.refresh(self.post("We will reset weekly limits tomorrow at 5pm in Pacific time."))
+        self.assertEqual(status["active_plan"]["scheduled_iso"], "2026-12-02T01:00:00+00:00")
+        status = self.refresh(self.post("Weekly reset tomorrow at 6pm in New Zealand time", "2"))
+        self.assertFalse(status["has_alert"])
+        self.assertEqual(status["unconfirmed_plan"]["time_precision"], "unknown")
+        self.assertIsNone(status["unconfirmed_plan"]["scheduled_at"])
+
+    def test_joined_details_clause_cannot_supply_reset_time(self):
+        for separator in (", with more details", " and share more details", ", and share more details"):
+            with self.subTest(separator=separator):
+                status = self.refresh(self.post(f"We will reset weekly limits by EOD{separator} at 10am PT."))
+                self.assertFalse(status["has_alert"])
+                self.assertEqual(status["unconfirmed_plan"]["time_precision"], "unknown")
+
+    def test_today_and_future_passive_tense(self):
+        status = self.refresh(self.post("We reset weekly limits today at 5am UTC."))
+        self.assertEqual(status["latest_reset_post"]["kind"], "completed")
+        self.assertEqual(status["last_reset_at"], self.published)
+        self.assertFalse(status["has_alert"])
+        for verb in ("will be completed", "will be done", "will be live", "is going to be completed"):
+            with self.subTest(verb=verb):
+                status = self.refresh(self.post(f"Weekly reset {verb} at 5pm PT tomorrow.", "2"))
+                self.assertTrue(status["has_alert"])
+                self.assertEqual(status["active_plan"]["scheduled_iso"], "2026-12-02T01:00:00+00:00")
+                self.assertEqual(status["last_reset_text"], "We reset weekly limits today at 5am UTC.")
+
+    def test_past_clock_requires_a_future_cue_to_roll_forward(self):
+        status = self.refresh(self.post("We reset weekly limits at 5am UTC."))
+        self.assertEqual(status["latest_reset_post"]["kind"], "completed")
+        self.assertFalse(status["has_alert"])
+        status = self.refresh(self.post("We will reset weekly limits at 5am UTC.", "2"))
+        self.assertEqual(status["active_plan"]["scheduled_iso"], "2026-12-02T05:00:00+00:00")
+
+    def test_early_completion_invalidates_plans_and_blocks_stale_replay(self):
+        self.clock.return_value += 100
+        old = self.post("Weekly reset in 2 hours")
+        done = self.post("We have reset weekly limits", "2", published_at=self.published + 10)
+        newer = self.post("Global reset by EOD", "3", published_at=self.published + 20)
+        self.assertTrue(self.refresh(old)["has_alert"])
+        self.assertIsNone(self.refresh(done)["active_plan"])
+        self.reload()
+        self.assertFalse(self.refresh(old)["has_alert"])
+        self.assertIsNotNone(self.refresh(newer, done)["unconfirmed_plan"])
+        done["published_at"] += 30
+        self.assertIsNone(self.refresh(done)["unconfirmed_plan"])
+
+    def test_baseline_requires_same_fingerprint_even_when_one_is_missing(self):
+        for aid, before, after in (("A", "one", "two"), ("B", None, "two"), ("C", "one", None)):
+            for fingerprint, remaining in ((before, 35), (after, 100)):
+                event = self.mon.observe_quota(
+                    account_id=aid, account_fingerprint=fingerprint,
+                    secondary={"remaining_percent": remaining, "resets_at": self.published + 7200},
                 )
-                parsed_md = parse_feed_payload(md_body)
-                self.assertEqual(len(parsed_md), 2)
-                self.assertEqual(parsed_md[0]["id"], "2000000000001")
-                self.assertTrue(classify_reset_post(parsed_md[0]["text"]))
+                self.assertIsNone(event)
+            stored = json.loads(self.path.read_text())["quota_baselines"][aid]
+            self.assertEqual(stored["account_fingerprint"], after)
+            self.assertEqual(stored["remaining_percent"], 100)
 
-                # Dismissing hides the alert and persists across reloads.
-                after = mon.dismiss("1999999999999", enabled=True)
-                self.assertFalse(after["has_alert"])
-                mon2 = TiboResetMonitor(cache_path, fetcher=fake_fetch)
-                reloaded = mon2.get_status(enabled=True, force=False)
-                self.assertFalse(reloaded["has_alert"])
+    def test_live_login_swap_and_auth_identity_fallback(self):
+        self.client.tibo_monitor = self.mon
+        self.rpc.side_effect = [self.quota(55), self.quota(0)] * 2
+        for email in ("a@example.org", "b@example.org"):
+            self.client._account = {"email": email}
+            self.client._fetch_rate_limits_live()
+            self.assertNotIn(email, self.path.read_text())
+        self.client._account = {}
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            for real_id in ("first", "second"):
+                (self.root / "auth.json").write_text(json.dumps({"tokens": {"account_id": real_id}}))
+                self.client._fetch_rate_limits_live()
+        self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
+
+    def test_same_email_workspace_swap_replaces_live_baseline(self):
+        self.client.tibo_monitor = self.mon
+        self.client._account = {"email": "shared@example.org"}
+        self.rpc.side_effect = [self.quota(55), self.quota(0)] * 2
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root)}):
+            for workspace in ("team-one", "team-two"):
+                auth = {"tokens": {"account_id": workspace, "user_id": "same-user"}}
+                (self.root / "auth.json").write_text(json.dumps(auth), encoding="utf-8")
+                self.client._fetch_rate_limits_live()
+            self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
+            self.client._fetch_rate_limits_live()
+            self.client._fetch_rate_limits_live()
+        self.assertTrue(self.mon.get_status()["has_alert"])
+        self.assertNotIn("team-two", self.path.read_text())
+
+    def test_remove_import_and_replace_clear_reused_account_id(self):
+        self.client.tibo_monitor = self.mon
+        self.client.set_prefs({"codex_accounts": [
+            {"id": "primary", "label": "Primary", "codex_home": str(self.root)},
+            {"id": "reuse", "label": "Reuse", "codex_home": str(self.root)},
+        ]})
+        self.observe(35, account="reuse")
+        self.client.remove_account("reuse")
+        self.assertNotIn("reuse", json.loads(self.path.read_text())["quota_baselines"])
+        self.observe(35, account="reuse")
+        imported = self.client.import_account(label="reuse", codex_home=str(self.root))
+        self.assertEqual(imported["account"]["id"], "reuse")
+        self.assertIsNone(self.observe(100, account="reuse"))
+        self.observe(35, account="reuse")
+        self.client.set_prefs({"codex_accounts": [
+            {"id": "reuse", "label": "Reuse", "codex_home": str(self.root / "other")},
+        ]})
+        self.assertIsNone(self.observe(100, account="reuse"))
+
+    def test_nonweekly_window_neither_seeds_nor_triggers(self):
+        for minutes in (300, 1440, 5759):
+            secondary = {"window_minutes": minutes, "remaining_percent": 40, "resets_at": self.published + 86400}
+            self.mon.observe_quota(account_id="short", secondary=secondary)
+            self.observe(35)
+            self.assertIsNone(self.mon.observe_quota(account_id="A", secondary={**secondary, "remaining_percent": 100}))
+            cache = json.loads(self.path.read_text())
+            self.assertNotIn("short", cache["quota_baselines"])
+            self.assertEqual(cache["quota_baselines"]["A"]["remaining_percent"], 35)
+        self.assertIsNotNone(self.mon.observe_quota(
+            account_id="A", secondary={"window_minutes": 5760, "remaining_percent": 100},
+        ))
+
+    def test_dry_run_and_ineligible_policy_still_observe_jumps(self):
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                monitor = tibo.TiboResetMonitor(self.root / f"policy-{dry_run}.json", fetcher=self.feed)
+                self.client.tibo_monitor = monitor
+                self.rpc.side_effect = [self.quota(55), self.quota(0)]
+                self.client._fetch_rate_limits_live()
+                result = self.client.use_reset_credit(dry_run=dry_run)
+                self.assertFalse(result["eligible"])
+                self.assertTrue(monitor.get_status()["has_alert"])
+
+    def test_only_successful_credit_refresh_suppresses_and_flag_resets_on_error(self):
+        self.client.tibo_monitor = self.mon
+        self.rpc.side_effect = [self.quota(55), {"outcome": "alreadyRedeemed"}, self.quota(0),
+                                self.quota(55), {"outcome": "ineligible"}, self.quota(0), {"outcome": "reset"}]
+        self.client._fetch_rate_limits_live()
+        self.client.consume_reset_credit()
+        self.assertIsNone(self.mon.get_status()["inferred_reset"])
+        self.client._fetch_rate_limits_live()
+        self.client.consume_reset_credit()
+        self.assertTrue(self.mon.get_status()["has_alert"])
+        with mock.patch.object(self.client, "get_rate_limits", side_effect=RuntimeError("offline")):
+            with self.assertRaises(RuntimeError):
+                self.client.consume_reset_credit()
+        self.assertFalse(self.client._reset_credit_redeemed_refresh)
+
+    def test_cross_instance_merge_removal_prune_and_atomic_replace(self):
+        peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        plan = self.refresh(self.post("Global reset in 2 hours"))["active_plan"]
+        self.observe(45)
+        peer.dismiss("first")
+        self.mon.dismiss("second")
+        event = peer.observe_quota(account_id="A", secondary={"remaining_percent": 100})
+        self.assertIsNotNone(event)
+        self.observe(35, account="B")
+        self.observe(100, account="B")
+        self.observe(45, account="C")
+        self.clock.return_value += 30
+        peer.observe_quota(account_id="C", secondary={"remaining_percent": 81})
+        self.mon.observe_quota(account_id="C", secondary={"remaining_percent": 21}, observed_at=self.published)
+        self.mon.clear_account_baseline("A")
+        peer.dismiss("third")
+        cache = json.loads(self.path.read_text())
+        self.assertEqual(cache["dismissed_ids"], ["first", "second", "third"])
+        self.assertEqual(len(cache["inferred_resets"]), 2)
+        self.assertNotIn("A", cache["quota_baselines"])
+        self.assertEqual(cache["quota_baselines"]["C"]["remaining_percent"], 81)
+        self.assertEqual(peer.get_status()["active_plan"], plan)
+        self.clock.return_value = plan["scheduled_at"]
+        self.assertIsNone(peer.get_status(enabled=False)["active_plan"])
+        self.mon.dismiss("fourth")
+        self.assertFalse(json.loads(self.path.read_text())["active_plans"])
+        before = self.path.read_bytes()
+        with mock.patch.object(tibo.os, "replace", side_effect=OSError("interrupted")) as replace:
+            with self.assertRaises(OSError):
+                peer.dismiss("failed")
+            temp, destination = replace.call_args.args
+            self.assertEqual(temp.parent, destination.parent)
+            self.assertFalse(temp.exists())
+        self.assertEqual(self.path.read_bytes(), before)
+        peer.dismiss("successful")
+        self.assertNotIn("failed", json.loads(self.path.read_text())["dismissed_ids"])
+
+    def test_unwritable_reminder_directory_does_not_block_quota(self):
+        blocked = self.root / "not-a-directory"
+        blocked.write_text("file")
+        self.client.tibo_monitor = tibo.TiboResetMonitor(blocked / "cache.json")
+        self.rpc.side_effect = [self.quota(55)]
+        self.assertTrue(self.client._fetch_rate_limits_live()["available"])
+
+    def test_simultaneous_instances_keep_all_dismissals_and_official_history(self):
+        monitors = [tibo.TiboResetMonitor(self.path, fetcher=self.feed) for _ in range(4)]
+        self.refresh(self.post("We have reset weekly quota"))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda pair: pair[1].dismiss(str(pair[0])), enumerate(monitors)))
+        cache = json.loads(self.path.read_text())
+        self.assertCountEqual(cache["dismissed_ids"], ["0", "1", "2", "3"])
+        self.assertEqual(cache["last_known_reset"]["published_at"], self.published)
+
+    def test_live_quota_integration_and_monitor_failure(self):
+        self.client.tibo_monitor = self.mon
+        active = self.client.account_pool.get_active_account(self.client.get_prefs().get("codex_accounts"))
+        self.rpc.side_effect = [self.quota(55), {"outcome": "reset"}, self.quota(0),
+                                self.quota(55), self.quota(0), self.quota(0)]
+        self.client._fetch_rate_limits_live()
+        self.client.consume_reset_credit()
+        self.assertIsNone(self.mon.get_status()["inferred_reset"])
+        self.assertFalse(self.client._reset_credit_redeemed_refresh)
+        self.client._fetch_rate_limits_live()
+        self.clock.return_value += 10
+        live = self.client._fetch_rate_limits_live()
+        status = self.mon.get_status()
+        self.assertTrue(status["has_alert"])
+        event = status["inferred_reset"]
+        self.assertEqual(event["account_id"], active["id"])
+        self.assertEqual(event["account_label"], active.get("label") or active["id"])
+        self.assertEqual(event["detected_at"], live["fetched_at"])
+        self.assertEqual(event["prev_weekly_remaining_percent"], 45)
+        with mock.patch.object(self.mon, "observe_quota", side_effect=OSError("disk full")):
+            self.assertTrue(self.client._fetch_rate_limits_live()["available"])
+
+    def test_stale_official_reset_history_is_ignored_and_pruned(self):
+        ancient_ts = self.published - (tibo.OFFICIAL_RESET_HISTORY_MAX_AGE_SEC + 86400)
+        ancient = self.post(
+            "We have reset everyone's limits for gpt-5-codex to allow you all to benefit more from it today.",
+            "1968163721034994139",
+            published_at=ancient_ts,
+        )
+        # Fresh feed containing an ancient popular/syndication tweet must not populate last_official_reset
+        status = self.refresh(ancient)
+        self.assertIsNone(status["last_official_reset"])
+        self.assertIsNone(status["last_reset_at"])
+        self.assertFalse(status["has_alert"])
+        # Already-cached ancient last_known_reset on disk must also be purged automatically
+        self.path.write_text(json.dumps({
+            "schema_version": 2,
+            "checked_at": self.published,
+            "ok": True,
+            "posts": [],
+            "dismissed_ids": [],
+            "last_known_reset": {**ancient, "kind": "completed", "scope": "global"},
+            "active_plans": [],
+            "unconfirmed_plan": None,
+            "plan_revision": [ancient_ts, "01968163721034994139"],
+            "quota_baselines": {},
+            "inferred_resets": [],
+            "baseline_epochs": {},
+        }), encoding="utf-8")
+        self.reload()
+        cleaned = self.mon.get_status()
+        self.assertIsNone(cleaned["last_official_reset"])
+        self.assertIsNone(cleaned["last_reset_at"])
+        self.assertIsNone(json.loads(self.path.read_text(encoding="utf-8"))["last_known_reset"])
+
+    def test_expired_scheduled_plan_promotes_to_last_official_reset_and_enjoy_phrasing(self):
+        self.assertEqual(
+            tibo.extract_reset_event(
+                self.post("Enjoy reset usage limits for all paid users for Codex and ChatGPT Work!")
+            )["kind"],
+            "completed",
+        )
+        self.assertEqual(
+            tibo.extract_reset_event(
+                self.post("We are resetting weekly limits now for everyone.")
+            )["kind"],
+            "completed",
+        )
+        status = self.refresh(self.post("Global reset in 2 hours", "77"))
+        sched = status["active_plan"]["scheduled_at"]
+        self.assertIsNone(status["last_official_reset"])
+        self.clock.return_value = sched + 60
+        after = self.mon.get_status()
+        self.assertIsNone(after["active_plan"])
+        self.assertIsNotNone(after["last_official_reset"])
+        self.assertEqual(after["last_official_reset"]["reset_at"], sched)
+        self.assertEqual(after["last_reset_at"], sched)
+        self.assertEqual(after["last_reset_source"], "official_post")
 
 
 class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
     def setUp(self) -> None:
         super().setUp()
+        self.client.set_prefs({"codex_enabled": True})
         self.enterContext(mock.patch("codex_mcp.client.time.time", return_value=NOW))
         self.enterContext(mock.patch("codex_mcp.account_pool.time.time", return_value=NOW))
 
@@ -1347,9 +1998,9 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
                     pool.update_runtime("c", {key: late[key]})
 
         pool.update_runtime("c", early)
-        self.assertEqual(self.client.rotate_next_account()["active_account"]["id"], "b")
+        self.assertEqual(self.client.rotate_next_account()["active_account"]["id"], "c")
         self.client.switch_account("a")
-        self.assertEqual(self.client.switch_to_best_account()["active_account"]["id"], "b")
+        self.assertEqual(self.client.switch_to_best_account()["active_account"]["id"], "c")
         self.client.switch_account("a")
         pool.update_runtime("c", late)
         accounts[2]["priority"] = 1
@@ -1372,7 +2023,8 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
             "secondary_remaining_percent": 20, "secondary_resets_at": NOW - 1,
         })
         candidate = pool.pick_auto_switch_candidate(accounts)
-        self.assertEqual((candidate["id"], candidate["selection_reason"]), ("c", "highest_weekly_balance"))
+        # Expiring the weekly timestamp must not replace the observed 20% with 100%.
+        self.assertEqual((candidate["id"], candidate["selection_reason"]), ("b", "highest_weekly_balance"))
 
     def test_auto_switch_preserves_weekly_exhaustion_and_requires_five_hour_evidence(self) -> None:
         (self.root / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
@@ -1403,7 +2055,8 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
     def test_auto_switch_status_always_includes_settings_and_persists_last_event(self) -> None:
         pool = self.client.account_pool
         self.assertEqual(pool.build_status(None, rotation_enabled=True)["auto_switch"], {
-            "enabled": True, "proactive_earliest_reset": False, "status": "blocked_no_candidates",
+            "enabled": True, "proactive_earliest_reset": True, "status": "blocked_no_candidates",
+            "low_quota_threshold_percent": 5, "fallback_candidate": None, "upcoming_reset": None,
             "reason_code": "no_eligible_candidates", "cooldown_until": None, "next_candidate": None,
             "last_event": None,
         })
@@ -1420,6 +2073,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.assertEqual(watching["next_candidate"], {
             "account_id": "b", "label": "b", "email": None, "weekly_resets_at": NOW + 600,
             "five_hour_resets_at": NOW + 300, "selection_reason": "only_candidate",
+            "weekly_remaining_percent": 75, "tier": "normal",
         })
         waiting = pool.build_status(accounts, rotation_enabled=True, pending_rotation=True, in_flight_turns=1)
         self.assertEqual(waiting["auto_switch"]["status"], "waiting_idle")
@@ -1438,6 +2092,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.assertIsNone(recovered["cooldown_until"])
 
     def test_5_percent_keeps_running_turn_and_withdraws_queued_job_to_antigravity(self) -> None:
+        self.client.agy_quota_provider = lambda: {"status": "healthy"}
         reset_ts = NOW + 7200
         self.client._jobs["job-running"] = {
             "job_id": "job-running",
@@ -1481,6 +2136,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.assertEqual(self.client._jobs["job-queued"]["resets_at"], reset_ts)
 
     def test_usage_limit_error_parses_reset_time_and_builds_handback(self) -> None:
+        self.client.agy_quota_provider = lambda: {"status": "healthy"}
         from codex_mcp.account_pool import is_usage_limit_error, parse_usage_limit_reset_hint
 
         err = {
@@ -1525,7 +2181,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         })
         self.client.switch_account("acc-1")
         self.assertEqual(self.client._build_env().get("CODEX_HOME"), str(acc1_dir))
-        self.client.account_pool.update_runtime("acc-2", {"primary_remaining_percent": 50})
+        self.client.account_pool.update_runtime("acc-2", {"primary_remaining_percent": 50, "secondary_remaining_percent": 70})
 
         # Trigger 5% on acc-1 -> guard marks acc-1 paused & ready to rotate to acc-2!
         reset_ts = NOW + 7200
@@ -1567,7 +2223,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.client.set_prefs({"codex_enabled": False}, session_key="conv-temp123456")
         adopted = run_server._call_tool(
             self.client,
-            "codex_app_adopt_session",
+            "agy-codex-app-adopt-session",
             {"session_key": "perm-chat-uuid-001", "adopt_session_key": "conv-temp123456"},
         )
         self.assertIs(adopted["codex_enabled"], False)
@@ -1597,22 +2253,24 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         })
         self.client.switch_account("acc-a")
 
+        for account_id in dirs:
+            self.client.account_pool.update_runtime(account_id, {"primary_remaining_percent": 90, "secondary_remaining_percent": 60})
         # Rotating from P2 acc-a prefers P1 peer acc-b first.
-        r1 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        r1 = run_server._call_tool(self.client, "codex-app-accounts-switch", {"account_id": "__next__"})
         self.assertEqual(r1["active_account"]["id"], "acc-b")
 
         # Rotating from P1 acc-b rotates round-robin to tied P1 peer acc-c (not P2 acc-a).
-        r2 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        r2 = run_server._call_tool(self.client, "codex-app-accounts-switch", {"account_id": "__next__"})
         self.assertEqual(r2["active_account"]["id"], "acc-c")
 
-        # Promote acc-a to P1 via codex_app_accounts_remove(priority=1) without deleting it.
-        upd = run_server._call_tool(self.client, "codex_app_accounts_remove", {"account_id": "acc-a", "priority": 1})
+        # Promote acc-a to P1 via codex-app-accounts-remove(priority=1) without deleting it.
+        upd = run_server._call_tool(self.client, "codex-app-accounts-remove", {"account_id": "acc-a", "priority": 1})
         acc_a = next(a for a in upd["pool"]["accounts"] if a["id"] == "acc-a")
         self.assertEqual(acc_a["priority"], 1)
         self.assertEqual(upd["pool"]["total_accounts"], 3)
 
         # Now acc-a is also P1, so rotating next from acc-c wraps round-robin to acc-a!
-        r3 = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__next__"})
+        r3 = run_server._call_tool(self.client, "codex-app-accounts-switch", {"account_id": "__next__"})
         self.assertEqual(r3["active_account"]["id"], "acc-a")
 
     def test_passive_reset_estimation_jwt_identity_best_picker_and_cooldown(self) -> None:
@@ -1711,7 +2369,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         self.assertEqual(status["best_account_id"], "acc-2")
 
         # __best__ switches straight to acc-2 (estimated reset 100%), skipping weekly-exhausted acc-3!
-        best_res = run_server._call_tool(self.client, "codex_app_accounts_switch", {"account_id": "__best__"})
+        best_res = run_server._call_tool(self.client, "codex-app-accounts-switch", {"account_id": "__best__"})
         self.assertEqual(best_res["active_account"]["id"], "acc-2")
 
         # Anti-flap cooldown blocks a second immediate auto-rotation within 60s.
@@ -1777,7 +2435,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
 
         # 1. Start browser login -> extracts auth_url & auto-registers new account by email.
         with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"])):
-            started = run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+            started = run_server._call_tool(self.client, "codex-app-accounts-import", {"browser_login": True})
         self.assertTrue(started["ok"])
         deadline = _time.monotonic() + 3.0
         while _time.monotonic() < deadline:
@@ -1795,7 +2453,7 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
 
         # 2. Re-login with the same email updates existing profile in-place (no duplicate).
         with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"])):
-            run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+            run_server._call_tool(self.client, "codex-app-accounts-import", {"browser_login": True})
         deadline = _time.monotonic() + 3.0
         while _time.monotonic() < deadline:
             st2 = self.client.get_accounts_status()
@@ -1809,10 +2467,10 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         # 3. Cancel an in-progress login cleanly terminates subprocess and cleans staging dir.
         gate = threading.Event()
         with mock.patch("codex_mcp.client.subprocess.Popen", side_effect=lambda cmd, **kw: FakeLoginProc(kw["env"], gate)):
-            live = run_server._call_tool(self.client, "codex_app_accounts_import", {"browser_login": True})
+            live = run_server._call_tool(self.client, "codex-app-accounts-import", {"browser_login": True})
             self.assertTrue(live["login"]["active"])
             self.assertIn("https://auth.openai.com/oauth/authorize", live["login"]["auth_url"])
-            cancelled = run_server._call_tool(self.client, "codex_app_accounts_import", {"cancel_login": True})
+            cancelled = run_server._call_tool(self.client, "codex-app-accounts-import", {"cancel_login": True})
             self.assertFalse(cancelled["login"]["active"])
             self.assertEqual(cancelled["login"]["status"], "cancelled")
 
@@ -1820,13 +2478,13 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         import re as _re
         import run_server
 
-        first = run_server._call_tool(self.client, "codex_app_health", {"ui_bundle": "sidebar", "chunk_index": 0})
+        first = run_server._call_tool(self.client, "agy-codex-app-health", {"ui_bundle": "sidebar", "chunk_index": 0})
         self.assertTrue(first["ok"])
         self.assertEqual(first["ui_bundle"], "sidebar")
         self.assertGreaterEqual(first["total_chunks"], 1)
         chunks = [first["chunk"]]
         for idx in range(1, first["total_chunks"]):
-            nxt = run_server._call_tool(self.client, "codex_app_health", {"ui_bundle": "sidebar", "chunk_index": idx})
+            nxt = run_server._call_tool(self.client, "agy-codex-app-health", {"ui_bundle": "sidebar", "chunk_index": idx})
             self.assertEqual(nxt["build_hash"], first["build_hash"])
             chunks.append(nxt["chunk"])
         joined = "".join(chunks)

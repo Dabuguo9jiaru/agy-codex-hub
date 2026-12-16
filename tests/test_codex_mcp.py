@@ -302,14 +302,18 @@ class TestTelemetryStore(unittest.TestCase):
 class TestAppServerClient(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(Path(self.tmp) / "telemetry.jsonl"),
+            "CODEX_QUOTA_DECISIONS_DB": str(Path(self.tmp) / "decisions.db"),
+        }))
         self.client = codex_client.CodexAppServerClient(sys.executable)
-        self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
+        self.client.set_prefs({"codex_enabled": True})
         self.addCleanup(self.client.shutdown)
 
     def test_blind_plan_tool_enforces_fresh_read_only_turn_and_validates_before_execution(self):
         def ask(**arguments):
             return run_server.handle_message(self.client, {
-                "method": "tools/call", "params": {"name": "codex_ask", "arguments": arguments},
+                "method": "tools/call", "params": {"name": "codex-ask", "arguments": arguments},
             })
 
         with mock.patch.object(self.client, "_execute_turn", return_value={"text": "Independent plan"}) as execute:
@@ -342,8 +346,10 @@ class TestAppServerClient(unittest.TestCase):
             self.assertEqual(execute.call_args.kwargs["prompt"], "Plain request")
 
     def test_quota_error_response_preserves_legacy_prefix_and_structured_disposition(self):
+        self.client.agy_quota_provider = lambda: {"status": "healthy"}
         self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
         self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:choice")
+        self.client.set_prefs({"quota_exhausted_behavior": "wait_for_reset"}, session_key="chat:wait")
         reset = int(time.time()) + 600
         low_quota = {
             "available": True, "primary": {"remaining_percent": 5, "used_percent": 95, "resets_at": reset},
@@ -351,24 +357,42 @@ class TestAppServerClient(unittest.TestCase):
         with mock.patch.object(self.client, "get_cached_rate_limits", return_value=low_quota):
             for session, policy, action in (
                 ("chat:choice", "ask_user", "ask_user_choice"),
+                ("chat:wait", "wait_for_reset", "wait_for_reset"),
                 ("chat:default", "auto_handback", "handback_local"),
             ):
                 result = run_server.handle_message(self.client, {
-                    "method": "tools/call", "params": {"name": "codex_ask", "arguments": {
+                    "method": "tools/call", "params": {"name": "codex-ask", "arguments": {
                         "prompt": "Check", "session_key": session,
                     }},
                 })
                 self.assertTrue(result["isError"])
                 error = result["content"][0]["text"]
                 self.assertTrue(error.startswith("CODEX_QUOTA_PAUSED:"))
-                self.assertEqual(result["structuredContent"]["error"], error)
+                original, quota_section = error.split("\n\n", 1)
+                header, payload, *directive = quota_section.splitlines()
+                self.assertEqual(result["structuredContent"]["error"], original)
                 dispo = result["structuredContent"]["quota_disposition"]
+                self.assertIn(f"[Quota Disposition | Source: codex | Action: {action}", header)
+                self.assertEqual(json.loads(payload), dispo)
+                if action == "ask_user_choice":
+                    self.assertEqual(len(directive), 1)
+                    self.assertIn("Call ask_question", directive[0])
+                    self.assertIn('"handback_local","wait_for_reset","cancel_task"', directive[0])
+                elif action == "wait_for_reset":
+                    self.assertEqual(len(directive), 1)
+                    self.assertIn("Auto-wait policy active", directive[0])
+                    self.assertIn(f"schedule(DurationSeconds={dispo['resume_wait_sec']}", directive[0])
+                    dec = self.client._decision_store().get(dispo["decision_id"])
+                    self.assertEqual(dec["state"], "waiting_reset")
+                    self.assertEqual(dec["resolved_by"], "policy")
+                else:
+                    self.assertEqual(directive, [])
                 self.assertEqual((dispo["policy"], dispo["action_required"], dispo["stage"]), (policy, action, "plan"))
                 self.assertEqual(dispo["resets_at"], reset)
-                self.assertEqual(dispo["resume_wait_sec"], dispo["seconds_until_reset"] + 30)
+                self.assertEqual(dispo["resume_wait_sec"], dispo["seconds_until_reset"] + 60)
                 with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value={}):
                     model_reply = run_server.handle_message(self.client, {
-                        "method": "tools/call", "params": {"name": "codex_list_models", "arguments": {"session_key": session}},
+                        "method": "tools/call", "params": {"name": "codex-list-models", "arguments": {"session_key": session}},
                     })["structuredContent"]
                 guard = model_reply["quota_guard"]
                 self.assertEqual(guard["exhausted_behavior"], policy)
@@ -380,8 +404,8 @@ class TestAppServerClient(unittest.TestCase):
         self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
         self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key=session)
         for tool, rpc_method, stage, args in (
-            ("codex_list_models", "model/list", "other", {}),
-            ("codex_ask", "thread/start", "plan", {"prompt": "Check", "cwd": self.tmp}),
+            ("codex-list-models", "model/list", "other", {}),
+            ("codex-ask", "thread/start", "plan", {"prompt": "Check", "cwd": self.tmp}),
         ):
             with self.subTest(tool=tool):
                 self.client._quota_guard_state = None
@@ -398,26 +422,348 @@ class TestAppServerClient(unittest.TestCase):
                 self.assertEqual(request.call_args.args[0], rpc_method)
                 self.assertTrue(result["isError"])
                 self.assertTrue(result["content"][0]["text"].startswith("CODEX_QUOTA_EXCEEDED:"))
-                self.assertEqual(result["structuredContent"]["error"], result["content"][0]["text"])
+                self.assertEqual(result["structuredContent"]["error"], result["content"][0]["text"].split("\n\n", 1)[0])
                 disposition = result["structuredContent"]["quota_disposition"]
                 self.assertEqual(disposition["policy"], "ask_user")
                 self.assertEqual(disposition["stage"], stage)
                 self.assertEqual(disposition["reason"], "usage_limit_exceeded")
                 self.assertIsNone(disposition["resets_at"])
                 self.assertIsNone(disposition["resume_wait_sec"])
-                self.assertEqual(disposition["available_choices"], ["handback_local"])
+                self.assertEqual(disposition["available_choices"], ["handback_local", "cancel_task"])
+
+    def test_both_quota_pools_exhausted_prevents_preflight_and_queued_handback(self):
+        self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
+        self.client.agy_quota_provider = lambda: {"status": "exhausted_no_standby", "secondaryPoolUsable": True}
+        queued = self.client.job_manager.create_job("codex_ask", session_key="chat:both")
+        quota = {
+            "available": True,
+            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(time.time()) + 60},
+        }
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=quota):
+            blocked = run_server.handle_message(self.client, {
+                "method": "tools/call", "params": {"name": "codex-ask", "arguments": {
+                    "prompt": "Check", "session_key": "chat:both",
+                }},
+            })
+        self.assertTrue(blocked["isError"])
+        disposition = blocked["structuredContent"]["quota_disposition"]
+        self.assertEqual(disposition["policy"], "auto_handback")
+        self.assertEqual(disposition["action_required"], "ask_user_choice")
+        self.assertEqual(disposition["owner"], "awaiting_user_choice")
+        self.assertEqual(disposition["available_choices"], ["wait_for_reset", "cancel_task"])
+        self.assertEqual(disposition["recommended_choice"], "wait_for_reset")
+        report = run_server.handle_message(self.client, {
+            "method": "tools/call", "params": {"name": "codex-task-status", "arguments": {"job_id": queued.job_id}},
+        })
+        self.assertFalse(report["structuredContent"]["handback_to_antigravity"])
+        header, payload, directive = report["content"][0]["text"].splitlines()
+        self.assertIn("QuotaAction: ask_user_choice | Policy: auto_handback", header)
+        self.assertEqual(json.loads(payload)["quota_disposition"]["available_choices"], disposition["available_choices"])
+        self.assertIn("Call ask_question", directive)
+
+        def fail_before_claim():
+            raise codex_mcp_client.QuotaBlockedError(blocked["structuredContent"]["error"], disposition)
+
+        worker_job = self.client.job_manager.create_job("codex_ask", for_worker=True)
+        self.client._start_job_worker(worker_job, fail_before_claim)
+        worker_status = self.client.task_status(worker_job.job_id, wait_sec=2)
+        self.assertEqual(worker_status["status"], "failed")
+        self.assertFalse(worker_status["handback_to_antigravity"])
+        self.assertEqual(worker_status["quota_disposition"]["action_required"], "ask_user_choice")
+
+    def test_agy_quota_disposition_in_model_status_and_execution_tool_text(self):
+        self.client.agy_quota_provider = lambda: {
+            "status": "low_no_standby", "thresholdPct": 10, "limitingPool": "gemini", "limitingWindow": "5h",
+            "geminiFiveHourPct": 10, "geminiWeeklyPct": 40, "secondaryFiveHourPct": 50, "secondaryWeeklyPct": 70,
+            "secondaryPoolUsable": True, "resetsAtMs": 1_900_000_000_000, "resetsAtIso": "2030-03-17T17:46:40.000Z",
+            "secondsUntilReset": 50, "resumeWaitSec": 80,
+        }
+        for behavior in ("auto_handback", "ask_user"):
+            self.client.set_prefs({"quota_exhausted_behavior": behavior}, session_key="chat:agy")
+            with (
+                mock.patch.object(self.client, "evaluate_quota_guard", return_value={"paused": False}),
+                mock.patch.object(self.client, "ensure_started"),
+                mock.patch.object(self.client, "_request", return_value={}),
+            ):
+                for tool, summary in (
+                    ("codex-list-models", "AGY Quota: low_no_standby (action=switch_secondary_pool)"),
+                    ("agy-codex-open-status", "AGYQuota: low_no_standby(action=switch_secondary_pool, resets_at=2030-03-17T17:46:40.000Z)"),
+                ):
+                    with self.subTest(behavior=behavior, tool=tool):
+                        reply = run_server.handle_message(self.client, {
+                            "method": "tools/call", "params": {"name": tool, "arguments": {"session_key": "chat:agy"}},
+                        })
+                        header, *body = reply["content"][0]["text"].splitlines()
+                        self.assertIn(summary, header)
+                        disposition = reply["structuredContent"]["agy_quota_disposition"]
+                        self.assertEqual(disposition["source"], "agy")
+                        self.assertEqual(disposition["policy"], "default")
+                        self.assertEqual(disposition["action_required"], "switch_secondary_pool")
+                        self.assertEqual(disposition["resets_at"], 1_900_000_000)
+                        self.assertEqual(disposition["secondary_5h_remaining_percent"], 50)
+                        self.assertEqual(disposition["available_choices"], [
+                            "switch_secondary_pool", "wait_for_reset", "cancel_task",
+                        ])
+                with mock.patch.object(run_server, "_call_tool", return_value={"model": "test"}):
+                    for tool in ("codex-ask", "codex-run-task", "codex-start-task", "codex-review", "codex-generate-image"):
+                        with self.subTest(behavior=behavior, tool=tool):
+                            reply = run_server.handle_message(self.client, {
+                                "method": "tools/call", "params": {"name": tool, "arguments": {}},
+                            })
+                            self.assertIn("AGY Quota Alert: low_no_standby (action=switch_secondary_pool)",
+                                          reply["content"][0]["text"].splitlines()[0])
+                            self.assertEqual(reply["structuredContent"]["agy_quota_disposition"]["source"], "agy")
+
+    def test_solo_handback_only_when_rotation_is_unavailable_and_agy_can_work(self):
+        for rotation in ("none", "waiting_drain", "ready_to_rotate", "waiting_cooldown", "rotated"):
+            for exhausted in (True, False):
+                disposition = codex_mcp_client._build_quota_disposition(
+                    {}, {}, stage="execute", reason="5h_quota_low", rotation_state=rotation,
+                    withdrawn_jobs=[], agy_unavailable=exhausted,
+                )
+                self.assertEqual(disposition["agy_availability"], "exhausted" if exhausted else "usable")
+                self.assertIs(disposition["solo_antigravity_mode"], rotation == "none" and not exhausted)
+                if exhausted:
+                    self.assertNotIn("handback_local", disposition["available_choices"])
+
+    def test_explicit_agy_availability_overrides_legacy_flag_and_controls_solo_mode(self):
+        for status in ("healthy", "standby_available", "low_no_standby", "exhausted_no_standby", "unknown"):
+            self.client.agy_quota_provider = lambda: {"status": status}
+            expected = {"exhausted_no_standby": "exhausted", "unknown": "unknown"}.get(status, "usable")
+            self.assertEqual(self.client._agy_availability(), expected)
+            for policy in ("auto_handback", "ask_user"):
+                disposition = codex_mcp_client._build_quota_disposition(
+                    {"quota_exhausted_behavior": policy}, {}, stage="plan", reason="5h_quota_low",
+                    rotation_state="none", withdrawn_jobs=[], agy_unavailable=expected != "exhausted",
+                    agy_availability=expected,
+                )
+                self.assertIs(disposition["solo_antigravity_mode"], expected == "usable")
+                auto = policy == "auto_handback" and expected == "usable"
+                self.assertEqual(disposition["action_required"], "handback_local" if auto else "ask_user_choice")
+                if expected == "unknown":
+                    self.assertEqual(disposition["available_choices"], ["handback_local", "cancel_task"])
+                elif expected == "exhausted":
+                    self.assertEqual(disposition["available_choices"], ["cancel_task"])
+
+    def test_agy_quota_disposition_secondary_and_cancel_choices(self):
+        for secondary_usable, action, choices in (
+            (True, "switch_secondary_pool", ["switch_secondary_pool", "cancel_task"]),
+            (False, "ask_user_choice", ["cancel_task"]),
+        ):
+            with self.subTest(secondary_usable=secondary_usable):
+                self.client.agy_quota_provider = lambda: {
+                    "status": "exhausted_no_standby", "secondaryPoolUsable": secondary_usable,
+                }
+                disposition = self.client.agy_quota_disposition(
+                    prefs=self.client.get_prefs(), guard={"paused": True},
+                )
+                self.assertEqual(disposition["reason"], "agy_quota_exhausted")
+                self.assertEqual(disposition["action_required"], action)
+                self.assertEqual(disposition["available_choices"], choices)
+                self.assertEqual(disposition["recommended_choice"], choices[0])
+
+    def test_execution_error_retains_agy_disposition_and_list_models_keeps_both_directives(self):
+        self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:dual")
+        self.client.agy_quota_provider = lambda: {
+            "status": "exhausted_no_standby", "secondaryPoolUsable": True,
+            "resetsAtMs": int((time.time() + 1800) * 1000),
+            "resetsAtIso": "2026-12-13T04:00:00.000Z",
+            "secondsUntilReset": 1800, "resumeWaitSec": 1830,
+        }
+        quota = {
+            "available": True,
+            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(time.time()) + 60},
+        }
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=quota):
+            blocked = run_server.handle_message(self.client, {
+                "method": "tools/call", "params": {"name": "codex-ask", "arguments": {
+                    "prompt": "Check", "session_key": "chat:dual",
+                }},
+            })
+        self.assertTrue(blocked["isError"])
+        self.assertEqual(blocked["structuredContent"]["quota_disposition"]["source"], "codex")
+        self.assertEqual(blocked["structuredContent"]["agy_quota_disposition"]["source"], "agy")
+        text = blocked["content"][0]["text"]
+        self.assertIn("[Quota Disposition | Source: codex", text)
+        self.assertIn("[Quota Disposition | Source: agy", text)
+        self.assertIn("switch_secondary_pool", text)
+
+        formatted = run_server._format_tool_output("codex_list_models", {
+            "configured_default_model": "gpt-6.2-sol",
+            "configured_default_reasoning_effort": "medium",
+            "codex_exe": "codex.exe",
+            "quota_disposition": {"source": "codex", "action_required": "wait_rotation", "available_choices": ["wait_rotation"]},
+            "agy_quota_disposition": {
+                "source": "agy", "status": "low_no_standby", "action_required": "ask_user_choice",
+                "available_choices": ["switch_secondary_pool", "cancel_task"],
+            },
+        })
+        self.assertIn("Call ask_question (source=AGY) with the listed available_choices", formatted)
+        self.assertIn('"switch_secondary_pool","cancel_task"', formatted)
+
+        job = self.client.job_manager.create_job("codex_start_task", session_key="chat:dual")
+        self.client.job_manager.fail(
+            job,
+            "CODEX_QUOTA_EXCEEDED: limit hit",
+            quota_disposition={
+                "source": "codex", "policy": "ask_user", "action_required": "wait_rotation",
+                "available_choices": ["wait_rotation"],
+            },
+        )
+        status_reply = run_server.handle_message(self.client, {
+            "method": "tools/call", "params": {"name": "codex-task-status", "arguments": {"job_id": job.job_id}},
+        })
+        self.assertEqual(status_reply["structuredContent"]["agy_quota_disposition"]["source"], "agy")
+        self.assertEqual(status_reply["structuredContent"]["agy_quota_disposition"]["action_required"], "switch_secondary_pool")
+        self.assertIn("AGY Quota Alert: exhausted_no_standby", status_reply["content"][0]["text"].splitlines()[0])
+        self.assertIn("switch_secondary_pool", status_reply["content"][0]["text"])
+
+        # When secondary AGY pool is unusable, AGY still requests ask_user_choice regardless of Codex exhausted behavior.
+        self.client.agy_quota_provider = lambda: {
+            "status": "exhausted_no_standby", "secondaryPoolUsable": False,
+            "resetsAtMs": int((time.time() + 1800) * 1000),
+            "resetsAtIso": "2026-12-13T04:00:00.000Z",
+            "secondsUntilReset": 1800, "resumeWaitSec": 1830,
+        }
+        status_reply_no_secondary = run_server.handle_message(self.client, {
+            "method": "tools/call", "params": {"name": "codex-task-status", "arguments": {"job_id": job.job_id}},
+        })
+        self.assertEqual(status_reply_no_secondary["structuredContent"]["agy_quota_disposition"]["action_required"], "ask_user_choice")
+        self.assertIn("Call ask_question (source=AGY) with the listed available_choices", status_reply_no_secondary["content"][0]["text"])
+
+    def test_policy_only_returns_session_policy_without_starting_or_querying_codex(self) -> None:
+        key = "chat:policy"
+        prefs = self.client.set_prefs({"codex_enabled": True, "delegation_strategy": "codex_first"}, session_key=key)
+        with (
+            mock.patch.object(self.client, "ensure_started") as start,
+            mock.patch.object(self.client, "_request") as rpc,
+            mock.patch.object(self.client, "_fetch_rate_limits_live") as refresh,
+            mock.patch.object(self.client, "evaluate_quota_guard") as guard,
+            mock.patch("codex_mcp.client.read_codex_defaults", return_value={
+                "default_model": "local-sol", "default_reasoning_effort": "high",
+            }),
+        ):
+            reply = run_server.handle_message(self.client, {
+                "method": "tools/call",
+                "params": {"name": "codex-list-models", "arguments": {"session_key": key, "policy_only": True}},
+            }, agy_bridge=mock.Mock())
+        self.assertIsNone(self.client.agy_quota_provider)
+        guard.assert_not_called()
+        start.assert_not_called()
+        rpc.assert_not_called()
+        refresh.assert_not_called()
+        result = reply["structuredContent"]
+        self.assertIs(result["policy_only"], True)
+        self.assertIs(result["codex_enabled"], True)
+        self.assertEqual(result["user_prefs"], prefs)
+        self.assertEqual(result["routing_policy"], run_server.get_routing_policy())
+        self.assertIn("quota_guard", result)
+        self.assertIsNone(result["codex_exe"])
+        self.assertIsNone(result["user_agent"])
+        self.assertEqual(result["account"], {"type": None, "plan_type": None})
+        self.assertEqual(result["models"], [])
+        header, payload, *_ = reply["content"][0]["text"].splitlines()
+        self.assertIn("Codex Default Model: local-sol | Default Reasoning: high", header)
+        self.assertEqual(json.loads(payload), result)
+
+    def test_policy_only_low_quota_never_refreshes_persists_or_withdraws_jobs(self) -> None:
+        client = self.client
+        client.agy_quota_provider = mock.Mock(return_value={"status": "exhausted_no_standby"})
+        queued = client.job_manager.create_job("codex_ask", session_key="chat:other")
+        reset = int(time.time()) + 600
+        client._quota_cache = (time.monotonic(), {
+            "available": True, "account_id": "default",
+            "primary": {"remaining_percent": 2, "used_percent": 98, "resets_at": reset},
+        })
+        client._pending_rotation_after_drain = client._connection_generation
+        calls = [
+            self.enterContext(mock.patch.object(client, name))
+            for name in (
+                "ensure_started", "_request", "_fetch_rate_limits_live", "_agy_availability",
+                "agy_quota_disposition", "_set_quota_guard_state_locked", "_save_quota_guard_disk_state",
+                "_persist_codex_decision", "_persist_agy_decision", "withdraw_queued_jobs",
+                "record_last_bound_session",
+            )
+        ]
+        for name in ("record_account_quota", "_save_locked"):
+            calls.append(self.enterContext(mock.patch.object(client.account_pool, name)))
+        for tool in ("codex-list-models", "codex-app-models"):
+            with self.subTest(tool=tool):
+                result = run_server._call_tool(client, tool, {"session_key": "chat:policy", "policy_only": True})
+                guard = result["quota_guard"]
+                self.assertIs(guard["paused"], True)
+                self.assertEqual(guard["reason"], "5h_quota_low")
+                self.assertEqual(guard["primary_remaining_percent"], 2)
+                self.assertEqual(guard["resets_at"], reset)
+                self.assertNotIn("agy_quota_disposition", result)
+        client.agy_quota_provider.assert_not_called()
+        for call in calls:
+            call.assert_not_called()
+        self.assertIsNone(client._quota_guard_state)
+        self.assertEqual(client._pending_rotation_after_drain, client._connection_generation)
+        self.assertEqual(queued["status"], "running")
+        self.assertFalse(queued["claimed"])
+        self.assertFalse(queued["done_event"].is_set())
+
+    def test_policy_only_reads_persisted_pause_without_repairing_account_or_clearing_pause(self) -> None:
+        client = self.client
+        client.account_pool._state["active_account_id"] = "removed"
+        pause = {
+            "paused": True, "account_id": "default", "reason": "usage_limit_exceeded",
+            "resets_at": int(time.time()) - 60, "primary_remaining_percent": 0,
+        }
+        client._quota_guard_state = dict(pause)
+        client._quota_cache = (time.monotonic(), {
+            "available": True, "account_id": "removed", "primary": {"remaining_percent": 90},
+        })
+        with (
+            mock.patch.object(client.account_pool, "_save_locked") as save,
+            mock.patch.object(client, "_fetch_rate_limits_live") as refresh,
+            mock.patch.object(client, "_set_quota_guard_state_locked") as update,
+        ):
+            guard = client.list_models(policy_only=True)["quota_guard"]
+            self.assertEqual(guard["active_account_id"], "default")
+            self.assertTrue(guard["paused"])
+            self.assertEqual(guard["reason"], "usage_limit_exceeded")
+            self.assertEqual(client._quota_guard_state, pause)
+            client._quota_guard_state = {**pause, "account_id": "removed"}
+            guard = client.list_models(policy_only=True)["quota_guard"]
+            self.assertEqual(guard["strategy_tier"], "unknown")
+            self.assertIsNone(guard["primary_remaining_percent"])
+        self.assertEqual(client.account_pool._state["active_account_id"], "removed")
+        save.assert_not_called()
+        refresh.assert_not_called()
+        update.assert_not_called()
+
+    def test_default_model_listing_still_fetches_models_without_policy_only_key(self) -> None:
+        with (
+            mock.patch.object(self.client, "ensure_started") as start,
+            mock.patch.object(self.client, "_request", return_value={"data": [{"id": "live-model"}]}) as rpc,
+            mock.patch.object(self.client, "evaluate_quota_guard", return_value={"paused": False}) as guard,
+        ):
+            result = run_server._call_tool(self.client, "codex-list-models", {})
+        guard.assert_called_once_with(prefs=self.client.get_prefs(), session_key=None, allow_live_refresh=True)
+        start.assert_called_once_with()
+        rpc.assert_called_once_with("model/list", {}, timeout_sec=15.0)
+        self.assertNotIn("policy_only", result)
+        self.assertEqual(set(result), {
+            "configured_default_model", "configured_default_reasoning_effort", "user_prefs", "routing_policy",
+            "codex_enabled", "quota_guard", "codex_exe", "user_agent", "account", "models",
+        })
+        self.assertEqual(result["models"][0]["id"], "live-model")
 
     def test_disabled_execution_tools_and_model_listing_do_not_start_codex(self) -> None:
         cwd = self.tmp
         key = "chat:disabled"
         self.client.set_prefs({"codex_enabled": False}, session_key=key)
         cases = (
-            ("codex_ask", {"prompt": "Check"}),
-            ("codex_ask", {"prompt": "Check", "thread_id": "saved"}),
-            ("codex_run_task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
-            ("codex_start_task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
-            ("codex_review", {"acceptance_criteria": "Check", "cwd": cwd}),
-            ("codex_generate_image", {"prompt": "Check", "cwd": cwd, "output_dir": "blocked-images"}),
+            ("codex-ask", {"prompt": "Check"}),
+            ("codex-ask", {"prompt": "Check", "thread_id": "saved"}),
+            ("codex-run-task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
+            ("codex-start-task", {"prompt": "Check", "cwd": cwd, "thread_id": "saved"}),
+            ("codex-review", {"acceptance_criteria": "Check", "cwd": cwd}),
+            ("codex-generate-image", {"prompt": "Check", "cwd": cwd, "output_dir": "blocked-images"}),
         )
         with (
             mock.patch.object(self.client, "ensure_started") as start,
@@ -440,12 +786,13 @@ class TestAppServerClient(unittest.TestCase):
                         self.assertTrue(result["isError"])
                         self.assertEqual(result["content"][0]["text"],
                                          "CODEX_DISABLED: Codex is disabled for this session/global configuration.")
-                for name in ("codex_list_models", "codex_app_models"):
+                for name in ("codex-list-models", "codex-app-models"):
                     with self.subTest(name=name, scope=scope):
                         result = run_server.handle_message(self.client, {
                             "method": "tools/call", "params": {"name": name, "arguments": scope},
                         })["structuredContent"]
                         self.assertIs(result["codex_enabled"], False)
+                        self.assertNotIn("policy_only", result)
                         self.assertEqual(result["user_prefs"], self.client.get_prefs(**scope))
                         self.assertEqual(result["configured_default_model"], "local-sol")
                         self.assertEqual(result["configured_default_reasoning_effort"], "high")
@@ -496,30 +843,213 @@ class TestAppServerClient(unittest.TestCase):
         rpc.assert_called_once()
         self.assertEqual(rpc.call_args.args[0], "thread/start")
 
+    def _sidebar_call(self, key: str, *, active: bool = False) -> str:
+        call_id = self.client.telemetry.start_call(
+            tool="codex_ask", model=None, reasoning_effort=None, sandbox="read-only",
+            cwd=self.tmp, prompt=f"Private prompt for {key}", session_key=key,
+        )
+        if not active:
+            self.client.telemetry.finish_call(call_id, status="completed")
+        return call_id
+
+    def test_sidebar_restores_persisted_selection_after_restart_without_a_turn(self) -> None:
+        self.client.set_prefs({"sidebar_default_view": "session"})
+        self.client.set_prefs({"codex_enabled": False}, session_key="chat:one")
+        first = self._sidebar_call("chat:one")
+        self._sidebar_call("chat:two")
+        path = Path(self.tmp) / "codex-mcp-sidebar-state.json"
+        run_server._call_tool(self.client, "agy-codex-open-status", {"session_key": "conv-temp"})
+        self.assertFalse(path.exists())
+        run_server._call_tool(self.client, "agy-codex-open-status", {"session_key": " chat:one "})
+        state = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(state["schema_version"], 1)
+        self.assertEqual(state["last_bound_session_key"], "chat:one")
+        self.assertIsInstance(state["last_bound_at"], int)
+        for invalid in ("conv-temp", " ", "bad/key", "x"):
+            self.client.record_last_bound_session(invalid)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), state)
+
+        restarted = codex_client.CodexAppServerClient(sys.executable)
+        self.addCleanup(restarted.shutdown)
+        with (
+            mock.patch.object(restarted, "ensure_started") as start,
+            mock.patch.object(codex_mcp_client, "resolve_session_titles", return_value={"chat:one": "First"}),
+            mock.patch.object(codex_mcp_client, "inspect_conversation_states", return_value={
+                "chat:one": {"state": "active", "title": "First"},
+            }),
+        ):
+            opened = run_server._call_tool(restarted, "agy-codex-open-status", {})
+            self.assertIsNone(opened["session_key"])
+            self.assertEqual(opened["binding_mode"], "unbound")
+            self.assertIsNone(opened["resolved_session_key"])
+            self.assertEqual(opened["history"], [])
+            self.assertTrue(opened["prefs"]["codex_enabled"])
+            polled = run_server._call_tool(restarted, "agy-codex-app-get-telemetry", {
+                "session_only": True, "auto_resolve_session": True,
+            })
+            start.assert_not_called()
+        self.assertEqual(polled["binding_mode"], "auto_restored")
+        self.assertEqual(polled["resolved_session_key"], "chat:one")
+        self.assertEqual(polled["session_title"], "First")
+        self.assertEqual([row["call_id"] for row in polled["history"]], [first])
+        self.assertEqual(polled["stats"]["total_calls"], 1)
+        self.assertNotIn("Private prompt for chat:two", json.dumps(polled))
+        self.assertEqual([row["session_key"] for row in polled["recent_sessions"]], ["chat:one", "chat:two"])
+        self.assertEqual(polled["recent_sessions"][0]["title"], "First")
+        self.assertEqual(polled["recent_sessions"][0]["last_call_at"], polled["history"][0]["timestamp"])
+
+    def test_sidebar_skips_deleted_and_archived_and_stays_scoped_when_unbound(self) -> None:
+        self.client.set_prefs({"sidebar_default_view": "session"})
+        self.client.set_prefs({"codex_enabled": False}, session_key="chat:override")
+        for key in ("chat:older", "chat:recent", "chat:deleted", "chat:archived", "conv-temp"):
+            self._sidebar_call(key)
+        states = {"chat:deleted": {"state": "deleted"}, "chat:archived": {"state": "archived"}}
+        with mock.patch.object(codex_mcp_client, "inspect_conversation_states", return_value=states):
+            for key in states:
+                self.client.record_last_bound_session(key)
+                self.assertEqual(self.client.resolve_sidebar_session(), ("chat:recent", "recent_telemetry"))
+            self.assertEqual([row["session_key"] for row in self.client.list_recent_sidebar_sessions()],
+                             ["chat:recent", "chat:older", "chat:override"])
+            states.update({"chat:older": {"state": "deleted"}, "chat:recent": {"state": "archived"}})
+            snap = run_server._call_tool(self.client, "agy-codex-open-status", {})
+            self.assertEqual(snap["binding_mode"], "unbound")
+            self.assertIsNone(snap["resolved_session_key"])
+            self.assertEqual(snap["history"], [])
+            self.assertEqual(snap["stats"]["total_calls"], 0)
+
+    def test_sidebar_active_precedence_and_recent_order(self) -> None:
+        self.client.record_last_bound_session("chat:last")
+        self._sidebar_call("chat:history")
+        self._sidebar_call("chat:history")
+        self._sidebar_call("chat:live", active=True)
+        self._sidebar_call("conv-temp", active=True)
+        self.assertEqual(self.client.resolve_sidebar_session(), ("chat:live", "active_call"))
+        with mock.patch.object(codex_mcp_client, "inspect_conversation_states", return_value={
+            "chat:live": {"state": "archived", "title": "Still running"},
+        }) as inspect:
+            recent = self.client.list_recent_sidebar_sessions(include_key="chat:explicit")
+            inspect.assert_called_once()
+        self.assertEqual([row["session_key"] for row in recent],
+                         ["chat:live", "chat:explicit", "chat:last", "chat:history"])
+        self.assertTrue(recent[0]["has_active"])
+        self.assertEqual(recent[0]["title"], "Still running")
+        self.assertIsNone(recent[1]["last_call_at"])
+        self.assertEqual(len(self.client.list_recent_sidebar_sessions(limit=2)), 2)
+
+    def test_sidebar_selection_is_explicit_and_shared_across_clients(self) -> None:
+        other = codex_client.CodexAppServerClient(sys.executable)
+        self.addCleanup(other.shutdown)
+        tool = "agy-codex-app-get-telemetry"
+        self.client.record_last_bound_session("chat:first")
+        for args in ({"session_key": "chat:poll"}, {"session_key": "conv-temp", "select_session": True}):
+            run_server._call_tool(other, tool, args)
+            self.assertEqual(self.client.resolve_sidebar_session(), ("chat:first", "last_bound"))
+        with mock.patch.object(run_server, "resolve_session_titles", return_value={"chat:second": "Second"}):
+            snap = run_server._call_tool(other, tool, {
+                "session_key": "chat:second", "select_session": True, "session_only": True,
+            })
+        self.assertEqual(snap["binding_mode"], "explicit")
+        self.assertEqual(snap["session_title"], "Second")
+        self.assertEqual(self.client.resolve_sidebar_session(), ("chat:second", "last_bound"))
+        for flag in ("auto_resolve_session", "select_session"):
+            with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                run_server._call_tool(other, tool, {flag: "false"})
+
+    def test_sidebar_records_tool_bindings_without_executing_turns(self) -> None:
+        for tool, method, args in (
+            ("codex-list-models", "list_models", {}),
+            ("codex-ask", "ask", {"prompt": "Plan"}),
+            ("codex-run-task", "run_task", {"prompt": "Run", "cwd": self.tmp}),
+            ("codex-start-task", "start_task", {"prompt": "Start", "cwd": self.tmp}),
+            ("codex-review", "review", {"acceptance_criteria": "Review", "cwd": self.tmp}),
+            ("codex-generate-image", "generate_image", {"prompt": "Draw", "cwd": self.tmp}),
+            ("agy-codex-resolve-quota-decision", "resolve_quota_decision",
+             {"decision_id": "decision", "action": "dismiss"}),
+            ("agy-codex-app-adopt-session", "adopt_session_override", {"adopt_session_key": "conv-source"}),
+        ):
+            with self.subTest(tool=tool), mock.patch.object(self.client, method, return_value={}):
+                key = f"chat:{method}"
+                run_server._call_tool(self.client, tool, {**args, "session_key": key})
+                self.assertEqual(self.client.resolve_sidebar_session(), (key, "last_bound"))
+
+    def test_sidebar_atomic_write_merges_disk_state_and_tolerates_replace_failure(self) -> None:
+        path = Path(self.tmp) / "codex-mcp-sidebar-state.json"
+        path.write_text(json.dumps({"schema_version": 1, "extra": "preserve"}), encoding="utf-8")
+        self.client.record_last_bound_session("chat:original")
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["extra"], "preserve")
+        with (
+            mock.patch.object(os, "replace", side_effect=OSError("read only")) as replace,
+            mock.patch.object(self.client, "ask", return_value={"text": "done"}),
+        ):
+            result = run_server._call_tool(self.client, "codex-ask", {"prompt": "Plan", "session_key": "chat:next"})
+            replace.assert_called_once()
+        self.assertEqual(result, {"text": "done"})
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
+        self.assertEqual(list(path.parent.glob(path.name + ".*")), [])
+
+    def test_sidebar_all_view_opens_global_live_and_latest_records(self) -> None:
+        self.client.set_prefs({"sidebar_default_view": "all"})
+        self.client.record_last_bound_session("chat:last")
+        self._sidebar_call("chat:last")
+        latest = self._sidebar_call("chat:latest")
+        live = self._sidebar_call("chat:live", active=True)
+        snap = run_server._call_tool(self.client, "agy-codex-open-status", {})
+        self.assertEqual(snap["binding_mode"], "unbound")
+        self.assertIsNone(snap["resolved_session_key"])
+        self.assertEqual(snap["active_calls"][0]["call_id"], live)
+        self.assertEqual(snap["history"][0]["call_id"], latest)
+        self.assertEqual(snap["stats"]["total_calls"], 2)
+
     def test_open_status_returns_effective_session_binding_and_telemetry(self) -> None:
+        self.client.set_prefs({"sidebar_default_view": "session"})
         self.client.set_prefs({"codex_enabled": False}, session_key="chat:one")
         self.client.set_prefs({"orchestration_note": "Second chat"}, session_key="chat:two")
         telemetry = {"stats": {"today_calls": 1}, "active_calls": []}
         with mock.patch.object(self.client, "get_telemetry", return_value=telemetry) as get_telemetry:
             for key, scope, enabled in (
+                (None, "global", True),
                 ("chat:one", "session", False), ("chat:two", "session", True),
-                ("chat:new", "global", True), (None, "global", True),
+                ("chat:new", "global", True),
             ):
                 with self.subTest(key=key):
                     result = run_server.handle_message(self.client, {
                         "method": "tools/call", "params": {
-                            "name": "codex_open_status", "arguments": {"session_key": f" {key} "} if key else {},
+                            "name": "agy-codex-open-status", "arguments": {"session_key": f" {key} "} if key else {},
                         },
                     })["structuredContent"]
                     self.assertEqual(result, {
                         **telemetry,
                         "session_key": key,
+                        "resolved_session_key": key,
+                        "binding_mode": "explicit" if key else "unbound",
+                        "session_title": None,
+                        "recent_sessions": self.client.list_recent_sidebar_sessions(include_key=key),
                         "prefs": {**self.client.get_prefs(key), "routing_policy": run_server.get_routing_policy()},
                         "account_pool": self.client.get_accounts_status(),
                     })
                     self.assertEqual(result["prefs"]["prefs_scope"], scope)
                     self.assertIs(result["prefs"]["codex_enabled"], enabled)
                     get_telemetry.assert_called_with(limit=60, session_key=key, session_only=True)
+
+    def test_open_status_enable_codex_opts_in_only_current_session(self) -> None:
+        self.client.set_prefs({"codex_enabled": False, "sidebar_default_view": "all"})
+        with self.assertRaisesRegex(ValueError, "enable_codex requires session_key"):
+            run_server._call_tool(self.client, "agy-codex-open-status", {"enable_codex": True})
+        activated = run_server._call_tool(self.client, "agy-codex-open-status", {
+            "session_key": "chat:codex", "enable_codex": True,
+        })
+        self.assertIs(activated["codex_activated"], True)
+        self.assertEqual(activated["binding_mode"], "explicit")
+        self.assertIs(activated["prefs"]["codex_enabled"], True)
+        self.assertTrue(activated["prefs"]["has_session_override"])
+        self.assertIs(self.client.get_prefs()["codex_enabled"], False)
+        self.assertIs(self.client.get_prefs("chat:other")["codex_enabled"], False)
+        disabled = run_server._call_tool(self.client, "agy-codex-open-status", {
+            "session_key": "chat:codex", "enable_codex": False,
+        })
+        self.assertNotIn("codex_activated", disabled)
+        self.assertIs(disabled["prefs"]["codex_enabled"], False)
 
     def test_models_and_status_expose_only_current_session_prefs_and_status_telemetry(self) -> None:
         self.client.set_prefs({"codex_enabled": False, "orchestration_note": "Visible guidance"}, session_key="chat:one")
@@ -536,16 +1066,24 @@ class TestAppServerClient(unittest.TestCase):
             call_id = self.client.telemetry.start_call(**args)
             self.client.telemetry.finish_call(call_id, status="completed")
 
-        for tool in ("codex_list_models", "codex_open_status"):
+        for tool in ("codex-list-models", "agy-codex-open-status"):
             with self.subTest(tool=tool):
                 result = run_server.handle_message(self.client, {
                     "method": "tools/call", "params": {"name": tool, "arguments": {"session_key": " chat:one "}},
                 })
+                # Only the switcher's four public metadata fields may identify other conversations.
+                if tool == "agy-codex-open-status":
+                    recent = result["structuredContent"].pop("recent_sessions")
+                    self.assertCountEqual([item["session_key"] for item in recent], ["chat:one", "chat:two"])
+                    for item in recent:
+                        self.assertEqual(set(item), {"session_key", "title", "has_active", "last_call_at"})
+                        self.assertIsNone(item["title"])
+                        self.assertTrue(item["has_active"])
                 encoded = json.dumps(result)
                 self.assertIn("Visible guidance", encoded)
                 for private_value in ("chat:two", "Other private guidance", "former-project", "Legacy private guidance"):
                     self.assertNotIn(private_value, encoded)
-                if tool == "codex_open_status":
+                if tool == "agy-codex-open-status":
                     snapshot = result["structuredContent"]
                     for field in ("active_calls", "history"):
                         self.assertEqual([call["session_key"] for call in snapshot[field]], ["chat:one"])
@@ -567,8 +1105,7 @@ class TestAppServerClient(unittest.TestCase):
 
         empty_snapshots = (
             self.client.telemetry.get_snapshot(session_key=None, session_only=True),
-            run_server._call_tool(self.client, "codex_open_status", {}),
-            run_server._call_tool(self.client, "codex_get_telemetry", {"session_only": True}),
+            run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {"session_only": True}),
         )
         for snapshot in empty_snapshots:
             self.assertEqual(snapshot["active_calls"], [])
@@ -580,18 +1117,18 @@ class TestAppServerClient(unittest.TestCase):
             ({}, ["chat:one", "chat:two", None]),
         ):
             with self.subTest(args=args):
-                snapshot = run_server._call_tool(self.client, "codex_get_telemetry", args)
+                snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", args)
                 for field in ("active_calls", "history"):
                     self.assertCountEqual([call["session_key"] for call in snapshot[field]], expected)
 
     def test_status_adopts_sidebar_override_and_list_models_stays_read_only(self) -> None:
         tools_by_name = {tool["name"]: tool for tool in run_server.TOOLS}
-        self.assertIs(tools_by_name["codex_list_models"]["annotations"]["readOnlyHint"], True)
-        self.assertNotIn("adopt_session_key", tools_by_name["codex_list_models"]["inputSchema"]["properties"])
-        self.assertIs(tools_by_name["codex_open_status"]["annotations"]["readOnlyHint"], False)
+        self.assertIs(tools_by_name["codex-list-models"]["annotations"]["readOnlyHint"], True)
+        self.assertNotIn("adopt_session_key", tools_by_name["codex-list-models"]["inputSchema"]["properties"])
+        self.assertIs(tools_by_name["agy-codex-open-status"]["annotations"]["readOnlyHint"], False)
         self.assertEqual(
-            tools_by_name["codex_open_status"]["inputSchema"].get("dependentRequired"),
-            {"adopt_session_key": ["session_key"]},
+            tools_by_name["agy-codex-open-status"]["inputSchema"].get("dependentRequired"),
+            {"adopt_session_key": ["session_key"], "enable_codex": ["session_key"]},
         )
 
         with mock.patch.object(self.client, "ensure_started") as start:
@@ -600,8 +1137,8 @@ class TestAppServerClient(unittest.TestCase):
                 session_key="conv-temp",
             )
             with self.assertRaisesRegex(ValueError, r"adopt_session_key requires session_key\."):
-                run_server._call_tool(self.client, "codex_open_status", {"adopt_session_key": "conv-temp"})
-            result = run_server._call_tool(self.client, "codex_open_status", {
+                run_server._call_tool(self.client, "agy-codex-open-status", {"adopt_session_key": "conv-temp"})
+            result = run_server._call_tool(self.client, "agy-codex-open-status", {
                 "session_key": " chat:permanent ", "adopt_session_key": " conv-temp ",
             })
             prefs = result["prefs"]
@@ -874,8 +1411,8 @@ class TestAppServerClient(unittest.TestCase):
 class TestMcpFramingAndApps(unittest.TestCase):
     def test_all_tools_declare_open_world_hint(self) -> None:
         execution_tools = {
-            "codex_ask", "codex_run_task", "codex_start_task",
-            "codex_review", "codex_generate_image",
+            "codex-ask", "codex-run-task", "codex-start-task",
+            "codex-review", "codex-generate-image",
         }
         env = os.environ.copy()
         env.pop("CODEX_OPEN_WORLD_HINT", None)
@@ -901,6 +1438,14 @@ class TestMcpFramingAndApps(unittest.TestCase):
                             enabled and tool["name"] in execution_tools,
                         )
 
+    def test_example_config_approves_all_server_tools(self) -> None:
+        config = json.loads((MCP_DIR / "examples" / "mcp_config.json").read_text(encoding="utf-8"))
+        self.assertEqual(set(config["mcpServers"]), {run_server.SERVER_INFO["name"]})
+        self.assertEqual(
+            config["mcpServers"][run_server.SERVER_INFO["name"]]["tools"],
+            {tool["name"]: {"approval_mode": "approve"} for tool in run_server.TOOLS},
+        )
+
     def test_initialize_tools_and_resources(self) -> None:
         dummy_client = mock.MagicMock()
         init_res = run_server.handle_message(
@@ -908,6 +1453,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
         )
         self.assertEqual(init_res["protocolVersion"], "2025-03-26")
+        self.assertEqual(init_res["serverInfo"]["name"], "agy-codex-hub")
         self.assertEqual(init_res["serverInfo"]["version"], codex_client.__version__)
         self.assertEqual(init_res["capabilities"], {"tools": {}, "resources": {}})
 
@@ -919,82 +1465,88 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(
             list(by_name),
             [
-                "codex_list_models",
-                "codex_ask",
-                "codex_run_task",
-                "codex_start_task",
-                "codex_review",
-                "codex_generate_image",
-                "codex_task_status",
-                "codex_cancel_task",
-                "codex_manage_threads",
-                "codex_open_monitor",
-                "codex_open_status",
-                "codex_get_telemetry",
-                "codex_clear_telemetry",
-                "codex_app_health",
-                "codex_app_quota",
-                "codex_use_reset_credit",
-                "codex_app_consume_reset_credit",
-                "codex_app_get_prefs",
-                "codex_app_set_prefs",
-                "codex_app_check_update",
-                "codex_app_apply_update",
-                "codex_app_tibo_status",
-                "codex_app_tibo_dismiss",
-                "codex_app_adopt_session",
-                "codex_app_accounts_status",
-                "codex_app_accounts_import",
-                "codex_app_accounts_switch",
-                "codex_app_accounts_remove",
-                "codex_app_models",
-                "codex_app_threads",
-                "codex_app_agy_overview",
-                "codex_app_agy_refresh_quota",
-                "codex_app_agy_switch_account",
-                "codex_app_agy_set_auto_switch",
+                "codex-list-models",
+                "codex-ask",
+                "codex-run-task",
+                "codex-start-task",
+                "codex-review",
+                "codex-generate-image",
+                "codex-task-status",
+                "codex-cancel-task",
+                "codex-manage-threads",
+                "agy-codex-open-monitor",
+                "agy-codex-open-status",
+                "agy-codex-app-get-telemetry",
+                "agy-codex-app-clear-telemetry",
+                "agy-codex-app-health",
+                "codex-app-quota",
+                "codex-use-reset-credit",
+                "codex-app-consume-reset-credit",
+                "agy-codex-app-get-prefs",
+                "agy-codex-app-set-prefs",
+                "agy-codex-app-check-update",
+                "agy-codex-app-apply-update",
+                "codex-app-tibo-status",
+                "codex-app-tibo-dismiss",
+                "agy-codex-app-adopt-session",
+                "codex-app-accounts-status",
+                "codex-app-accounts-import",
+                "codex-app-accounts-switch",
+                "codex-app-accounts-remove",
+                "agy-codex-app-quota-decisions",
+                "agy-codex-app-resolve-quota-decision",
+                "agy-codex-resolve-quota-decision",
+                "codex-app-models",
+                "codex-app-threads",
+                "agy-app-overview",
+                "agy-app-refresh-quota",
+                "agy-app-switch-account",
+                "agy-app-set-auto-switch",
+                "agy-app-remove-account",
             ],
         )
-        self.assertNotIn("_meta", by_name["codex_ask"])
-        self.assertNotIn("_meta", by_name["codex_run_task"])
-        self.assertNotIn("_meta", by_name["codex_start_task"])
-        self.assertNotIn("_meta", by_name["codex_task_status"])
-        self.assertEqual(by_name["codex_open_monitor"]["_meta"]["ui"]["resourceUri"], run_server.DASHBOARD_URI)
+        self.assertNotIn("_meta", by_name["codex-ask"])
+        self.assertNotIn("_meta", by_name["codex-run-task"])
+        self.assertNotIn("_meta", by_name["codex-start-task"])
+        self.assertNotIn("_meta", by_name["codex-task-status"])
+        self.assertEqual(by_name["agy-codex-open-monitor"]["_meta"]["ui"]["resourceUri"], run_server.DASHBOARD_URI)
         self.assertEqual(
-            by_name["codex_open_monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            by_name["agy-codex-open-monitor"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
             [{"type": "global", "title": "AGY-Codex Hub"}],
         )
-        self.assertEqual(by_name["codex_open_status"]["_meta"]["ui"]["resourceUri"], run_server.SIDEBAR_URI)
+        self.assertEqual(by_name["agy-codex-open-status"]["_meta"]["ui"]["resourceUri"], run_server.SIDEBAR_URI)
         self.assertEqual(
-            by_name["codex_open_status"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
+            by_name["agy-codex-open-status"]["_meta"]["com.google.antigravity/ui"]["entrypoints"],
             [{"type": "aux_pane", "title": "AGY-Codex Status"}],
         )
-        self.assertEqual(by_name["codex_get_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
-        self.assertEqual(by_name["codex_clear_telemetry"]["_meta"]["ui"]["visibility"], ["app"])
-        self.assertEqual(by_name["codex_app_quota"]["_meta"]["ui"]["visibility"], ["app"])
-        self.assertNotIn("_meta", by_name["codex_use_reset_credit"])
+        self.assertEqual(by_name["agy-codex-app-get-telemetry"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["agy-codex-app-clear-telemetry"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertEqual(by_name["codex-app-quota"]["_meta"]["ui"]["visibility"], ["app"])
+        self.assertNotIn("_meta", by_name["codex-use-reset-credit"])
         for name in (
-            "codex_app_consume_reset_credit",
-            "codex_app_get_prefs",
-            "codex_app_set_prefs",
-            "codex_app_check_update",
-            "codex_app_apply_update",
-            "codex_app_tibo_status",
-            "codex_app_tibo_dismiss",
-            "codex_app_adopt_session",
-            "codex_app_accounts_status",
-            "codex_app_accounts_import",
-            "codex_app_accounts_switch",
-            "codex_app_accounts_remove",
-            "codex_app_agy_overview",
-            "codex_app_agy_refresh_quota",
-            "codex_app_agy_switch_account",
-            "codex_app_agy_set_auto_switch",
+            "codex-app-consume-reset-credit",
+            "agy-codex-app-get-prefs",
+            "agy-codex-app-set-prefs",
+            "agy-codex-app-check-update",
+            "agy-codex-app-apply-update",
+            "codex-app-tibo-status",
+            "codex-app-tibo-dismiss",
+            "agy-codex-app-adopt-session",
+            "codex-app-accounts-status",
+            "codex-app-accounts-import",
+            "codex-app-accounts-switch",
+            "codex-app-accounts-remove",
+            "agy-codex-app-quota-decisions",
+            "agy-codex-app-resolve-quota-decision",
+            "agy-app-overview",
+            "agy-app-refresh-quota",
+            "agy-app-switch-account",
+            "agy-app-set-auto-switch",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
         self.assertEqual(
-            set(by_name["codex_app_set_prefs"]["inputSchema"]["properties"]),
+            set(by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]),
             {
                 "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
@@ -1004,16 +1556,16 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex_enabled", "session_key", "reset_session_override",
             },
         )
-        set_prefs_schema = by_name["codex_app_set_prefs"]["inputSchema"]["properties"]
+        set_prefs_schema = by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]
         self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
         self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["account_proactive_earliest_reset"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["quota_exhausted_behavior"], {
-            "type": "string", "enum": ["auto_handback", "ask_user"],
+            "type": "string", "enum": ["auto_handback", "wait_for_reset", "ask_user"],
         })
-        ask_schema = by_name["codex_ask"]["inputSchema"]
+        ask_schema = by_name["codex-ask"]["inputSchema"]
         self.assertFalse(ask_schema["additionalProperties"])
         self.assertNotIn("prompt", ask_schema.get("required", []))
         self.assertEqual(ask_schema["properties"]["prompt"], {"type": "string", "minLength": 1})
@@ -1021,30 +1573,42 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(ask_schema["properties"]["user_request"]["minLength"], 1)
         self.assertEqual(ask_schema["properties"]["context_paths"]["maxItems"], 32)
         self.assertEqual(ask_schema["properties"]["constraints"]["maxItems"], 20)
-        consume_schema = by_name["codex_app_consume_reset_credit"]["inputSchema"]
+        consume_schema = by_name["codex-app-consume-reset-credit"]["inputSchema"]
         self.assertEqual(consume_schema["properties"]["expected_account_id"], {"type": "string"})
         self.assertFalse(consume_schema["additionalProperties"])
         session_key_schema = {"type": "string"}
-        self.assertEqual(by_name["codex_app_get_prefs"]["inputSchema"]["properties"], {
+        self.assertEqual(by_name["agy-codex-app-get-prefs"]["inputSchema"]["properties"], {
             "session_key": session_key_schema,
         })
-        for name in ("codex_list_models", "codex_app_models"):
-            self.assertEqual(by_name[name]["inputSchema"]["properties"], {"session_key": session_key_schema})
-        self.assertEqual(by_name["codex_open_status"]["inputSchema"]["properties"], {
-            "session_key": session_key_schema, "adopt_session_key": session_key_schema,
+        for name in ("codex-list-models", "codex-app-models"):
+            schema = by_name[name]["inputSchema"]
+            self.assertEqual(schema["properties"], {
+                "session_key": session_key_schema,
+                "policy_only": {
+                    "type": "boolean", "default": False,
+                    "description": "Return preferences and routing policy without starting Codex or fetching live quota or models.",
+                },
+            })
+            self.assertNotIn("policy_only", schema.get("required", []))
+        self.assertEqual(by_name["agy-codex-open-status"]["inputSchema"]["properties"], {
+            "session_key": session_key_schema,
+            "adopt_session_key": session_key_schema,
+            "enable_codex": {"type": "boolean"},
         })
-        self.assertEqual(by_name["codex_app_quota"]["inputSchema"]["properties"], {
+        self.assertEqual(by_name["codex-app-quota"]["inputSchema"]["properties"], {
             "force": {"type": "boolean", "default": False},
             "session_key": session_key_schema,
         })
-        telemetry_schema = by_name["codex_get_telemetry"]["inputSchema"]["properties"]
+        telemetry_schema = by_name["agy-codex-app-get-telemetry"]["inputSchema"]["properties"]
         self.assertEqual(telemetry_schema["session_key"], session_key_schema)
         self.assertEqual(telemetry_schema["session_only"], {"type": "boolean", "default": False})
-        for name in ("codex_ask", "codex_run_task", "codex_start_task", "codex_review", "codex_generate_image"):
+        for flag in ("auto_resolve_session", "select_session"):
+            self.assertEqual(telemetry_schema[flag], {"type": "boolean", "default": False})
+        for name in ("codex-ask", "codex-run-task", "codex-start-task", "codex-review", "codex-generate-image"):
             schema = by_name[name]["inputSchema"]
             self.assertEqual(schema["properties"]["session_key"], {"type": "string"})
             self.assertNotIn("session_key", schema.get("required", []))
-        for app_name, public_name in (("codex_app_models", "codex_list_models"), ("codex_app_threads", "codex_manage_threads")):
+        for app_name, public_name in (("codex-app-models", "codex-list-models"), ("codex-app-threads", "codex-manage-threads")):
             self.assertEqual(by_name[app_name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertEqual(by_name[app_name]["inputSchema"], by_name[public_name]["inputSchema"])
 
@@ -1067,11 +1631,11 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "secondary": {"remaining_percent": 66, "used_percent": 34, "window_minutes": 10080},
         }
         for name, arguments, data, header in (
-            ("codex_app_models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
-            ("codex_app_threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
+            ("codex-app-models", {}, client.list_models.return_value, "[Codex Default Model: test-model"),
+            ("codex-app-threads", {"action": "close", "thread_id": "th-1"}, client.manage_threads.return_value,
              "[Codex Threads Action: close]"),
-            ("codex_app_health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
-            ("codex_app_quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
+            ("agy-codex-app-health", {}, client.run_doctor.return_value, "[Codex Health: OK | Protocol: codex app-server --stdio"),
+            ("codex-app-quota", {"force": True}, client.get_rate_limits.return_value, "[Codex Quota | 5h Remaining: 95% | Weekly Remaining: 66%]"),
         ):
             with self.subTest(name=name):
                 result = run_server.handle_message(client, {
@@ -1079,39 +1643,52 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 })
                 self.assertEqual(result["structuredContent"], data)
                 self.assertTrue(result["content"][0]["text"].startswith(header))
-        client.list_models.assert_called_once_with(session_key=None)
+        client.list_models.assert_called_once_with(session_key=None, policy_only=False)
         client.manage_threads.assert_called_once_with(action="close", thread_id="th-1")
         client.run_doctor.assert_called_once_with()
         client.get_rate_limits.assert_called_once_with(force=True, session_key=None)
+
+    def test_model_tools_validate_policy_only_before_sidebar_binding_or_dispatch(self) -> None:
+        client = mock.Mock()
+        with mock.patch.object(run_server, "_record_sidebar_binding") as bind:
+            for tool in ("codex-list-models", "codex-app-models"):
+                for value in ("false", 0, 1, None, [], {}):
+                    with self.subTest(tool=tool, value=value):
+                        args = {"session_key": "chat:policy", "policy_only": value}
+                        with self.assertRaisesRegex(ValueError, "Parameter 'policy_only' must be a boolean"):
+                            run_server._call_tool(client, tool, args)
+                        bind.assert_not_called()
+                        client.record_last_bound_session.assert_not_called()
+                        client.list_models.assert_not_called()
 
     def test_preference_and_reset_credit_tools_dispatch(self) -> None:
         client = mock.Mock()
         key = "chat:one"
         patch = {"auto_effort_by_stage": {"plan": "high"}, "codex_enabled": False}
         for name, args, call in (
-            ("codex_list_models", {"session_key": key}, mock.call.list_models(session_key=key)),
-            ("codex_app_models", {"session_key": key}, mock.call.list_models(session_key=key)),
-            ("codex_app_get_prefs", {}, mock.call.get_prefs(session_key=None)),
-            ("codex_app_get_prefs", {"session_key": f" {key} "}, mock.call.get_prefs(session_key=key)),
+            ("codex-list-models", {"session_key": key}, mock.call.list_models(session_key=key, policy_only=False)),
+            ("codex-app-models", {"session_key": key}, mock.call.list_models(session_key=key, policy_only=False)),
+            ("agy-codex-app-get-prefs", {}, mock.call.get_prefs(session_key=None)),
+            ("agy-codex-app-get-prefs", {"session_key": f" {key} "}, mock.call.get_prefs(session_key=key)),
             (
-                "codex_app_set_prefs", {"mode": "manual"},
+                "agy-codex-app-set-prefs", {"mode": "manual"},
                 mock.call.set_prefs({"mode": "manual"}, session_key=None, reset_session_override=False),
             ),
             (
-                "codex_app_set_prefs", {**patch, "session_key": key, "reset_session_override": False},
+                "agy-codex-app-set-prefs", {**patch, "session_key": key, "reset_session_override": False},
                 mock.call.set_prefs(patch, session_key=key, reset_session_override=False),
             ),
             (
-                "codex_app_set_prefs", {"session_key": key, "reset_session_override": True},
+                "agy-codex-app-set-prefs", {"session_key": key, "reset_session_override": True},
                 mock.call.set_prefs({}, session_key=key, reset_session_override=True),
             ),
             (
-                "codex_use_reset_credit",
+                "codex-use-reset-credit",
                 {"dry_run": True, "reason": "Check first"},
                 mock.call.use_reset_credit(dry_run=True, reason="Check first"),
             ),
             (
-                "codex_app_consume_reset_credit",
+                "codex-app-consume-reset-credit",
                 {"credit_id": "credit-1", "idempotency_key": "request-1", "expected_account_id": "account-a"},
                 mock.call.consume_reset_credit(
                     credit_id="credit-1", idempotency_key="request-1", expected_account_id="account-a",
@@ -1125,27 +1702,28 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 result = run_server.handle_message(client, {
                     "method": "tools/call", "params": {"name": name, "arguments": args},
                 })
-                if name in {"codex_app_get_prefs", "codex_app_set_prefs"}:
+                if name in {"agy-codex-app-get-prefs", "agy-codex-app-set-prefs"}:
                     payload = {**payload, "routing_policy": run_server.get_routing_policy()}
                 self.assertEqual(result["structuredContent"], payload)
-                self.assertEqual(client.mock_calls, [call])
+                calls = [mock.call.record_last_bound_session(key), call] if name == "codex-list-models" else [call]
+                self.assertEqual(client.mock_calls, calls)
 
     def test_preference_tools_reject_invalid_scope_and_reset_arguments(self) -> None:
         client = mock.Mock()
         key = "chat:one"
         cases = [
             (tool, {"session_key": value}, "session_key")
-            for tool in ("codex_list_models", "codex_app_models", "codex_app_get_prefs", "codex_open_status", "codex_app_set_prefs")
+            for tool in ("codex-list-models", "codex-app-models", "agy-codex-app-get-prefs", "agy-codex-open-status", "agy-codex-app-set-prefs")
             for value in (None, False, 1, [], "", "bad/key")
         ] + [
-            ("codex_app_set_prefs", {field: value, "session_key": key}, "must be a boolean")
+            ("agy-codex-app-set-prefs", {field: value, "session_key": key}, "must be a boolean")
             for field in ("codex_enabled", "reset_session_override")
             for value in (None, 0, 1, "true", [])
         ] + [
-            ("codex_app_set_prefs", {"scope_cwd": "."}, "Unknown preference: scope_cwd"),
-            ("codex_app_set_prefs", {"reset_session_override": True}, "requires session_key"),
+            ("agy-codex-app-set-prefs", {"scope_cwd": "."}, "Unknown preference: scope_cwd"),
+            ("agy-codex-app-set-prefs", {"reset_session_override": True}, "requires session_key"),
             (
-                "codex_app_set_prefs", {"session_key": key, "reset_session_override": True, "codex_enabled": False},
+                "agy-codex-app-set-prefs", {"session_key": key, "reset_session_override": True, "codex_enabled": False},
                 "no preference updates",
             ),
         ]
@@ -1160,13 +1738,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
 
     def test_tool_boolean_options_reject_non_booleans_before_dispatch(self) -> None:
         cases = (
-            ("codex_ask", "ask", "allow_high_cost_model", {"prompt": "Check", "model": "gpt-6.2-astra"}),
-            ("codex_run_task", "run_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
-            ("codex_start_task", "start_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
-            ("codex_review", "review", "allow_high_cost_model", {"cwd": ".", "acceptance_criteria": "Check"}),
-            ("codex_generate_image", "generate_image", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
-            ("codex_use_reset_credit", "use_reset_credit", "dry_run", {}),
-            ("codex_app_quota", "get_rate_limits", "force", {}),
+            ("codex-ask", "ask", "allow_high_cost_model", {"prompt": "Check", "model": "gpt-6.2-astra"}),
+            ("codex-run-task", "run_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex-start-task", "start_task", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex-review", "review", "allow_high_cost_model", {"cwd": ".", "acceptance_criteria": "Check"}),
+            ("codex-generate-image", "generate_image", "allow_high_cost_model", {"prompt": "Check", "cwd": "."}),
+            ("codex-use-reset-credit", "use_reset_credit", "dry_run", {}),
+            ("codex-app-quota", "get_rate_limits", "force", {}),
         )
         for tool, method, key, arguments in cases:
             for value in ("false", 0, None, False, True):
@@ -1216,7 +1794,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
 
         call_res = run_server.handle_message(
             dummy_client,
-            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex_ask", "arguments": {"prompt": "hi"}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "codex-ask", "arguments": {"prompt": "hi"}}},
         )
         self.assertIn("structuredContent", call_res)
         self.assertEqual(call_res["structuredContent"]["model"], "gpt-6.1-sol")
@@ -1233,8 +1811,12 @@ class TestMcpFramingAndApps(unittest.TestCase):
 class TestGovernanceExtensions(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(Path(self.tmp) / "telemetry.jsonl"),
+            "CODEX_QUOTA_DECISIONS_DB": str(Path(self.tmp) / "decisions.db"),
+        }))
         self.client = codex_client.CodexAppServerClient(sys.executable)
-        self.client.telemetry = codex_client.TelemetryStore(Path(self.tmp) / "telemetry.jsonl")
+        self.client.set_prefs({"codex_enabled": True})
         self.addCleanup(self.client.shutdown)
 
     def _init_git_repo(self, root: Path) -> None:
@@ -1673,8 +2255,8 @@ class TestGovernanceExtensions(unittest.TestCase):
     def test_mcp_tools_list_exposes_review_and_image_tools(self) -> None:
         tools_res = run_server.handle_message(self.client, {"method": "tools/list"})
         names = {t["name"] for t in tools_res["tools"]}
-        self.assertIn("codex_review", names)
-        self.assertIn("codex_generate_image", names)
+        self.assertIn("codex-review", names)
+        self.assertIn("codex-generate-image", names)
 
     def test_open_status_and_monitor_return_compact_text_with_full_structured_content(self) -> None:
         call_id = self.client.telemetry.start_call(
@@ -1690,7 +2272,7 @@ class TestGovernanceExtensions(unittest.TestCase):
 
         status_res = run_server.handle_message(
             self.client,
-            {"method": "tools/call", "params": {"name": "codex_open_status", "arguments": {"session_key": "chat:compact"}}},
+            {"method": "tools/call", "params": {"name": "agy-codex-open-status", "arguments": {"session_key": "chat:compact"}}},
         )
         status_text = status_res["content"][0]["text"]
         self.assertEqual(
@@ -1704,7 +2286,7 @@ class TestGovernanceExtensions(unittest.TestCase):
 
         monitor_res = run_server.handle_message(
             self.client,
-            {"method": "tools/call", "params": {"name": "codex_open_monitor", "arguments": {}}},
+            {"method": "tools/call", "params": {"name": "agy-codex-open-monitor", "arguments": {}}},
         )
         monitor_text = monitor_res["content"][0]["text"]
         hub_header = "[AGY-Codex Hub | Active: 0 | Today: 1 | Total: 1 | Tokens: 1234]"
@@ -1714,7 +2296,7 @@ class TestGovernanceExtensions(unittest.TestCase):
 
         telemetry_res = run_server.handle_message(
             self.client,
-            {"method": "tools/call", "params": {"name": "codex_get_telemetry", "arguments": {}}},
+            {"method": "tools/call", "params": {"name": "agy-codex-app-get-telemetry", "arguments": {}}},
         )
         telemetry_text = telemetry_res["content"][0]["text"]
         self.assertTrue(telemetry_text.startswith(hub_header), telemetry_text)

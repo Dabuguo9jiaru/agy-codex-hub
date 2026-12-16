@@ -54,18 +54,18 @@ def main() -> None:
         )
         try:
             init_resp = send_rpc(proc, 1, "initialize", {"protocolVersion": "2025-03-26"})
-            assert init_resp and init_resp["result"]["serverInfo"]["name"] == "codex-mcp"
+            assert init_resp and init_resp["result"]["serverInfo"]["name"] == "agy-codex-hub"
             assert "resources" in init_resp["result"]["capabilities"]
             send_rpc(proc, None, "notifications/initialized", {})
 
             list_resp = send_rpc(proc, 2, "tools/list", {})
             tools = [t["name"] for t in list_resp["result"]["tools"]]
-            assert len(tools) == 10, f"Expected 10 tools, got {tools}"
+            assert len(tools) == len(set(tools)) == 37, f"Expected 37 unique tools, got {tools}"
             print("tools/list OK:", tools)
 
             res_list = send_rpc(proc, 3, "resources/list", {})
             uris = [r["uri"] for r in res_list["result"]["resources"]]
-            assert uris == ["ui://codex/card.html", "ui://codex/dashboard.html"], uris
+            assert uris == ["ui://codex/sidebar.html", "ui://codex/dashboard.html"], uris
 
             for idx, uri in enumerate(uris, start=4):
                 res_read = send_rpc(proc, idx, "resources/read", {"uri": uri})
@@ -74,9 +74,9 @@ def main() -> None:
                 assert "<script type=\"module\">" in content["text"]
                 print(f"resources/read OK ({uri}): {len(content['text'])} chars")
 
-            models_resp = send_rpc(proc, 6, "tools/call", {"name": "codex_list_models", "arguments": {}})
+            models_resp = send_rpc(proc, 6, "tools/call", {"name": "codex-list-models", "arguments": {}})
             m_header, m_data, _ = parse_tool_payload(models_resp)
-            print("codex_list_models HEADER:", m_header)
+            print("codex-list-models HEADER:", m_header)
             assert any(m["id"] == "gpt-6.1-sol" for m in m_data["models"])
 
             ask_resp = send_rpc(
@@ -84,7 +84,7 @@ def main() -> None:
                 7,
                 "tools/call",
                 {
-                    "name": "codex_ask",
+                    "name": "codex-ask",
                     "arguments": {
                         "prompt": "Reply with exactly: OK",
                         "model": "gpt-6.1-sol",
@@ -93,23 +93,24 @@ def main() -> None:
                 },
             )
             a_header, a_data, a_structured = parse_tool_payload(ask_resp)
-            print("codex_ask HEADER:", a_header)
-            print("codex_ask TEXT:", a_data["text"])
+            print("codex-ask HEADER:", a_header)
+            print("codex-ask TEXT:", a_data["text"])
             assert a_data["model"] == "gpt-6.1-sol"
             assert a_structured["model"] == "gpt-6.1-sol"
             assert a_data["reasoning_effort"] == "low"
             assert a_data.get("token_usage") and a_data["token_usage"]["total_tokens"] > 0
-            print("codex_ask token_usage:", a_data["token_usage"])
+            print("codex-ask token_usage:", a_data["token_usage"])
 
             tel_resp = send_rpc(
                 proc,
                 8,
                 "tools/call",
-                {"name": "codex_get_telemetry", "arguments": {"limit": 10}},
+                {"name": "agy-codex-app-get-telemetry", "arguments": {"limit": 10}},
             )
             t_header, t_data, _ = parse_tool_payload(tel_resp)
-            print("codex_get_telemetry HEADER:", t_header)
+            print("agy-codex-app-get-telemetry HEADER:", t_header)
             assert t_data["stats"]["total_calls"] == 1
+            assert t_data["history"][0]["tool"] == "codex_ask"
             assert t_data["history"][0]["model"] == "gpt-6.1-sol"
         finally:
             if proc.stdin:

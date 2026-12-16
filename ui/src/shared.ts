@@ -102,6 +102,13 @@ export interface TelemetryRecord {
   error?: string | null;
 }
 
+export interface SidebarSessionItem {
+  session_key: string;
+  title?: string | null;
+  has_active?: boolean;
+  last_call_at?: string | null;
+}
+
 export interface TelemetrySnapshot {
   active_calls: TelemetryRecord[];
   stats: {
@@ -122,6 +129,10 @@ export interface TelemetrySnapshot {
   };
   history: TelemetryRecord[];
   session_titles?: Record<string, string>;
+  resolved_session_key?: string | null;
+  binding_mode?: "explicit" | "auto_restored" | "unbound" | string;
+  session_title?: string | null;
+  recent_sessions?: SidebarSessionItem[];
   quota?: QuotaPayload | null;
   defaults: {
     default_model?: string | null;
@@ -177,6 +188,20 @@ export interface ResetCreditItem {
   description?: string | null;
 }
 
+export interface QuotaGuardDispositionPayload {
+  source?: "codex" | "agy" | string;
+  policy?: "auto_handback" | "ask_user" | string;
+  action_required?: "handback_local" | "ask_user_choice" | "wait_rotation" | "retry_on_rotated_account" | "switch_secondary_pool" | string;
+  rotation_state?: "none" | "waiting_drain" | "waiting_cooldown" | "ready_to_rotate" | "rotated" | string;
+  agy_availability?: "usable" | "exhausted" | "unknown" | string;
+  solo_antigravity_mode?: boolean;
+  available_choices?: string[];
+  recommended_choice?: string | null;
+  resets_at?: number | null;
+  resets_at_iso?: string | null;
+  resume_wait_sec?: number | null;
+}
+
 export interface QuotaGuardPayload {
   active: boolean;
   paused: boolean;
@@ -195,8 +220,10 @@ export interface QuotaGuardPayload {
   active_account_id?: string | null;
   active_account_label?: string | null;
   can_rotate?: boolean;
+  cooldown_active?: boolean;
   next_available_account?: string | null;
   in_flight_turns?: number;
+  disposition?: QuotaGuardDispositionPayload | null;
 }
 
 export interface CodexAccountEntry {
@@ -246,6 +273,8 @@ export interface CodexAutoSwitchCandidate {
   email?: string | null;
   weekly_resets_at?: number | null;
   five_hour_resets_at?: number | null;
+  tier?: "normal" | "tail" | string;
+  weekly_remaining_percent?: number | null;
   selection_reason:
     | "earliest_weekly_reset"
     | "earliest_five_hour_reset"
@@ -266,13 +295,28 @@ export interface CodexAutoSwitchLastEvent {
   reason_code?: string | null;
 }
 
+export interface CodexAutoSwitchFallbackCandidate extends CodexAutoSwitchCandidate {
+  weekly_remaining_percent?: number | null;
+}
+
+export interface CodexAutoSwitchUpcomingReset {
+  account_id?: string;
+  id?: string;
+  label?: string;
+  email?: string | null;
+  weekly_resets_at: number;
+}
+
 export interface CodexAutoSwitchState {
   enabled: boolean;
   proactive_earliest_reset: boolean;
+  low_quota_threshold_percent?: number | null;
   status: "disabled" | "watching" | "blocked_no_candidates" | "cooldown" | "switching" | "waiting_idle" | string;
   reason_code?: string | null;
   cooldown_until?: number | null;
   next_candidate?: CodexAutoSwitchCandidate | null;
+  fallback_candidate?: CodexAutoSwitchFallbackCandidate | null;
+  upcoming_reset?: CodexAutoSwitchUpcomingReset | null;
   last_event?: CodexAutoSwitchLastEvent | null;
 }
 
@@ -290,6 +334,7 @@ export interface AccountPoolPayload {
   earliest_resets_at_iso?: string | null;
   earliest_reset_account_id?: string | null;
   pending_login?: PendingBrowserLoginPayload | null;
+  manual_pin_until?: number | null;
   auto_switch?: CodexAutoSwitchState | null;
   accounts: CodexAccountEntry[];
 }
@@ -297,6 +342,7 @@ export interface AccountPoolPayload {
 export interface QuotaPayload {
   available: boolean;
   account_id?: string | null;
+  rotated_to_account_id?: string | null;
   mode: "chatgpt_official" | "api_key" | "unavailable";
   ordinary_usage_allowed?: boolean;
   reset_eligible_hint?: boolean;
@@ -355,6 +401,38 @@ export interface TiboResetPost {
   dismissed?: boolean;
 }
 
+export interface TiboResetPlan {
+  id: string;
+  post_id: string;
+  url: string;
+  text: string;
+  published_at?: number | null;
+  published_iso?: string | null;
+  scheduled_at: number | null;
+  scheduled_iso?: string | null;
+  time_precision: "exact" | "approximate" | "unknown" | string;
+  scope: "weekly" | "global" | string;
+  source_timezone?: string | null;
+  time_phrase?: string | null;
+  evidence?: string[] | string;
+  dismissed: boolean;
+}
+
+export interface TiboInferredReset {
+  id: string;
+  kind: "inferred_from_quota" | string;
+  account_id: string;
+  account_label: string;
+  detected_at: number;
+  detected_iso?: string | null;
+  prev_weekly_remaining_percent: number;
+  curr_weekly_remaining_percent: number;
+  prev_weekly_resets_at?: number | null;
+  curr_weekly_resets_at?: number | null;
+  hours_before_normal_reset: number;
+  dismissed: boolean;
+}
+
 export interface TiboMonitorPayload {
   enabled: boolean;
   handle: string;
@@ -369,26 +447,44 @@ export interface TiboMonitorPayload {
   scanned_recent_count?: number;
   has_alert: boolean;
   has_recent_reset?: boolean;
-  tibo_says?: "reset_now" | "quiet" | "offline" | string;
+  tibo_says?: "scheduled" | "inferred_reset" | "unconfirmed" | "quiet" | "offline" | "disabled" | string;
+  plan_status?: "scheduled" | "inferred_reset" | "unconfirmed" | "quiet" | "offline" | "disabled" | string;
+  active_plan?: TiboResetPlan | null;
+  unconfirmed_plan?: TiboResetPlan | null;
+  inferred_reset?: TiboInferredReset | null;
+  last_inferred_reset?: TiboInferredReset | null;
+  last_official_reset?: (TiboResetPost & { reset_at?: number | null; reset_iso?: string | null; dismissed?: boolean }) | null;
   latest_reset_post?: TiboResetPost | null;
   recent_reset_posts?: TiboResetPost[];
   last_reset_at?: number | null;
   last_reset_iso?: string | null;
   last_reset_text?: string | null;
   last_reset_url?: string | null;
-  avg_interval_days?: number;
+  last_reset_source?: "official_post" | "inferred_quota" | null;
+  avg_interval_days?: number | null;
   predicted_next_reset_at?: number | null;
   predicted_next_reset_iso?: string | null;
-  prediction_basis?: "observed_history" | "cadence_estimate" | "no_history" | string;
+  prediction_basis?: string;
   prediction_overdue?: boolean;
   reset_explanation_zh?: string;
   reset_explanation_en?: string;
   error?: string | null;
 }
 
+export interface RoutingStrategyRule {
+  require_backend: boolean;
+  frontend_only_owner?: string;
+  complexity_scope: string;
+  unknown_scope?: string;
+}
+
 export interface RoutingPolicyPayload {
   policy_version: string;
   simple_owner: string;
+  strategy_rules?: {
+    balanced?: RoutingStrategyRule;
+    codex_first?: RoutingStrategyRule;
+  };
   track_s: {
     mode: string;
     max_files: number;
@@ -409,6 +505,14 @@ export interface RoutingPolicyPayload {
   };
 }
 
+export type QuotaExhaustedBehavior = "auto_handback" | "wait_for_reset" | "ask_user";
+
+export function normalizeExhaustedBehavior(raw: unknown): QuotaExhaustedBehavior {
+  if (raw === "ask_user") return "ask_user";
+  if (raw === "wait_for_reset") return "wait_for_reset";
+  return "auto_handback";
+}
+
 export interface UserPrefsPayload {
   codex_enabled: boolean;
   delegation_strategy: "balanced" | "codex_first";
@@ -426,7 +530,8 @@ export interface UserPrefsPayload {
   auto_check_update?: boolean;
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
-  quota_exhausted_behavior?: "auto_handback" | "ask_user";
+  quota_exhausted_behavior?: QuotaExhaustedBehavior;
+  global_quota_exhausted_behavior?: QuotaExhaustedBehavior;
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
@@ -447,6 +552,70 @@ export interface ConsumeResetCreditPayload {
   outcome: "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed" | string;
   idempotency_key?: string;
   quota?: QuotaPayload | null;
+}
+
+export type QuotaDecisionAction =
+  | "wait_for_reset"
+  | "handback_local"
+  | "offload_to_codex"
+  | "switch_secondary_pool"
+  | "cancel_task"
+  | "dismiss";
+
+export interface QuotaDecisionRecord {
+  decision_id: string;
+  dedupe_key: string;
+  session_key: string | null;
+  source: "codex" | "agy";
+  state:
+    | "pending"
+    | "waiting_reset"
+    | "resuming"
+    | "ready_to_resume"
+    | "resolved"
+    | "cancelled"
+    | "action_failed"
+    | "superseded";
+  revision: number;
+  stage: string;
+  reason: string;
+  tool: string | null;
+  job_id: string | null;
+  thread_id: string | null;
+  cwd: string | null;
+  prompt_preview: string;
+  resets_at: number | null;
+  resets_at_iso: string | null;
+  resume_wait_sec: number | null;
+  available_choices: string[];
+  recommended_choice: string | null;
+  secondary_pool_usable: boolean;
+  agy_exhausted: boolean;
+  can_auto_resume: boolean;
+  auto_resume: boolean;
+  choice: string | null;
+  resolved_by: "sidebar" | "chat" | "cli" | null;
+  resumed_job_id: string | null;
+  resolution_note: string | null;
+  created_at: number;
+  updated_at: number;
+  resolved_at: number | null;
+}
+
+export interface QuotaDecisionsListPayload {
+  decisions: QuotaDecisionRecord[];
+  active_count: number;
+  codex_healthy: boolean;
+  agy_status: string;
+}
+
+export interface QuotaDecisionResolvePayload {
+  outcome: "accepted" | "already_resolved" | "conflict" | "unavailable" | "stale" | "not_found";
+  reason?: string | null;
+  decision: QuotaDecisionRecord | null;
+  cancelled_job?: boolean;
+  updated_prefs?: boolean;
+  next_hint?: string | null;
 }
 
 export interface UpdateCommitItem {
@@ -542,7 +711,18 @@ export function projectBasename(cwd?: string | null): string {
   return parts.length ? parts[parts.length - 1] : "";
 }
 
-export function formatClockTime(timestamp: string): string {
+export function formatClockTime(timestamp: string | number): string {
+  if (typeof timestamp === "number") {
+    if (!Number.isFinite(timestamp) || timestamp <= 0) return "—";
+    const ms = timestamp < 1e12 ? timestamp * 1000 : timestamp;
+    const d = new Date(ms);
+    if (Number.isNaN(d.getTime())) return "—";
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    const ss = String(d.getSeconds()).padStart(2, "0");
+    return `${hh}:${mm}:${ss}`;
+  }
+  if (typeof timestamp !== "string") return "";
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
 }
 
@@ -581,6 +761,45 @@ export function extractStructuredPayload<T = Record<string, any>>(toolResult: an
   } catch {
     return null;
   }
+}
+
+const QUEUED_TOOL_APP_MARK = "__codexToolQueueInstalled";
+
+export function installInFlightToolQueue(
+  app: { callServerTool: (...args: any[]) => Promise<any> },
+  maxConcurrent = 3,
+): void {
+  const tagged = app as Record<string, unknown>;
+  if (tagged[QUEUED_TOOL_APP_MARK]) return;
+  const limit = Math.max(1, Math.floor(maxConcurrent));
+  const rawCall = app.callServerTool.bind(app);
+  let active = 0;
+  const pending: Array<() => void> = [];
+  const pump = (): void => {
+    while (active < limit && pending.length > 0) {
+      const next = pending.shift();
+      if (next) next();
+    }
+  };
+  app.callServerTool = ((...args: any[]) =>
+    new Promise((resolve, reject) => {
+      const run = () => {
+        active += 1;
+        Promise.resolve()
+          .then(() => rawCall(...args))
+          .then(resolve, reject)
+          .finally(() => {
+            active -= 1;
+            pump();
+          });
+      };
+      if (active < limit) {
+        run();
+      } else {
+        pending.push(run);
+      }
+    })) as typeof app.callServerTool;
+  tagged[QUEUED_TOOL_APP_MARK] = true;
 }
 
 export const GITHUB_REPO_URL = "https://github.com/Dabuguo9jiaru/agy-codex-hub";
@@ -1055,26 +1274,43 @@ export interface AccountSummaryBarOptions {
   actionLabel: string;
 }
 
+export function clampQuotaRaw(val: number | null | undefined): number | null {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  return Math.max(0, Math.min(100, val));
+}
+
+export function formatQuotaPct(val: number | null | undefined): string {
+  const raw = clampQuotaRaw(val);
+  if (raw === null) return "—";
+  if (raw <= 0) return "0";
+  if (raw < 5) {
+    const floored = Math.floor(raw * 100) / 100;
+    return floored <= 0 ? "<0.01" : String(floored);
+  }
+  return String(Math.round(raw));
+}
+
 export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string {
   let chips = "";
   if (!opts.available) {
     chips = `<span class="sb-chip">${escapeHtml(opts.unavailableText)}</span>`;
   } else if (opts.accountLabel) {
     const plan = shortenTierBadge(opts.planBadge);
-    const planChip = plan ? `<span class="sb-chip is-custom">${escapeHtml(plan)}</span>` : "";
-    const fmtPct = (label: string, val: number | null): string => {
-      if (val === null || !Number.isFinite(val)) {
-        return `<span class="sb-chip mono tabular">${escapeHtml(label)} —</span>`;
+    const planChip = plan ? `<span class="sb-chip sb-chip-tier is-custom">${escapeHtml(plan)}</span>` : "";
+    const fmtPct = (label: string, val: number | null, extraCls = ""): string => {
+      const raw = clampQuotaRaw(val);
+      if (raw === null) {
+        return `<span class="sb-chip sb-chip-quota ${extraCls} mono tabular">${escapeHtml(label)} —</span>`;
       }
-      const n = Math.max(0, Math.min(100, Math.round(val)));
-      const toneCls = n <= 0 ? "is-err" : n <= 20 ? "is-warn" : "";
-      return `<span class="sb-chip mono tabular ${toneCls}">${escapeHtml(label)} ${n}%</span>`;
+      const toneCls = raw <= 0 ? "is-err" : raw <= 20 ? "is-warn" : "";
+      return `<span class="sb-chip sb-chip-quota ${extraCls} mono tabular ${toneCls}">${escapeHtml(label)} ${formatQuotaPct(raw)}%</span>`;
     };
-    const autoChip = opts.autoBadge
-      ? `<span class="sb-chip ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : ""}">${escapeHtml(opts.autoBadge.label)}</span>`
-      : "";
+    const autoChip =
+      opts.autoBadge && !opts.alertTone
+        ? `<span class="sb-chip sb-chip-auto ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : ""}">${escapeHtml(opts.autoBadge.label)}</span>`
+        : "";
     const extra = opts.extraChipsHtml || "";
-    chips = `<span class="sb-chip is-on"><span class="sb-chip-dot"></span>${escapeHtml(opts.accountLabel)}</span>${planChip}${fmtPct("5H", opts.pct5h)}${fmtPct("7D", opts.pct7d)}${extra}${autoChip}`;
+    chips = `<span class="sb-chip sb-chip-account is-on" title="${escapeHtml(opts.accountLabel)}"><span class="sb-chip-dot"></span><span class="sb-chip-text">${escapeHtml(opts.accountLabel)}</span></span>${planChip}${fmtPct("5H", opts.pct5h, "sb-chip-5h")}${fmtPct("7D", opts.pct7d, "sb-chip-7d")}${extra}${autoChip}`;
   } else {
     chips = `<span class="sb-chip">${escapeHtml(opts.emptyText)}</span>${opts.extraChipsHtml || ""}`;
   }
@@ -1083,7 +1319,8 @@ export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string 
     : !opts.isOpen && opts.alertTone === "warn"
       ? " is-alert-warn"
       : "";
-  return `<button type="button" class="sb-group-bar ${opts.isOpen ? "is-open" : ""}${alertCls}" data-drawer="${opts.drawerId}" title="${escapeHtml(opts.title)}">
+  const hasAlertCls = opts.alertTone ? " has-alert" : "";
+  return `<button type="button" class="sb-group-bar ${opts.isOpen ? "is-open" : ""}${alertCls}${hasAlertCls}" data-drawer="${opts.drawerId}" title="${escapeHtml(opts.title)}">
     <span class="sb-group-main">
       <span class="sb-group-label">${escapeHtml(opts.groupLabel)}</span>
       ${chips}
@@ -1140,6 +1377,7 @@ export function renderAccountPoolPanel(
   opts: {
     activeQuota?: QuotaPayload | null;
     proactiveEarliestReset?: boolean;
+    bufferPct?: number;
     autoSwitchSaving?: boolean;
     error?: string | null;
     loading?: boolean;
@@ -1186,6 +1424,13 @@ export function renderAccountPoolPanel(
   const autoMeta = codexAutoStatusMeta(effectiveAuto);
   const autoSaving = Boolean(opts.autoSwitchSaving || busy);
 
+  const rawBuffer =
+    typeof opts.bufferPct === "number" && Number.isFinite(opts.bufferPct)
+      ? opts.bufferPct
+      : typeof autoState.low_quota_threshold_percent === "number" && Number.isFinite(autoState.low_quota_threshold_percent)
+        ? autoState.low_quota_threshold_percent
+        : 5;
+  const bufferPct = Math.max(0, Math.min(50, rawBuffer));
   const autoMetaLines: string[] = [];
   if (effectiveAuto.next_candidate) {
     const candLabel = effectiveAuto.next_candidate.email || effectiveAuto.next_candidate.label;
@@ -1195,8 +1440,26 @@ export function renderAccountPoolPanel(
   } else if (effectiveEnabled) {
     autoMetaLines.push(`<div>${escapeHtml(t("codexAutoNoCandidate"))}</div>`);
   }
+  if (effectiveAuto.upcoming_reset && typeof effectiveAuto.upcoming_reset.weekly_resets_at === "number") {
+    const upLabel = effectiveAuto.upcoming_reset.email || effectiveAuto.upcoming_reset.label || effectiveAuto.upcoming_reset.id || "—";
+    const cd = formatCompactCountdown(effectiveAuto.upcoming_reset.weekly_resets_at) || "—";
+    autoMetaLines.push(
+      `<div>${escapeHtml(t("agyAutoUpcomingReset", { email: upLabel, time: cd }))}</div>`,
+    );
+  }
+  if (effectiveAuto.fallback_candidate) {
+    const fbLabel = effectiveAuto.fallback_candidate.email || effectiveAuto.fallback_candidate.label;
+    const rawFb = effectiveAuto.fallback_candidate.weekly_remaining_percent;
+    const fbPct = formatQuotaPct(typeof rawFb === "number" && Number.isFinite(rawFb) ? rawFb : 1);
+    autoMetaLines.push(
+      `<div>${escapeHtml(t("agyAutoFallbackCandidate", { email: fbLabel, pct: fbPct }))}</div>`,
+    );
+  }
   if (effectiveAuto.status === "cooldown" && typeof effectiveAuto.cooldown_until === "number") {
     autoMetaLines.push(`<div>${escapeHtml(t("agyAutoCooldownUntil", { time: formatClockTime(effectiveAuto.cooldown_until) }))}</div>`);
+  }
+  if (typeof pool?.manual_pin_until === "number" && pool.manual_pin_until > Date.now() / 1000) {
+    autoMetaLines.push(`<div>${escapeHtml(t("codexManualPinUntil", { time: formatClockTime(pool.manual_pin_until) }))}</div>`);
   }
   if (effectiveAuto.last_event) {
     const evTarget = effectiveAuto.last_event.target_email || effectiveAuto.last_event.target_label || "—";
@@ -1208,34 +1471,76 @@ export function renderAccountPoolPanel(
 
   const autoCardHtml = `<section class="agy-auto-card">
     <div class="agy-auto-head">
-      <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
-      <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
-    </div>
-    <div class="agy-toggle-row">
-      <div class="agy-toggle-text">
-        <span class="agy-toggle-label">${escapeHtml(t("codexAutoEnableLabel"))}</span>
-        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</span>
+      <div class="agy-auto-head-left">
+        <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
+        <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
       </div>
       <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveEnabled}" aria-label="${escapeHtml(t("codexAutoEnableLabel"))}" data-codex-auto-toggle="${prefix}" ${autoSaving ? "disabled" : ""}>
         <span class="agy-switch-thumb"></span>
       </button>
     </div>
-    <div class="agy-toggle-row ${effectiveEnabled ? "" : "is-disabled"}">
+    <div class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</div>
+    <div class="agy-toggle-row">
       <div class="agy-toggle-text">
-        <span class="agy-toggle-label">${escapeHtml(t("codexAutoProactiveLabel"))}</span>
-        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoProactiveDesc"))}</span>
+        <span class="agy-toggle-label">${escapeHtml(t("codexAutoBufferLabel"))}</span>
+        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoBufferDesc"))}</span>
       </div>
-      <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveProactive}" aria-label="${escapeHtml(t("codexAutoProactiveLabel"))}" data-codex-proactive-toggle="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>
-        <span class="agy-switch-thumb"></span>
-      </button>
+      <div class="agy-buffer-controls">
+        <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-codex-buffer-input="${prefix}" value="${bufferPct}" ${autoSaving ? "disabled" : ""} />
+        <span class="agy-buffer-unit">%</span>
+        <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
+      </div>
     </div>
     ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
   </section>`;
 
-  const cards = accounts
+  const nextCodexId = effectiveAuto.next_candidate?.account_id || pool?.best_account_id || null;
+  const fallbackCodexId = effectiveAuto.fallback_candidate?.account_id || null;
+  const orderedCodexAccounts = [...accounts].sort((a, b) => {
+    const rankOf = (acc: AccountPoolEntry): number => {
+      if (acc.is_active) return 0;
+      if (!acc.enabled || !acc.has_auth) return 5;
+      if (nextCodexId && acc.id === nextCodexId) return 1;
+      const wRem = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
+      const isTail = typeof wRem === "number" && wRem > 0 && wRem < 5 && !acc.secondary_estimated_reset;
+      const isWeeklyOut = Boolean(acc.weekly_exhausted && !acc.secondary_estimated_reset);
+      const isPaused = Boolean(acc.paused && !acc.primary_estimated_reset);
+      if (isWeeklyOut) return 4;
+      if (isPaused) return 3;
+      if (isTail || (fallbackCodexId && acc.id === fallbackCodexId)) return 2;
+      return 1;
+    };
+    const ra = rankOf(a);
+    const rb = rankOf(b);
+    if (ra !== rb) return ra - rb;
+    const wa = typeof a.secondary_resets_at === "number" ? a.secondary_resets_at : Number.POSITIVE_INFINITY;
+    const wb = typeof b.secondary_resets_at === "number" ? b.secondary_resets_at : Number.POSITIVE_INFINITY;
+    if (wa !== wb) return wa - wb;
+    return normalizePriority(a.priority ?? 1) - normalizePriority(b.priority ?? 1);
+  });
+
+  let codexStandbySeq = 0;
+  const cards = orderedCodexAccounts
     .map((acc) => {
       const pri = normalizePriority(acc.priority ?? 1);
       const isActive = acc.is_active;
+      const isCodexUnavail = !isActive && (!acc.enabled || !acc.has_auth);
+      const codexOrder = !multi || isActive || isCodexUnavail ? null : ++codexStandbySeq;
+      const isCodexNext = !isActive && Boolean(nextCodexId && acc.id === nextCodexId);
+      const wRemVal = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
+      const isCodexFallback =
+        !isActive &&
+        (Boolean(fallbackCodexId && acc.id === fallbackCodexId) ||
+          (typeof wRemVal === "number" && wRemVal > 0 && wRemVal < 5 && !acc.secondary_estimated_reset));
+      const codexOrderPillHtml = !multi || isActive
+        ? ""
+        : isCodexUnavail || codexOrder === null
+          ? `<span class="agy-pill is-rank" title="${escapeHtml(t("agySwitchOrderUnavailableTip"))}">${escapeHtml(t("agySwitchOrderUnavailable"))}</span>`
+          : isCodexNext
+            ? `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: codexOrder }))}</span>`
+            : isCodexFallback
+              ? `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderFallbackTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderFallback", { n: codexOrder }))}</span>`
+              : `<span class="agy-pill ${!acc.paused && !acc.weekly_exhausted ? "is-accent" : ""} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: codexOrder }))}</span>`;
       const liveQ = isActive && rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
       const pRem = liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
       const pResets = liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
@@ -1272,14 +1577,14 @@ export function renderAccountPoolPanel(
         t("agyWinWeekly"),
       );
       const renderBar = (label: string, rem: number | null | undefined, resets: number | null | undefined, estReset: boolean): string => {
-        const clamped = typeof rem === "number" && Number.isFinite(rem) ? Math.max(0, Math.min(100, Math.round(rem))) : null;
-        const tone = clamped === null ? "" : clamped <= 0 ? "is-err" : clamped <= 25 ? "is-warn" : "is-ok";
+        const raw = clampQuotaRaw(rem);
+        const tone = raw === null ? "" : raw <= 0 ? "is-err" : raw <= 25 ? "is-warn" : "is-ok";
         return `<div class="agy-win">
           <div class="agy-win-top">
             <span class="agy-win-name">${escapeHtml(label)}</span>
-            <span class="agy-win-pct ${tone} tabular">${clamped === null ? "—" : `${clamped}%`}</span>
+            <span class="agy-win-pct ${tone} tabular">${raw === null ? "—" : `${formatQuotaPct(raw)}%`}</span>
           </div>
-          <div class="agy-bar"><div class="agy-bar-fill ${tone}" style="width:${clamped === null ? 0 : clamped}%"></div></div>
+          <div class="agy-bar"><div class="agy-bar-fill ${tone}" style="width:${raw === null ? 0 : raw}%"></div></div>
           <div class="agy-win-reset">${escapeHtml(formatCodexResetLine(resets, estReset))}</div>
         </div>`;
       };
@@ -1292,27 +1597,29 @@ export function renderAccountPoolPanel(
             ? `<span class="agy-pill is-warn">${escapeHtml(t("accNoAuthTag"))}</span>`
             : "";
 
+      const quotaSectionHtml = `<div class="agy-quota-box">
+        ${isWide ? `<div class="agy-pool-label">${escapeHtml(t("codexPoolPrimary"))}</div>` : ""}
+        <div class="agy-win-pair">
+          ${renderBar(pWinLabel, pRem, pResets, pEstReset)}
+          ${renderBar(sWinLabel, sRem, sResets, sEstReset)}
+        </div>
+      </div>`;
+
       return `<article class="agy-card ${isActive ? "is-active" : ""}" data-codex-account="${escapeHtml(acc.id)}">
         <div class="agy-card-head">
           <div class="agy-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
           <div class="agy-card-ident">
             <div class="agy-card-name-row">
               <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
+              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
               ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}
-              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : ""}
-              ${typeof credits === "number" ? `<span class="agy-pill">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+              ${typeof credits === "number" ? `<span class="agy-pill tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
               ${statusPill}
             </div>
             <div class="agy-card-email" title="${escapeHtml(subEmail)}">${escapeHtml(subEmail)}</div>
           </div>
         </div>
-        <div class="agy-quota-box">
-          <div class="agy-pool-label">${escapeHtml(t("codexPoolPrimary"))}</div>
-          <div class="agy-win-pair">
-            ${renderBar(pWinLabel, pRem, pResets, pEstReset)}
-            ${renderBar(sWinLabel, sRem, sResets, sEstReset)}
-          </div>
-        </div>
+        ${quotaSectionHtml}
         <div class="agy-card-foot">
           <span class="agy-updated">${escapeHtml(syncLabel)}</span>
           <div class="agy-card-actions">
@@ -1325,7 +1632,9 @@ export function renderAccountPoolPanel(
             }
             ${
               isActive
-                ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>`
+                ? !isWide
+                  ? `<button type="button" class="btn btn-subtle codex-quota-jump" data-codex-tab="quota">${escapeHtml(t("accViewQuotaBtn"))}</button>`
+                  : ""
                 : `<button type="button" class="btn btn-primary" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accSwitchBtn"))}</button>`
             }
             ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
@@ -1370,7 +1679,6 @@ export function renderAccountPoolPanel(
           <span class="agy-head-title">${escapeHtml(t("codexAccountsTitle"))}</span>
           ${pool ? `<span class="agy-pill is-ok mono tabular">${escapeHtml(t("sbAccountHealthyCount", { ok: healthy, total }))}</span>` : ""}
         </div>
-        <div class="agy-head-sub">${escapeHtml(t("codexSubtitle", { label: activeHeaderLabel }))}</div>
       </div>
       <div class="agy-card-actions">
         <button type="button" class="btn btn-primary" data-acc-browser-login="${prefix}" ${busy || loginActive ? "disabled" : ""} title="${escapeHtml(t("accAddBrowserTitle"))}"><span>+ ${escapeHtml(t("accAddBtn"))}</span></button>
@@ -1378,7 +1686,6 @@ export function renderAccountPoolPanel(
         <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("agyRefreshOne"))}</span></button>
       </div>
     </div>
-    <div class="agy-iso-hint">${escapeHtml(t("codexCrossIsolationHint"))}</div>
     ${loginBannerHtml}
     ${autoCardHtml}
     ${listBodyHtml}
@@ -1427,18 +1734,80 @@ export function formatShortDateTime(tsSec?: number | null): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+export function formatCompactMonthDayTime(tsSec: number | null | undefined): string {
+  if (!tsSec || !Number.isFinite(tsSec)) return "";
+  const d = new Date(tsSec * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function formatCountdownShort(targetTsSec: number | null | undefined): string {
+  if (!targetTsSec || !Number.isFinite(targetTsSec)) return "";
+  const diffSec = Math.max(0, Math.round(targetTsSec - Date.now() / 1000));
+  const lang = getLang();
+  const totalMins = Math.max(1, Math.round(diffSec / 60));
+  if (totalMins < 60) return lang === "zh" ? `${totalMins}分钟` : `${totalMins}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 24) {
+    if (mins === 0) return lang === "zh" ? `${hours}小时` : `${hours}h`;
+    return lang === "zh" ? `${hours}小时 ${mins}分` : `${hours}h ${mins}m`;
+  }
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  if (remHours === 0) return lang === "zh" ? `${days}天` : `${days}d`;
+  return lang === "zh" ? `${days}天 ${remHours}小时` : `${days}d ${remHours}h`;
+}
+
 export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined): string {
-  const mode = tibo?.tibo_says || (tibo?.has_recent_reset ? "reset_now" : tibo?.ok ? "quiet" : "offline");
-  const isReset = mode === "reset_now";
-  const isQuiet = mode === "quiet";
-  const label = isReset ? t("tiboSaysResetNow") : isQuiet ? t("tiboSaysQuiet") : t("tiboSaysOffline");
-  const tip = isReset ? t("tiboSaysResetTip") : isQuiet ? t("tiboSaysQuietTip") : t("tiboSaysOfflineTip");
-  const url = (isReset && tibo?.latest_reset_post?.url) || tibo?.last_reset_url || tibo?.profile_url || "https://x.com/thsottiaux";
-  const cls = isReset ? "tibo-says-pill is-live" : isQuiet ? "tibo-says-pill is-quiet" : "tibo-says-pill";
+  const plan = tibo?.active_plan;
+  const inferred = tibo?.inferred_reset;
+  const unconfirmed = tibo?.unconfirmed_plan;
+  const status = tibo?.plan_status || tibo?.tibo_says || (tibo?.ok ? "quiet" : "offline");
+  const isScheduled = Boolean(plan?.scheduled_at && plan.scheduled_at > Date.now() / 1000);
+  const isInferred = !isScheduled && Boolean(inferred && status === "inferred_reset");
+  const isUnconfirmed = !isScheduled && !isInferred && Boolean(unconfirmed || status === "unconfirmed");
+  const isQuiet = !isScheduled && !isInferred && !isUnconfirmed && (status === "quiet" || Boolean(tibo?.ok));
+
+  let label = t("tiboSaysOffline");
+  let tip = t("tiboSaysOfflineTip");
+  let url = tibo?.profile_url || "https://x.com/thsottiaux";
+  let cls = "tibo-says-pill";
+  let liveDot = false;
+
+  if (isScheduled && plan?.scheduled_at) {
+    const timeStr = formatCompactMonthDayTime(plan.scheduled_at);
+    label = plan.time_precision === "approximate"
+      ? t("tiboSaysScheduledApprox", { time: timeStr })
+      : t("tiboSaysScheduled", { time: timeStr });
+    tip = t("tiboSaysScheduledTip");
+    url = plan.url || url;
+    cls = "tibo-says-pill is-live";
+    liveDot = true;
+  } else if (isInferred && inferred) {
+    label = t("tiboSaysInferred");
+    tip = t("tiboSaysInferredTip", {
+      account: inferred.account_label || inferred.account_id,
+      prev: inferred.prev_weekly_remaining_percent,
+      curr: inferred.curr_weekly_remaining_percent,
+    });
+    cls = "tibo-says-pill is-live";
+    liveDot = true;
+  } else if (isUnconfirmed) {
+    label = t("tiboSaysUnconfirmed");
+    tip = t("tiboSaysUnconfirmedTip");
+    url = unconfirmed?.url || url;
+    cls = "tibo-says-pill is-quiet";
+  } else if (isQuiet) {
+    label = t("tiboSaysQuiet");
+    tip = t("tiboSaysQuietTip");
+    cls = "tibo-says-pill is-quiet";
+  }
+
   return `<button type="button" class="${cls}" data-open-url="${escapeHtml(url)}" title="${escapeHtml(tip)}">
     ${ICONS.tiboSays}
     <span>${escapeHtml(label)}</span>
-    ${isReset ? `<span class="tibo-says-dot" aria-hidden="true"></span>` : ""}
+    ${liveDot ? `<span class="tibo-says-dot" aria-hidden="true"></span>` : ""}
   </button>`;
 }
 
@@ -1446,29 +1815,61 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
   const lang = getLang();
   const explain =
     lang === "zh"
-      ? tibo?.reset_explanation_zh || "Tibo (@thsottiaux) 是 OpenAI Codex 负责人，常在高负载或版本更新后宣布全量重置或送卡。官方手动重置卡仅在额度限流耗尽时才扣卡生效。"
-      : tibo?.reset_explanation_en || "Tibo (@thsottiaux) leads OpenAI Codex and announces global resets/credits on X. Banked reset credits redeem only when a quota window is exhausted.";
+      ? tibo?.reset_explanation_zh ||
+        "重置提醒分为两部分：① Tibo (@thsottiaux) 官方发文公告的重置计划/重置记录；② 未公告且未按一周（7 天）周期提前发生的静默重置（按账号周额度突变自动推断）。本提醒仅告知重置时间，不是真实重置卡，不会发放或消耗重置额度。"
+      : tibo?.reset_explanation_en ||
+        "Reset reminders have two parts: (1) official @thsottiaux announcements (upcoming schedules & recent resets), and (2) unannounced off-cycle silent resets detected when weekly quota refills before its 7-day cycle ends. Reminder only — not a real reset card.";
 
-  const lastAt = tibo?.last_reset_at;
-  const lastText = lastAt
-    ? `${formatShortDateTime(lastAt)} (${formatRelativeAge(lastAt)})`
-    : t("tiboNoHistoryYet");
-
-  let nextText = t("tiboPredictWaiting");
-  let basisText = "";
-  if (tibo?.predicted_next_reset_at) {
-    if (tibo.prediction_overdue) {
-      nextText = `${t("tiboPredictOverdue")} (${formatShortDateTime(tibo.predicted_next_reset_at)})`;
-    } else {
-      const diffHours = Math.max(1, Math.round((tibo.predicted_next_reset_at - Date.now() / 1000) / 3600));
-      const eta = diffHours >= 24 ? `~${(diffHours / 24).toFixed(1)}d` : `~${diffHours}h`;
-      nextText = `${formatShortDateTime(tibo.predicted_next_reset_at)} (${eta})`;
-    }
-    const days = tibo.avg_interval_days ?? 7;
-    basisText = tibo.prediction_basis === "observed_history"
-      ? t("tiboBasisObserved", { days })
-      : t("tiboBasisCadence", { days });
+  // Part 1: Official @thsottiaux announcement (upcoming schedule + recent official reset history)
+  const plan = tibo?.active_plan;
+  const unconfirmed = tibo?.unconfirmed_plan;
+  let planVal = t("tiboNoPlanYet");
+  let planSub = "";
+  let planUrl: string | null = null;
+  if (plan?.scheduled_at && plan.scheduled_at > Date.now() / 1000) {
+    const dtStr = formatShortDateTime(plan.scheduled_at);
+    const eta = formatCountdownShort(plan.scheduled_at);
+    planVal = plan.time_precision === "approximate"
+      ? t("tiboAlertTimeApprox", { time: dtStr, eta })
+      : t("tiboAlertTimeExact", { time: dtStr, eta });
+    planSub = t("tiboAlertConsumeHint");
+    planUrl = plan.url || null;
+  } else if (unconfirmed) {
+    planVal = t("tiboUnconfirmedNotice");
+    planSub = unconfirmed.text || "";
+    planUrl = unconfirmed.url || null;
   }
+
+  const lastOfficial = tibo?.last_official_reset;
+  const officialResetAt =
+    lastOfficial?.reset_at ??
+    lastOfficial?.published_at ??
+    (tibo?.last_reset_source === "official_post" ? tibo.last_reset_at : null);
+  const officialResetUrl =
+    lastOfficial?.url || (tibo?.last_reset_source === "official_post" ? tibo.last_reset_url : null);
+  const officialHistoryLine = officialResetAt
+    ? t("tiboOfficialLastResetProse", {
+        time: formatShortDateTime(officialResetAt),
+        age: formatRelativeAge(officialResetAt) || "0s",
+      })
+    : t("tiboOfficialNoHistory");
+
+  // Part 2: Unannounced off-cycle (non-7-day interval) silent reset inferred from quota
+  const lastInferred = tibo?.last_inferred_reset || tibo?.inferred_reset;
+  const silentHeadline = lastInferred?.detected_at
+    ? t("tiboSilentLastResetProse", {
+        time: formatShortDateTime(lastInferred.detected_at),
+        age: formatRelativeAge(lastInferred.detected_at) || "0s",
+      })
+    : t("tiboSilentNoHistory");
+  const silentSub = lastInferred?.detected_at
+    ? t("tiboSilentLastResetDetail", {
+        account: lastInferred.account_label || lastInferred.account_id,
+        hours: lastInferred.hours_before_normal_reset,
+        prev: lastInferred.prev_weekly_remaining_percent,
+        curr: lastInferred.curr_weekly_remaining_percent,
+      })
+    : t("tiboSilentNoHistoryHint");
 
   return `<div class="tibo-insight-card">
     <div class="tibo-insight-row">
@@ -1477,14 +1878,20 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
     </div>
     <div class="tibo-insight-grid">
       <div class="tibo-insight-stat">
-        <span class="tibo-insight-k">${escapeHtml(t("tiboLastResetLabel"))}</span>
-        <span class="tibo-insight-val mono tabular">${escapeHtml(lastText)}</span>
-        ${tibo?.last_reset_url ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(tibo.last_reset_url)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>` : ""}
+        <span class="tibo-insight-k">${escapeHtml(t("tiboPartOfficialLabel"))}</span>
+        <span class="tibo-insight-val mono tabular">${escapeHtml(planVal)}</span>
+        ${planSub ? `<span class="tibo-insight-sub">${escapeHtml(planSub)}</span>` : ""}
+        <span class="tibo-insight-sub">${escapeHtml(officialHistoryLine)}</span>
+        ${
+          planUrl || officialResetUrl
+            ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(planUrl || officialResetUrl || "")}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>`
+            : ""
+        }
       </div>
       <div class="tibo-insight-stat">
-        <span class="tibo-insight-k">${escapeHtml(t("tiboNextPredictLabel"))}</span>
-        <span class="tibo-insight-val mono tabular">${escapeHtml(nextText)}</span>
-        ${basisText ? `<span class="tibo-insight-sub">${escapeHtml(basisText)}</span>` : ""}
+        <span class="tibo-insight-k">${escapeHtml(t("tiboPartSilentLabel"))}</span>
+        <span class="tibo-insight-val">${escapeHtml(silentHeadline)}</span>
+        <span class="tibo-insight-sub">${escapeHtml(silentSub)}</span>
       </div>
     </div>
   </div>`;
@@ -2260,12 +2667,17 @@ html, body {
 .tibo-insight-k { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-subtle); }
 .tibo-insight-v { font-size: var(--fg-fs-sm); line-height: 1.5; color: var(--fg-muted); }
 .tibo-insight-grid {
-  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px;
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(195px, 1fr)); gap: 8px;
   padding-top: 7px; border-top: 1px solid var(--fg-border);
 }
-.tibo-insight-stat { display: grid; align-content: start; gap: 3px; min-width: 0; }
-.tibo-insight-val { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); overflow-wrap: anywhere; }
-.tibo-insight-sub { font-size: var(--fg-fs-xs); color: var(--fg-subtle); line-height: 1.4; }
+.tibo-insight-stat {
+  display: grid; align-content: start; gap: 4px; min-width: 0;
+  padding: 7px 8px; border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--fg-border) 78%, transparent);
+  background: color-mix(in srgb, var(--fg-surface-2) 45%, transparent);
+}
+.tibo-insight-val { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); line-height: 1.45; overflow-wrap: anywhere; }
+.tibo-insight-sub { font-size: var(--fg-fs-xs); color: var(--fg-subtle); line-height: 1.45; }
 .tibo-link-btn {
   display: inline-flex; align-items: center; gap: 4px; width: fit-content;
   padding: 0; border: 0; background: transparent; color: var(--fg-accent);
@@ -2297,4 +2709,19 @@ html, body {
 .fg-confirm-close:hover { background: var(--fg-surface-2); color: var(--fg-text); }
 .fg-confirm-msg { margin: 0; font-size: 12px; line-height: 1.55; color: var(--fg-muted); overflow-wrap: anywhere; }
 .fg-confirm-foot { display: flex; justify-content: flex-end; gap: 7px; padding-top: 4px; }
+.codex-acc-compact-quota {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+  padding: 6px 9px; border-radius: var(--fg-radius-sm);
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
+  font-size: var(--fg-fs-xs); color: var(--fg-muted);
+}
+.codex-acc-q-item { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap; }
+.codex-acc-q-k { color: var(--fg-subtle); font-weight: var(--fg-w-medium); text-transform: uppercase; }
+.codex-acc-q-v { font-weight: var(--fg-w-semibold); color: var(--fg-text); }
+.codex-acc-q-v.is-ok { color: var(--fg-ok); }
+.codex-acc-q-v.is-warn { color: var(--fg-warn); }
+.codex-acc-q-v.is-err { color: var(--fg-err); }
+.codex-acc-q-cd { color: var(--fg-subtle); }
+.codex-acc-q-sep { color: var(--fg-border-strong); }
+.codex-quota-jump { height: 24px; padding: 0 9px; font-size: var(--fg-fs-xs); }
 `;
