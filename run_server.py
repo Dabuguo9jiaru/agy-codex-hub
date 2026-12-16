@@ -17,7 +17,8 @@ from codex_mcp import CodexAppServerClient, __version__
 from codex_mcp.agy_bridge import AgyBridge, RestartRelease
 from codex_mcp.agy_sessions import resolve_session_titles
 from codex_mcp.agy_tools import TOOLS as AGY_TOOLS, call_tool as call_agy_tool
-from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, validate_session_key
+from codex_mcp.client import DEFAULT_IMAGE_VARIANTS
+from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, REASONING_EFFORTS, validate_session_key
 from codex_mcp.routing import EXECUTION_TRACKS, get_routing_policy
 from codex_mcp.tool_registry import (
     AGY_INTERNAL_TOOLS,
@@ -103,7 +104,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "enum": list(REASONING_EFFORTS),
                     "description": "Optional reasoning effort level.",
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for multi-turn follow-up."},
@@ -133,7 +134,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "model": {"type": "string", "description": "Optional Codex model id."},
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "enum": list(REASONING_EFFORTS),
                     "description": "Optional reasoning effort level.",
                 },
                 "sandbox": {
@@ -184,7 +185,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "model": {"type": "string"},
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "enum": list(REASONING_EFFORTS),
                 },
                 "sandbox": {
                     "type": "string",
@@ -241,7 +242,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "model": {"type": "string", "description": "Optional Codex model id. Defaults to the user's review model or primary model."},
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "enum": list(REASONING_EFFORTS),
                     "description": "Reasoning effort tuned to task difficulty (e.g. low/medium for medium tasks, medium/high for complex tasks).",
                 },
                 "review_round": {"type": "integer", "minimum": 1, "maximum": 2, "default": 1, "description": "Review round number (1 or 2; max 2 rounds)."},
@@ -268,12 +269,12 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
                 "output_dir": {"type": "string", "default": "images", "description": "Relative output directory inside cwd."},
                 "session_key": {"type": "string"},
-                "variants": {"type": "integer", "minimum": 1, "maximum": 4, "default": 2},
+                "variants": {"type": "integer", "minimum": 1, "maximum": 4, "default": DEFAULT_IMAGE_VARIANTS},
                 "purpose": {"type": "string", "enum": ["reference", "illustration"], "default": "illustration"},
                 "model": {"type": "string"},
                 "reasoning_effort": {
                     "type": "string",
-                    "enum": ["low", "medium", "high", "xhigh", "max", "ultra"],
+                    "enum": list(REASONING_EFFORTS),
                 },
                 "allow_high_cost_model": {"type": "boolean", "default": False},
                 "timeout_sec": {"type": "number", "minimum": 10, "maximum": 3600, "default": 600},
@@ -700,43 +701,115 @@ def _write_stdout(message: dict[str, Any]) -> None:
 
 
 def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
-    encoded = json.dumps(data, ensure_ascii=False).encode("utf-8")
-    if len(encoded) <= MAX_STRUCTURED_BYTES:
+    def size(value: Any) -> int:
+        return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+    if size(data) <= MAX_STRUCTURED_BYTES:
         return data
-    def bound_fields(record: dict[str, Any]) -> dict[str, Any]:
-        bounded = dict(record)
-        for field, limit in (("text", 8000), ("diff_stat", 4000)):
-            value = record.get(field)
-            if isinstance(value, str) and len(value) > limit:
-                bounded[field] = value[:limit] + "\n...[truncated for UI]"
+
+    controls = {
+        "job_id", "status", "tool", "result", "quota_disposition", "agy_quota_disposition",
+        "decision", "decision_id", "revision", "state", "resumed_job_id", "action_required",
+    }
+    marker = "structured_content_truncated"
+    suffix = "\n...[truncated for UI]"
+    nested_list_caps = {"changed_files": 40, "steps": 40}
+
+    def trim(value: Any, limit: int, key: str = "") -> Any:
+        if isinstance(value, dict):
+            return {k: trim(v, limit, k) for k, v in value.items()}
+        if isinstance(value, list):
+            cap_items = nested_list_caps.get(key)
+            sliced = value[:cap_items] if cap_items is not None and len(value) > cap_items else value
+            return [trim(item, limit) for item in sliced]
+        if isinstance(value, str):
+            if not limit and key in controls:
+                return value
+            cap = min(limit, 2000) if key == "diff_stat" else limit
+            if len(value) > cap:
+                return value[:cap - len(suffix)] + suffix if cap else ""
+        return value
+
+    bounded = trim(data, 4000)
+    bounded[marker] = True
+    excess = size(bounded) - MAX_STRUCTURED_BYTES
+    if excess <= 0:
         return bounded
 
-    bounded = bound_fields(data)
-    if isinstance(data.get("result"), dict):
-        bounded["result"] = bound_fields(data["result"])
-        if len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) > MAX_STRUCTURED_BYTES:
-            # A long prompt or review field can also make a polled result oversized.
-            # The complete payload remains available in the tool's text content.
-            fields = sorted(
-                (
-                    (len(json.dumps(value, ensure_ascii=False).encode("utf-8")), record, key)
-                    for record in (bounded, bounded["result"])
-                    for key, value in record.items()
-                    if key not in {"job_id", "status", "tool", "result"}
-                ),
-                key=lambda field: field[0],
-                reverse=True,
-            )
-            bounded["structured_content_truncated"] = True
-            for _, record, key in fields:
-                record.pop(key)
-                if len(json.dumps(bounded, ensure_ascii=False).encode("utf-8")) <= MAX_STRUCTURED_BYTES:
+    # A list always outweighs its descendants. If it cannot absorb the
+    # excess, none of its items will remain for the next pass.
+    lists: list[tuple[int, list[Any]]] = []
+
+    def collect_lists(value: Any) -> None:
+        if isinstance(value, list) and value:
+            lists.append((size(value), value))
+        elif isinstance(value, dict):
+            for child in value.values():
+                collect_lists(child)
+
+    collect_lists(bounded)
+    for cost, items in sorted(lists, key=lambda pair: pair[0], reverse=True):
+        budget = cost - excess
+        if budget < 2:  # Even [] needs two bytes.
+            items.clear()
+            excess -= cost - 2
+            continue
+        # Keep the longest prefix that fits, in particular the newest history.
+        lo, hi = 0, len(items)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if size(items[:mid]) <= budget:
+                lo = mid
+            else:
+                hi = mid - 1
+        del items[lo:]
+        return bounded
+
+    for limit in (512, 0):
+        bounded = trim(bounded, limit)
+        if size(bounded) <= MAX_STRUCTURED_BYTES:
+            return bounded
+
+    # Keys and fixed-size metadata alone can overflow. Collapse payload
+    # objects first, keeping control fields even inside a polled result.
+    def compact(record: dict[str, Any], *, controls_only: bool) -> dict[str, Any]:
+        out = {}
+        for key, value in record.items():
+            if controls_only and key not in controls:
+                continue
+            if isinstance(value, dict):
+                value = compact(value, controls_only=controls_only) if key in controls else {}
+            out[key] = value
+        return out
+
+    bounded = compact(bounded, controls_only=False)
+    if size(bounded) <= MAX_STRUCTURED_BYTES:
+        return bounded
+    core = compact(bounded, controls_only=True)
+    core[marker] = True
+    if size(core) > MAX_STRUCTURED_BYTES:
+        # Pathological nesting of control objects can itself exceed the cap.
+        for key in sorted(core, key=lambda key: size(core[key]), reverse=True):
+            if isinstance(core[key], dict):
+                core[key] = {}
+                if size(core) <= MAX_STRUCTURED_BYTES:
                     break
-    return bounded
+    return core
 
 
 def _quota_choice_directive(disposition: dict[str, Any]) -> str:
     action = disposition.get("action_required")
+    if action == "handback_local":
+        wrapup = disposition.get("wrapup")
+        if not isinstance(wrapup, dict):
+            return ""
+        owner = wrapup.get("owner") or "antigravity"
+        summary = " ".join(str(wrapup.get("summary") or "").split())
+        summary_note = f" Wrap-up summary ({owner}): {summary}" if summary else ""
+        return (
+            f"\nTask handed back to Antigravity.{summary_note} "
+            "First inspect git status/diff and confirm wrap-up of Codex's completed work before continuing remaining tasks locally."
+        )
     if action == "wait_for_reset":
         wait_sec = disposition.get("resume_wait_sec")
         resets_iso = disposition.get("resets_at_iso") or "unknown"
@@ -1136,7 +1209,7 @@ def _call_tool(
             timeout_sec=_optional_timeout(args, 3600),
         )
     if name == "codex_generate_image":
-        raw_variants = args.get("variants", 2)
+        raw_variants = args.get("variants", DEFAULT_IMAGE_VARIANTS)
         if isinstance(raw_variants, bool) or not isinstance(raw_variants, int):
             raise ValueError("Parameter 'variants' must be an integer between 1 and 4.")
         return client.generate_image(
@@ -1181,8 +1254,13 @@ def _call_tool(
                     client.adopt_session_override(adopt_key, session_key)
                     if adopt_key else client.get_prefs(session_key=session_key)
                 )
+                quota_unavailable = client.is_codex_quota_known_unavailable(prefs)
                 if enable_codex is not None:
-                    prefs = client.set_prefs({"codex_enabled": enable_codex}, session_key=session_key)
+                    if enable_codex is True and quota_unavailable:
+                        if prefs.get("codex_enabled"):
+                            prefs = client.set_prefs({"codex_enabled": False}, session_key=session_key)
+                    else:
+                        prefs = client.set_prefs({"codex_enabled": enable_codex}, session_key=session_key)
                 _record_sidebar_binding(client, session_key)
                 binding_mode = "explicit"
                 session_only = True
@@ -1192,6 +1270,7 @@ def _call_tool(
                 if has_enable_codex:
                     raise ValueError("enable_codex requires session_key.")
                 prefs = client.get_prefs()
+                quota_unavailable = client.is_codex_quota_known_unavailable(prefs)
                 session_only = prefs.get("sidebar_default_view") != "all"
                 binding_mode = "unbound"
             snapshot = _sidebar_telemetry(
@@ -1203,7 +1282,9 @@ def _call_tool(
                 "prefs": {**prefs, "routing_policy": get_routing_policy()},
                 "account_pool": client.get_accounts_status(),
             }
-            if enable_codex is True:
+            if quota_unavailable:
+                result["codex_quota_unavailable"] = True
+            if enable_codex is True and not quota_unavailable:
                 result["codex_activated"] = True
             guard = (snapshot.get("quota") or {}).get("quota_guard")
             disposition = client.agy_quota_disposition(session_key, prefs=prefs, guard=guard)
@@ -1286,16 +1367,17 @@ def _call_tool(
             return client.switch_to_best_account(force=force_flag, require_auth=True, manual_pin=True)
         return client.switch_account(acc_id, force=force_flag, require_auth=True, manual_pin=True)
     if name == "codex_app_accounts_remove":
-        acc_id = str(args.get("account_id") or "")
-        has_enabled = "enabled" in args and args["enabled"] is not None
-        has_priority = "priority" in args and args["priority"] is not None
-        if has_enabled or has_priority:
-            return client.update_account_config(
-                acc_id,
-                enabled=bool(_optional_bool(args, "enabled")) if has_enabled else None,
-                priority=args.get("priority") if has_priority else None,
-            )
-        return client.remove_account(acc_id)
+        unknown = args.keys() - {"account_id", "enabled", "priority"}
+        if unknown:
+            raise ValueError(f"Unknown account parameters: {', '.join(sorted(unknown))}")
+        acc_id = _require_str(args, "account_id")
+        if args.keys() == {"account_id"}:
+            return client.remove_account(acc_id)
+        enabled = _optional_bool(args, "enabled") if "enabled" in args else None
+        priority = args.get("priority")
+        if "priority" in args and (type(priority) is not int or not 1 <= priority <= 99):
+            raise ValueError("priority must be an integer between 1 and 99.")
+        return client.update_account_config(acc_id, enabled=enabled, priority=priority)
     if name == "codex_app_get_prefs":
         return {**client.get_prefs(session_key=_optional_session_key(args)), "routing_policy": get_routing_policy()}
     if name == "codex_app_set_prefs":
@@ -1393,6 +1475,8 @@ def handle_message(
                     agy_bridge.finish_restart(release, go=False)
                     return {"isError": True, "content": [{"type": "text", "text": "AGY restart could not be delivered."}]}
                 restart_releases.append(release)
+            if "structuredContent" in result:
+                result["structuredContent"] = _bound_structured_content(result["structuredContent"])
             return result
         args = params.get("arguments") or {}
         if not isinstance(args, dict):
@@ -1461,7 +1545,7 @@ def handle_message(
                     structured["agy_quota_disposition"] = agy_disp
                     extra_sections.append(_format_quota_disposition(agy_disp))
             if structured:
-                result["structuredContent"] = structured
+                result["structuredContent"] = _bound_structured_content(structured)
             if extra_sections:
                 result["content"][0]["text"] += "\n\n" + "\n\n".join(extra_sections)
             return result

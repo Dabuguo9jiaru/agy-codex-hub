@@ -7,11 +7,13 @@ import { renderLightMarkdown } from "./markdown.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import { formatPublicToolName, isCodexAskTool, MCP_TOOLS } from "./tool-names.js";
 import {
+  APP_VERSION,
   applyThemeFromContext,
   clampQuotaRaw,
   CODEX_MARK_SVG,
   confirmDialog,
   copyWithFeedback,
+  DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
   escapeHtml,
   extractStructuredPayload,
@@ -27,8 +29,12 @@ import {
   installInFlightToolQueue,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
+  shouldAutoRefreshQuota,
   normalizeExhaustedBehavior,
   normalizeResetCreditPolicy,
+  normalizeTelemetrySnapshot,
+  normalizeWrapupOwner,
+  normalizeWrapupReservePct,
   openExternalLink,
   openFileInAuxPane,
   pulseReloaded,
@@ -231,6 +237,10 @@ body { padding: clamp(10px, 2vw, 20px); }
   transition: opacity 150ms ease, transform 150ms cubic-bezier(.22,1,.36,1);
 }
 .chart-col:hover .chart-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
+.chart-col:first-child .chart-tooltip { left: 0; transform: translateY(4px); }
+.chart-col:first-child:hover .chart-tooltip { transform: translateY(0); }
+.chart-col:last-child .chart-tooltip { left: auto; right: 0; transform: translateY(4px); }
+.chart-col:last-child:hover .chart-tooltip { transform: translateY(0); }
 
 .model-row { display: grid; gap: 6px; }
 .model-row + .model-row { border-top: 1px solid var(--fg-border); padding-top: 10px; }
@@ -514,7 +524,7 @@ type Tab = "overview" | "accounts" | "orchestration" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
 type ChartMetric = "calls" | "tokens";
 
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const DEFAULT_EFFORTS: string[] = [...DEFAULT_REASONING_EFFORTS];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
@@ -534,6 +544,8 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   sidebar_default_view: "all",
   quota_guard_5h_min_remaining_percent: 5,
   quota_exhausted_behavior: "auto_handback",
+  handback_wrapup_owner: "antigravity",
+  codex_wrapup_reserve_percent: 3,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
   account_proactive_earliest_reset: false,
@@ -589,6 +601,8 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
     quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
+    handback_wrapup_owner: normalizeWrapupOwner(src.handback_wrapup_owner),
+    codex_wrapup_reserve_percent: normalizeWrapupReservePct(src.codex_wrapup_reserve_percent),
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
@@ -662,10 +676,10 @@ let prefsLoadFailed = false;
 
 const domSig = new Map<string, string>();
 const activeClocks = new Map<string, number>();
-let orbInstance: ParticleOrb | null = null;
+let orbInstance = null as ParticleOrb | null;
 let activeOrbPhase: OrbState = "idle";
 
-const app = new App({ name: "AGY-Codex Hub", version: "2.5.0" }, {});
+const app = new App({ name: "AGY-Codex Hub", version: APP_VERSION }, {});
 installInFlightToolQueue(app, 3);
 const agyCtrl = new AgyAccountsController({
   app,
@@ -692,8 +706,10 @@ function setHtmlIfChanged(id: string, sig: string, html: string): void {
 function phaseColor(phase: OrbState): string {
   switch (phase) {
     case "coding":
+    case "handed_back":
       return "var(--fg-info)";
     case "executing":
+    case "waiting_reset":
       return "var(--fg-warn)";
     case "completed":
       return "var(--fg-ok)";
@@ -719,6 +735,10 @@ function phaseBadgeLabel(phase: OrbState): string {
       return t("phaseExecuting");
     case "completed":
       return t("phaseCompleted");
+    case "handed_back":
+      return t("phaseHandedBack");
+    case "waiting_reset":
+      return t("phaseWaitingReset");
     case "failed":
       return t("phaseFailed");
     default:
@@ -738,6 +758,10 @@ function phaseTitle(phase: OrbState, elapsed: string): string {
       return t("orbExecuting", { time: elapsed });
     case "completed":
       return t("orbCompleted");
+    case "handed_back":
+      return t("orbHandedBack");
+    case "waiting_reset":
+      return t("orbWaitingReset");
     case "failed":
       return t("orbFailed");
     default:
@@ -1230,6 +1254,10 @@ function syncOrchDraftFromDom(): void {
     if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
     if (nt !== undefined) draftPrefs.orchestration_note = nt;
   }
+  const wr = (document.getElementById("d-wrapup-reserve") as HTMLInputElement | null)?.value;
+  if (wr !== undefined && wr !== "" && Number.isFinite(Number(wr))) {
+    draftPrefs.codex_wrapup_reserve_percent = normalizeWrapupReservePct(wr);
+  }
   const chk = document.getElementById("d-auto-credit-chk") as HTMLInputElement | null;
   if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
   const vr = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value;
@@ -1259,6 +1287,16 @@ function isOrchLeftDirty(): boolean {
   if ((draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session")) return true;
   if (draftPrefs.delegation_strategy !== prefsData.delegation_strategy) return true;
   if ((draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback")) return true;
+  const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
+  if (draftWrapupOwner !== savedWrapupOwner) return true;
+  if (
+    draftWrapupOwner === "codex" &&
+    normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent) !==
+      normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent)
+  ) {
+    return true;
+  }
   if (draftPrefs.mode !== prefsData.mode) return true;
   if (draftPrefs.mode === "manual") {
     return (
@@ -1384,7 +1422,15 @@ function renderOrchestration(): void {
     prefsLoaded && (draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session");
   const stratDirty = prefsLoaded && draftPrefs.delegation_strategy !== prefsData.delegation_strategy;
   const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
-  const exhaustedDirty = prefsLoaded && exhaustedVal !== savedExhaustedVal;
+  const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+  const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
+  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
+  const savedWrapupReservePct = normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent);
+  const exhaustedDirty =
+    prefsLoaded &&
+    (exhaustedVal !== savedExhaustedVal ||
+      wrapupOwner !== savedWrapupOwner ||
+      (wrapupOwner === "codex" && wrapupReservePct !== savedWrapupReservePct));
   const exhaustedDesc =
     exhaustedVal === "ask_user"
       ? t("sbExhaustedAskUserDesc")
@@ -1440,6 +1486,20 @@ function renderOrchestration(): void {
         <button type="button" class="orch-seg-btn ${exhaustedVal === "ask_user" ? "is-active" : ""}" data-orch-exhausted="ask_user">${activeMark(exhaustedVal === "ask_user")}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span></button>
       </div>
       <p class="orch-desc">${escapeHtml(exhaustedDesc)}</p>
+      <div class="orch-subhead" style="margin-top:6px;">${escapeHtml(t("sbWrapupSectionTitle"))}</div>
+      <div class="orch-seg" role="group" aria-label="${escapeHtml(t("sbWrapupSectionTitle"))}">
+        <button type="button" class="orch-seg-btn ${wrapupOwner === "antigravity" ? "is-active" : ""}" data-orch-wrapup="antigravity">${activeMark(wrapupOwner === "antigravity")}<span>${escapeHtml(t("sbWrapupOwnerAgy"))}</span></button>
+        <button type="button" class="orch-seg-btn ${wrapupOwner === "codex" ? "is-active" : ""}" data-orch-wrapup="codex">${activeMark(wrapupOwner === "codex")}<span>${escapeHtml(t("sbWrapupOwnerCodex"))}</span></button>
+      </div>
+      ${
+        wrapupOwner === "codex"
+          ? `<div style="display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap;">
+              <label for="d-wrapup-reserve" style="font-size:var(--fg-fs-xs);color:var(--fg-muted);">${escapeHtml(t("sbWrapupReserveLabel"))}</label>
+              <input id="d-wrapup-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${escapeHtml(String(wrapupReservePct))}" style="width:84px;height:28px;" />
+            </div>`
+          : ""
+      }
+      <p class="orch-desc">${escapeHtml(wrapupOwner === "codex" ? t("sbWrapupOwnerCodexDesc", { pct: wrapupReservePct }) : t("sbWrapupOwnerAgyDesc"))}</p>
     </div>
   </div>`;
 
@@ -1882,9 +1942,10 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const scopedActive = overviewSessionFilter
     ? active_calls.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
     : active_calls;
+  const historyEntries = Array.isArray(snap.history) ? snap.history : [];
   const scopedHistory = overviewSessionFilter
-    ? snap.history.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
-    : snap.history;
+    ? historyEntries.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
+    : historyEntries;
   const primary = scopedActive[0];
   const rawLastHistory = scopedHistory[0];
   const lastHistory =
@@ -1976,7 +2037,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   }
 
   if (chipEl) {
-    if (primary) {
+    if (primary || phase === "handed_back" || phase === "waiting_reset") {
       chipEl.hidden = false;
       chipEl.textContent = phaseBadgeLabel(phase);
       chipEl.style.color = tone;
@@ -2178,13 +2239,13 @@ function renderOverview(): void {
 }
 
 function getFilteredHistory(): TelemetryRecord[] {
-  if (!snapshot) return [];
+  if (!snapshot || !Array.isArray(snapshot.history)) return [];
   const q = searchQuery.trim().toLowerCase();
   return snapshot.history.filter((rec) => {
     if (modelFilter && rec.model !== modelFilter) return false;
     if (typeFilter === "task" && !rec.tool.includes("task")) return false;
     if (typeFilter === "ask" && !isCodexAskTool(rec.tool)) return false;
-    if (typeFilter === "failed" && rec.status === "completed") return false;
+    if (typeFilter === "failed" && rec.status !== "failed") return false;
     if (typeFilter === "files" && !(rec.changed_files && rec.changed_files.length)) return false;
     if (!q) return true;
     const hay = [
@@ -2287,9 +2348,10 @@ function scheduleHistoryPageSync(): void {
 
 function renderTimeline(): void {
   if (!snapshot) return;
+  const historyEntries = Array.isArray(snapshot.history) ? snapshot.history : [];
   const select = document.getElementById("history-model") as HTMLSelectElement | null;
   if (select) {
-    const models = [...new Set(snapshot.history.map((r) => r.model).filter(Boolean))].sort();
+    const models = [...new Set(historyEntries.map((r) => r.model).filter(Boolean))].sort();
     const currentOpts =
       `<option value="">${escapeHtml(t("allModels"))}</option>` +
       models
@@ -2306,7 +2368,7 @@ function renderTimeline(): void {
   const pageItems = filtered.slice(startIdx, startIdx + historyPageSize);
 
   const countEl = document.getElementById("history-count");
-  if (countEl) countEl.textContent = t("timelineCount", { shown: filtered.length, total: snapshot.history.length });
+  if (countEl) countEl.textContent = t("timelineCount", { shown: filtered.length, total: historyEntries.length });
 
   const emptyEl = document.getElementById("history-empty");
   if (emptyEl) emptyEl.hidden = filtered.length > 0;
@@ -2325,13 +2387,31 @@ function renderTimeline(): void {
     pageItems
       .map((rec) => {
         const open = expandedCallIds.has(rec.call_id);
-        const ok = rec.status === "completed";
+        const isCompleted = rec.status === "completed";
+        const isHandback = rec.status === "handed_back";
+        const isWaiting = rec.status === "waiting_reset";
+        const pillCls = isCompleted ? "pill-ok" : isHandback ? "pill-info" : isWaiting ? "pill-run" : "pill-err";
+        const stateTag = isHandback
+          ? `<span class="pill pill-info">${escapeHtml(t("phaseHandedBack"))}</span>`
+          : isWaiting
+            ? `<span class="pill pill-run">${escapeHtml(t("phaseWaitingReset"))}</span>`
+            : "";
+        const statusDetailHtml = isHandback
+          ? rec.wrapup_summary
+            ? `<div class="notice">${escapeHtml(rec.wrapup_owner === "codex" ? t("sbWrapupCardTitleCodex") : t("sbWrapupCardTitleAgy"))}：${escapeHtml(rec.wrapup_summary)}</div>`
+            : ""
+          : isWaiting
+            ? `<div class="notice">${escapeHtml(t("sbWaitingResetCardTitle"))}${rec.resets_at_iso ? ` · ${escapeHtml(rec.resets_at_iso)}` : ""}</div>`
+            : rec.error
+              ? `<div class="error">${escapeHtml(rec.error)}</div>`
+              : "";
         return `
         <details class="hist-row" data-call-id="${escapeHtml(rec.call_id)}" ${open ? "open" : ""}>
           <summary>
             <div class="call-head">
               <div class="controls">
-                <span class="pill ${ok ? "pill-ok" : "pill-err"}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
+                <span class="pill ${pillCls}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
+                ${stateTag}
                 ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
@@ -2348,7 +2428,7 @@ function renderTimeline(): void {
             ${rec.changed_files?.length ? renderFileChips(rec.changed_files) : ""}
             ${rec.summary_preview ? renderLightMarkdown(rec.summary_preview) : ""}
             ${rec.diff_stat ? renderColorizedDiff(rec.diff_stat) : ""}
-            ${rec.error ? `<div class="error">${escapeHtml(rec.error)}</div>` : ""}
+            ${statusDetailHtml}
             <div class="tokens">${renderTokenBreakdown(rec.token_usage)}</div>
             <div class="controls">
               ${rec.prompt_preview ? `<button type="button" class="btn btn-subtle" data-copy-prompt="${escapeHtml(rec.call_id)}">${ICONS.copy}<span>${escapeHtml(t("copyPrompt"))}</span></button>` : ""}
@@ -2568,8 +2648,9 @@ async function fetchTelemetry(): Promise<void> {
   try {
     const prevActiveCount = snapshot?.active_calls?.length ?? 0;
     const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: { limit: 120 } });
-    const data = extractStructuredPayload<TelemetrySnapshot>(res);
-    if (data) {
+    const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
+    if (rawData) {
+      const data = normalizeTelemetrySnapshot(rawData);
       snapshot = data;
       setError("");
       renderOverview();
@@ -2877,13 +2958,18 @@ root.addEventListener("click", async (event) => {
         name: MCP_TOOLS.CODEX_APP_ACCOUNTS_IMPORT,
         arguments: { cancel_login: true },
       });
-      const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
-      if (data?.pool) {
-        accountPoolReqSeq += 1;
-        accountPoolData = data.pool;
-        syncDashboardLoginPolling(data.pool);
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) {
+          accountPoolReqSeq += 1;
+          accountPoolData = data.pool;
+          syncDashboardLoginPolling(data.pool);
+        }
+        showToast(t("accLoginCancelledToast"));
       }
-      showToast(t("accLoginCancelledToast"));
     } catch (err) {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
     } finally {
@@ -3158,7 +3244,11 @@ root.addEventListener("click", async (event) => {
     accountsSubTab = "codex";
     renderShell();
     renderDashboardCodexAccounts();
-    void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
+    } else {
+      void fetchDashboardAccountPool();
+    }
     return;
   }
   if (button.id === "dash-agy-alert-open") {
@@ -3201,11 +3291,17 @@ root.addEventListener("click", async (event) => {
     if (activeTab === "accounts") {
       if (accountsSubTab === "agy") void agyCtrl.fetchOverview(false);
       else {
-        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
+        if (shouldAutoRefreshQuota(quotaData)) {
+          void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
+        } else {
+          void fetchDashboardAccountPool();
+        }
       }
     }
     if (activeTab === "overview") {
-      void fetchQuota(isQuotaResetPassed(quotaData));
+      if (shouldAutoRefreshQuota(quotaData)) {
+        void fetchQuota(isQuotaResetPassed(quotaData));
+      }
     }
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
     if (activeTab === "orchestration") {
@@ -3222,6 +3318,8 @@ root.addEventListener("click", async (event) => {
     draftPrefs.sidebar_default_view = prefsData.sidebar_default_view;
     draftPrefs.delegation_strategy = prefsData.delegation_strategy;
     draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
+    draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
+    draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
     draftPrefs.mode = prefsData.mode;
     draftPrefs.manual_model = prefsData.manual_model;
     draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
@@ -3255,6 +3353,12 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.orchExhausted) {
     syncOrchDraftFromDom();
     draftPrefs.quota_exhausted_behavior = normalizeExhaustedBehavior(button.dataset.orchExhausted);
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.orchWrapup) {
+    syncOrchDraftFromDom();
+    draftPrefs.handback_wrapup_owner = normalizeWrapupOwner(button.dataset.orchWrapup);
     renderOrchestration();
     return;
   }
@@ -3343,9 +3447,12 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "d-save-model-prefs") {
     if (prefsLoading || prefsLoadFailed) return;
+    syncOrchDraftFromDom();
     const sidebarView = draftPrefs.sidebar_default_view === "session" ? "session" : "all";
     const enabledVal = draftPrefs.codex_enabled === true;
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
+    const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+    const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
@@ -3354,6 +3461,8 @@ root.addEventListener("click", async (event) => {
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
         quota_exhausted_behavior: exhaustedBehavior,
+        handback_wrapup_owner: wrapupOwner,
+        codex_wrapup_reserve_percent: wrapupReserve,
         mode: "manual",
         manual_model: m,
         manual_reasoning_effort: e,
@@ -3371,6 +3480,8 @@ root.addEventListener("click", async (event) => {
         sidebar_default_view: sidebarView,
         delegation_strategy: draftPrefs.delegation_strategy,
         quota_exhausted_behavior: exhaustedBehavior,
+        handback_wrapup_owner: wrapupOwner,
+        codex_wrapup_reserve_percent: wrapupReserve,
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
@@ -3566,12 +3677,26 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.closeThread) {
-    await app.callServerTool({
-      name: MCP_TOOLS.CODEX_APP_THREADS,
-      arguments: { action: "close", thread_id: button.dataset.closeThread },
-    });
-    showToast(t("closedThreadToast"));
-    await fetchSystem();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_THREADS,
+        arguments: { action: "close", thread_id: button.dataset.closeThread },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ closed?: boolean }>(res);
+        if (payload?.closed === false) {
+          showToast(t("refreshFailed"), true);
+        } else {
+          showToast(t("closedThreadToast"));
+        }
+      }
+      await fetchSystem();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"), true);
+    }
     return;
   }
   if (button.dataset.copyThread) {
@@ -3580,7 +3705,7 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.copyPrompt && snapshot) {
-    const rec = snapshot.history.find((r) => r.call_id === button.dataset.copyPrompt);
+    const rec = (snapshot.history || []).find((r) => r.call_id === button.dataset.copyPrompt);
     if (rec?.prompt_preview) {
       await copyWithFeedback(rec.prompt_preview, "Prompt");
       flashCopyButton(button);
@@ -3589,7 +3714,7 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.file) {
     const row = button.closest<HTMLElement>("[data-call-id]");
-    const rec = snapshot?.history.find((r) => r.call_id === row?.dataset.callId);
+    const rec = (snapshot?.history || []).find((r) => r.call_id === row?.dataset.callId);
     await openFileInAuxPane(app, rec?.cwd || "", button.dataset.file);
   }
 });
@@ -3629,7 +3754,9 @@ function scheduleDashTelemetryPoll(): void {
 
 const dashQuotaPollTimer = window.setInterval(() => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
-    void fetchQuota(isQuotaResetPassed(quotaData));
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData));
+    }
     setHtmlIfChanged("overview-quota", quotaCardRenderKey(), renderQuotaCard());
     if (activeTab === "accounts" && accountsSubTab === "codex") {
       renderDashboardCodexAccounts();
@@ -3660,9 +3787,13 @@ scheduleDashTelemetryPoll();
 document.addEventListener("visibilitychange", () => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
     void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
-    void fetchQuota(isQuotaResetPassed(quotaData)).then(() => {
-      if (activeTab === "accounts") void fetchDashboardAccountPool();
-    });
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => {
+        if (activeTab === "accounts") void fetchDashboardAccountPool();
+      });
+    } else if (activeTab === "accounts") {
+      void fetchDashboardAccountPool();
+    }
     void agyCtrl.fetchOverview(true);
     agyCtrl.syncPolling();
   } else {
@@ -3675,8 +3806,9 @@ document.addEventListener("visibilitychange", () => {
 });
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<TelemetrySnapshot & { account_pool?: AccountPoolPayload | null }>(result);
-  if (data) {
+  const rawData = extractStructuredPayload<TelemetrySnapshot & { account_pool?: AccountPoolPayload | null }>(result);
+  if (rawData) {
+    const data = normalizeTelemetrySnapshot(rawData);
     snapshot = data;
     if (data.account_pool) {
       const prevPoolAcc = accountPoolData?.active_account_id || null;

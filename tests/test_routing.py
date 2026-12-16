@@ -639,8 +639,11 @@ class TestGitTrackMetrics(unittest.TestCase):
 class TestExecutionTrack(unittest.TestCase):
     def setUp(self):
         self.cwd = self.enterContext(TemporaryDirectory())
+        self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(Path(self.cwd) / "calls.jsonl"),
+            "CODEX_QUOTA_DECISIONS_DB": str(Path(self.cwd) / "decisions.db"),
+        }))
         self.client = CodexAppServerClient()
-        self.client.telemetry = TelemetryStore(Path(self.cwd) / "calls.jsonl")
         self.client.set_prefs({"codex_enabled": True})
         self.addCleanup(self.client.shutdown)
 

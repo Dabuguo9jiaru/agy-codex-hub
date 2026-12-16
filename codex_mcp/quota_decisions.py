@@ -62,6 +62,7 @@ CREATE TABLE IF NOT EXISTS quota_decisions (
     agy_exhausted INTEGER NOT NULL DEFAULT 0,
     resume_spec_json TEXT,
     auto_resume INTEGER NOT NULL DEFAULT 0,
+    resume_active INTEGER NOT NULL DEFAULT 0,
     choice TEXT,
     resolved_by TEXT,
     resumed_job_id TEXT,
@@ -187,6 +188,9 @@ class QuotaDecisionStore:
     def _ensure_schema(self) -> None:
         with self._lock, self._connect(immediate=True) as conn:
             conn.executescript(_SCHEMA_SQL)
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(quota_decisions)").fetchall()}
+            if "resume_active" not in cols:
+                conn.execute("ALTER TABLE quota_decisions ADD COLUMN resume_active INTEGER NOT NULL DEFAULT 0")
 
     def _prune_locked(self, conn: sqlite3.Connection, now: float) -> None:
         cutoff = now - _TERMINAL_TTL_SEC
@@ -194,6 +198,7 @@ class QuotaDecisionStore:
             """
             DELETE FROM quota_decisions
             WHERE state IN ('resolved', 'cancelled', 'superseded', 'action_failed', 'ready_to_resume')
+              AND resume_active = 0
               AND updated_at < ?
             """,
             (cutoff,),
@@ -204,6 +209,7 @@ class QuotaDecisionStore:
             WHERE id IN (
                 SELECT id FROM quota_decisions
                 WHERE state IN ('resolved', 'cancelled', 'superseded')
+                  AND resume_active = 0
                 ORDER BY updated_at DESC
                 LIMIT -1 OFFSET ?
             )
@@ -314,6 +320,19 @@ class QuotaDecisionStore:
             row = conn.execute("SELECT * FROM quota_decisions WHERE id = ?", (decision_id,)).fetchone()
             return _row_to_public(row) if row is not None else None
 
+    def cancelled_decision_ids(self, decision_ids: list[str]) -> set[str]:
+        """Read only the cancellation state, without loading saved prompts or the UI page."""
+        if not decision_ids:
+            return set()
+        placeholders = ",".join("?" for _ in decision_ids)
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT id FROM quota_decisions WHERE id IN ({placeholders}) "
+                "AND (state = 'cancelled' OR choice = 'cancel_task')",
+                decision_ids,
+            )
+            return {row["id"] for row in rows}
+
     def get_resume_spec(self, decision_id: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as conn:
             row = conn.execute("SELECT resume_spec_json FROM quota_decisions WHERE id = ?", (decision_id,)).fetchone()
@@ -359,6 +378,19 @@ class QuotaDecisionStore:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_public(row) for row in rows]
 
+    def list_due_waiting_decisions(self, now_ts: float) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM quota_decisions
+                WHERE state = 'waiting_reset' AND auto_resume = 1
+                  AND (resets_at IS NULL OR resets_at <= ?)
+                ORDER BY COALESCE(resets_at, 0) ASC, created_at ASC
+                """,
+                (now_ts,),
+            )
+            return [_row_to_public(row) for row in rows]
+
     def has_waiting_decisions(self) -> bool:
         with self._lock, self._connect() as conn:
             row = conn.execute(
@@ -396,11 +428,12 @@ class QuotaDecisionStore:
                 return {"outcome": "stale", "decision": current}
 
             state = current["state"]
-            if state in TERMINAL_STATES:
+            cancelling_resumed = state == "resolved" and action == "cancel_task" and current["resumed_job_id"]
+            if state in TERMINAL_STATES and not cancelling_resumed:
                 outcome = "already_resolved" if current["choice"] == action else "conflict"
                 return {"outcome": outcome, "decision": current}
 
-            if state == "resuming":
+            if state == "resuming" or cancelling_resumed:
                 if action == "wait_for_reset":
                     return {"outcome": "already_resolved", "decision": current}
                 if action == "cancel_task":
@@ -460,7 +493,7 @@ class QuotaDecisionStore:
             cur = conn.execute(
                 """
                 UPDATE quota_decisions
-                SET state = ?, choice = ?, auto_resume = ?, resolved_by = ?,
+                SET state = ?, choice = ?, auto_resume = ?, resume_active = 0, resolved_by = ?,
                     resolution_note = ?, resolved_at = ?, updated_at = ?, revision = revision + 1
                 WHERE id = ? AND revision = ?
                 """,
@@ -508,24 +541,49 @@ class QuotaDecisionStore:
             return _row_to_public(row) if row is not None else None
 
     def mark_resumed(
-        self, decision_id: str, *, resumed_job_id: str, note: str | None = None,
+        self, decision_id: str, *, expected_revision: int, resumed_job_id: str, note: str | None = None,
     ) -> dict[str, Any] | None:
         now = time.time()
         with self._lock, self._connect(immediate=True) as conn:
             cur = conn.execute(
                 """
                 UPDATE quota_decisions
-                SET state = 'resolved', auto_resume = 0, resumed_job_id = ?,
+                SET state = 'resolved', auto_resume = 0, resume_active = 1, resumed_job_id = ?,
                     resolution_note = COALESCE(?, resolution_note),
                     resolved_at = ?, updated_at = ?, revision = revision + 1
-                WHERE id = ? AND state = 'resuming'
+                WHERE id = ? AND state = 'resuming' AND revision = ?
                 """,
-                (resumed_job_id, note, now, now, decision_id),
+                (resumed_job_id, note, now, now, decision_id, expected_revision),
             )
             if cur.rowcount != 1:
                 return None
             row = conn.execute("SELECT * FROM quota_decisions WHERE id = ?", (decision_id,)).fetchone()
             return _row_to_public(row) if row is not None else None
+
+    def mark_resume_finished(
+        self, decision_id: str, *, resumed_job_id: str | None = None,
+    ) -> bool:
+        now = time.time()
+        with self._lock, self._connect(immediate=True) as conn:
+            if resumed_job_id is not None:
+                cur = conn.execute(
+                    """
+                    UPDATE quota_decisions
+                    SET resume_active = 0, updated_at = ?
+                    WHERE id = ? AND resume_active = 1 AND resumed_job_id = ?
+                    """,
+                    (now, decision_id, resumed_job_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE quota_decisions
+                    SET resume_active = 0, updated_at = ?
+                    WHERE id = ? AND resume_active = 1
+                    """,
+                    (now, decision_id),
+                )
+            return bool(cur.rowcount)
 
     def mark_ready_to_resume(
         self, decision_id: str, *, note: str | None = None, expected_revision: int | None = None,
@@ -559,17 +617,21 @@ class QuotaDecisionStore:
             row = conn.execute("SELECT * FROM quota_decisions WHERE id = ?", (decision_id,)).fetchone()
             return _row_to_public(row) if row is not None else None
 
-    def mark_action_failed(self, decision_id: str, *, note: str) -> dict[str, Any] | None:
+    def mark_action_failed(
+        self, decision_id: str, *, note: str, expected_revision: int, resumed_job_id: str | None = None,
+    ) -> dict[str, Any] | None:
         now = time.time()
         with self._lock, self._connect(immediate=True) as conn:
             cur = conn.execute(
                 """
                 UPDATE quota_decisions
-                SET state = 'action_failed', auto_resume = 0, resolution_note = ?,
+                SET state = 'action_failed', auto_resume = 0, resume_active = 0, resolution_note = ?,
                     updated_at = ?, revision = revision + 1
-                WHERE id = ? AND state = 'resuming'
+                WHERE id = ? AND revision = ? AND (
+                    (state = 'resuming' AND ? IS NULL) OR (state = 'resolved' AND resumed_job_id = ?)
+                )
                 """,
-                (note, now, decision_id),
+                (note, now, decision_id, expected_revision, resumed_job_id, resumed_job_id),
             )
             if cur.rowcount != 1:
                 return None
@@ -610,10 +672,18 @@ class QuotaDecisionStore:
         now = time.time()
         cutoff = now - max(0.0, stale_after_sec)
         with self._lock, self._connect(immediate=True) as conn:
+            conn.execute(
+                """
+                UPDATE quota_decisions
+                SET resume_active = 0, updated_at = ?
+                WHERE resume_active = 1 AND updated_at <= ?
+                """,
+                (now, cutoff),
+            )
             cur = conn.execute(
                 """
                 UPDATE quota_decisions
-                SET state = 'ready_to_resume', auto_resume = 0,
+                SET state = 'ready_to_resume', auto_resume = 0, resume_active = 0,
                     resolution_note = COALESCE(?, resolution_note),
                     updated_at = ?, revision = revision + 1
                 WHERE state = 'resuming' AND updated_at <= ?
@@ -671,7 +741,9 @@ class QuotaDecisionStore:
                     conn.execute(
                         """
                         UPDATE quota_decisions
-                        SET session_key = ?, dedupe_key = ?, resume_spec_json = ?, updated_at = ?
+                        SET session_key = ?, dedupe_key = ?, resume_spec_json = ?, updated_at = ?,
+                            revision = revision + 1,
+                            state = CASE WHEN state = 'resuming' THEN 'waiting_reset' ELSE state END
                         WHERE id = ?
                         """,
                         (target_key, new_dedupe, new_spec_json, now, row["id"]),

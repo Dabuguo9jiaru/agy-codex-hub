@@ -1,7 +1,9 @@
+import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { renderLightMarkdown } from "./markdown.js";
 import {
+  APP_VERSION,
   applyThemeFromContext,
   bindThemeLifecycle,
   cacheHitRate,
@@ -196,7 +198,9 @@ function renderResult(result: Parameters<NonNullable<App["ontoolresult"]>>[0]): 
         : data.status === "running"
           ? "RUNNING"
           : "COMPLETED";
-  const firstText = result.content?.find((block) => block.type === "text");
+  const firstText = result.content?.find(
+    (block: { type?: string; text?: string }) => block.type === "text",
+  );
   const output = data.text || data.summary_preview || data.error || firstText?.text || "";
   resultCwd = data.cwd || lastInputArgs.cwd || "";
   resultThreadId = data.thread_id || "";
@@ -240,7 +244,7 @@ function rerenderState(): void {
   }
 }
 
-const app = new App({ name: "Codex Call Card", version: "2.0.0" }, {});
+const app = new App({ name: "AGY-Codex Card", version: APP_VERSION }, {});
 
 root.addEventListener("toggle", (event) => {
   const target = event.target as HTMLDetailsElement;

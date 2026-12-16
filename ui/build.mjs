@@ -5,8 +5,30 @@ import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, "..");
 const distDir = path.join(__dirname, "dist");
 fs.mkdirSync(distDir, { recursive: true });
+
+function verifyVersionConsistency() {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf-8"));
+  const pyprojectText = fs.readFileSync(path.join(repoRoot, "pyproject.toml"), "utf-8");
+  const projectSection = pyprojectText.split(/^\[/m).find((sec) => sec.startsWith("project]")) || "";
+  const tomlMatch = projectSection.match(/^version\s*=\s*"([^"]+)"/m);
+  const pyVerText = fs.readFileSync(path.join(repoRoot, "codex_mcp", "__version__.py"), "utf-8");
+  const sharedText = fs.readFileSync(path.join(__dirname, "src", "shared.ts"), "utf-8");
+  const pyMatch = pyVerText.match(/__version__\s*=\s*"([^"]+)"/);
+  const tsMatch = sharedText.match(/export\s+const\s+APP_VERSION\s*=\s*"([^"]+)"/);
+  const tomlVer = tomlMatch?.[1] || "";
+  const pyVer = pyMatch?.[1] || "";
+  const tsVer = tsMatch?.[1] || "";
+  if (!tomlVer || !pyVer || tomlVer !== pyVer || pkg.version !== pyVer || tsVer !== pyVer) {
+    throw new Error(
+      `Version mismatch detected: pyproject.toml="${tomlVer}", codex_mcp/__version__.py="${pyVer}", ui/package.json="${pkg.version}", ui/src/shared.ts="${tsVer}"`,
+    );
+  }
+}
+
+verifyVersionConsistency();
 
 async function buildSingleHtml(entryFile, title, outFile) {
   const res = await esbuild.build({

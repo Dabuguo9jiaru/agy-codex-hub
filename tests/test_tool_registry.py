@@ -5,12 +5,13 @@ import json
 from pathlib import Path
 import re
 import threading
+import tomllib
 from types import SimpleNamespace
 import unittest
 from unittest import mock
 
 import run_server
-from codex_mcp import agy_tools, tool_registry as registry
+from codex_mcp import __version__, agy_tools, tool_registry as registry
 from examples.hooks.inject_session_key import SESSION_KEY_TOOLS
 
 
@@ -22,6 +23,10 @@ def call(name):
 
 
 class TestToolRegistry(unittest.TestCase):
+    def test_project_version_matches_runtime(self):
+        with (ROOT / "pyproject.toml").open("rb") as project:
+            self.assertEqual(tomllib.load(project)["project"]["version"], __version__)
+
     def test_list_and_example_config_match_the_public_contract(self):
         tools = run_server.handle_message(mock.Mock(), {"method": "tools/list"})["tools"]
         names = [tool["name"] for tool in tools]

@@ -288,18 +288,19 @@ class AccountPoolStore:
             )
         return rows
 
-    def get_active_account(self, configured: list[dict[str, Any]] | None) -> dict[str, Any]:
-        accounts = self.normalize_accounts(configured)
+    def get_active_account(
+        self, configured: list[dict[str, Any]] | None, *, persist: bool = True,
+    ) -> dict[str, Any]:
+        enabled = [a for a in self.normalize_accounts(configured) if a["enabled"]]
+        if not enabled:
+            raise ValueError("At least one Codex account must remain enabled.")
         with self._lock:
             active_id = self._state.get("active_account_id") or DEFAULT_ACCOUNT_ID
-            for acc in accounts:
-                if acc["id"] == active_id:
-                    return dict(acc)
-            # Fall back to first enabled account, or first account overall.
-            chosen = next((a for a in accounts if a["enabled"]), accounts[0])
-            self._state["active_account_id"] = chosen["id"]
-            self._save_locked()
-            return dict(chosen)
+            chosen = next((a for a in enabled if a["id"] == active_id), enabled[0])
+            if persist and chosen["id"] != active_id:
+                self._state["active_account_id"] = chosen["id"]
+                self._save_locked()
+            return chosen
 
     def set_active_account(
         self,
@@ -312,6 +313,8 @@ class AccountPoolStore:
         target = next((a for a in accounts if a["id"] == account_id), None)
         if target is None:
             raise ValueError(f"Unknown Codex account id: {account_id!r}")
+        if not target["enabled"]:
+            raise ValueError(f"Codex account is disabled: {account_id!r}")
         with self._lock:
             now = int(time.time())
             prev_active = self._state.get("active_account_id")

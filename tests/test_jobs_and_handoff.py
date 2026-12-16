@@ -1042,6 +1042,47 @@ class TestClientHandoff(unittest.TestCase):
 
 
 class TestServerDispatch(unittest.TestCase):
+    def test_arbitrary_structured_responses_obey_utf8_budget(self):
+        big = "\u6587" * 200000
+        controls = {
+            "job_id": "j", "status": "running", "tool": "codex_ask",
+            "quota_disposition": {"action_required": "wait_for_reset"},
+            "agy_quota_disposition": {"decision_id": "agy"},
+            "decision": {"decision_id": "d", "revision": 2},
+        }
+        self.assertIs(run_server._bound_structured_content(controls), controls)
+        for extra in ({"history": [big]}, {"text": big}, {"result": [big]},
+                      {"result": {"decision": {"decision_id": "d", "history": [big]}}},
+                      {big: "long key"}, {"logs": ["x" * 1024] * 600}):
+            result = run_server._bound_structured_content({**controls, **extra})
+            self.assertLessEqual(len(json.dumps(result, ensure_ascii=False).encode()), run_server.MAX_STRUCTURED_BYTES)
+            self.assertIs(result["structured_content_truncated"], True)
+            for key, value in controls.items():
+                self.assertEqual(result[key], value)
+            if "result" in extra:
+                self.assertIn("result", result)
+
+    def test_recursive_truncation_preserves_nested_lists_and_control_fields(self):
+        long_text = "中文" * 100000
+        payload = {"result": {"items": [{"diff_stat": long_text, "messages": [long_text]}]}}
+        result = run_server._bound_structured_content(payload)
+        item = result["result"]["items"][0]
+        self.assertEqual(len(item["diff_stat"]), 2000)
+        self.assertEqual(len(item["messages"][0]), 4000)
+        self.assertTrue(item["messages"][0].endswith("...[truncated for UI]"))
+        self.assertTrue(result["structured_content_truncated"])
+        self.assertEqual(payload["result"]["items"][0]["messages"], [long_text])
+
+        fields = {f"field{i}": "文" * 5000 for i in range(400)}
+        control = {"decision_id": "d", "revision": 3, "state": "resolved", "resumed_job_id": "job"}
+        data = {"result": {"decision": control, "fields": fields, "messages": [long_text]}, "history": [1]}
+        bounded = run_server._bound_structured_content(data)
+        self.assertLessEqual(len(json.dumps(bounded, ensure_ascii=False).encode()), run_server.MAX_STRUCTURED_BYTES)
+        self.assertEqual(bounded["result"]["decision"], control)
+        self.assertEqual(bounded["result"]["fields"], dict.fromkeys(fields, ""))
+        self.assertEqual(bounded["result"]["messages"], [])
+        self.assertEqual(bounded["history"], [])
+
     def test_nested_structured_content_is_bounded_and_input_is_preserved(self):
         text = "文" * run_server.MAX_STRUCTURED_BYTES
         data = {"status": "completed", "result": {"text": text, "diff_stat": text, "model": "model"}}

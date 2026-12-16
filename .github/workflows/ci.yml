@@ -42,3 +42,6 @@ jobs:
         run: |
           test -s ui/dist/sidebar.html
           test -s ui/dist/dashboard.html
+          test -s ui/dist/card.html
+      - name: Verify sidebar context sync
+        run: python -m unittest tests/test_ui_context_sync.py -v

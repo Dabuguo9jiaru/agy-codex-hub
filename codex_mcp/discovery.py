@@ -65,6 +65,11 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
     return os.path.normpath(normalized_root)
 
 
+def _default_codex_home() -> Path:
+    home = os.environ.get("CODEX_HOME", "").strip()
+    return Path(home) if home else Path.home() / ".codex"
+
+
 def find_codex_exe(
     explicit_path: str | None = None,
     *,
@@ -82,7 +87,7 @@ def find_codex_exe(
         candidates.append(env_bin)
 
     if sys.platform == "win32":
-        cfg_file = config_path or (Path.home() / ".codex" / "config.toml")
+        cfg_file = config_path or _default_codex_home() / "config.toml"
         cfg_root = _extract_windowsapps_root_from_config(cfg_file)
         if cfg_root:
             candidates.append(str(Path(cfg_root) / "app" / "resources" / "codex.exe"))
@@ -93,7 +98,7 @@ def find_codex_exe(
 
         glob_hits = glob.glob(r"C:\Program Files\WindowsApps\OpenAI.Codex_*\app\resources\codex.exe")
         candidates.extend(sorted(glob_hits, key=_parse_version_tuple, reverse=True))
-        candidates.append(str(Path.home() / ".codex" / ".sandbox-bin" / "codex.exe"))
+        candidates.append(str(cfg_file.parent / ".sandbox-bin" / "codex.exe"))
 
     which_bin = shutil.which("codex")
     if which_bin:
@@ -117,8 +122,8 @@ def find_codex_exe(
 
 
 def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
-    """Read default model, reasoning effort, and cached model metadata from ~/.codex."""
-    base = codex_home or (Path.home() / ".codex")
+    """Read default model, reasoning effort, and cached model metadata from the selected Codex home."""
+    base = codex_home or _default_codex_home()
     config_path = base / "config.toml"
     cache_path = base / "models_cache.json"
 
@@ -156,7 +161,7 @@ def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
                         if lvl.get("effort")
                     ],
                     "visibility": item.get("visibility", "list"),
-                    "priority": item.get("priority", 999),
+                    "priority": item["priority"] if type(item.get("priority")) is int else 999,
                 }
         except (OSError, ValueError):
             pass

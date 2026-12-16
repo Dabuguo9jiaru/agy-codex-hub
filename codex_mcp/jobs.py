@@ -43,6 +43,7 @@ class ExecutionJob(dict):
             if isinstance(paths, list):
                 self[key] = list(paths)
         self["done_event"] = threading.Event()
+        self.quota_decision_id: str | None = None
         self.resume_spec: dict[str, Any] | None = (
             dict(metadata["resume_spec"]) if isinstance(metadata.get("resume_spec"), dict) else None
         )
@@ -102,6 +103,23 @@ class JobManager:
             if for_worker:
                 self._active_workers.add(job.job_id)
             return job
+
+    def cancel_reservation(self, job: ExecutionJob) -> None:
+        """Release capacity for a job that will never receive a worker."""
+        with self._lock:
+            if job["status"] == "running":
+                job["cancel_requested"] = True
+                self._finish(job, "cancelled")
+            self._active_workers.discard(job.job_id)
+            self.jobs.pop(job.job_id, None)
+
+    def active_resumed_jobs(self) -> list[ExecutionJob]:
+        with self._lock:
+            return [
+                job for job_id in self._active_workers
+                if isinstance(job := self.jobs.get(job_id), ExecutionJob)
+                and job.quota_decision_id and job["status"] == "running"
+            ]
 
     def release_worker(self, job: ExecutionJob) -> None:
         with self._lock:

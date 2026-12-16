@@ -38,7 +38,129 @@ export type DecideModelContextInput = {
   hasAgyAlert: boolean;
   hasCodexGuardPaused: boolean;
   hasQuotaDecisions: boolean;
+  codexQuotaUnavailable?: boolean;
 };
+
+export type CodexQuotaAvailabilityInput = {
+  quota?: {
+    available?: boolean;
+    mode?: string | null;
+    account_id?: string | null;
+    ordinary_usage_allowed?: boolean | null;
+    fetched_at?: number | null;
+    primary?: { remaining_percent?: number | null; resets_at?: number | null } | null;
+    secondary?: { remaining_percent?: number | null; resets_at?: number | null } | null;
+    quota_guard?: {
+      paused?: boolean;
+      can_rotate?: boolean;
+      next_available_account?: string | null;
+      resets_at?: number | null;
+    } | null;
+  } | null;
+  pool?: {
+    accounts?: Array<{
+      id: string;
+      enabled?: boolean;
+      is_active?: boolean;
+      primary_remaining_percent?: number | null;
+      secondary_remaining_percent?: number | null;
+      resets_at?: number | null;
+      secondary_resets_at?: number | null;
+      last_checked_at?: number | null;
+    }>;
+  } | null;
+  thresholdPct?: number;
+  nowSec?: number;
+};
+
+function isQuotaResetWindowActive(resetsAt: number | null | undefined, nowSec: number): boolean {
+  if (typeof resetsAt === "number" && Number.isFinite(resetsAt) && resetsAt > 0) {
+    return resetsAt > nowSec;
+  }
+  return true;
+}
+
+function isQuotaSnapshotKnownExhausted(
+  p5h: number | null | undefined,
+  p7d: number | null | undefined,
+  resets5h: number | null | undefined,
+  resets7d: number | null | undefined,
+  ordinaryAllowed: boolean | null | undefined,
+  thresholdPct: number,
+  nowSec: number,
+): boolean {
+  if (ordinaryAllowed === false && isQuotaResetWindowActive(resets7d ?? resets5h, nowSec)) {
+    return true;
+  }
+  if (typeof p7d === "number" && Number.isFinite(p7d) && p7d <= 0 && isQuotaResetWindowActive(resets7d, nowSec)) {
+    return true;
+  }
+  if (
+    typeof p5h === "number" &&
+    Number.isFinite(p5h) &&
+    p5h <= thresholdPct &&
+    isQuotaResetWindowActive(resets5h, nowSec)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Returns true ONLY when positive, non-stale quota data shows that every enabled
+ * Codex account currently has no usable quota (and no healthy standby exists).
+ * Adding a new account (unchecked or with remaining quota) or passing the reset
+ * window immediately returns false so Codex configuration becomes available again.
+ */
+export function isCodexQuotaKnownUnavailable(input: CodexQuotaAvailabilityInput): boolean {
+  const quota = input.quota;
+  if (quota?.mode === "api_key") return false;
+  const thresholdPct = Number.isFinite(Number(input.thresholdPct)) ? Number(input.thresholdPct) : 5;
+  const nowSec = typeof input.nowSec === "number" && Number.isFinite(input.nowSec) ? input.nowSec : Date.now() / 1000;
+  const guard = quota?.quota_guard;
+  const guardPausedNoStandby = Boolean(
+    guard?.paused &&
+      !guard?.can_rotate &&
+      !guard?.next_available_account &&
+      isQuotaResetWindowActive(guard?.resets_at, nowSec),
+  );
+
+  const enabledAccounts = (input.pool?.accounts || []).filter((acc) => acc.enabled !== false);
+  if (enabledAccounts.length > 0) {
+    for (const acc of enabledAccounts) {
+      const matchedLive = Boolean(
+        acc.is_active && quota?.available && (!quota.account_id || quota.account_id === acc.id),
+      );
+      if (acc.is_active && guardPausedNoStandby) {
+        continue;
+      }
+      const p5h = matchedLive ? quota?.primary?.remaining_percent : acc.primary_remaining_percent;
+      const p7d = matchedLive ? quota?.secondary?.remaining_percent : acc.secondary_remaining_percent;
+      const r5h = matchedLive ? quota?.primary?.resets_at : acc.resets_at;
+      const r7d = matchedLive ? quota?.secondary?.resets_at : acc.secondary_resets_at;
+      const ordinary = matchedLive ? quota?.ordinary_usage_allowed : undefined;
+      if (!isQuotaSnapshotKnownExhausted(p5h, p7d, r5h, r7d, ordinary, thresholdPct, nowSec)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (guardPausedNoStandby) return true;
+  if (quota?.available) {
+    if (guard?.can_rotate || guard?.next_available_account) return false;
+    return isQuotaSnapshotKnownExhausted(
+      quota.primary?.remaining_percent,
+      quota.secondary?.remaining_percent,
+      quota.primary?.resets_at,
+      quota.secondary?.resets_at,
+      quota.ordinary_usage_allowed,
+      thresholdPct,
+      nowSec,
+    );
+  }
+  return false;
+}
 
 export function captureConfigSyncSnapshot(prefs: ContextSyncPrefsLike): ConfigSyncSnapshot {
   return {
@@ -92,6 +214,7 @@ export function updatePendingConfigSync(
 
 export function decideModelContextAction(input: DecideModelContextInput): ContextSyncDecision {
   const key = input.hostBoundSessionKey;
+  const codexUnavailable = Boolean(input.codexQuotaUnavailable);
   if (key) {
     const isTempKey = key.startsWith("conv-");
     if (input.prefs.session_key !== key) {
@@ -100,6 +223,9 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
         return { kind: "empty" };
       }
       return { kind: "skip_stale" };
+    }
+    if (codexUnavailable) {
+      return input.hasAgyAlert ? { kind: "attach", reason: "quota_alert", key } : { kind: "empty" };
     }
     const tempNeedsMigration =
       isTempKey &&
@@ -126,7 +252,7 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
     return { kind: "empty" };
   }
 
-  if (input.shouldAutoAttachUnboundSync) {
+  if (!codexUnavailable && input.shouldAutoAttachUnboundSync) {
     return { kind: "attach", reason: "unbound_sync", key: "" };
   }
   if (input.hasAgyAlert) {

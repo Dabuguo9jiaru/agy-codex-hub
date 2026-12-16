@@ -1,9 +1,12 @@
+import io
 import json
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import unittest
+from unittest import mock
 
 from examples.hooks.inject_session_key import PASS_THROUGH, SESSION_KEY_TOOLS, process_hook_payload
 
@@ -191,6 +194,31 @@ class SessionHookPayloadTests(unittest.TestCase):
 
 class SessionHookCLITests(unittest.TestCase):
     def assert_hook_output(self, stdin, expected):
+        # Exercise __main__ with fresh binary streams for every matrix entry.
+        source = io.TextIOWrapper(io.BytesIO(stdin), encoding="utf-8")
+        output = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+        errors = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
+        with source, output, errors, mock.patch.multiple(sys, stdin=source, stdout=output, stderr=errors):
+            try:
+                runpy.run_path(str(HOOK_DIR / "inject_session_key.py"), run_name="__main__")
+            except SystemExit as exit_status:
+                self.assertIn(exit_status.code, (None, 0))
+            self.assertEqual(errors.buffer.getvalue(), b"")
+            self.assertEqual(output.buffer.getvalue(), (json.dumps(expected, separators=(",", ":")) + "\n").encode())
+
+    def test_real_cli_stdio_and_exit_status(self):
+        args = {"prompt": "\u4f60\u597d"}
+        for stdin, expected in (
+            (json.dumps(lazy_call(arguments=args), ensure_ascii=False).encode(), lazy_rewrite(args)),
+            (json.dumps(direct_call("mcp_codex_codex-ask")).encode(), direct_rewrite()),
+            (json.dumps(direct_call()).encode(), direct_rewrite()),
+            (b"\xff", PASS_THROUGH),
+            (lazy_call_with_float_literal("1e400"), PASS_THROUGH),
+        ):
+            with self.subTest(stdin=stdin):
+                self.assert_subprocess_output(stdin, expected)
+
+    def assert_subprocess_output(self, stdin, expected):
         result = subprocess.run(
             [sys.executable, str(HOOK_DIR / "inject_session_key.py")],
             input=stdin,
@@ -210,7 +238,6 @@ class SessionHookCLITests(unittest.TestCase):
             ):
                 with self.subTest(payload=payload):
                     self.assert_hook_output(json.dumps(payload, ensure_ascii=False).encode("utf-8"), expected)
-        self.assert_hook_output(json.dumps(direct_call()).encode(), direct_rewrite())
 
     def test_cli_passes_through_ineligible_calls(self):
         payloads = [lazy_call(tool) for tool in REJECTING_TOOLS]

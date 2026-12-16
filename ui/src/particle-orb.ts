@@ -20,6 +20,8 @@ export type OrbState =
   | "coding"
   | "executing"
   | "completed"
+  | "handed_back"
+  | "waiting_reset"
   | "failed";
 
 interface Point3D {
@@ -51,7 +53,10 @@ export function resolveOrbPhase(
 ): OrbState {
   if (!isRunning) {
     if (!status) return "idle";
-    return status === "completed" ? "completed" : "failed";
+    if (status === "completed") return "completed";
+    if (status === "handed_back") return "handed_back";
+    if (status === "waiting_reset") return "waiting_reset";
+    return "failed";
   }
   const latest = steps?.length ? steps[steps.length - 1] : null;
   if (!latest) return "connecting";
@@ -153,7 +158,8 @@ export class ParticleOrb {
       this.state = next;
       this.prevState = next;
       this.trans = 1;
-      this.iconProgress = next === "completed" || next === "failed" ? 1 : 0;
+      this.iconProgress =
+        next === "completed" || next === "failed" || next === "handed_back" || next === "waiting_reset" ? 1 : 0;
       this.burst = 0;
       this.shake = 0;
       this.schedule();
@@ -166,9 +172,12 @@ export class ParticleOrb {
     this.prevState = this.state;
     this.state = next;
     this.trans = this.reducedMotion ? 1 : 0;
-    if (next === "completed") {
+    if (next === "completed" || next === "handed_back") {
       this.iconProgress = this.reducedMotion ? 1 : 0;
-      this.burst = this.reducedMotion ? 0 : 1;
+      this.burst = this.reducedMotion ? 0 : next === "completed" ? 1 : 0.65;
+    } else if (next === "waiting_reset") {
+      this.iconProgress = this.reducedMotion ? 1 : 0;
+      this.burst = 0;
     } else if (next === "failed") {
       this.iconProgress = this.reducedMotion ? 1 : 0;
       this.shake = this.reducedMotion ? 0 : 1;
@@ -298,6 +307,16 @@ export class ParticleOrb {
         ? { main: "248,113,113", acc: "252,165,165", line: "248,113,113" }
         : { main: "220,38,38", acc: "239,68,68", line: "220,38,38" };
     }
+    if (this.state === "handed_back") {
+      return isDark
+        ? { main: "56,189,248", acc: "45,212,191", line: "56,189,248" }
+        : { main: "2,132,199", acc: "13,148,136", line: "2,132,199" };
+    }
+    if (this.state === "waiting_reset") {
+      return isDark
+        ? { main: "251,191,36", acc: "253,224,71", line: "251,191,36" }
+        : { main: "217,119,6", acc: "245,158,11", line: "217,119,6" };
+    }
     if (this.state === "completed") {
       return isDark
         ? { main: "148,163,184", acc: "52,211,153", line: "148,163,184" }
@@ -336,7 +355,12 @@ export class ParticleOrb {
       this.trans = Math.min(1, this.trans + dt * 2.5);
       this.burst = Math.max(0, this.burst - dt * 2.2);
       this.shake = Math.max(0, this.shake - dt * 2.4);
-      if (this.state === "completed" || this.state === "failed") {
+      if (
+        this.state === "completed" ||
+        this.state === "failed" ||
+        this.state === "handed_back" ||
+        this.state === "waiting_reset"
+      ) {
         this.iconProgress = Math.min(1, this.iconProgress + dt * 2.6);
       }
     } else {
@@ -437,7 +461,10 @@ export class ParticleOrb {
       const alpha =
         this.state === "idle"
           ? 0.25 + 0.25 * (0.5 + 0.5 * Math.sin(t * 1.6 + p.idx * 0.4))
-          : this.state === "completed" || this.state === "failed"
+          : this.state === "completed" ||
+              this.state === "failed" ||
+              this.state === "handed_back" ||
+              this.state === "waiting_reset"
             ? 0.76
             : 0.22 + depth * 0.76;
       if (isAcc && depth > 0.45) {
@@ -476,6 +503,32 @@ export class ParticleOrb {
         ctx.lineTo(p2x + (p3x - p2x) * k, p2y + (p3y - p2y) * k);
       }
       ctx.stroke();
+    } else if (this.state === "handed_back" && ease > 0.4) {
+      const prog = easeOutCubic(this.iconProgress);
+      const sz = s * 0.16 * prog;
+      ctx.strokeStyle = `rgba(${pal.main}, 0.95)`;
+      ctx.lineWidth = Math.max(1.75, s * 0.05);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(cx - sz * 0.95, cy);
+      ctx.lineTo(cx + sz * 0.85, cy);
+      ctx.moveTo(cx + sz * 0.2, cy - sz * 0.65);
+      ctx.lineTo(cx + sz * 0.9, cy);
+      ctx.lineTo(cx + sz * 0.2, cy + sz * 0.65);
+      ctx.stroke();
+    } else if (this.state === "waiting_reset" && ease > 0.4) {
+      const prog = easeOutCubic(this.iconProgress);
+      const sz = s * 0.16 * prog;
+      ctx.strokeStyle = `rgba(${pal.main}, 0.95)`;
+      ctx.lineWidth = Math.max(1.75, s * 0.05);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - sz * 0.85);
+      ctx.lineTo(cx, cy + sz * 0.05);
+      ctx.lineTo(cx + sz * 0.68, cy + sz * 0.35);
+      ctx.stroke();
     } else if (this.state === "failed" && ease > 0.4) {
       const sz = s * 0.14 * easeOutCubic(this.iconProgress);
       ctx.strokeStyle = `rgba(${pal.main}, 0.94)`;
@@ -498,7 +551,11 @@ export class ParticleOrb {
       this.trans < 0.995 ||
       this.burst > 0.01 ||
       this.shake > 0.01 ||
-      ((this.state === "completed" || this.state === "failed") && this.iconProgress < 0.995);
+      ((this.state === "completed" ||
+        this.state === "failed" ||
+        this.state === "handed_back" ||
+        this.state === "waiting_reset") &&
+        this.iconProgress < 0.995);
     const continuous =
       this.state === "connecting" ||
       this.state === "thinking" ||

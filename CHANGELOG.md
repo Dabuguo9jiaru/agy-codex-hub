@@ -4,6 +4,51 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.6.0] - 2026-12-16
+
+### 架构升级与新能力
+- **原生 Python AGY 桥接、离线额度决策与统一工具注册表**：
+  - 内置纯 Python AGY 账号与切号管理，减少外部进程依赖；新增持久化 SQLite 额度决策存储（支持离线 CLI 审批/取消与重启后自动恢复）。
+  - 统一 MCP 工具注册表与按需上下文同步，避免侧边栏无关会话注入多余上下文。
+- **全局无额度 Codex 工具调用边界**：
+  - 当所有已启用 Codex 账号已知无可用额度时，在插件层面全局锁定 Codex 开关并清空对话中的 Codex 上下文附着，直到添加有额度账号或重置窗口到来；AGY 账号自动切换完全独立不受影响。
+- **新增「已收尾交接」与「等待额度恢复」双一等状态及退回收尾机制**：
+  - 退回反重力或等待额度重置时，后端 `TelemetryStore` / `QuotaDecisionStore` 历史投影、`ParticleOrb`、侧边栏与中控台统一呈现 **`已收尾交接`**（`handed_back`）与 **`等待额度恢复`**（`waiting_reset`），不再误显示为红色执行异常。
+  - 新增 `handback_wrapup_owner`（`antigravity` 反重力总结收尾 / `codex` Codex 预留收尾）与 `codex_wrapup_reserve_percent`（0–20%，默认 3%），支持按需为 Codex 收尾预留 5h 额度并在周额耗尽时自动降级为本地总结。
+- **额度耗尽免轮询与到点自动重启刷新**：
+  - 周额度（或 5h 额度）耗尽且未到已记录重置时间前，前后端自动暂停后台轮询与 SWR 刷新，不再无效拉起 `codex.exe`；到达重置时间后自动触发实时刷新（手动点刷新仍可随时触发）。
+  - 优化账号卡片同步文案为 `当前账号 · {time}前同步`，避免误解为任务运行时长。
+
+### 稳定性、安全与构建加固
+- **并发与事务安全加固**：
+  - 解耦 `_recovery_thread_lock` 与 `_decision_store_lock` 消除锁序反转死锁；`_run_turn` 异常退出前通过 `_drain_or_reset_turn` 排空/中断远端 turn 后再释放写锁；为恢复中任务增加 `resume_active` 保护防止被决策表清理。
+  - `_bound_structured_content` 改为类型与字段保留式体积裁剪（≤ 512 KB）；AGY `finish_restart` 统一 `_compensate_restart` 回滚补偿。
+- **前端体验、严格 CSP 与四向版本校验**：
+  - 修复右下角 `#fg-toast` 错误提示常驻不消失问题，全部改为定时自动消失 + 点击立即关闭；为 `card.html` 补齐严格 CSP 入口；优化移动端图表浮层防裁切与热更新分片校验。
+  - `npm --prefix ui run build` 内置 `tsc --noEmit` 静态类型检查与四向版本一致性校验（`pyproject.toml`、`codex_mcp/__version__.py`、`ui/package.json`、`APP_VERSION`）。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Architecture & New Features
+- **Native Python AGY Bridge, Offline Quota Decisions & Unified Tool Registry**:
+  - Migrated AGY account management and smart switching to a native Python module, added SQLite-backed quota decisions with offline CLI reconciliation, and unified MCP tool registration with selective sidebar context sync.
+- **Global No-Quota Codex Boundary**:
+  - Automatically locks Codex activation and suppresses Codex model-context pills whenever all enabled Codex accounts are known to have no usable quota, until a funded account is added or reset arrives (leaving AGY auto-switching completely independent).
+- **First-Class `Handed Back` & `Awaiting Reset` States + Wrap-Up Reserve**:
+  - Added `handed_back` and `waiting_reset` states across telemetry, SQLite decision projection, `ParticleOrb`, Sidebar, and Dashboard.
+  - Added `handback_wrapup_owner` (`antigravity` | `codex`) and `codex_wrapup_reserve_percent` (0–20%, default 3%) with automatic fallback to local Antigravity summary on hard weekly exhaustion.
+- **Exhausted-Quota Auto-Refresh Suppression**:
+  - Suppresses background/SWR quota polling when weekly (or 5h) quota is exhausted until the recorded reset timestamp arrives, while keeping manual `force=True` refresh available. Clarified sync age label to `Active account · synced {time} ago`.
+
+### Reliability, Security & Build Hardening
+- **Concurrency & Turn Safety**:
+  - Eliminated lock-order deadlock between `_decision_store_lock` and `JobManager._lock`, added `_drain_or_reset_turn` cleanup in `_run_turn`, protected active resumed decisions via `resume_active`, unified AGY `_compensate_restart`, and made `_bound_structured_content` schema-preserving.
+- **UI, Strict CSP & Build Gates**:
+  - Fixed persistent `#fg-toast` error notifications (now auto-dismiss + click-to-dismiss), added strict CSP bootstrap to `card.ts`, verified hot-reload chunks before teardown, and integrated `tsc --noEmit` plus 4-way version sync verification into `npm --prefix ui run build`.
+
+</details>
+
 ## [2.5.0] - 2026-12-11
 
 ### 重大融合与新能力

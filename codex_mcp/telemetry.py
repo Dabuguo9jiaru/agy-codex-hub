@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -43,6 +44,7 @@ class TelemetryStore:
         )
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
+        self._line_count: int | None = None
         self._cached_sig: tuple[int, int] | None = None
         self._cached_records: list[dict[str, Any]] = []
 
@@ -111,6 +113,15 @@ class TelemetryStore:
             entry["progress_note"] = label
             entry["last_activity_mono"] = time.monotonic()
 
+    def get_active_call(self, call_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            entry = self._active.get(call_id)
+            if entry is None:
+                return None
+            snap = dict(entry)
+            snap["steps"] = [dict(step) for step in (entry.get("steps") or [])]
+            return snap
+
     def finish_call(
         self,
         call_id: str,
@@ -129,6 +140,10 @@ class TelemetryStore:
         error: str | None = None,
         execution_track: str | None = None,
         track_reasons: list[str] | None = None,
+        wrapup_summary: str = "",
+        wrapup_owner: str | None = None,
+        resets_at: int | None = None,
+        resets_at_iso: str | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -158,8 +173,104 @@ class TelemetryStore:
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": error,
             }
+            if wrapup_summary:
+                record["wrapup_summary"] = wrapup_summary[:1200]
+            if wrapup_owner:
+                record["wrapup_owner"] = wrapup_owner
+            if type(resets_at) is int:
+                record["resets_at"] = resets_at
+            if resets_at_iso:
+                record["resets_at_iso"] = resets_at_iso
             self._append_record_locked(record)
         return record
+
+    def find_latest_call(
+        self,
+        *,
+        call_id: str | None = None,
+        job_id: str | None = None,
+        session_key: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            records = self._read_records_locked()
+        for rec in reversed(records):
+            if call_id and rec.get("call_id") == call_id:
+                return dict(rec)
+            if job_id and rec.get("job_id") == job_id:
+                return dict(rec)
+        if session_key:
+            for rec in reversed(records):
+                if rec.get("session_key") == session_key:
+                    return dict(rec)
+        return None
+
+    def transition_call_status(
+        self,
+        *,
+        status: str,
+        call_id: str | None = None,
+        job_id: str | None = None,
+        session_key: str | None = None,
+        thread_id: str | None = None,
+        wrapup_summary: str | None = None,
+        wrapup_owner: str | None = None,
+        resets_at: int | None = None,
+        resets_at_iso: str | None = None,
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            records = self._read_records_locked()
+            if not records:
+                return None
+            target_idx: int | None = None
+            if call_id:
+                for idx in range(len(records) - 1, -1, -1):
+                    if records[idx].get("call_id") == call_id:
+                        target_idx = idx
+                        break
+            if target_idx is None and job_id:
+                for idx in range(len(records) - 1, -1, -1):
+                    if records[idx].get("job_id") == job_id:
+                        target_idx = idx
+                        break
+            if target_idx is None and session_key:
+                for idx in range(len(records) - 1, -1, -1):
+                    rec = records[idx]
+                    if rec.get("session_key") != session_key:
+                        continue
+                    if thread_id and rec.get("thread_id") and rec.get("thread_id") != thread_id:
+                        continue
+                    err_str = str(rec.get("error") or "")
+                    if rec.get("status") in {"waiting_reset", "handed_back"} or (
+                        rec.get("status") == "failed" and err_str.startswith("CODEX_QUOTA_")
+                    ):
+                        target_idx = idx
+                        break
+            if target_idx is None:
+                return None
+            updated = dict(records[target_idx])
+            updated["status"] = status
+            if wrapup_summary is not None:
+                if wrapup_summary:
+                    updated["wrapup_summary"] = wrapup_summary[:1200]
+                else:
+                    updated.pop("wrapup_summary", None)
+            if wrapup_owner is not None:
+                updated["wrapup_owner"] = wrapup_owner
+            if type(resets_at) is int:
+                updated["resets_at"] = resets_at
+            if resets_at_iso:
+                updated["resets_at_iso"] = resets_at_iso
+            records[target_idx] = updated
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                serialized = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records)
+                self.path.write_text(serialized, encoding="utf-8")
+                self._line_count = len(records)
+                self._invalidate_cache_locked()
+            except OSError as exc:
+                self._line_count = None
+                logging.warning("Could not persist telemetry transition: %s", exc)
+            return dict(updated)
 
     def _invalidate_cache_locked(self) -> None:
         self._cached_sig = None
@@ -168,15 +279,24 @@ class TelemetryStore:
     def _append_record_locked(self, record: dict[str, Any]) -> None:
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
+            if self._line_count is None:
+                try:
+                    with self.path.open("rb") as existing:
+                        self._line_count = sum(1 for _ in existing)
+                except FileNotFoundError:
+                    self._line_count = 0
             with self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False) + "\n")
-            lines = self.path.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if len(lines) > self.TRIM_THRESHOLD:
-                trimmed = lines[-self.MAX_RECORDS :]
-                self.path.write_text("\n".join(trimmed) + "\n", encoding="utf-8")
+            self._line_count += 1
             self._invalidate_cache_locked()
-        except OSError:
-            pass
+            if self._line_count > self.TRIM_THRESHOLD:
+                with self.path.open(encoding="utf-8", errors="ignore") as fh:
+                    trimmed = fh.readlines()[-self.MAX_RECORDS:]
+                self.path.write_text("".join(trimmed), encoding="utf-8")
+                self._line_count = len(trimmed)
+        except OSError as exc:
+            self._line_count = None
+            logging.warning("Could not append or trim telemetry: %s", exc)
 
     def _read_records_locked(self) -> list[dict[str, Any]]:
         try:
@@ -256,10 +376,12 @@ class TelemetryStore:
         durations: list[int] = []
 
         for rec in records:
-            completed = rec.get("status") == "completed"
+            rec_status = rec.get("status")
+            completed = rec_status == "completed"
+            is_hard_failed = rec_status == "failed"
             if completed:
                 success_count += 1
-            else:
+            elif is_hard_failed:
                 failed_count += 1
             dur = int(rec.get("duration_ms") or 0)
             total_duration_ms += dur
@@ -270,7 +392,7 @@ class TelemetryStore:
             if day_bucket is not None:
                 day_bucket["calls"] += 1
                 day_bucket["tokens"] += t_tok
-                day_bucket["failed"] += int(not completed)
+                day_bucket["failed"] += int(is_hard_failed)
             i_tok = int(tu.get("input_tokens") or 0)
             c_tok = int(tu.get("cached_input_tokens") or 0)
             o_tok = int(tu.get("output_tokens") or 0)
@@ -297,7 +419,7 @@ class TelemetryStore:
             bucket["calls"] += 1
             if completed:
                 bucket["completed"] += 1
-            else:
+            elif is_hard_failed:
                 bucket["failed"] += 1
             bucket["total_tokens"] += t_tok
             bucket["total_duration_ms"] += dur
@@ -337,10 +459,16 @@ class TelemetryStore:
 
     def clear(self) -> dict[str, Any]:
         with self._lock:
-            if self.path.is_file():
+            try:
                 try:
-                    self.path.write_text("", encoding="utf-8")
-                except OSError:
-                    pass
+                    self.path.stat()
+                except FileNotFoundError:
+                    self._invalidate_cache_locked()
+                    self._line_count = 0
+                    return {"cleared": True}
+                self.path.write_text("", encoding="utf-8")
+            except OSError as exc:
+                raise RuntimeError(f"Unable to clear telemetry: {exc}") from exc
+            self._line_count = 0
             self._invalidate_cache_locked()
         return {"cleared": True}

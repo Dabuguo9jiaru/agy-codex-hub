@@ -4,6 +4,7 @@ import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import {
   captureConfigSyncSnapshot,
   decideModelContextAction,
+  isCodexQuotaKnownUnavailable,
   updatePendingConfigSync,
   type PendingConfigSyncState,
 } from "./context-sync.js";
@@ -13,9 +14,13 @@ import { ICONS, stepKindIcon } from "./icons.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import { formatPublicToolName, MCP_TOOLS } from "./tool-names.js";
 import {
+  APP_VERSION,
   applyThemeFromContext,
+  assembleVerifiedHotReloadBundle,
   clampQuotaRaw,
+  confirmDialog,
   copyWithFeedback,
+  DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
   escapeHtml,
   extractStructuredPayload,
@@ -29,11 +34,16 @@ import {
   formatRelativeAge,
   formatTokens,
   FROSTED_BASE_CSS,
+  inspectHotReloadFirstChunk,
   installInFlightToolQueue,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
+  shouldAutoRefreshQuota,
   normalizeExhaustedBehavior,
   normalizeResetCreditPolicy,
+  normalizeTelemetrySnapshot,
+  normalizeWrapupOwner,
+  normalizeWrapupReservePct,
   openExternalLink,
   openFileInAuxPane,
   projectBasename,
@@ -47,6 +57,7 @@ import {
   formatShortDateTime,
   renderTiboInsightsCard,
   renderTiboSaysBadge,
+  setElementHtmlIfChanged,
   shortCwd,
   showToast,
   sortResetConditionsByPriority,
@@ -55,6 +66,7 @@ import {
   triggerButtonSpin,
   type AccountPoolPayload,
   type ConsumeResetCreditPayload,
+  type HotReloadChunkPayload,
   type ModelListPayload,
   type QuotaPayload,
   type QuotaWindow,
@@ -66,7 +78,7 @@ import {
   type UserPrefsPayload,
 } from "./shared.js";
 
-const DEFAULT_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const DEFAULT_EFFORTS: string[] = [...DEFAULT_REASONING_EFFORTS];
 
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
@@ -84,6 +96,8 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   block_high_cost_models: true,
   quota_guard_5h_min_remaining_percent: 5,
   quota_exhausted_behavior: "auto_handback",
+  handback_wrapup_owner: "antigravity",
+  codex_wrapup_reserve_percent: 3,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
   account_proactive_earliest_reset: false,
@@ -695,6 +709,8 @@ body {
   transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
 }
 .dot-pill.is-done { background: var(--fg-ok); opacity: 0.86; }
+.dot-pill.is-handback { background: var(--fg-info); opacity: 0.86; }
+.dot-pill.is-waiting { background: var(--fg-warn); opacity: 0.86; }
 .dot-pill.is-failed { background: var(--fg-err); opacity: 0.86; }
 .dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
 .dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
@@ -745,6 +761,25 @@ body {
   background: color-mix(in srgb, var(--fg-err) 10%, transparent);
   color: var(--fg-err); font-size: var(--fg-fs-sm); line-height: var(--fg-lh-base); overflow-wrap: anywhere;
 }
+.sb-state-note {
+  display: grid; gap: 4px; padding: 8px 10px; border-radius: var(--fg-radius-sm);
+  border: 1px solid var(--fg-border); font-size: var(--fg-fs-xs); line-height: 1.48;
+  color: var(--fg-text); overflow-wrap: anywhere;
+}
+.sb-state-note.is-handback {
+  background: color-mix(in srgb, var(--fg-info) 9%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-info) 34%, var(--fg-border));
+}
+.sb-state-note.is-waiting {
+  background: color-mix(in srgb, var(--fg-warn) 9%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 36%, var(--fg-border));
+}
+.sb-state-note-head {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-weight: var(--fg-w-semibold); color: var(--fg-text);
+}
+.sb-state-note.is-handback .sb-state-note-head { color: var(--fg-info); }
+.sb-state-note.is-waiting .sb-state-note-head { color: var(--fg-warn); }
 .sb-foot {
   margin-top: 2px;
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
@@ -795,7 +830,7 @@ const currentBuildHash =
   "";
 
 const root = document.getElementById("app") as HTMLDivElement;
-const app = hotState?.app ?? new App({ name: "AGY-Codex Status", version: "2.5.0" }, {}, { autoResize: false });
+const app = hotState?.app ?? new App({ name: "AGY-Codex Status", version: APP_VERSION }, {}, { autoResize: false });
 installInFlightToolQueue(app, 3);
 let lastSyncedAgyAlertSig = "";
 const agyCtrl = new AgyAccountsController({
@@ -869,9 +904,14 @@ let tiboPendingForce = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
+let modelListSessionKey: string | null = null;
+let modelListAccountId: string | null = null;
+let committedCodexAccountId = "";
+let modelsReqSeq = 0;
 let lastRedeemError: string | null = null;
 let selectedCreditId = "";
 let lastQuotaGuardKey = "";
+let lastCodexQuotaUnavailable = false;
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const SIDEBAR_SESSION_STORAGE = "codex_mcp_sidebar_session_key";
 const SIDEBAR_HOST_SESSION_STORAGE = "codex_mcp_sidebar_host_session_key";
@@ -922,7 +962,12 @@ let confirmResetOpen = false;
 let confirmRedeemAccountId: string | null = null;
 let redeemingCredit = false;
 let pendingRedeemKey: string | null = loadPendingRedeemKey();
-let orb: ParticleOrb | null = null;
+let orb = null as ParticleOrb | null;
+const modelsInFlightByKey = new Map<string, Promise<void>>();
+let accountPoolInFlightPromise: Promise<boolean> | null = null;
+let prefsInFlightKey: string | null = null;
+let prefsInFlightPromise: Promise<void> | null = null;
+const quotaInFlightByKey = new Map<string, Promise<void>>();
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
 let stickyLiveCallId: string | null = null;
@@ -1042,6 +1087,7 @@ function commitSessionKey(
   sessionBindingMode = mode;
   saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, nextKey);
   saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, mode);
+  onSidebarSessionIdentityChanged();
   quotaDecisionsCtrl.onSessionKeyChanged();
   return true;
 }
@@ -1103,9 +1149,33 @@ function extractHostConversationKey(ctx: unknown): string | null {
   return null;
 }
 
+function isSidebarCodexQuotaUnavailable(): boolean {
+  const wrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
+  const basePct = Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
+  const reservePct = wrapupOwner === "codex" ? normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent) : 0;
+  return isCodexQuotaKnownUnavailable({
+    quota: quotaData,
+    pool: accountPoolData,
+    thresholdPct: Math.min(50, basePct + reservePct),
+  });
+}
+
+function syncCodexQuotaUnavailableBoundary(): void {
+  const unavailable = isSidebarCodexQuotaUnavailable();
+  if (unavailable !== lastCodexQuotaUnavailable) {
+    lastCodexQuotaUnavailable = unavailable;
+    if (unavailable) {
+      pendingConfigSync = null;
+    }
+    renderHeaderPills();
+    void syncConversationContext(prefsData);
+  }
+}
+
 function shouldAutoAttachUnboundSync(): boolean {
   return Boolean(
     prefsLoaded &&
+      !isSidebarCodexQuotaUnavailable() &&
       !currentSessionKey &&
       prefsData.codex_enabled &&
       telemetryViewMode === "session" &&
@@ -1270,6 +1340,7 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
           hasAgyAlert: Boolean(agyAlert),
           hasCodexGuardPaused,
           hasQuotaDecisions,
+          codexQuotaUnavailable: isSidebarCodexQuotaUnavailable(),
         });
 
         if (decision.kind === "skip_stale") {
@@ -1377,6 +1448,8 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
     quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
+    handback_wrapup_owner: normalizeWrapupOwner(src.handback_wrapup_owner),
+    codex_wrapup_reserve_percent: normalizeWrapupReservePct(src.codex_wrapup_reserve_percent),
     global_codex_enabled: typeof src.global_codex_enabled === "boolean" ? src.global_codex_enabled : undefined,
     global_quota_exhausted_behavior:
       src.global_quota_exhausted_behavior === "ask_user" ||
@@ -1405,8 +1478,10 @@ function shortModelName(modelId?: string | null): string {
 function phaseColor(phase: OrbState): string {
   switch (phase) {
     case "coding":
+    case "handed_back":
       return "var(--fg-info)";
     case "executing":
+    case "waiting_reset":
       return "var(--fg-warn)";
     case "completed":
       return "var(--fg-ok)";
@@ -1432,6 +1507,10 @@ function phaseBadgeLabel(phase: OrbState): string {
       return t("phaseExecuting");
     case "completed":
       return t("phaseCompleted");
+    case "handed_back":
+      return t("phaseHandedBack");
+    case "waiting_reset":
+      return t("phaseWaitingReset");
     case "failed":
       return t("phaseFailed");
     default:
@@ -1451,6 +1530,10 @@ function phaseTitle(phase: OrbState, elapsed: string): string {
       return t("orbExecuting", { time: elapsed });
     case "completed":
       return t("orbCompleted");
+    case "handed_back":
+      return t("orbHandedBack");
+    case "waiting_reset":
+      return t("orbWaitingReset");
     case "failed":
       return t("orbFailed");
     default:
@@ -1526,9 +1609,15 @@ function getSupportedEfforts(modelId?: string | null): string[] {
 
 function hasUnsavedModelChanges(): boolean {
   if (!prefsLoaded) return false;
+  const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
   if (
     draftPrefs.delegation_strategy !== prefsData.delegation_strategy ||
     (draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback") ||
+    draftWrapupOwner !== savedWrapupOwner ||
+    (draftWrapupOwner === "codex" &&
+      normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent) !==
+        normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent)) ||
     draftPrefs.mode !== prefsData.mode
   ) {
     return true;
@@ -1580,13 +1669,16 @@ function renderEffectiveStatusBar(): void {
   const host = document.getElementById("sb-status-bar-host");
   if (!host) return;
   const isCustom = Boolean(prefsData.has_session_override);
-  const isEnabled = prefsData.codex_enabled !== false;
+  const quotaUnavailable = isSidebarCodexQuotaUnavailable();
+  const isEnabled = prefsData.codex_enabled !== false && !quotaUnavailable;
   const isUnboundDefaultOff = !currentSessionKey && !isEnabled;
-  const switchChip = isEnabled
-    ? `<span class="sb-chip sb-chip-switch is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOn"))}</span>`
-    : isUnboundDefaultOff
-      ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchUnbound"))}</span>`
-      : `<span class="sb-chip sb-chip-switch is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
+  const switchChip = quotaUnavailable
+    ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchQuotaUnavailable"))}</span>`
+    : isEnabled
+      ? `<span class="sb-chip sb-chip-switch is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOn"))}</span>`
+      : isUnboundDefaultOff
+        ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchUnbound"))}</span>`
+        : `<span class="sb-chip sb-chip-switch is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
   const customScopeChip = isCustom
     ? `<span class="sb-chip sb-chip-scope is-custom">${escapeHtml(t("sbSessionScopeCustom"))}</span>`
     : "";
@@ -1619,7 +1711,9 @@ function renderEffectiveStatusBar(): void {
     : "";
 
   const actionLabel = activeDrawer === "model" ? t("sbGroupActionClose") : t("sbGroupActionManage");
-  host.innerHTML = `<button type="button" class="sb-group-bar ${activeDrawer === "model" ? "is-open" : ""}${hasDirty ? " has-dirty" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
+  setElementHtmlIfChanged(
+    host,
+    `<button type="button" class="sb-group-bar ${activeDrawer === "model" ? "is-open" : ""}${hasDirty ? " has-dirty" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
     <span class="sb-group-main">
       <span class="sb-group-label">${escapeHtml(t("sbStatusPrefix"))}</span>
       ${switchChip}
@@ -1628,7 +1722,8 @@ function renderEffectiveStatusBar(): void {
       ${detailChips}
     </span>
     <span class="sb-group-action">${escapeHtml(actionLabel)}</span>
-  </button>`;
+  </button>`,
+  );
 }
 
 function getMatchedLiveCodexQuota(): QuotaPayload | null {
@@ -1699,23 +1794,26 @@ function renderAccountTopBar(): void {
   }
   const codexDrawerOpen = activeDrawer === "accounts" || activeDrawer === "quota";
   const creditsHint = typeof credits === "number" ? ` · ${t("sbPillCredits", { n: credits })}` : "";
-  host.innerHTML = renderAccountSummaryBar({
-    drawerId: "accounts",
-    isOpen: codexDrawerOpen,
-    title: `${t("sbAccountDrawerTitle")} · ${t("sbResetCreditDrawerTitle")}${creditsHint}`,
-    groupLabel: t("sbAccountGroupLabel"),
-    available: true,
-    unavailableText: t("sbAgyUnavailableShort"),
-    emptyText: t("sbAgyNoActive"),
-    accountLabel: label,
-    planBadge: plan,
-    pct5h: typeof p5h === "number" ? p5h : null,
-    pct7d: typeof p7d === "number" ? p7d : null,
-    autoBadge,
-    extraChipsHtml: extraParts.join(""),
-    alertTone: codexAlertTone,
-    actionLabel: codexDrawerOpen ? t("sbGroupActionClose") : t("sbGroupActionManage"),
-  });
+  setElementHtmlIfChanged(
+    host,
+    renderAccountSummaryBar({
+      drawerId: "accounts",
+      isOpen: codexDrawerOpen,
+      title: `${t("sbAccountDrawerTitle")} · ${t("sbResetCreditDrawerTitle")}${creditsHint}`,
+      groupLabel: t("sbAccountGroupLabel"),
+      available: true,
+      unavailableText: t("sbAgyUnavailableShort"),
+      emptyText: t("sbAgyNoActive"),
+      accountLabel: label,
+      planBadge: plan,
+      pct5h: typeof p5h === "number" ? p5h : null,
+      pct7d: typeof p7d === "number" ? p7d : null,
+      autoBadge,
+      extraChipsHtml: extraParts.join(""),
+      alertTone: codexAlertTone,
+      actionLabel: codexDrawerOpen ? t("sbGroupActionClose") : t("sbGroupActionManage"),
+    }),
+  );
 }
 
 function renderAgyTopBar(): void {
@@ -1731,35 +1829,38 @@ function renderAgyTopBar(): void {
   const agyExtraHtml = alert
     ? `<span class="sb-chip ${alert.severity === "err" ? "is-err" : "is-warn"}">${escapeHtml(alert.severity === "err" ? t("quotaExhaustedShortChip") : t("quotaLowShortChip"))}</span>`
     : "";
-  host.innerHTML = renderAccountSummaryBar({
-    drawerId: "agy",
-    isOpen: activeDrawer === "agy",
-    title: t("sbAgyDrawerTitle"),
-    groupLabel: t("sbAgyGroupLabel"),
-    available: sum.available,
-    unavailableText: t("sbAgyUnavailableShort"),
-    emptyText: t("sbAgyNoActive"),
-    accountLabel: sum.activeEmail,
-    planBadge: sum.tierLabel,
-    pct5h: sum.gemini5hPct,
-    pct7d: sum.geminiWeeklyPct,
-    autoBadge: autoChip,
-    extraChipsHtml: agyExtraHtml,
-    alertTone: alert ? alert.severity : null,
-    actionLabel: activeDrawer === "agy" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
-  });
+  setElementHtmlIfChanged(
+    host,
+    renderAccountSummaryBar({
+      drawerId: "agy",
+      isOpen: activeDrawer === "agy",
+      title: t("sbAgyDrawerTitle"),
+      groupLabel: t("sbAgyGroupLabel"),
+      available: sum.available,
+      unavailableText: t("sbAgyUnavailableShort"),
+      emptyText: t("sbAgyNoActive"),
+      accountLabel: sum.activeEmail,
+      planBadge: sum.tierLabel,
+      pct5h: sum.gemini5hPct,
+      pct7d: sum.geminiWeeklyPct,
+      autoBadge: autoChip,
+      extraChipsHtml: agyExtraHtml,
+      alertTone: alert ? alert.severity : null,
+      actionLabel: activeDrawer === "agy" ? t("sbGroupActionClose") : t("sbGroupActionManage"),
+    }),
+  );
 }
 
 function renderAgyCollapsedAlertBanner(): void {
   const host = document.getElementById("sb-agy-alert-host");
   if (!host) return;
   if (activeDrawer === "agy") {
-    host.innerHTML = "";
+    setElementHtmlIfChanged(host, "");
     return;
   }
   const alert = agyCtrl.getCollapsedAlert();
   if (!alert) {
-    host.innerHTML = "";
+    setElementHtmlIfChanged(host, "");
     return;
   }
   const isErr = alert.severity === "err";
@@ -1768,7 +1869,9 @@ function renderAgyCollapsedAlertBanner(): void {
     h5: alert.h5 === null ? "—" : `${alert.h5}%`,
     w7: alert.w7 === null ? "—" : `${alert.w7}%`,
   });
-  host.innerHTML = `<div class="sb-agy-alert ${isErr ? "is-err" : ""}" role="status">
+  setElementHtmlIfChanged(
+    host,
+    `<div class="sb-agy-alert ${isErr ? "is-err" : ""}" role="status">
     <div class="sb-agy-alert-head">
       <span class="sb-agy-alert-title">${ICONS.bolt}<span>${escapeHtml(title)}</span></span>
       <span class="sb-agy-alert-meta mono tabular">${escapeHtml(metrics)}</span>
@@ -1776,23 +1879,30 @@ function renderAgyCollapsedAlertBanner(): void {
     <div class="sb-agy-alert-actions">
       <button type="button" class="btn btn-subtle" id="sb-agy-alert-open">${escapeHtml(t("agyCollapsedOpenBtn"))}</button>
     </div>
-  </div>`;
+  </div>`,
+  );
 }
 
 function renderTopCodexToggle(): void {
   const host = document.getElementById("sb-codex-toggle-host");
   if (!host) return;
-  const isEnabled = prefsData.codex_enabled === true;
+  const quotaUnavailable = isSidebarCodexQuotaUnavailable();
+  const isEnabled = prefsData.codex_enabled === true && !quotaUnavailable;
   const busy = Boolean(inFlightSessionSave);
-  const title = isEnabled
-    ? t("sbTopCodexToggleOnTitle")
-    : !currentSessionKey
-      ? t("sbTopCodexToggleUnboundTitle")
-      : t("sbTopCodexToggleOffTitle");
-  host.innerHTML = `<button type="button" role="switch" id="sb-codex-toggle" class="sb-codex-toggle ${isEnabled ? "is-on" : ""}" aria-checked="${isEnabled}" title="${escapeHtml(title)}" ${busy ? "disabled" : ""}>
+  const title = quotaUnavailable
+    ? t("sbTopCodexToggleQuotaUnavailableTitle")
+    : isEnabled
+      ? t("sbTopCodexToggleOnTitle")
+      : !currentSessionKey
+        ? t("sbTopCodexToggleUnboundTitle")
+        : t("sbTopCodexToggleOffTitle");
+  setElementHtmlIfChanged(
+    host,
+    `<button type="button" role="switch" id="sb-codex-toggle" class="sb-codex-toggle ${isEnabled ? "is-on" : ""}" aria-checked="${isEnabled}" data-quota-unavailable="${quotaUnavailable ? "1" : "0"}" title="${escapeHtml(title)}" ${busy ? "disabled" : ""}>
     <span>${escapeHtml(t("sbTopCodexToggleLabel"))}</span>
     <span class="sb-codex-track" aria-hidden="true"><span class="sb-codex-thumb"></span></span>
-  </button>`;
+  </button>`,
+  );
 }
 
 function renderHeaderPills(): void {
@@ -1810,7 +1920,7 @@ function renderQuotaGuardBanner(): void {
   const matchedLiveQ = getMatchedLiveCodexQuota();
   const g = matchedLiveQ?.quota_guard;
   if (!prefsData.codex_enabled || !g || !g.active || isCodexWindowResetStale(g.resets_at, matchedLiveQ?.fetched_at)) {
-    host.innerHTML = "";
+    setElementHtmlIfChanged(host, "");
     return;
   }
   if (g.paused) {
@@ -1831,20 +1941,23 @@ function renderQuotaGuardBanner(): void {
             pct: g.threshold_percent ?? 5,
             reset: resetLabel,
           });
-    host.innerHTML = `<div class="guard-banner is-paused" role="status">
+    setElementHtmlIfChanged(
+      host,
+      `<div class="guard-banner is-paused" role="status">
       <span class="sb-chip-dot" style="margin-top:5px;color:var(--fg-err);"></span>
       <span>${escapeHtml(text)}</span>
-    </div>`;
+    </div>`,
+    );
     return;
   }
-  host.innerHTML = "";
+  setElementHtmlIfChanged(host, "");
 }
 
 function renderTiboAlertBanner(): void {
   const host = document.getElementById("sb-tibo-alert-host");
   if (!host) return;
   if (!tiboData?.enabled || !tiboData.has_alert) {
-    host.innerHTML = "";
+    setElementHtmlIfChanged(host, "");
     return;
   }
   const cards: string[] = [];
@@ -1898,7 +2011,7 @@ function renderTiboAlertBanner(): void {
     </div>`);
   }
 
-  host.innerHTML = cards.length ? `<div class="sb-tibo-stack">${cards.join("")}</div>` : "";
+  setElementHtmlIfChanged(host, cards.length ? `<div class="sb-tibo-stack">${cards.join("")}</div>` : "");
 }
 
 function renderDrawer(): void {
@@ -2205,9 +2318,13 @@ function renderDrawer(): void {
 
   const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
   const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
+  const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+  const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
   const savedEnabled = prefsData.codex_enabled === true;
   const savedCodexFirst = prefsData.delegation_strategy === "codex_first";
   const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
+  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
+  const savedWrapupReservePct = normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent);
   const savedManual = prefsData.mode === "manual";
   const liveTag = (isLive: boolean, isSelected: boolean): string =>
     isLive && !isSelected ? `<span class="sb-seg-live">${escapeHtml(t("sbEffectiveTag"))}</span>` : "";
@@ -2218,7 +2335,11 @@ function renderDrawer(): void {
   const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
 
   const stratDirty = prefsLoaded && isCodexFirst !== savedCodexFirst;
-  const exhaustedDirty = prefsLoaded && exhaustedVal !== savedExhaustedVal;
+  const exhaustedDirty =
+    prefsLoaded &&
+    (exhaustedVal !== savedExhaustedVal ||
+      wrapupOwner !== savedWrapupOwner ||
+      (wrapupOwner === "codex" && wrapupReservePct !== savedWrapupReservePct));
   const exhaustedMismatch =
     isCustomSession &&
     prefsData.global_quota_exhausted_behavior === "ask_user" &&
@@ -2277,6 +2398,20 @@ function renderDrawer(): void {
           <button type="button" class="sb-seg-btn ${exhaustedVal === "ask_user" ? "is-active" : ""}" data-set-exhausted="ask_user">${activeMark(exhaustedVal === "ask_user")}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span>${liveTag(savedExhaustedVal === "ask_user", exhaustedVal === "ask_user")}</button>
         </div>
         <div class="sb-desc">${escapeHtml(exhaustedDesc)}</div>
+        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbWrapupSectionTitle"))}</div>
+        <div class="sb-seg" role="group" aria-label="${escapeHtml(t("sbWrapupSectionTitle"))}">
+          <button type="button" class="sb-seg-btn ${wrapupOwner === "antigravity" ? "is-active" : ""}" data-set-wrapup="antigravity">${activeMark(wrapupOwner === "antigravity")}<span>${escapeHtml(t("sbWrapupOwnerAgy"))}</span>${liveTag(savedWrapupOwner === "antigravity", wrapupOwner === "antigravity")}</button>
+          <button type="button" class="sb-seg-btn ${wrapupOwner === "codex" ? "is-active" : ""}" data-set-wrapup="codex">${activeMark(wrapupOwner === "codex")}<span>${escapeHtml(t("sbWrapupOwnerCodex"))}</span>${liveTag(savedWrapupOwner === "codex", wrapupOwner === "codex")}</button>
+        </div>
+        ${
+          wrapupOwner === "codex"
+            ? `<div class="sb-field" style="margin-top:2px;">
+                <label for="sb-wrapup-reserve">${escapeHtml(t("sbWrapupReserveLabel"))}</label>
+                <input id="sb-wrapup-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${escapeHtml(String(wrapupReservePct))}" style="max-width:96px;" />
+              </div>`
+            : ""
+        }
+        <div class="sb-desc">${escapeHtml(wrapupOwner === "codex" ? t("sbWrapupOwnerCodexDesc", { pct: wrapupReservePct }) : t("sbWrapupOwnerAgyDesc"))}</div>
       </div>
       <div class="sb-setting-block ${modelBlockDirty ? "is-dirty" : ""}">
         <div class="sb-setting-head">
@@ -2515,6 +2650,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.duration_ms,
         rec.progress_note,
         rec.error,
+        rec.wrapup_summary || "",
+        rec.wrapup_owner || "",
+        rec.resets_at || "",
         rec.steps?.length || 0,
         rec.steps?.[rec.steps.length - 1]?.label || "",
         rec.changed_files?.length || 0,
@@ -2616,17 +2754,17 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         promptEl.textContent = t("sbSessionReadyUnboundHint");
       }
     }
-    if (tagsEl) tagsEl.innerHTML = renderSourceTagChip(null, false);
-    if (progEl) progEl.innerHTML = "";
-    if (stepsEl) stepsEl.innerHTML = "";
-    if (filesEl) filesEl.innerHTML = "";
-    if (errEl) errEl.innerHTML = "";
-    if (footEl) {
-      footEl.innerHTML =
-        telemetryViewMode === "session" && !currentSessionKey && canMessage
-          ? `<span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button>`
-          : "";
-    }
+    setElementHtmlIfChanged(tagsEl, renderSourceTagChip(null, false));
+    setElementHtmlIfChanged(progEl, "");
+    setElementHtmlIfChanged(stepsEl, "");
+    setElementHtmlIfChanged(filesEl, "");
+    setElementHtmlIfChanged(errEl, "");
+    setElementHtmlIfChanged(
+      footEl,
+      telemetryViewMode === "session" && !currentSessionKey && canMessage
+        ? `<span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button>`
+        : "",
+    );
     return;
   }
 
@@ -2667,7 +2805,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         `<span class="sb-chip">${escapeHtml(t("sbTaskEffortPrefix"))} <span class="mono">${escapeHtml(rec.reasoning_effort)}</span></span>`,
       );
     }
-    tagsEl.innerHTML = tagParts.join("");
+    setElementHtmlIfChanged(tagsEl, tagParts.join(""));
   }
 
   if (isRunning) {
@@ -2680,39 +2818,55 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     const pct = Math.round((done / ticks) * 100);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
     if (metaEl) metaEl.textContent = "";
-    if (progEl) {
-      progEl.innerHTML = `<div class="dot-progress">
+    setElementHtmlIfChanged(
+      progEl,
+      `<div class="dot-progress">
         <div class="dot-pill shimmer-bar" style="width:${Math.max(16, Math.round(pct * 0.45))}%;background:${tone};opacity:0.94;"></div>
         <div class="dot-ticks">${Array.from(
           { length: ticks },
           (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tone};opacity:0.78;` : ""}"></span>`,
         ).join("")}</div>
         <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
-      </div>`;
-    }
+      </div>`,
+    );
   } else {
     liveStartMono = null;
     liveCallId = null;
     const ticks = 12;
     const isDone = phase === "completed";
+    const isHandback = phase === "handed_back";
+    const isWaitingReset = phase === "waiting_reset";
     const done = isDone ? ticks : Math.max(1, Math.min(ticks - 1, steps.length));
     const pct = isDone ? 100 : Math.round((done / ticks) * 100);
+    const pillToneCls = isDone
+      ? "is-done"
+      : isHandback
+        ? "is-handback"
+        : isWaitingReset
+          ? "is-waiting"
+          : "is-failed";
+    const tickTone = isHandback
+      ? "var(--fg-info)"
+      : isWaitingReset
+        ? "var(--fg-warn)"
+        : "var(--fg-err)";
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
     if (metaEl) metaEl.textContent = formatDuration(rec.duration_ms);
-    if (progEl) {
-      progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill ${isDone ? "is-done" : "is-failed"}" style="width:${isDone ? 100 : Math.max(18, pct)}%"></div>
+    setElementHtmlIfChanged(
+      progEl,
+      `<div class="dot-progress">
+        <div class="dot-pill ${pillToneCls}" style="width:${isDone ? 100 : Math.max(18, pct)}%"></div>
         ${
           isDone
             ? ""
             : `<div class="dot-ticks">${Array.from(
                 { length: ticks },
-                (_, i) => `<span class="dot-tick" style="${i < done ? `background:var(--fg-err);opacity:0.65;` : ""}"></span>`,
+                (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tickTone};opacity:0.65;` : ""}"></span>`,
               ).join("")}</div>`
         }
         <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
-      </div>`;
-    }
+      </div>`,
+    );
   }
 
   if (promptEl) {
@@ -2722,33 +2876,56 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
 
   if (stepsEl) {
     const shown = steps.slice(-6);
-    stepsEl.innerHTML = shown.length
-      ? `<div class="step-list">${shown
-          .map((step, i) => {
-            const active = isRunning && i === shown.length - 1;
-            const iconHtml = active ? stepKindIcon(step.kind) : ICONS.check;
-            const iconColor = active ? tone : "var(--fg-ok)";
-            const preview = formatStepPreview(step.label);
-            return `<div class="step-item ${active ? "is-active" : ""}">
+    setElementHtmlIfChanged(
+      stepsEl,
+      shown.length
+        ? `<div class="step-list">${shown
+            .map((step, i) => {
+              const active = isRunning && i === shown.length - 1;
+              const iconHtml = active ? stepKindIcon(step.kind) : ICONS.check;
+              const iconColor = active ? tone : "var(--fg-ok)";
+              const preview = formatStepPreview(step.label);
+              return `<div class="step-item ${active ? "is-active" : ""}">
               <span class="step-icon ${active ? "is-pulse" : ""}" style="color:${iconColor};">${iconHtml}</span>
               <span class="step-label" title="${escapeHtml(step.label)}">${escapeHtml(preview)}</span>
               <span class="mono subtle step-time">${escapeHtml(formatClockTime(step.ts))}</span>
             </div>`;
-          })
-          .join("")}</div>`
-      : "";
+            })
+            .join("")}</div>`
+        : "",
+    );
   }
 
-  if (filesEl) {
-    filesEl.innerHTML =
-      !isRunning && rec.changed_files?.length
-        ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files)}</div>`
-        : "";
-  }
+  setElementHtmlIfChanged(
+    filesEl,
+    !isRunning && rec.changed_files?.length
+      ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files)}</div>`
+      : "",
+  );
 
-  if (errEl) {
-    errEl.innerHTML = rec.error ? `<div class="sb-err">${escapeHtml(rec.error)}</div>` : "";
+  let statusNoteHtml = "";
+  if (rec.status === "handed_back") {
+    const headLabel = rec.wrapup_owner === "codex" ? t("sbWrapupCardTitleCodex") : t("sbWrapupCardTitleAgy");
+    const bodySummary = rec.wrapup_summary || rec.summary_preview || "";
+    statusNoteHtml = `<div class="sb-state-note is-handback">
+      <div class="sb-state-note-head"><span>${escapeHtml(headLabel)}</span></div>
+      ${bodySummary ? `<div>${escapeHtml(bodySummary)}</div>` : ""}
+    </div>`;
+  } else if (rec.status === "waiting_reset") {
+    const resetTime =
+      formatResetTime(rec.resets_at ?? quotaData?.quota_guard?.resets_at, true) ||
+      rec.resets_at_iso ||
+      quotaData?.quota_guard?.resets_at_iso ||
+      "";
+    const waitDesc = resetTime ? t("sbWaitingResetCardDesc", { time: resetTime }) : t("sbWaitingResetCardUnknown");
+    statusNoteHtml = `<div class="sb-state-note is-waiting">
+      <div class="sb-state-note-head"><span>${escapeHtml(t("sbWaitingResetCardTitle"))}</span></div>
+      <div>${escapeHtml(waitDesc)}</div>
+    </div>`;
+  } else if (rec.error) {
+    statusNoteHtml = `<div class="sb-err">${escapeHtml(rec.error)}</div>`;
   }
+  setElementHtmlIfChanged(errEl, statusNoteHtml);
 
   if (footEl) {
     const left = [rec.sandbox, rec.token_usage ? `${formatTokens(rec.token_usage.total_tokens)} tok` : ""]
@@ -2770,7 +2947,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
               ${cycleBtn}
               <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
             </div>`;
-    footEl.innerHTML = `<span>${escapeHtml(left || formatPublicToolName(rec.tool))}</span>${right}`;
+    setElementHtmlIfChanged(footEl, `<span>${escapeHtml(left || formatPublicToolName(rec.tool))}</span>${right}`);
   }
 }
 
@@ -2879,15 +3056,19 @@ function scheduleSidebarTelemetryPoll(fastRetry = false): void {
   }, delayMs);
 }
 
-async function fetchTelemetry(force = true): Promise<void> {
+async function fetchTelemetry(
+  force = true,
+  opts?: { autoResolve?: boolean },
+): Promise<void> {
   const mode = telemetryViewMode;
   const boundKey = currentSessionKey;
-  if (mode === "session" && !boundKey) {
+  const autoResolve = Boolean(opts?.autoResolve && mode === "session" && !boundKey);
+  if (mode === "session" && !boundKey && !autoResolve) {
     renderState();
     return;
   }
   const gen = bindingGeneration;
-  const reqKey = `${gen}:${mode}:${boundKey || ""}`;
+  const reqKey = `${gen}:${mode}:${boundKey || (autoResolve ? "__auto__" : "")}`;
   if (!force && telemetryInFlightKey === reqKey) {
     return;
   }
@@ -2898,7 +3079,13 @@ async function fetchTelemetry(force = true): Promise<void> {
     const args: Record<string, unknown> =
       mode === "all"
         ? { limit: 10, session_only: false }
-        : { limit: 10, session_key: boundKey, session_only: true };
+        : autoResolve
+          ? { limit: 10, session_only: true, auto_resolve_session: true }
+          : {
+              limit: 10,
+              session_key: boundKey,
+              session_only: true,
+            };
     const res = await app.callServerTool({
       name: MCP_TOOLS.APP_GET_TELEMETRY,
       arguments: args,
@@ -2906,8 +3093,18 @@ async function fetchTelemetry(force = true): Promise<void> {
     if (seq !== telemetryReqSeq || gen !== bindingGeneration || telemetryViewMode !== mode) return;
     if (mode === "session" && boundKey && currentSessionKey !== boundKey) return;
     if (!res?.isError) {
-      const data = extractStructuredPayload<TelemetrySnapshot>(res);
-      if (data) {
+      const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
+      if (rawData) {
+        const data = normalizeTelemetrySnapshot(rawData);
+        if (
+          autoResolve &&
+          !currentSessionKey &&
+          typeof data.resolved_session_key === "string" &&
+          data.resolved_session_key.trim()
+        ) {
+          const restoredMode = data.binding_mode === "auto_restored" ? "auto_restored" : "explicit";
+          commitSessionKey(data.resolved_session_key.trim(), restoredMode);
+        }
         const prevActiveCount = snapshot?.active_calls?.length ?? 0;
         syncSessionMetadataFromSnapshot(data);
         snapshot = data;
@@ -2953,6 +3150,10 @@ function syncDraftFromDom(): void {
     }
     syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "sb");
   } else if (activeDrawer === "model") {
+    const wr = (document.getElementById("sb-wrapup-reserve") as HTMLInputElement | null)?.value;
+    if (wr !== undefined && wr !== "" && Number.isFinite(Number(wr))) {
+      draftPrefs.codex_wrapup_reserve_percent = normalizeWrapupReservePct(wr);
+    }
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value;
       const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value;
@@ -2985,8 +3186,39 @@ function isEditingDrawer(): boolean {
   return tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA";
 }
 
-function resetStaleCodexAccountState(nextActiveId: string | null | undefined): boolean {
-  const effectiveNext = typeof nextActiveId === "string" && nextActiveId.trim() ? nextActiveId.trim() : null;
+function currentActiveCodexAccountId(): string {
+  if (committedCodexAccountId) return committedCodexAccountId;
+  const poolAcc = typeof accountPoolData?.active_account_id === "string" ? accountPoolData.active_account_id.trim() : "";
+  if (poolAcc) return poolAcc;
+  const quotaAcc = typeof quotaData?.account_id === "string" ? quotaData.account_id.trim() : "";
+  return quotaAcc;
+}
+
+function invalidateModelListCache(): void {
+  modelsReqSeq += 1;
+  modelsInFlightByKey.clear();
+  modelList = [];
+  modelListSessionKey = null;
+  modelListAccountId = null;
+}
+
+function onSidebarSessionIdentityChanged(): void {
+  const normalizedSession = currentSessionKey || "";
+  if (modelListSessionKey !== normalizedSession || modelsInFlightByKey.size > 0) {
+    invalidateModelListCache();
+    if (activeDrawer === "model" && prefsData.codex_enabled) {
+      void fetchModels(true);
+    }
+  }
+}
+
+function applyCommittedCodexAccountChange(
+  nextActiveId: string | null | undefined,
+  nextPool?: AccountPoolPayload | null,
+): boolean {
+  const candidateNext = nextPool?.active_account_id ?? nextActiveId;
+  const effectiveNext = typeof candidateNext === "string" && candidateNext.trim() ? candidateNext.trim() : null;
+  const prevCommitted = committedCodexAccountId || null;
   const prevPoolAcc =
     typeof accountPoolData?.active_account_id === "string" && accountPoolData.active_account_id.trim()
       ? accountPoolData.active_account_id.trim()
@@ -2995,25 +3227,50 @@ function resetStaleCodexAccountState(nextActiveId: string | null | undefined): b
     typeof quotaData?.account_id === "string" && quotaData.account_id.trim()
       ? quotaData.account_id.trim()
       : null;
+  const prevModelAcc = modelListAccountId && modelListAccountId.trim() ? modelListAccountId.trim() : null;
+  const changedFromCommitted = Boolean(effectiveNext && prevCommitted && effectiveNext !== prevCommitted);
   const changedFromPool = Boolean(effectiveNext && prevPoolAcc && effectiveNext !== prevPoolAcc);
   const changedFromQuota = Boolean(effectiveNext && prevQuotaAcc && effectiveNext !== prevQuotaAcc);
+  const changedFromModel = Boolean(effectiveNext && prevModelAcc && effectiveNext !== prevModelAcc);
   const changedFromRedeem = Boolean(effectiveNext && confirmRedeemAccountId && effectiveNext !== confirmRedeemAccountId);
-  if (!changedFromPool && !changedFromQuota && !changedFromRedeem) {
+
+  // Commit the new account identity and pool snapshot BEFORE triggering dependent refreshes.
+  if (nextPool) {
+    accountPoolData = nextPool;
+  }
+  if (effectiveNext) {
+    committedCodexAccountId = effectiveNext;
+  }
+
+  if (!changedFromCommitted && !changedFromPool && !changedFromQuota && !changedFromModel && !changedFromRedeem) {
     return false;
   }
   confirmResetOpen = false;
   confirmRedeemAccountId = null;
   selectedCreditId = "";
   lastRedeemError = null;
-  if (changedFromQuota || changedFromPool) {
+  if (changedFromCommitted || changedFromQuota || changedFromPool) {
     quotaReqSeq += 1;
+    quotaInFlightByKey.clear();
     quotaData = null;
+  }
+  if (changedFromCommitted || changedFromQuota || changedFromPool || changedFromModel) {
+    invalidateModelListCache();
+    if (activeDrawer === "model" && prefsData.codex_enabled) {
+      void fetchModels(true);
+    }
   }
   return true;
 }
 
 async function fetchQuota(force = false): Promise<void> {
+  const inflightKey = `${currentSessionKey || ""}:${currentActiveCodexAccountId()}:${force ? "1" : "0"}`;
+  const existing = quotaInFlightByKey.get(inflightKey);
+  if (existing) {
+    return existing;
+  }
   const reqSeq = ++quotaReqSeq;
+  const run = (async () => {
   try {
     const args: Record<string, unknown> = { force };
     if (currentSessionKey) args.session_key = currentSessionKey;
@@ -3022,7 +3279,7 @@ async function fetchQuota(force = false): Promise<void> {
     const data = extractStructuredPayload<QuotaPayload>(res);
     if (data) {
       if (data.rotated_to_account_id && data.rotated_to_account_id !== data.account_id) {
-        resetStaleCodexAccountState(data.rotated_to_account_id);
+        applyCommittedCodexAccountChange(data.rotated_to_account_id);
         quotaData = null;
         renderHeaderPills();
         if (activeDrawer === "quota" || activeDrawer === "accounts") renderDrawer();
@@ -3036,7 +3293,7 @@ async function fetchQuota(force = false): Promise<void> {
         data.account_id &&
         data.account_id !== accountPoolData.active_account_id
       ) {
-        resetStaleCodexAccountState(data.account_id);
+        applyCommittedCodexAccountChange(data.account_id);
         renderHeaderPills();
         if (activeDrawer === "quota" || activeDrawer === "accounts") renderDrawer();
         if (!quotaPoolResyncInFlight) {
@@ -3051,8 +3308,12 @@ async function fetchQuota(force = false): Promise<void> {
         }
         return;
       }
+      if (typeof data.account_id === "string" && data.account_id.trim()) {
+        committedCodexAccountId = data.account_id.trim();
+      }
       quotaPoolResyncInFlight = false;
       quotaData = data;
+      syncCodexQuotaUnavailableBoundary();
       const g = data.quota_guard;
       const nextGuardKey = `${Boolean(g?.paused)}|${g?.strategy_tier || ""}|${g?.resets_at ?? ""}|${Boolean(g?.can_rotate)}|${g?.next_available_account || ""}|${g?.disposition?.action_required || ""}|${g?.disposition?.agy_availability || ""}|${g?.disposition?.rotation_state || ""}`;
       if (nextGuardKey !== lastQuotaGuardKey) {
@@ -3084,6 +3345,14 @@ async function fetchQuota(force = false): Promise<void> {
   } catch {
     // Ignore transient quota read failures.
   }
+  })();
+  const tracked = run.finally(() => {
+    if (quotaInFlightByKey.get(inflightKey) === tracked) {
+      quotaInFlightByKey.delete(inflightKey);
+    }
+  });
+  quotaInFlightByKey.set(inflightKey, tracked);
+  return tracked;
 }
 
 function syncLoginPollingFromPool(pool: AccountPoolPayload | null): void {
@@ -3116,9 +3385,13 @@ function syncLoginPollingFromPool(pool: AccountPoolPayload | null): void {
 }
 
 async function fetchAccountPool(): Promise<boolean> {
+  if (accountPoolInFlightPromise) {
+    return accountPoolInFlightPromise;
+  }
   const reqSeq = ++accountPoolReqSeq;
   accountPoolLoading = true;
   let triggeredQuotaRefresh = false;
+  const run = (async (): Promise<boolean> => {
   try {
     const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_ACCOUNTS_STATUS, arguments: {} });
     if (reqSeq !== accountPoolReqSeq) return false;
@@ -3128,10 +3401,10 @@ async function fetchAccountPool(): Promise<boolean> {
     } else {
       const data = extractStructuredPayload<AccountPoolPayload>(res);
       if (data) {
-        const activeChanged = resetStaleCodexAccountState(data.active_account_id);
-        accountPoolData = data;
+        const activeChanged = applyCommittedCodexAccountChange(data.active_account_id, data);
         accountPoolError = null;
         syncLoginPollingFromPool(data);
+        syncCodexQuotaUnavailableBoundary();
         if (activeChanged && prefsData.codex_enabled) {
           triggeredQuotaRefresh = true;
           void fetchQuota(true);
@@ -3149,6 +3422,14 @@ async function fetchAccountPool(): Promise<boolean> {
     }
   }
   return triggeredQuotaRefresh;
+  })();
+  const tracked = run.finally(() => {
+    if (accountPoolInFlightPromise === tracked) {
+      accountPoolInFlightPromise = null;
+    }
+  });
+  accountPoolInFlightPromise = tracked;
+  return tracked;
 }
 
 async function fetchTiboStatus(force = false): Promise<void> {
@@ -3181,9 +3462,14 @@ async function fetchTiboStatus(force = false): Promise<void> {
 }
 
 async function fetchPrefs(resetDraft = false): Promise<void> {
-  const seq = ++prefsReqSeq;
   const sessionKey = hostBoundSessionKey;
+  const inflightKey = `${sessionKey || ""}:${resetDraft ? "1" : "0"}`;
+  if (!resetDraft && prefsInFlightPromise && prefsInFlightKey === inflightKey) {
+    return prefsInFlightPromise;
+  }
+  const seq = ++prefsReqSeq;
   let syncedDraftFromServer = false;
+  const run = (async () => {
   if (resetDraft) {
     prefsLoading = true;
     prefsLoadFailed = false;
@@ -3261,27 +3547,60 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
       agyCtrl.render();
     }
   }
+  })();
+  prefsInFlightKey = inflightKey;
+  const tracked = run.finally(() => {
+    if (prefsInFlightPromise === tracked) {
+      prefsInFlightPromise = null;
+      prefsInFlightKey = null;
+    }
+  });
+  prefsInFlightPromise = tracked;
+  return tracked;
 }
 
 async function fetchModels(forceForEnable = false): Promise<void> {
   if (!forceForEnable && !prefsData.codex_enabled) return;
   const sessionKey = currentSessionKey;
-  try {
-    const res = await app.callServerTool({
-      name: MCP_TOOLS.CODEX_APP_MODELS,
-      arguments: sessionKey ? { session_key: sessionKey } : {},
-    });
-    const data = extractStructuredPayload<ModelListPayload>(res);
-    if (data?.models?.length) {
-      modelList = data.models;
-      if (activeDrawer === "model") {
-        syncDraftFromDom();
-        renderDrawer();
-      }
-    }
-  } catch {
-    // Ignore transient model list errors.
+  const reqSessionKey = sessionKey || "";
+  const reqAccountId = currentActiveCodexAccountId();
+  const inflightKey = `${reqSessionKey}:${reqAccountId}`;
+  const existing = modelsInFlightByKey.get(inflightKey);
+  if (existing) {
+    return existing;
   }
+  const reqSeq = ++modelsReqSeq;
+  const run = (async () => {
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_MODELS,
+        arguments: sessionKey ? { session_key: sessionKey } : {},
+      });
+      if (reqSeq !== modelsReqSeq) return;
+      if ((currentSessionKey || "") !== reqSessionKey) return;
+      const latestAccId = currentActiveCodexAccountId();
+      if (reqAccountId && latestAccId && reqAccountId !== latestAccId) return;
+      const data = extractStructuredPayload<ModelListPayload>(res);
+      if (data?.models?.length) {
+        modelList = data.models;
+        modelListSessionKey = reqSessionKey;
+        modelListAccountId = latestAccId || reqAccountId || null;
+        if (activeDrawer === "model") {
+          syncDraftFromDom();
+          renderDrawer();
+        }
+      }
+    } catch {
+      // Ignore transient model list errors.
+    }
+  })();
+  const tracked = run.finally(() => {
+    if (modelsInFlightByKey.get(inflightKey) === tracked) {
+      modelsInFlightByKey.delete(inflightKey);
+    }
+  });
+  modelsInFlightByKey.set(inflightKey, tracked);
+  return tracked;
 }
 
 async function savePrefs(
@@ -3406,6 +3725,7 @@ async function savePrefs(
               currentSessionKey = null;
               saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, null);
               saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, null);
+              onSidebarSessionIdentityChanged();
             }
             hostBoundSessionKey = null;
             saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, null);
@@ -3726,68 +4046,59 @@ root.addEventListener("click", async (event) => {
     triggerButtonSpin(button);
     let uiReloadStatus: "hot" | "up_to_date" | "unsupported" = "unsupported";
     try {
-      type BundleChunk = {
-        ok?: boolean;
-        build_hash?: string;
-        chunk_index?: number;
-        total_chunks?: number;
-        chunk?: string;
-      };
       const firstRes = await app.callServerTool({
         name: MCP_TOOLS.APP_HEALTH,
         arguments: { ui_bundle: "sidebar", chunk_index: 0 },
       });
       if (!firstRes?.isError) {
-        const first = extractStructuredPayload<BundleChunk>(firstRes);
-        if (first?.ok && typeof first.chunk === "string" && first.build_hash) {
-          const loadedHash = hotWin.__CODEX_SIDEBAR_HASH__ || currentBuildHash;
-          if (loadedHash && first.build_hash === loadedHash) {
-            uiReloadStatus = "up_to_date";
-          } else {
-            const totalChunks = Math.max(1, Number(first.total_chunks || 1));
-            const parts: string[] = [first.chunk];
-            if (totalChunks > 1) {
-              const rest = await Promise.all(
-                Array.from({ length: totalChunks - 1 }, (_, i) =>
-                  app.callServerTool({
-                    name: MCP_TOOLS.APP_HEALTH,
-                    arguments: { ui_bundle: "sidebar", chunk_index: i + 1 },
-                  }),
-                ),
-              );
-              for (const r of rest) {
-                const payload = extractStructuredPayload<BundleChunk>(r);
-                if (!payload?.ok || typeof payload.chunk !== "string") {
-                  throw new Error("Incomplete UI bundle chunk");
-                }
-                parts.push(payload.chunk);
+        const first = extractStructuredPayload<HotReloadChunkPayload>(firstRes);
+        const loadedHash = hotWin.__CODEX_SIDEBAR_HASH__ || currentBuildHash;
+        const firstCheck = inspectHotReloadFirstChunk(first, loadedHash);
+        if (firstCheck.status === "up_to_date") {
+          uiReloadStatus = "up_to_date";
+        } else if (firstCheck.status === "needs_reload") {
+          const restPayloads: Array<HotReloadChunkPayload | null> = [];
+          if (firstCheck.totalChunks > 1) {
+            const rest = await Promise.all(
+              Array.from({ length: firstCheck.totalChunks - 1 }, (_, i) =>
+                app.callServerTool({
+                  name: MCP_TOOLS.APP_HEALTH,
+                  arguments: { ui_bundle: "sidebar", chunk_index: i + 1 },
+                }),
+              ),
+            );
+            for (const r of rest) {
+              if (r?.isError) {
+                throw new Error("UI bundle chunk request failed");
               }
-            }
-            const freshJs = parts.join("");
-            if (freshJs.length > 1000) {
-              cleanupSidebarLifecycle();
-              hotWin.__CODEX_SIDEBAR_HASH__ = first.build_hash;
-              hotWin.__CODEX_SIDEBAR_HOT__ = {
-                app,
-                hostContext: app.getHostContext(),
-                sessionKey: currentSessionKey,
-                hostBoundSessionKey,
-                sessionBindingMode,
-                pendingConfigSync,
-                activeDrawer,
-                telemetryViewMode,
-                hasUserToggledView,
-                reloaded: true,
-              };
-              document.querySelectorAll('script[data-sb-hot="1"]').forEach((el) => el.remove());
-              const script = document.createElement("script");
-              script.type = "module";
-              script.dataset.sbHot = "1";
-              script.textContent = freshJs;
-              document.body.appendChild(script);
-              return;
+              restPayloads.push(extractStructuredPayload<HotReloadChunkPayload>(r));
             }
           }
+          const assembled = assembleVerifiedHotReloadBundle(first, restPayloads);
+          if (!assembled.ok) {
+            throw new Error("Inconsistent or incomplete UI bundle chunk");
+          }
+          cleanupSidebarLifecycle();
+          hotWin.__CODEX_SIDEBAR_HASH__ = assembled.buildHash;
+          hotWin.__CODEX_SIDEBAR_HOT__ = {
+            app,
+            hostContext: app.getHostContext(),
+            sessionKey: currentSessionKey,
+            hostBoundSessionKey,
+            sessionBindingMode,
+            pendingConfigSync,
+            activeDrawer,
+            telemetryViewMode,
+            hasUserToggledView,
+            reloaded: true,
+          };
+          document.querySelectorAll('script[data-sb-hot="1"]').forEach((el) => el.remove());
+          const script = document.createElement("script");
+          script.type = "module";
+          script.dataset.sbHot = "1";
+          script.textContent = assembled.code;
+          document.body.appendChild(script);
+          return;
         }
       }
     } catch {
@@ -3858,13 +4169,18 @@ root.addEventListener("click", async (event) => {
         name: MCP_TOOLS.CODEX_APP_ACCOUNTS_IMPORT,
         arguments: { cancel_login: true },
       });
-      const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
-      if (data?.pool) {
-        accountPoolReqSeq += 1;
-        accountPoolData = data.pool;
-        syncLoginPollingFromPool(data.pool);
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) {
+          accountPoolReqSeq += 1;
+          accountPoolData = data.pool;
+          syncLoginPollingFromPool(data.pool);
+        }
+        showToast(t("accLoginCancelledToast"));
       }
-      showToast(t("accLoginCancelledToast"));
     } catch (err) {
       showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
     } finally {
@@ -3891,14 +4207,13 @@ root.addEventListener("click", async (event) => {
       } else {
         const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
         accountPoolReqSeq += 1;
-        quotaReqSeq += 1;
-        if (data?.pool) accountPoolData = data.pool;
-        if (quotaData?.account_id && data?.pool?.active_account_id && quotaData.account_id !== data.pool.active_account_id) {
-          quotaData = null;
-        }
+        applyCommittedCodexAccountChange(data?.pool?.active_account_id, data?.pool);
         showToast(t("accSwitchedBestToast", { label: data?.active_account?.label || "" }));
         await fetchQuota(true);
         await fetchAccountPool();
+        if (prefsData.codex_enabled && activeDrawer !== "model") {
+          void fetchModels(true);
+        }
       }
     } catch (err) {
       showToast(extractToolError(null, err) || t("refreshFailed"), true);
@@ -3922,13 +4237,12 @@ root.addEventListener("click", async (event) => {
       } else {
         const data = extractStructuredPayload<{ active_account?: { label?: string }; pool?: AccountPoolPayload }>(res);
         accountPoolReqSeq += 1;
-        quotaReqSeq += 1;
-        if (data?.pool) accountPoolData = data.pool;
-        if (quotaData?.account_id && data?.pool?.active_account_id && quotaData.account_id !== data.pool.active_account_id) {
-          quotaData = null;
-        }
+        applyCommittedCodexAccountChange(data?.pool?.active_account_id || accId, data?.pool);
         showToast(t("accSwitchedToast", { label: data?.active_account?.label || accId }));
         await fetchQuota(true);
+        if (prefsData.codex_enabled && activeDrawer !== "model") {
+          void fetchModels(true);
+        }
       }
     } catch (err) {
       showToast(extractToolError(null, err) || t("refreshFailed"), true);
@@ -3949,18 +4263,18 @@ root.addEventListener("click", async (event) => {
       const err = extractToolError(res);
       if (err) showToast(err, true);
       else {
-        const prevActiveId = accountPoolData?.active_account_id;
         const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        let activeChanged = false;
         if (data?.pool) {
           accountPoolReqSeq += 1;
-          accountPoolData = data.pool;
+          activeChanged = applyCommittedCodexAccountChange(data.pool.active_account_id, data.pool);
         }
         showToast(t("accRemovedToast"));
-        const nextActiveId = data?.pool?.active_account_id;
-        if (nextActiveId && (prevActiveId !== nextActiveId || (quotaData?.account_id && quotaData.account_id !== nextActiveId))) {
-          quotaReqSeq += 1;
-          if (quotaData?.account_id && quotaData.account_id !== nextActiveId) quotaData = null;
+        if (activeChanged) {
           await fetchQuota(true);
+          if (prefsData.codex_enabled && activeDrawer !== "model") {
+            void fetchModels(true);
+          }
         }
       }
     } catch (err) {
@@ -4127,10 +4441,10 @@ root.addEventListener("click", async (event) => {
       draftPrefs = structuredClone(prefsData);
       renderHeaderPills();
       renderDrawer();
-      if (nextTab === "quota") {
+      if (shouldAutoRefreshQuota(quotaData)) {
         void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
       } else {
-        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
+        void fetchAccountPool();
       }
     }
     return;
@@ -4150,21 +4464,25 @@ root.addEventListener("click", async (event) => {
     if (activeDrawer === "agy") {
       void agyCtrl.fetchOverview(false);
     }
-    if (activeDrawer === "accounts") {
-      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
-    }
-    if (activeDrawer === "quota") {
-      void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
+    if (activeDrawer === "accounts" || activeDrawer === "quota") {
+      if (shouldAutoRefreshQuota(quotaData)) {
+        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchAccountPool());
+      } else {
+        void fetchAccountPool();
+      }
     }
     if (activeDrawer === "model") {
       void fetchPrefs(false).then(() => {
+        const activeAcc = currentActiveCodexAccountId();
+        const activeSession = currentSessionKey || "";
         if (
-          prefsData.codex_enabled &&
-          (!modelList.length ||
-            (prefsData.auto_primary_model && !modelList.some((m) => m.id === prefsData.auto_primary_model)) ||
-            (prefsData.manual_model && !modelList.some((m) => m.id === prefsData.manual_model)))
+          !modelList.length ||
+          modelListSessionKey !== activeSession ||
+          Boolean(modelListAccountId && activeAcc && modelListAccountId !== activeAcc) ||
+          (prefsData.auto_primary_model && !modelList.some((m) => m.id === prefsData.auto_primary_model)) ||
+          (prefsData.manual_model && !modelList.some((m) => m.id === prefsData.manual_model))
         ) {
-          void fetchModels(false);
+          void fetchModels(true);
         }
       });
     }
@@ -4172,7 +4490,15 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-codex-toggle") {
     if (inFlightSessionSave) return;
+    const quotaUnavailable = isSidebarCodexQuotaUnavailable();
     const nextEnabled = prefsData.codex_enabled !== true;
+    if (quotaUnavailable && nextEnabled) {
+      showToast(t("sbCodexQuotaUnavailableToast"), true);
+      activeDrawer = "accounts";
+      renderHeaderPills();
+      renderDrawer();
+      return;
+    }
     const globalEnabled = prefsData.global_codex_enabled === true;
     if (hostBoundSessionKey?.startsWith("conv-") && nextEnabled === globalEnabled) {
       await savePrefs(
@@ -4198,6 +4524,8 @@ root.addEventListener("click", async (event) => {
     draftPrefs.codex_enabled = prefsData.codex_enabled;
     draftPrefs.delegation_strategy = prefsData.delegation_strategy;
     draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
+    draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
+    draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
     draftPrefs.mode = prefsData.mode;
     draftPrefs.manual_model = prefsData.manual_model;
     draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
@@ -4234,6 +4562,12 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.setExhausted) {
     syncDraftFromDom();
     draftPrefs.quota_exhausted_behavior = normalizeExhaustedBehavior(button.dataset.setExhausted);
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setWrapup) {
+    syncDraftFromDom();
+    draftPrefs.handback_wrapup_owner = normalizeWrapupOwner(button.dataset.setWrapup);
     renderDrawer();
     return;
   }
@@ -4341,8 +4675,11 @@ root.addEventListener("click", async (event) => {
     const sessionKey = hostBoundSessionKey || generateSessionKey();
     hostBoundSessionKey = sessionKey;
     saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, sessionKey);
+    syncDraftFromDom();
     const effectiveEnabled = prefsData.codex_enabled === true;
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
+    const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
+    const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value || "medium";
@@ -4351,6 +4688,8 @@ root.addEventListener("click", async (event) => {
         codex_enabled: effectiveEnabled,
         delegation_strategy: draftPrefs.delegation_strategy,
         quota_exhausted_behavior: exhaustedBehavior,
+        handback_wrapup_owner: wrapupOwner,
+        codex_wrapup_reserve_percent: wrapupReserve,
         mode: "manual",
         manual_model: m,
         manual_reasoning_effort: e,
@@ -4368,6 +4707,8 @@ root.addEventListener("click", async (event) => {
         codex_enabled: effectiveEnabled,
         delegation_strategy: draftPrefs.delegation_strategy,
         quota_exhausted_behavior: exhaustedBehavior,
+        handback_wrapup_owner: wrapupOwner,
+        codex_wrapup_reserve_percent: wrapupReserve,
         mode: "auto",
         auto_primary_model: primary,
         auto_review_model: review,
@@ -4449,9 +4790,26 @@ root.addEventListener("click", async (event) => {
     }
     button.disabled = true;
     button.textContent = t("cancelling");
-    await app.callServerTool({ name: MCP_TOOLS.CODEX_CANCEL_TASK, arguments: { job_id: cancelJobId } });
-    showToast(t("cancelledToast"));
-    await fetchTelemetry();
+    try {
+      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_CANCEL_TASK, arguments: { job_id: cancelJobId } });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ status?: string; cancel_requested?: boolean }>(res);
+        if (payload?.status === "cancelled" || payload?.cancel_requested === true) {
+          showToast(t("cancelledToast"));
+        }
+      }
+      await fetchTelemetry();
+    } catch (caught) {
+      showToast(extractToolError(null, caught) || t("refreshFailed"), true);
+    } finally {
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = t("cancel");
+      }
+    }
   }
 }, { signal: lifecycleAbort.signal });
 
@@ -4476,7 +4834,7 @@ lifecycleTimers.push(
     renderStatusBanner(true);
   }, 6000),
   window.setInterval(() => {
-    if (!document.hidden) {
+    if (!document.hidden && shouldAutoRefreshQuota(quotaData)) {
       void fetchQuota(isQuotaResetPassed(quotaData));
     }
   }, 30000),
@@ -4497,7 +4855,9 @@ window.addEventListener("focus", () => {
     if ((hasAppliedDefaultView || prefsLoaded) && telemetryViewMode === "all" && !snapshot) {
       void fetchTelemetry(false);
     }
-    void fetchQuota(isQuotaResetPassed(quotaData));
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData));
+    }
     if (!isEditingDrawer() && !hasActiveDrawerUnsavedChanges()) void fetchPrefs(false);
   }
 }, { signal: lifecycleAbort.signal });
@@ -4511,7 +4871,9 @@ document.addEventListener("visibilitychange", () => {
     }
     void agyCtrl.fetchOverview(true);
     agyCtrl.syncPolling();
-    void fetchQuota(isQuotaResetPassed(quotaData));
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData));
+    }
     if (prefsData.tibo_monitor_enabled !== false) void fetchTiboStatus(false);
     if (!isEditingDrawer() && !hasActiveDrawerUnsavedChanges()) void fetchPrefs(false);
   } else {
@@ -4556,6 +4918,7 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
       saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, permanentKey);
       saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, "explicit");
       saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
+      onSidebarSessionIdentityChanged();
       // Self-heal adoption happened after an explicit tool call saw no override yet:
       // only notify the model once if the adopted override actually enabled Codex.
       pendingConfigSync = normalized.codex_enabled
@@ -4609,7 +4972,7 @@ app.ontoolinput = (params) => {
 };
 
 app.ontoolresult = (result) => {
-  const data = extractStructuredPayload<
+  const rawData = extractStructuredPayload<
     TelemetrySnapshot & {
       session_key?: string | null;
       codex_activated?: boolean;
@@ -4617,13 +4980,14 @@ app.ontoolresult = (result) => {
       account_pool?: AccountPoolPayload | null;
     }
   >(result);
-  if (!data) return;
+  if (!rawData) return;
+  const data = normalizeTelemetrySnapshot(rawData);
   if (data.account_pool) {
     accountPoolReqSeq += 1;
-    const activeChanged = resetStaleCodexAccountState(data.account_pool.active_account_id);
-    accountPoolData = data.account_pool;
+    const activeChanged = applyCommittedCodexAccountChange(data.account_pool.active_account_id, data.account_pool);
     accountPoolError = null;
     syncLoginPollingFromPool(data.account_pool);
+    syncCodexQuotaUnavailableBoundary();
     renderHeaderPills();
     if (activeDrawer === "accounts" || activeDrawer === "quota") renderDrawer();
     if (activeChanged && prefsData.codex_enabled) {

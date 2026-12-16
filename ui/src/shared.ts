@@ -2,11 +2,33 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
   type App,
-  type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import { unknown as unknownResult } from "zod/v4-mini";
 import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
+
+export const APP_VERSION = "2.6.0";
+export const DEFAULT_REASONING_EFFORTS = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+] as const;
+
+type HostContext = ReturnType<App["getHostContext"]>;
+
+const lastElementHtml = new WeakMap<HTMLElement, string>();
+
+export function setElementHtmlIfChanged(el: HTMLElement | null, nextHtml: string): boolean {
+  if (!el) return false;
+  if (lastElementHtml.get(el) === nextHtml) return false;
+  el.innerHTML = nextHtml;
+  lastElementHtml.set(el, nextHtml);
+  return true;
+}
 
 export const CODEX_MARK_SVG = ICONS.codexMark;
 export const SHIELD_SVG = ICONS.shield;
@@ -99,7 +121,13 @@ export interface TelemetryRecord {
   diff_stat?: string;
   execution_track?: "direct" | "dual_plan" | "escalated" | null;
   track_reasons?: string[];
+  started_at?: string | null;
+  ended_at?: string | null;
   error?: string | null;
+  wrapup_summary?: string | null;
+  wrapup_owner?: "antigravity" | "codex" | string | null;
+  resets_at?: number | null;
+  resets_at_iso?: string | null;
 }
 
 export interface SidebarSessionItem {
@@ -506,11 +534,22 @@ export interface RoutingPolicyPayload {
 }
 
 export type QuotaExhaustedBehavior = "auto_handback" | "wait_for_reset" | "ask_user";
+export type HandbackWrapupOwner = "antigravity" | "codex";
 
 export function normalizeExhaustedBehavior(raw: unknown): QuotaExhaustedBehavior {
   if (raw === "ask_user") return "ask_user";
   if (raw === "wait_for_reset") return "wait_for_reset";
   return "auto_handback";
+}
+
+export function normalizeWrapupOwner(raw: unknown): HandbackWrapupOwner {
+  return raw === "codex" ? "codex" : "antigravity";
+}
+
+export function normalizeWrapupReservePct(raw: unknown): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return 3;
+  return Math.max(0, Math.min(20, Math.round(num * 10) / 10));
 }
 
 export interface UserPrefsPayload {
@@ -531,6 +570,8 @@ export interface UserPrefsPayload {
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
   quota_exhausted_behavior?: QuotaExhaustedBehavior;
+  handback_wrapup_owner?: HandbackWrapupOwner;
+  codex_wrapup_reserve_percent?: number;
   global_codex_enabled?: boolean;
   global_quota_exhausted_behavior?: QuotaExhaustedBehavior;
   tibo_monitor_enabled?: boolean;
@@ -727,7 +768,7 @@ export function formatClockTime(timestamp: string | number): string {
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
 }
 
-export function applyThemeFromContext(ctx: McpUiHostContext | undefined): void {
+export function applyThemeFromContext(ctx: HostContext | undefined): void {
   if (!ctx) return;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
@@ -1498,7 +1539,7 @@ export function renderAccountPoolPanel(
   const nextCodexId = effectiveAuto.next_candidate?.account_id || pool?.best_account_id || null;
   const fallbackCodexId = effectiveAuto.fallback_candidate?.account_id || null;
   const orderedCodexAccounts = [...accounts].sort((a, b) => {
-    const rankOf = (acc: AccountPoolEntry): number => {
+    const rankOf = (acc: CodexAccountEntry): number => {
       if (acc.is_active) return 0;
       if (!acc.enabled || !acc.has_auth) return 5;
       if (nextCodexId && acc.id === nextCodexId) return 1;
@@ -1710,18 +1751,73 @@ export function isQuotaFailureRecovered(
   if (typeof rem !== "number" || rem <= thresholdPercent) {
     return false;
   }
-  const iso = rec.ended_at || rec.started_at;
-  const ms = iso ? Date.parse(iso) : NaN;
-  const recTs = Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+  let endMs = NaN;
+  if (rec.ended_at) {
+    endMs = Date.parse(rec.ended_at);
+  } else {
+    const startIso = rec.timestamp || rec.started_at || "";
+    const startMs = startIso ? Date.parse(startIso) : NaN;
+    if (Number.isFinite(startMs)) {
+      endMs = startMs + Math.max(0, Number(rec.duration_ms || 0));
+    }
+  }
+  const recTs = Number.isFinite(endMs) ? Math.floor(endMs / 1000) : null;
   if (recTs === null) return true;
   if (typeof quota.fetched_at === "number" && quota.fetched_at >= recTs) return true;
   const ageSec = Date.now() / 1000 - recTs;
   return rem >= 50 && ageSec > 300;
 }
 
-export function isQuotaResetPassed(quota: QuotaPayload | null | undefined): boolean {
+export function getExhaustedQuotaWaitUntil(
+  quota: QuotaPayload | null | undefined,
+  nowSec = Date.now() / 1000,
+): number | null {
+  if (!quota || !quota.available) return null;
+  const secRem = quota.secondary?.remaining_percent;
+  const secResets =
+    typeof quota.secondary?.resets_at === "number" && Number.isFinite(quota.secondary.resets_at) && quota.secondary.resets_at > 0
+      ? quota.secondary.resets_at
+      : null;
+  const guardResets =
+    typeof quota.quota_guard?.resets_at === "number" && Number.isFinite(quota.quota_guard.resets_at) && quota.quota_guard.resets_at > 0
+      ? quota.quota_guard.resets_at
+      : null;
+
+  if (typeof secRem === "number" && Number.isFinite(secRem) && secRem <= 0) {
+    const refResets = secResets ?? (quota.quota_guard?.reason === "weekly_quota_exhausted" ? guardResets : null);
+    return refResets !== null && nowSec < refResets ? refResets : null;
+  }
+
+  const priRem = quota.primary?.remaining_percent;
+  const priResets =
+    typeof quota.primary?.resets_at === "number" && Number.isFinite(quota.primary.resets_at) && quota.primary.resets_at > 0
+      ? quota.primary.resets_at
+      : null;
+  if (typeof priRem === "number" && Number.isFinite(priRem) && priRem <= 0) {
+    return priResets !== null && nowSec < priResets ? priResets : null;
+  }
+
+  if (quota.ordinary_usage_allowed === false) {
+    const refResets = guardResets ?? secResets ?? priResets;
+    return refResets !== null && nowSec < refResets ? refResets : null;
+  }
+  return null;
+}
+
+export function shouldAutoRefreshQuota(
+  quota: QuotaPayload | null | undefined,
+  nowSec = Date.now() / 1000,
+): boolean {
+  if (!quota || !quota.available) return true;
+  return getExhaustedQuotaWaitUntil(quota, nowSec) === null;
+}
+
+export function isQuotaResetPassed(
+  quota: QuotaPayload | null | undefined,
+  nowSec = Date.now() / 1000,
+): boolean {
   if (!quota || !quota.available) return false;
-  const nowSec = Date.now() / 1000;
+  if (getExhaustedQuotaWaitUntil(quota, nowSec) !== null) return false;
   const fetchedAt = typeof quota.fetched_at === "number" && Number.isFinite(quota.fetched_at) ? quota.fetched_at : null;
   const windows = [quota.primary?.resets_at, quota.secondary?.resets_at, quota.quota_guard?.paused ? quota.quota_guard.resets_at : null];
   for (const resetsAt of windows) {
@@ -1957,7 +2053,134 @@ export function renderTrackBadge(track?: string | null, reasons?: string[]): str
   return "";
 }
 
-const effortLevels = ["low", "medium", "high", "xhigh", "max", "ultra"];
+export type HotReloadChunkPayload = {
+  ok?: boolean;
+  build_hash?: string;
+  chunk_index?: number;
+  total_chunks?: number;
+  chunk?: string;
+};
+
+export type HotReloadFirstChunkCheck =
+  | { status: "invalid" }
+  | { status: "up_to_date"; buildHash: string }
+  | { status: "needs_reload"; buildHash: string; totalChunks: number; firstChunk: string };
+
+const MAX_HOT_RELOAD_CHUNKS = 64;
+const MIN_HOT_RELOAD_BUNDLE_CHARS = 1001;
+
+function isValidChunkEnvelope(
+  payload: HotReloadChunkPayload | null | undefined,
+  expectedIndex: number,
+  expectedTotal?: number,
+  expectedHash?: string,
+): payload is Required<Pick<HotReloadChunkPayload, "ok" | "build_hash" | "chunk_index" | "total_chunks" | "chunk">> {
+  if (!payload || payload.ok !== true) return false;
+  if (typeof payload.build_hash !== "string" || !payload.build_hash.trim()) return false;
+  if (expectedHash !== undefined && payload.build_hash !== expectedHash) return false;
+  if (typeof payload.chunk !== "string" || payload.chunk.length === 0) return false;
+  if (typeof payload.chunk_index !== "number" || !Number.isInteger(payload.chunk_index) || payload.chunk_index !== expectedIndex) {
+    return false;
+  }
+  if (
+    typeof payload.total_chunks !== "number" ||
+    !Number.isInteger(payload.total_chunks) ||
+    payload.total_chunks < 1 ||
+    payload.total_chunks > MAX_HOT_RELOAD_CHUNKS
+  ) {
+    return false;
+  }
+  if (expectedTotal !== undefined && payload.total_chunks !== expectedTotal) return false;
+  return true;
+}
+
+export function inspectHotReloadFirstChunk(
+  first: HotReloadChunkPayload | null | undefined,
+  loadedHash?: string | null,
+): HotReloadFirstChunkCheck {
+  if (!isValidChunkEnvelope(first, 0)) {
+    return { status: "invalid" };
+  }
+  const normalizedLoaded = typeof loadedHash === "string" ? loadedHash.trim() : "";
+  if (normalizedLoaded && first.build_hash === normalizedLoaded) {
+    return { status: "up_to_date", buildHash: first.build_hash };
+  }
+  return {
+    status: "needs_reload",
+    buildHash: first.build_hash,
+    totalChunks: first.total_chunks,
+    firstChunk: first.chunk,
+  };
+}
+
+export function assembleVerifiedHotReloadBundle(
+  first: HotReloadChunkPayload | null | undefined,
+  rest: ReadonlyArray<HotReloadChunkPayload | null | undefined>,
+): { ok: true; buildHash: string; code: string } | { ok: false } {
+  if (!isValidChunkEnvelope(first, 0)) {
+    return { ok: false };
+  }
+  const totalChunks = first.total_chunks;
+  const targetHash = first.build_hash;
+  if (rest.length !== totalChunks - 1) {
+    return { ok: false };
+  }
+  const parts: string[] = [first.chunk];
+  for (let idx = 0; idx < rest.length; idx += 1) {
+    const chunkPayload = rest[idx];
+    if (!isValidChunkEnvelope(chunkPayload, idx + 1, totalChunks, targetHash)) {
+      return { ok: false };
+    }
+    parts.push(chunkPayload.chunk);
+  }
+  const code = parts.join("");
+  if (code.trim().length < MIN_HOT_RELOAD_BUNDLE_CHARS) {
+    return { ok: false };
+  }
+  return { ok: true, buildHash: targetHash, code };
+}
+
+export function normalizeTelemetrySnapshot<T extends Partial<TelemetrySnapshot>>(raw: T): T & TelemetrySnapshot {
+  const rawStats: Partial<TelemetrySnapshot["stats"]> =
+    raw && typeof raw.stats === "object" && raw.stats !== null ? raw.stats : {};
+  const rawDefaults: Partial<TelemetrySnapshot["defaults"]> =
+    raw && typeof raw.defaults === "object" && raw.defaults !== null ? raw.defaults : {};
+  const normalizedStats: TelemetrySnapshot["stats"] = {
+    today_calls: Number(rawStats.today_calls ?? 0),
+    total_calls: Number(rawStats.total_calls ?? 0),
+    success_count: Number(rawStats.success_count ?? 0),
+    failed_count: Number(rawStats.failed_count ?? 0),
+    avg_duration_ms: Number(rawStats.avg_duration_ms ?? 0),
+    ...(rawStats.p95_duration_ms !== undefined ? { p95_duration_ms: Number(rawStats.p95_duration_ms ?? 0) } : {}),
+    ...(rawStats.daily_7d !== undefined
+      ? { daily_7d: Array.isArray(rawStats.daily_7d) ? rawStats.daily_7d : [] }
+      : {}),
+    total_tokens: Number(rawStats.total_tokens ?? 0),
+    input_tokens: Number(rawStats.input_tokens ?? 0),
+    cached_input_tokens: Number(rawStats.cached_input_tokens ?? 0),
+    output_tokens: Number(rawStats.output_tokens ?? 0),
+    reasoning_output_tokens: Number(rawStats.reasoning_output_tokens ?? 0),
+    cache_hit_rate: Number(rawStats.cache_hit_rate ?? 0),
+    by_model: Array.isArray(rawStats.by_model) ? rawStats.by_model : [],
+  };
+  const normalizedDefaults: TelemetrySnapshot["defaults"] = {
+    default_model: rawDefaults.default_model ?? null,
+    default_reasoning_effort: rawDefaults.default_reasoning_effort ?? null,
+    codex_exe: rawDefaults.codex_exe ?? null,
+  };
+  return {
+    ...raw,
+    active_calls: Array.isArray(raw?.active_calls) ? raw.active_calls : [],
+    stats: normalizedStats,
+    history: Array.isArray(raw?.history) ? raw.history : [],
+    ...(raw?.recent_sessions !== undefined || Array.isArray(raw?.recent_sessions)
+      ? { recent_sessions: Array.isArray(raw?.recent_sessions) ? raw.recent_sessions : [] }
+      : {}),
+    defaults: normalizedDefaults,
+  } as T & TelemetrySnapshot;
+}
+
+const effortLevels: readonly string[] = DEFAULT_REASONING_EFFORTS;
 
 export function renderEffortPips(effort?: string | null, count?: number): string {
   const level = effortLevels.indexOf(effort?.toLowerCase() ?? "") + 1;
@@ -2063,18 +2286,31 @@ export function renderStepsStrip(steps?: CallStep[], maxCount = 4): string {
 
 let toastTimer: number | undefined;
 
-export function showToast(message: string, persist = false): void {
+export function showToast(message: string, isError = false, durationMs?: number): void {
   let toast = document.getElementById("fg-toast");
   if (!toast) {
     toast = document.createElement("div");
     toast.id = "fg-toast";
     toast.setAttribute("role", "status");
+    toast.addEventListener("click", () => {
+      window.clearTimeout(toastTimer);
+      toast!.hidden = true;
+    });
     document.body.append(toast);
   }
   window.clearTimeout(toastTimer);
+  toast.classList.toggle("is-error", Boolean(isError));
   toast.hidden = false;
   toast.textContent = message;
-  if (!persist) toastTimer = window.setTimeout(() => { toast.hidden = true; }, 3000);
+  const ttl =
+    typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs > 0
+      ? durationMs
+      : isError
+        ? 4200
+        : 2800;
+  toastTimer = window.setTimeout(() => {
+    toast!.hidden = true;
+  }, ttl);
 }
 
 async function copyText(text: string): Promise<void> {
@@ -2134,16 +2370,25 @@ function resolveFile(cwd: string, relPath: string): { uri: string; path: string 
 
 const auxPaneResult = unknownResult();
 
+type VendorRequestCapableApp = App & {
+  request?: (
+    request: { method: string; params?: Record<string, unknown> },
+    resultSchema: unknown,
+    options?: { timeout?: number },
+  ) => Promise<unknown>;
+};
+
 export async function openFileInAuxPane(app: App, cwd: string, relPath: string): Promise<void> {
   let file: ReturnType<typeof resolveFile> = null;
   try {
     file = resolveFile(cwd, relPath);
-    if (file) {
+    const vendorApp = app as VendorRequestCapableApp;
+    if (file && typeof vendorApp.request === "function") {
       const request = {
         method: "com.google.antigravity/toggle-aux-pane",
         params: { tabType: "fileView", uri: file.uri },
       };
-      const result = await app.request(request as unknown as Parameters<App["request"]>[0], auxPaneResult, {
+      const result = await vendorApp.request(request, auxPaneResult, {
         timeout: 2500,
       });
       if (result && typeof result === "object" && "success" in result && result.success === false) {
@@ -2336,6 +2581,7 @@ html, body {
 .pill-mono { font-family: var(--fg-mono); color: var(--fg-text); }
 .pill-run { color: var(--fg-warn); background: color-mix(in srgb, var(--fg-warn) 12%, transparent); border-color: color-mix(in srgb, var(--fg-warn) 26%, transparent); }
 .pill-ok { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 12%, transparent); border-color: color-mix(in srgb, var(--fg-ok) 26%, transparent); }
+.pill-info { color: var(--fg-info); background: color-mix(in srgb, var(--fg-info) 12%, transparent); border-color: color-mix(in srgb, var(--fg-info) 26%, transparent); }
 .pill-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, transparent); border-color: color-mix(in srgb, var(--fg-err) 26%, transparent); }
 .pill-official { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 10%, transparent); border-color: color-mix(in srgb, var(--fg-ok) 22%, transparent); }
 
@@ -2459,9 +2705,14 @@ html, body {
   max-width: min(360px, calc(100vw - 24px)); box-sizing: border-box;
   padding: 8px 12px; border-radius: 10px;
   background: var(--fg-text); color: var(--fg-bg);
+  border: 1px solid transparent;
   font-size: var(--fg-fs-sm); line-height: 1.48; font-weight: var(--fg-w-medium);
   overflow-wrap: anywhere; word-break: break-word;
   box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+  cursor: pointer;
+}
+#fg-toast.is-error {
+  border-color: color-mix(in srgb, var(--fg-err) 65%, transparent);
 }
 .btn-icon-only {
   width: 26px; padding: 0 !important; justify-content: center;

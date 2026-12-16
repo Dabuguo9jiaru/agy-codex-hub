@@ -632,6 +632,38 @@ class TestNativeInProcessBridge(unittest.TestCase):
             self.assertTrue(finish.call_args.kwargs["go"])
         self.assertEqual(self.events_log, ["mock-relaunch"])
 
+    def test_relaunch_failure_compensates_once_and_clears_pending(self):
+        service = self.make_service(data_dir=self.data, is_codex_busy=self.busy.is_set)
+        self.addCleanup(service.close)
+        manager = service.manager
+        for response, reason in (
+            ({"ok": False, "reason": "worker_stage_failed"}, "worker_stage_failed"),
+            (OSError("relaunch failed"), "switch_failed"),
+        ):
+            with self.subTest(reason=reason):
+                result, release = service.switch_account(account_id="backup")
+                self.assertEqual(result["status"], "restart_scheduled")
+                snapshot = service._staged_restarts[release]["preSnapshot"]
+                self.assertIsNotNone(snapshot)
+                with (
+                    mock.patch.object(service, "_relaunch", side_effect=[response]) as launch,
+                    mock.patch.object(manager.cred_store, "restore_snapshot",
+                                      wraps=manager.cred_store.restore_snapshot) as restore,
+                    mock.patch.object(manager, "_invalidate_os_cache", wraps=manager._invalidate_os_cache) as invalidate,
+                    mock.patch.object(manager, "_record_switch_failure", wraps=manager._record_switch_failure) as fail,
+                ):
+                    self.assertFalse(service.finish_restart(release, go=True))
+                    self.assertFalse(service.finish_restart(release, go=False))
+                    launch.assert_called_once()
+                    restore.assert_called_once_with(snapshot)
+                    invalidate.assert_called_once()
+                    fail.assert_called_once()
+                    self.assertEqual(fail.call_args.args[-2:], (reason, True))
+                state = service.get_overview()["switchState"]
+                self.assertEqual(state["status"], "failed")
+                self.assertEqual(state["messageCode"], reason)
+                self.assertEqual(state["rollback"], "reported_restored")
+
     def test_broken_stdout_aborts_staged_restart(self):
         output = io.BytesIO()
         with (

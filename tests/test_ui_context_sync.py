@@ -307,6 +307,538 @@ class UiContextSyncTests(unittest.TestCase):
         self.assertTrue(payload.get("ok"))
         self.assertEqual(payload.get("cases"), 12)
 
+    def test_ui_entrypoints_csp_guard_and_version_sync(self) -> None:
+        from codex_mcp.__version__ import __version__
+        import re
+        import tomllib
+
+        pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        self.assertEqual(pyproject["project"]["version"], __version__)
+
+        ui_pkg = json.loads((UI_DIR / "package.json").read_text(encoding="utf-8"))
+        self.assertEqual(ui_pkg["version"], __version__)
+
+        shared_text = (UI_DIR / "src" / "shared.ts").read_text(encoding="utf-8")
+        ver_match = re.search(r'export\s+const\s+APP_VERSION\s*=\s*"([^"]+)"', shared_text)
+        self.assertIsNotNone(ver_match)
+        self.assertEqual(ver_match.group(1), __version__)
+
+        build_script = (UI_DIR / "build.mjs").read_text(encoding="utf-8")
+        for expected_ref in ("pyproject.toml", "__version__.py", "package.json", "APP_VERSION"):
+            self.assertIn(
+                expected_ref,
+                build_script,
+                f"ui/build.mjs must verify version consistency against {expected_ref}",
+            )
+
+        for entry in ("sidebar.ts", "dashboard.ts", "card.ts"):
+            lines = [
+                line.strip()
+                for line in (UI_DIR / "src" / entry).read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("//")
+            ]
+            self.assertTrue(
+                lines and lines[0] == 'import "./zod-csp.js";',
+                f"{entry} must import './zod-csp.js' as its first executable statement for strict CSP compatibility",
+            )
+
+    def test_quota_failure_recovery_uses_telemetry_timestamp_and_duration(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        if not (UI_DIR / "node_modules" / "esbuild").exists():
+            self.skipTest("ui/node_modules/esbuild is not installed")
+
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+globalThis.window = { localStorage: { getItem: () => null, setItem: () => {} } };
+Object.defineProperty(globalThis, "navigator", { value: { language: "en-US" }, configurable: true });
+globalThis.document = { documentElement: { dataset: {} } };
+
+const built = await esbuild.build({
+  entryPoints: [path.join(uiDir, "src", "shared.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
+const { isQuotaFailureRecovered } = mod;
+
+const nowMs = Date.now();
+const startedIso = new Date(nowMs - 20_000).toISOString();
+const rec = {
+  call_id: "c1",
+  timestamp: startedIso,
+  date: startedIso.slice(0, 10),
+  tool: "codex_run_task",
+  status: "failed",
+  model: "gpt-6.2-sol",
+  reasoning_effort: "medium",
+  sandbox: "workspace-write",
+  cwd: "/repo",
+  duration_ms: 10_000,
+  prompt_preview: "fix",
+  summary_preview: "",
+  error: "CODEX_QUOTA_PAUSED: usage limit exceeded",
+};
+const endSec = Math.floor((Date.parse(startedIso) + 10_000) / 1000);
+
+// Stale quota snapshot fetched before the failure finished (and <50% remaining, <300s old) -> NOT recovered
+assert.equal(
+  isQuotaFailureRecovered(rec, {
+    available: true,
+    mode: "chatgpt_official",
+    ordinary_usage_allowed: true,
+    primary: { used_percent: 60, remaining_percent: 40, window_minutes: 300 },
+    fetched_at: endSec - 5,
+  }),
+  false,
+);
+
+// Fresh quota snapshot fetched at or after failure end -> recovered
+assert.equal(
+  isQuotaFailureRecovered(rec, {
+    available: true,
+    mode: "chatgpt_official",
+    ordinary_usage_allowed: true,
+    primary: { used_percent: 60, remaining_percent: 40, window_minutes: 300 },
+    fetched_at: endSec + 1,
+  }),
+  true,
+);
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_hot_reload_chunk_validation_rejects_malformed_envelopes(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        if not (UI_DIR / "node_modules" / "esbuild").exists():
+            self.skipTest("ui/node_modules/esbuild is not installed")
+
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+globalThis.window = { localStorage: { getItem: () => null, setItem: () => {} } };
+Object.defineProperty(globalThis, "navigator", { value: { language: "en-US" }, configurable: true });
+globalThis.document = { documentElement: { dataset: {} } };
+
+const built = await esbuild.build({
+  entryPoints: [path.join(uiDir, "src", "shared.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
+const { inspectHotReloadFirstChunk, assembleVerifiedHotReloadBundle, normalizeTelemetrySnapshot } = mod;
+
+// 0. TelemetrySnapshot normalization handles truncated/partial tool results (missing history/active_calls/stats.by_model)
+const normalizedSnap = normalizeTelemetrySnapshot({ structured_content_truncated: true });
+assert.deepEqual(normalizedSnap.history, []);
+assert.deepEqual(normalizedSnap.active_calls, []);
+assert.deepEqual(normalizedSnap.stats.by_model, []);
+assert.equal(normalizedSnap.stats.total_calls, 0);
+assert.equal(normalizedSnap.defaults.default_model, null);
+
+const validBody = "export const ok = true;\n" + "//".repeat(600);
+
+// 1. Reject non-zero first chunk_index
+assert.deepEqual(
+  inspectHotReloadFirstChunk({ ok: true, build_hash: "abc123def456", chunk_index: 1, total_chunks: 2, chunk: validBody }, "oldhash"),
+  { status: "invalid" },
+);
+assert.deepEqual(
+  assembleVerifiedHotReloadBundle({ ok: true, build_hash: "abc123def456", chunk_index: 1, total_chunks: 1, chunk: validBody }, []),
+  { ok: false },
+);
+
+// 2. Reject missing or zero total_chunks
+assert.deepEqual(
+  inspectHotReloadFirstChunk({ ok: true, build_hash: "abc123def456", chunk_index: 0, total_chunks: 0, chunk: validBody }, "oldhash"),
+  { status: "invalid" },
+);
+assert.deepEqual(
+  inspectHotReloadFirstChunk({ ok: true, build_hash: "abc123def456", chunk_index: 0, chunk: validBody }, "oldhash"),
+  { status: "invalid" },
+);
+
+// 3. Up-to-date short-circuit only after valid chunk 0 envelope
+assert.deepEqual(
+  inspectHotReloadFirstChunk({ ok: true, build_hash: "samehash", chunk_index: 0, total_chunks: 2, chunk: "part0" }, "samehash"),
+  { status: "up_to_date", buildHash: "samehash" },
+);
+
+// 4. Reject mismatched hash / wrong subsequent index / short total payload
+assert.deepEqual(
+  assembleVerifiedHotReloadBundle(
+    { ok: true, build_hash: "newhash", chunk_index: 0, total_chunks: 2, chunk: validBody.slice(0, 600) },
+    [{ ok: true, build_hash: "otherhash", chunk_index: 1, total_chunks: 2, chunk: validBody.slice(600) }],
+  ),
+  { ok: false },
+);
+assert.deepEqual(
+  assembleVerifiedHotReloadBundle(
+    { ok: true, build_hash: "newhash", chunk_index: 0, total_chunks: 2, chunk: validBody.slice(0, 600) },
+    [{ ok: true, build_hash: "newhash", chunk_index: 2, total_chunks: 2, chunk: validBody.slice(600) }],
+  ),
+  { ok: false },
+);
+assert.deepEqual(
+  assembleVerifiedHotReloadBundle(
+    { ok: true, build_hash: "newhash", chunk_index: 0, total_chunks: 1, chunk: "console.log(1);" },
+    [],
+  ),
+  { ok: false },
+);
+
+// 5. Accept complete, consistent multi-chunk payload
+const assembled = assembleVerifiedHotReloadBundle(
+  { ok: true, build_hash: "newhash", chunk_index: 0, total_chunks: 2, chunk: validBody.slice(0, 600) },
+  [{ ok: true, build_hash: "newhash", chunk_index: 1, total_chunks: 2, chunk: validBody.slice(600) }],
+);
+assert.equal(assembled.ok, true);
+assert.equal(assembled.buildHash, "newhash");
+assert.equal(assembled.code, validBody);
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_codex_quota_known_unavailable_suppresses_chat_context_until_account_added(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        if not (UI_DIR / "node_modules" / "esbuild").exists():
+            self.skipTest("ui/node_modules/esbuild is not installed")
+
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const srcPath = process.env.CONTEXT_SYNC_SRC;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+const built = await esbuild.build({
+  entryPoints: [srcPath],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
+const { isCodexQuotaKnownUnavailable, decideModelContextAction } = mod;
+
+const now = 2_000_000_000;
+const future = now + 3600;
+const past = now - 60;
+
+// 1. Single active account weekly exhausted with future reset -> known unavailable
+assert.equal(
+  isCodexQuotaKnownUnavailable({
+    nowSec: now,
+    thresholdPct: 5,
+    pool: {
+      accounts: [
+        { id: "default", enabled: true, is_active: true, primary_remaining_percent: 100, secondary_remaining_percent: 0, secondary_resets_at: future },
+      ],
+    },
+    quota: {
+      available: true,
+      account_id: "default",
+      primary: { remaining_percent: 100, resets_at: future },
+      secondary: { remaining_percent: 0, resets_at: future },
+    },
+  }),
+  true,
+);
+
+// 2. Reset timestamp already passed -> NOT locked out
+assert.equal(
+  isCodexQuotaKnownUnavailable({
+    nowSec: now,
+    thresholdPct: 5,
+    pool: {
+      accounts: [
+        { id: "default", enabled: true, is_active: true, primary_remaining_percent: 0, secondary_remaining_percent: 0, resets_at: past, secondary_resets_at: past },
+      ],
+    },
+  }),
+  false,
+);
+
+// 3. Adding a second account with quota (or unchecked new account) immediately lifts lockout
+assert.equal(
+  isCodexQuotaKnownUnavailable({
+    nowSec: now,
+    thresholdPct: 5,
+    pool: {
+      accounts: [
+        { id: "default", enabled: true, is_active: true, primary_remaining_percent: 0, secondary_remaining_percent: 0, secondary_resets_at: future },
+        { id: "acc-2", enabled: true, is_active: false, primary_remaining_percent: 90, secondary_remaining_percent: 80, resets_at: future, secondary_resets_at: future },
+      ],
+    },
+  }),
+  false,
+);
+assert.equal(
+  isCodexQuotaKnownUnavailable({
+    nowSec: now,
+    thresholdPct: 5,
+    pool: {
+      accounts: [
+        { id: "default", enabled: true, is_active: true, primary_remaining_percent: 0, secondary_remaining_percent: 0, secondary_resets_at: future },
+        { id: "acc-new", enabled: true, is_active: false, primary_remaining_percent: null, secondary_remaining_percent: null },
+      ],
+    },
+  }),
+  false,
+);
+
+// 4. API key mode is never locked out
+assert.equal(
+  isCodexQuotaKnownUnavailable({
+    nowSec: now,
+    quota: { available: true, mode: "api_key", secondary: { remaining_percent: 0, resets_at: future } },
+  }),
+  false,
+);
+
+// 5. decideModelContextAction suppresses ALL Codex context pills when codexQuotaUnavailable=true
+const sessionKey = "0933734b-32bf-4b26-93a6-5c3ecc2582db";
+const base = {
+  hostBoundSessionKey: sessionKey,
+  prefs: {
+    session_key: sessionKey,
+    has_session_override: true,
+    codex_enabled: true,
+    delegation_strategy: "balanced",
+    orchestration_note: "",
+  },
+  pendingConfigSync: {
+    sessionKey,
+    baseline: { codex_enabled: false, delegation_strategy: "balanced", orchestration_note: "" },
+  },
+  shouldAutoAttachUnboundSync: true,
+  autoSyncContextAttached: false,
+  hasAgyAlert: false,
+  hasCodexGuardPaused: true,
+  hasQuotaDecisions: true,
+  codexQuotaUnavailable: true,
+};
+assert.deepEqual(decideModelContextAction(base), { kind: "empty" });
+assert.deepEqual(
+  decideModelContextAction({ ...base, hostBoundSessionKey: "conv-temp123456", prefs: { ...base.prefs, session_key: "conv-temp123456" } }),
+  { kind: "empty" },
+);
+assert.deepEqual(
+  decideModelContextAction({ ...base, hostBoundSessionKey: null }),
+  { kind: "empty" },
+);
+// AGY Gemini alert still attaches even when Codex has no quota
+assert.deepEqual(
+  decideModelContextAction({ ...base, hasAgyAlert: true }),
+  { kind: "attach", reason: "quota_alert", key: sessionKey },
+);
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR), "CONTEXT_SYNC_SRC": str(CONTEXT_SYNC_SRC)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+    def test_toast_always_auto_dismisses_and_orb_resolves_handback_and_waiting_states(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        if not (UI_DIR / "node_modules" / "esbuild").exists():
+            self.skipTest("ui/node_modules/esbuild is not installed")
+
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+const timers = [];
+let nextTimerId = 1;
+const elements = new Map();
+
+globalThis.window = {
+  localStorage: { getItem: () => null, setItem: () => {} },
+  setTimeout: (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms, cleared: false });
+    return id;
+  },
+  clearTimeout: (id) => {
+    const found = timers.find((t) => t.id === id);
+    if (found) found.cleared = true;
+  },
+};
+Object.defineProperty(globalThis, "navigator", { value: { language: "zh-CN" }, configurable: true });
+globalThis.document = {
+  documentElement: { dataset: {} },
+  getElementById: (id) => elements.get(id) || null,
+  createElement: (tag) => {
+    const classes = new Set();
+    const listeners = {};
+    const el = {
+      tagName: tag.toUpperCase(),
+      id: "",
+      hidden: false,
+      textContent: "",
+      classList: {
+        toggle: (cls, force) => {
+          if (force) classes.add(cls);
+          else classes.delete(cls);
+        },
+        contains: (cls) => classes.has(cls),
+      },
+      setAttribute: () => {},
+      addEventListener: (ev, cb) => {
+        listeners[ev] = cb;
+      },
+      click: () => listeners.click?.(),
+    };
+    return el;
+  },
+  body: {
+    append: (el) => {
+      if (el.id) elements.set(el.id, el);
+    },
+  },
+};
+
+const builtShared = await esbuild.build({
+  entryPoints: [path.join(uiDir, "src", "shared.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const sharedMod = await import(`data:text/javascript;base64,${Buffer.from(builtShared.outputFiles[0].text, "utf8").toString("base64")}`);
+const builtOrb = await esbuild.build({
+  entryPoints: [path.join(uiDir, "src", "particle-orb.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const orbMod = await import(`data:text/javascript;base64,${Buffer.from(builtOrb.outputFiles[0].text, "utf8").toString("base64")}`);
+
+// 1. Error/warning toast (second arg = true) MUST still schedule auto-dismiss timer and support click-to-dismiss
+sharedMod.showToast("当前所有 Codex 账号均无可用额度", true);
+const toastEl = elements.get("fg-toast");
+assert.ok(toastEl);
+assert.equal(toastEl.hidden, false);
+assert.equal(toastEl.classList.contains("is-error"), true);
+const activeTimers = timers.filter((t) => !t.cleared);
+assert.equal(activeTimers.length, 1);
+assert.equal(activeTimers[0].ms, 4200);
+activeTimers[0].fn();
+assert.equal(toastEl.hidden, true);
+
+// Click dismisses immediately and clears timer
+sharedMod.showToast("普通提示", false);
+assert.equal(toastEl.hidden, false);
+assert.equal(toastEl.classList.contains("is-error"), false);
+toastEl.click();
+assert.equal(toastEl.hidden, true);
+
+// 2. Orb resolves handed_back and waiting_reset states distinctly from failed
+assert.equal(orbMod.resolveOrbPhase(false, "handed_back", []), "handed_back");
+assert.equal(orbMod.resolveOrbPhase(false, "waiting_reset", []), "waiting_reset");
+assert.equal(orbMod.resolveOrbPhase(false, "completed", []), "completed");
+assert.equal(orbMod.resolveOrbPhase(false, "failed", []), "failed");
+
+// 3. Exhausted quota suppresses auto-refresh until recorded reset time arrives
+const nowSec = 1_800_000_000;
+const weeklyExhaustedFuture = {
+  available: true,
+  fetched_at: nowSec - 600,
+  primary: { remaining_percent: 52, used_percent: 48, resets_at: nowSec - 60 },
+  secondary: { remaining_percent: 0, used_percent: 100, resets_at: nowSec + 3600 },
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(weeklyExhaustedFuture, nowSec), false);
+assert.equal(sharedMod.isQuotaResetPassed(weeklyExhaustedFuture, nowSec), false);
+
+const weeklyResetArrived = {
+  ...weeklyExhaustedFuture,
+  secondary: { remaining_percent: 0, used_percent: 100, resets_at: nowSec - 5 },
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(weeklyResetArrived, nowSec), true);
+assert.equal(sharedMod.isQuotaResetPassed(weeklyResetArrived, nowSec), true);
+
+const fiveHExhaustedFuture = {
+  available: true,
+  fetched_at: nowSec - 600,
+  primary: { remaining_percent: 0, used_percent: 100, resets_at: nowSec + 1800 },
+  secondary: { remaining_percent: 45, used_percent: 55, resets_at: nowSec + 86400 },
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(fiveHExhaustedFuture, nowSec), false);
+assert.equal(sharedMod.isQuotaResetPassed(fiveHExhaustedFuture, nowSec), false);
+
+const healthyQuota = {
+  available: true,
+  fetched_at: nowSec - 600,
+  primary: { remaining_percent: 52, used_percent: 48, resets_at: nowSec + 1800 },
+  secondary: { remaining_percent: 45, used_percent: 55, resets_at: nowSec + 86400 },
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(healthyQuota, nowSec), true);
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -32,6 +32,8 @@ DEFAULT_PREFS = {
     "sidebar_default_view": "all",
     "quota_guard_5h_min_remaining_percent": 5,
     "quota_exhausted_behavior": "auto_handback",
+    "handback_wrapup_owner": "antigravity",
+    "codex_wrapup_reserve_percent": 3,
     "tibo_monitor_enabled": True,
     "account_rotation_enabled": True,
     "account_proactive_earliest_reset": True,
@@ -50,7 +52,7 @@ DEFAULT_PREFS = {
 SESSION_PREF_FIELDS = {
     "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
     "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
-    "quota_exhausted_behavior",
+    "quota_exhausted_behavior", "handback_wrapup_owner", "codex_wrapup_reserve_percent",
 }
 ACCOUNT_PREF_FIELDS = {
     "reset_credit_policy",
@@ -65,7 +67,8 @@ ACCOUNT_PREF_FIELDS = {
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 _MAX_SESSION_OVERRIDES = 4096
 
-_EFFORT_SCHEMA = {"type": "string", "enum": ["low", "medium", "high", "xhigh", "max", "ultra"]}
+REASONING_EFFORTS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
+_EFFORT_SCHEMA = {"type": "string", "enum": list(REASONING_EFFORTS)}
 _PERCENT_SCHEMA = {"type": "number", "minimum": 0, "maximum": 100}
 RESET_CREDIT_CONDITION_METRICS = (
     "primary_remaining_percent",
@@ -137,6 +140,8 @@ PREFS_UPDATE_SCHEMA = {
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
         "quota_exhausted_behavior": {"type": "string", "enum": ["auto_handback", "wait_for_reset", "ask_user"]},
+        "handback_wrapup_owner": {"type": "string", "enum": ["antigravity", "codex"]},
+        "codex_wrapup_reserve_percent": {"type": "number", "minimum": 0, "maximum": 20},
         "tibo_monitor_enabled": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
@@ -188,6 +193,8 @@ _V1_PREFS_SCHEMA = {
                 "codex_enabled",
                 "sidebar_default_view",
                 "quota_guard_5h_min_remaining_percent",
+                "handback_wrapup_owner",
+                "codex_wrapup_reserve_percent",
                 "tibo_monitor_enabled",
                 "account_rotation_enabled",
                 "account_proactive_earliest_reset",
@@ -253,6 +260,23 @@ def _resolve_project_directory(cwd: str) -> Path:
     if directory.exists() and not directory.is_dir():
         raise ValueError(f"cwd must be a directory: {cwd}")
     return directory
+
+
+def effective_codex_guard_threshold(
+    prefs: dict[str, Any], *, include_wrapup_reserve: bool = True,
+) -> tuple[float, float, float]:
+    """Compute (effective_5h_threshold, base_5h_threshold, active_wrapup_reserve).
+
+    When `handback_wrapup_owner == "antigravity"`, wrap-up requires 0% Codex quota
+    reservation. When `handback_wrapup_owner == "codex"`, normal task dispatch stops
+    at `base + reserve` so the reserved margin remains available for Codex wrap-up.
+    """
+    base = max(0.0, min(50.0, float(prefs.get("quota_guard_5h_min_remaining_percent", 5))))
+    owner = prefs.get("handback_wrapup_owner")
+    raw_reserve = max(0.0, min(20.0, float(prefs.get("codex_wrapup_reserve_percent", 3))))
+    reserve = raw_reserve if (include_wrapup_reserve and owner == "codex") else 0.0
+    effective = min(50.0, base + reserve)
+    return effective, base, reserve
 
 
 def normalize_project_key(cwd: str) -> str:

@@ -461,6 +461,42 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
         self.assertIsInstance(errors[0], ValueError)
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
 
+    def test_only_bare_id_can_remove_an_account(self):
+        client = mock.Mock()
+        tool = "codex-app-accounts-remove"
+        for bad in ({"unexpected": False}, {"enabled": None}, {"enabled": 0}, {"enabled": "true"},
+                    {"priority": None}, {"priority": True}, {"priority": 0}, {"priority": 100},
+                    {"priority": 1.0}, {"enabled": False, "priority": None}, {"account_id": ""}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                run_server._call_tool(client, tool, {"account_id": "a", **bad})
+        client.remove_account.assert_not_called()
+        client.update_account_config.assert_not_called()
+        for priority in (1, 99):
+            run_server._call_tool(client, tool, {"account_id": "a", "priority": priority, "enabled": False})
+            client.update_account_config.assert_called_with("a", enabled=False, priority=priority)
+        client.remove_account.assert_not_called()
+        run_server._call_tool(client, tool, {"account_id": "a"})
+        client.remove_account.assert_called_once_with("a")
+
+    def test_last_enabled_account_is_protected_on_every_write(self):
+        self.client.set_account_enabled("a", False)
+        self.client.set_account_enabled("c", False)
+        pool = self.client.account_pool
+        accounts = self.client.get_prefs()["codex_accounts"]
+        self.assertEqual(pool.get_active_account(accounts)["id"], "b")
+        disabled = [{**acc, "enabled": False} for acc in accounts]
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            self.client.set_account_enabled("b", False)
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            self.client.remove_account("b")
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            self.client.set_prefs({"codex_accounts": disabled})
+        with self.assertRaisesRegex(ValueError, "enabled"):
+            pool.get_active_account(disabled)
+        with self.assertRaisesRegex(ValueError, "disabled"):
+            pool.set_active_account("a", accounts)
+        self.assertEqual(self.client.get_prefs()["codex_accounts"], accounts)
+
     def test_remove_active_account_falls_back_to_first_enabled_not_disabled_remaining_zero(self):
         # Order: a (active), b (disabled), c (enabled) -> removing a must activate c, NOT disabled b!
         self.client.update_account_config("b", enabled=False)

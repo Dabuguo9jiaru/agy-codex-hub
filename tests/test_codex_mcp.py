@@ -23,6 +23,7 @@ if str(MCP_DIR) not in sys.path:
 
 import codex_client
 import codex_mcp.client as codex_mcp_client
+from codex_mcp.prefs import REASONING_EFFORTS
 import run_server
 
 
@@ -97,6 +98,26 @@ class TestCodexDiscoveryAndConfig(unittest.TestCase):
                 actual = codex_client.find_codex_exe(appx_location_fn=appx_location_fn)
                 self.assertEqual(actual, os.path.normpath(expected))
                 appx_location_fn.assert_not_called()
+
+    def test_discovery_prefers_explicit_then_environment_home(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        other = base / "profile"
+        other.mkdir()
+        for path in (base, other):
+            (path / "config.toml").write_text(f'model = "{path.name}"\n', encoding="utf-8")
+        with (
+            mock.patch.dict(os.environ, {"CODEX_HOME": str(base), "CODEX_BIN": ""}),
+            mock.patch("codex_mcp.discovery.sys.platform", "win32"),
+            mock.patch("codex_mcp.discovery.glob.glob", return_value=[]),
+            mock.patch("codex_mcp.discovery.shutil.which", return_value=None),
+        ):
+            self.assertEqual(codex_client.read_codex_defaults()["default_model"], base.name)
+            self.assertEqual(codex_client.read_codex_defaults(other)["default_model"], other.name)
+            for path, config in ((base, None), (other, other / "config.toml")):
+                exe = path / ".sandbox-bin" / "codex.exe"
+                exe.parent.mkdir()
+                exe.touch()
+                self.assertEqual(codex_client.find_codex_exe(config_path=config, appx_location_fn=lambda: None), str(exe))
 
     def test_read_codex_defaults_parses_toml_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,6 +270,22 @@ class TestTelemetryStore(unittest.TestCase):
             self.assertEqual(stats["daily_7d"][-1], {
                 "date": days[-1], "label": days[-1][5:], "calls": 19, "tokens": 36, "failed": 1,
             })
+
+    def test_append_counts_existing_rows_once_and_trims_at_threshold(self):
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "history.jsonl"
+        path.write_text('{"n": 0}\n', encoding="utf-8")
+        store = codex_client.TelemetryStore(path)
+        store.TRIM_THRESHOLD = 3
+        store.MAX_RECORDS = 2
+        original_open = Path.open
+        with mock.patch.object(Path, "open", autospec=True, side_effect=original_open) as opened:
+            for n in (1, 2):
+                store._append_record_locked({"n": n})
+            self.assertEqual([c.args[1:] for c in opened.call_args_list], [("rb",), ("a",), ("a",)])
+        store._append_record_locked({"n": 3})
+        self.assertEqual([json.loads(line)["n"] for line in path.read_text().splitlines()], [2, 3])
+        store.clear()
+        self.assertEqual(store._line_count, 0)
 
     def test_record_active_complete_aggregate_and_clear(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -753,6 +790,70 @@ class TestAppServerClient(unittest.TestCase):
         })
         self.assertEqual(result["models"][0]["id"], "live-model")
 
+    def test_telemetry_clear_failure_reaches_tool(self):
+        self.client.telemetry.path.write_text("{}\n", encoding="utf-8")
+        with mock.patch.object(Path, "write_text", side_effect=PermissionError("denied")):
+            with self.assertRaisesRegex(RuntimeError, "denied"):
+                self.client.telemetry.clear()
+            result = run_server.handle_message(self.client, {
+                "method": "tools/call", "params": {"name": "agy-codex-app-clear-telemetry", "arguments": {}},
+            })
+        self.assertTrue(result["isError"])
+        self.assertIn("denied", result["content"][0]["text"])
+        self.assertNotIn("structuredContent", result)
+
+    def test_persistent_effort_is_shared_by_all_tools_and_preferences(self):
+        self.assertEqual(REASONING_EFFORTS, ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"))
+        schemas = [t["inputSchema"]["properties"]["reasoning_effort"] for t in run_server.TOOLS
+                   if "reasoning_effort" in t["inputSchema"].get("properties", {})]
+        self.assertEqual(len(schemas), 5)
+        for schema in schemas:
+            self.assertEqual(schema["enum"], list(REASONING_EFFORTS))
+        self.client.set_prefs({"manual_reasoning_effort": "persistent", "auto_effort_by_stage": {"plan": "persistent"}})
+        prefs = self.client.get_prefs()
+        self.assertEqual(prefs["manual_reasoning_effort"], "persistent")
+        self.assertEqual(prefs["auto_effort_by_stage"]["plan"], "persistent")
+
+    def test_disabled_cache_uses_active_profile_and_doctor_probes_live(self):
+        profile = Path(self.tmp) / "profile"
+        profile.mkdir()
+        (profile / "config.toml").write_text('model = "first"\n', encoding="utf-8")
+        (profile / "models_cache.json").write_text(json.dumps({"models": [
+            {"slug": "second", "priority": 2},
+            {"slug": "hidden", "visibility": "hide", "priority": 0},
+            {"slug": "first", "priority": 1, "display_name": "First", "description": "cached",
+             "default_reasoning_level": "high", "supported_reasoning_levels": [{"effort": "persistent"}]},
+        ]}), encoding="utf-8")
+        self.client.set_prefs({"codex_enabled": False, "codex_accounts": [
+            {"id": "active", "label": "Active", "codex_home": str(profile), "enabled": True},
+        ]})
+        with (
+            mock.patch.dict(os.environ, {"CODEX_HOME": self.tmp}),
+            mock.patch.object(self.client, "ensure_started") as start,
+            mock.patch.object(self.client, "_request", return_value={"data": [{"id": "online"}]}) as rpc,
+            mock.patch("codex_mcp.client.find_codex_exe", return_value=sys.executable) as find,
+            mock.patch("codex_mcp.client._PROJECT_ROOT", Path(self.tmp)),
+            mock.patch("codex_mcp.client.collect_config_warnings", return_value=[]),
+        ):
+            self.assertEqual(self.client.list_models(policy_only=True)["models"], [])
+            models = self.client.list_models()["models"]
+            self.assertEqual([m["id"] for m in models], ["first", "second"])
+            self.assertEqual(models[0], {
+                "id": "first", "display_name": "First", "description": "cached",
+                "default_reasoning_effort": "high", "supported_reasoning_efforts": ["persistent"],
+                "is_cli_default": True, "is_configured_default": True,
+            })
+            self.assertFalse(models[1]["is_cli_default"])
+            self.assertEqual(self.client.get_telemetry()["defaults"]["default_model"], "first")
+            start.assert_not_called()
+            rpc.assert_not_called()
+            find.assert_not_called()
+            report = self.client.run_doctor()
+            start.assert_called()
+            rpc.assert_called_once_with("model/list", {}, timeout_sec=15.0)
+            self.assertEqual(report["model_count"], 1)
+            self.assertFalse(self.client.get_prefs()["codex_enabled"])
+
     def test_disabled_execution_tools_and_model_listing_do_not_start_codex(self) -> None:
         cwd = self.tmp
         key = "chat:disabled"
@@ -851,6 +952,52 @@ class TestAppServerClient(unittest.TestCase):
         if not active:
             self.client.telemetry.finish_call(call_id, status="completed")
         return call_id
+
+    def test_large_telemetry_preserves_dashboard_shape_and_newest_history(self):
+        store = self.client.telemetry
+        ids = []
+        for index in range(120):
+            call_id = store.start_call(
+                tool="codex_run_task", model="test", reasoning_effort="high",
+                sandbox="workspace-write", cwd=self.tmp, prompt=f"{index} " + "任务" * 200,
+                session_key="chat:dashboard",
+            )
+            ids.append(call_id)
+            store.finish_call(
+                call_id, status="completed", summary_preview="修改摘要" * 200,
+                diff_stat="文件变更" * 400,
+            )
+        self._sidebar_call("chat:dashboard", active=True)
+        with (
+            mock.patch.object(codex_mcp_client, "resolve_session_titles", return_value={}),
+            mock.patch.object(codex_mcp_client, "inspect_conversation_states", return_value={}),
+        ):
+            snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {"limit": 120})
+
+        # Exercise both the real stats object and additional dashboard projections.
+        stats = snapshot["stats"]
+        snapshot.update(totals={"calls": stats["total_calls"]}, today={"calls": stats["today_calls"]},
+                        by_day=stats["daily_7d"])
+
+        def size(value):
+            return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
+
+        self.assertGreater(size(snapshot), 530 * 1024)
+        result = run_server._bound_structured_content(snapshot)
+        self.assertLessEqual(size(result), run_server.MAX_STRUCTURED_BYTES)
+        self.assertIs(result["structured_content_truncated"], True)
+        for key, kind in (("active_calls", list), ("totals", dict), ("today", dict),
+                          ("by_day", list), ("recent_sessions", list), ("stats", dict)):
+            self.assertIsInstance(result[key], kind)
+            self.assertEqual(result[key], snapshot[key])
+        history = result["history"]
+        self.assertIsInstance(history, list)
+        self.assertGreater(len(history), 0)
+        self.assertLess(len(history), 120)
+        self.assertEqual([item["call_id"] for item in history], ids[::-1][:len(history)])
+        self.assertEqual(len(snapshot["history"]), 120)
+        self.assertGreater(size({**result, "history": snapshot["history"][:len(history) + 1]}),
+                           run_server.MAX_STRUCTURED_BYTES)
 
     def test_sidebar_restores_persisted_selection_after_restart_without_a_turn(self) -> None:
         self.client.set_prefs({"sidebar_default_view": "session"})
@@ -1606,6 +1753,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
                 "tibo_monitor_enabled", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
+                "handback_wrapup_owner", "codex_wrapup_reserve_percent",
                 "codex_enabled", "session_key", "reset_session_override",
             },
         )
@@ -2353,6 +2501,99 @@ class TestGovernanceExtensions(unittest.TestCase):
         )
         telemetry_text = telemetry_res["content"][0]["text"]
         self.assertTrue(telemetry_text.startswith(hub_header), telemetry_text)
+
+    def test_bound_structured_content_preserves_history_with_huge_single_record_changed_files(self) -> None:
+        huge_files = [{"path": f"packages/workspace_alpha/src/module_{i}/component_{i}.ts", "status": "M"} for i in range(10000)]
+        for idx in range(20):
+            cid = self.client.telemetry.start_call(
+                tool="codex_run_task",
+                model="gpt-6.3-astra",
+                reasoning_effort="high",
+                sandbox="workspace-write",
+                cwd=self.tmp,
+                prompt=f"大型重构任务 {idx}: " + ("中文描述详情" * 120),
+                session_key="chat:huge-files",
+            )
+            self.client.telemetry.finish_call(
+                cid,
+                status="completed",
+                summary_preview=f"完成模块 {idx}: " + ("验证通过" * 120),
+                changed_files=huge_files if idx == 19 else [{"path": "a.py", "status": "M"}],
+            )
+        raw_snap = self.client.telemetry.get_snapshot(limit=120)
+        raw_bytes = len(json.dumps(raw_snap, ensure_ascii=False).encode("utf-8"))
+        self.assertGreater(raw_bytes, run_server.MAX_STRUCTURED_BYTES)
+        telemetry_res = run_server.handle_message(
+            self.client,
+            {"method": "tools/call", "params": {"name": "agy-codex-app-get-telemetry", "arguments": {"limit": 120}}},
+        )
+        bounded = telemetry_res["structuredContent"]
+        bounded_bytes = len(json.dumps(bounded, ensure_ascii=False).encode("utf-8"))
+        self.assertLessEqual(bounded_bytes, run_server.MAX_STRUCTURED_BYTES)
+        self.assertTrue(bounded.get("structured_content_truncated"))
+        self.assertIsInstance(bounded.get("history"), list)
+        self.assertEqual(len(bounded["history"]), 20)
+        self.assertLessEqual(len(bounded["history"][0]["changed_files"]), 40)
+
+    def test_codex_open_status_globally_disables_when_all_accounts_exhausted_until_account_added(self) -> None:
+        future_reset = int(time.time()) + 7200
+        self.client.account_pool.record_account_quota(
+            "default",
+            primary_remaining=100,
+            primary_used=0,
+            secondary_remaining=0,
+            resets_at=future_reset,
+            secondary_resets_at=future_reset,
+            plan_type="plus",
+            paused=True,
+            reason="weekly_quota_exhausted",
+        )
+        self.client.set_prefs({"codex_enabled": False})
+        self.assertTrue(self.client.is_codex_quota_known_unavailable())
+
+        blocked = run_server.handle_message(
+            self.client,
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "agy-codex-open-status",
+                    "arguments": {"session_key": "chat:no-quota", "enable_codex": True},
+                },
+            },
+        )
+        sc = blocked["structuredContent"]
+        self.assertTrue(sc["codex_quota_unavailable"])
+        self.assertFalse(sc["prefs"]["codex_enabled"])
+        self.assertNotIn("codex_activated", sc)
+
+        # Adding a second enabled account with quota immediately re-enables Codex tool configuration.
+        second_home = Path(self.tmp) / "codex-acc2"
+        second_home.mkdir()
+        (second_home / "auth.json").write_text('{"tokens": {"access_token": "tok"}}', encoding="utf-8")
+        self.client.set_prefs(
+            {
+                "codex_accounts": [
+                    {"id": "default", "label": "Default", "codex_home": "", "enabled": True, "priority": 1},
+                    {"id": "acc-2", "label": "Backup", "codex_home": str(second_home), "enabled": True, "priority": 2},
+                ]
+            }
+        )
+        self.assertFalse(self.client.is_codex_quota_known_unavailable())
+
+        enabled = run_server.handle_message(
+            self.client,
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "agy-codex-open-status",
+                    "arguments": {"session_key": "chat:no-quota", "enable_codex": True},
+                },
+            },
+        )
+        sc2 = enabled["structuredContent"]
+        self.assertNotIn("codex_quota_unavailable", sc2)
+        self.assertTrue(sc2["prefs"]["codex_enabled"])
+        self.assertTrue(sc2["codex_activated"])
 
 
 if __name__ == "__main__":

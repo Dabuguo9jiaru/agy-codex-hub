@@ -392,7 +392,7 @@ class AgyService:
         self.auto_switch.close()
         with self._op_lock:
             for release_id in list(self._staged_restarts):
-                self._abort_staged_restart(release_id)
+                self.finish_restart(release_id, go=False)
 
     def _calibrate_single_assumed_reset_candidate(self) -> None:
         """On-demand low-risk calibration: verify AT MOST ONE top-ranked reset-passed standby."""
@@ -599,57 +599,45 @@ class AgyService:
             **fields,
         }
 
+    def _compensate_restart(self, staged: dict[str, Any], reason: str) -> None:
+        rolled_back = False
+        snapshot = staged.get("preSnapshot")
+        if snapshot is not None:
+            try:
+                try:
+                    restored = self.manager.cred_store.restore_snapshot(snapshot)
+                finally:
+                    self.manager._invalidate_os_cache()
+                rolled_back = bool(restored.get("ok"))
+            except Exception:
+                rolled_back = False
+        self.manager._record_switch_failure(
+            str(staged.get("fromEmail") or ""), staged["targetEmail"], self._now_ms(),
+            staged.get("trigger") or "manual", reason, rolled_back,
+        )
+
     def finish_restart(self, release_id: str, *, go: bool) -> bool:
+        # Only the caller consuming this release may launch or compensate it.
         with self._op_lock:
             staged = self._staged_restarts.pop(release_id, None)
-        if staged is None:
+            if staged is None:
+                return False
+            if not go:
+                self._compensate_restart(staged, "switch_aborted")
+                return True
+            try:
+                res = self._relaunch(
+                    state_dir=self.data_dir,
+                    exec_path=staged["execPath"],
+                    delay_ms=staged["delayMs"],
+                )
+                if res.get("ok"):
+                    return True
+                reason = res.get("reason") or "switch_failed"
+            except Exception:
+                reason = "switch_failed"
+            self._compensate_restart(staged, reason)
             return False
-        if not go:
-            rolled_back = False
-            pre_snap = staged.get("preSnapshot")
-            if pre_snap is not None:
-                try:
-                    rb = self.manager.cred_store.restore_snapshot(pre_snap)
-                    self.manager._invalidate_os_cache()
-                    rolled_back = bool(rb.get("ok"))
-                except Exception:
-                    rolled_back = False
-            self.manager._record_switch_failure(
-                str(staged.get("fromEmail") or ""),
-                staged["targetEmail"],
-                self._now_ms(),
-                staged.get("trigger") or "manual",
-                "switch_aborted",
-                rolled_back,
-            )
-            return True
-        res = self._relaunch(
-            state_dir=self.data_dir,
-            exec_path=staged["execPath"],
-            delay_ms=staged["delayMs"],
-        )
-        return bool(res.get("ok"))
-
-    def _abort_staged_restart(self, release_id: str) -> None:
-        staged = self._staged_restarts.pop(release_id, None)
-        if staged is not None:
-            rolled_back = False
-            pre_snap = staged.get("preSnapshot")
-            if pre_snap is not None:
-                try:
-                    rb = self.manager.cred_store.restore_snapshot(pre_snap)
-                    self.manager._invalidate_os_cache()
-                    rolled_back = bool(rb.get("ok"))
-                except Exception:
-                    rolled_back = False
-            self.manager._record_switch_failure(
-                str(staged.get("fromEmail") or ""),
-                staged["targetEmail"],
-                self._now_ms(),
-                staged.get("trigger") or "manual",
-                "switch_aborted",
-                rolled_back,
-            )
 
     # --- Public Tool Handlers ---
 
