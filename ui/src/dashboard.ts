@@ -2913,6 +2913,9 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "d-tibo-check-now") {
     triggerButtonSpin(button);
+    if (quotaData?.mode !== "api_key") {
+      await fetchQuota(true);
+    }
     await fetchDashboardTiboStatus(true);
     showToast(t("updated"));
     return;

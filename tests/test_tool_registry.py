@@ -30,8 +30,8 @@ class TestToolRegistry(unittest.TestCase):
     def test_list_and_example_config_match_the_public_contract(self):
         tools = run_server.handle_message(mock.Mock(), {"method": "tools/list"})["tools"]
         names = [tool["name"] for tool in tools]
-        self.assertEqual(len(names), 38)
-        self.assertEqual(len(set(names)), 38)
+        self.assertEqual(len(names), 39)
+        self.assertEqual(len(set(names)), 39)
         self.assertEqual(set(names), registry.PUBLIC_TO_INTERNAL.keys())
         namespaces = Counter()
         for name in names:
@@ -40,7 +40,7 @@ class TestToolRegistry(unittest.TestCase):
             namespaces[match[1]] += 1
             internal_id = registry.resolve_public_tool_name(name)
             self.assertEqual(registry.public_name_for(internal_id), name)
-        self.assertEqual(namespaces, {"agy-codex": 13, "codex": 20, "agy": 5})
+        self.assertEqual(namespaces, {"agy-codex": 13, "codex": 20, "agy": 6})
         app_only = {t["name"] for t in tools if t.get("_meta", {}).get("ui", {}).get("visibility") == ["app"]}
         self.assertEqual(app_only, {s.public_name for s in registry.TOOL_SPECS if s.app_only})
         config = json.loads((ROOT / "examples/mcp_config.json").read_text(encoding="utf-8"))
@@ -80,6 +80,7 @@ class TestToolRegistry(unittest.TestCase):
             "agy-app-switch-account": "switch_account",
             "agy-app-set-auto-switch": "set_auto_switch",
             "agy-app-remove-account": "remove_account",
+            "agy-app-oauth-login": "oauth_login",
         })
         with (
             mock.patch.object(run_server, "call_agy_tool") as bridge_call,

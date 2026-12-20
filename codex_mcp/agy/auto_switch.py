@@ -525,6 +525,8 @@ class AutoSwitchStore:
             "schemaVersion": 1,
             "enabled": False,
             "proactiveEarliestReset": False,
+            "proactiveEarliestResetExplicit": False,
+            "manualPinnedEmail": None,
             "lowQuotaThresholdPct": DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
             "cooldownUntilMs": None,
             "handledEvents": [],
@@ -540,13 +542,18 @@ class AutoSwitchStore:
                 if not isinstance(raw, dict):
                     return self._default_config(), True
                 enabled = raw.get("enabled") is True
+                explicit = raw.get("proactiveEarliestResetExplicit") is True
+                proactive = (raw.get("proactiveEarliestReset") is True) if explicit else False
+                manual_pin = normalize_email(raw.get("manualPinnedEmail")) or None
                 threshold = normalize_threshold(raw.get("lowQuotaThresholdPct"))
                 cooldown = _finite(raw.get("cooldownUntilMs"))
                 handled = [str(x) for x in (raw.get("handledEvents") or ()) if isinstance(x, str)][-100:]
                 return {
                     "schemaVersion": 1,
                     "enabled": enabled,
-                    "proactiveEarliestReset": enabled,
+                    "proactiveEarliestReset": proactive,
+                    "proactiveEarliestResetExplicit": explicit,
+                    "manualPinnedEmail": manual_pin,
                     "lowQuotaThresholdPct": threshold,
                     "cooldownUntilMs": cooldown,
                     "handledEvents": handled,
@@ -560,10 +567,15 @@ class AutoSwitchStore:
             current, _ = self.load()
             updated = mutator(dict(current))
             enabled = updated.get("enabled") is True
+            explicit = updated.get("proactiveEarliestResetExplicit") is True
+            proactive = (updated.get("proactiveEarliestReset") is True) if explicit else False
+            manual_pin = normalize_email(updated.get("manualPinnedEmail")) or None
             clean = {
                 "schemaVersion": 1,
                 "enabled": enabled,
-                "proactiveEarliestReset": enabled,
+                "proactiveEarliestReset": proactive,
+                "proactiveEarliestResetExplicit": explicit,
+                "manualPinnedEmail": manual_pin,
                 "lowQuotaThresholdPct": normalize_threshold(updated.get("lowQuotaThresholdPct")),
                 "cooldownUntilMs": _finite(updated.get("cooldownUntilMs")),
                 "handledEvents": [str(x) for x in (updated.get("handledEvents") or ()) if isinstance(x, str)][-100:],
@@ -624,8 +636,14 @@ class AutoSwitchController:
         self._last_idle_sample_ms: float | None = None
         self._observed_email: str | None = None
         self._expected_email: str | None = None
+        self._buffer_armed_email: str | None = None
+        self._buffer_armed: bool | None = None
         self._status = "watching"
         self._reason_code: str | None = None
+
+    def _reset_buffer_arm(self) -> None:
+        self._buffer_armed_email = None
+        self._buffer_armed = None
 
     def _update_status(self, next_status: str, reason: str | None = None) -> None:
         with self._lock:
@@ -649,16 +667,25 @@ class AutoSwitchController:
     def _adopt(self, next_cfg: dict[str, Any]) -> None:
         changed = (
             self._config["enabled"] != next_cfg["enabled"]
+            or self._config.get("proactiveEarliestReset") != next_cfg.get("proactiveEarliestReset")
+            or self._config.get("manualPinnedEmail") != next_cfg.get("manualPinnedEmail")
             or self._config["lowQuotaThresholdPct"] != next_cfg["lowQuotaThresholdPct"]
             or self._config["cooldownUntilMs"] != next_cfg["cooldownUntilMs"]
             or self._config["handledEvents"] != next_cfg["handledEvents"]
         )
-        mode_or_cd = (
+        policy_changed = (
             self._config["enabled"] != next_cfg["enabled"]
             or self._config["lowQuotaThresholdPct"] != next_cfg["lowQuotaThresholdPct"]
+        )
+        mode_or_cd = (
+            policy_changed
+            or self._config.get("proactiveEarliestReset") != next_cfg.get("proactiveEarliestReset")
+            or self._config.get("manualPinnedEmail") != next_cfg.get("manualPinnedEmail")
             or self._config["cooldownUntilMs"] != next_cfg["cooldownUntilMs"]
         )
         self._config = next_cfg
+        if policy_changed:
+            self._reset_buffer_arm()
         if changed:
             self._revision += 1
             self._reset_evidence()
@@ -716,7 +743,7 @@ class AutoSwitchController:
             )
             return {
                 "enabled": enabled,
-                "proactiveEarliestReset": enabled,
+                "proactiveEarliestReset": bool(self._config.get("proactiveEarliestReset") is True),
                 "lowQuotaThresholdPct": self._config["lowQuotaThresholdPct"],
                 "status": "error" if persistence_err else (self._status if enabled else "disabled"),
                 "reasonCode": "auto_switch_persistence_failed" if persistence_err else (self._reason_code if enabled else None),
@@ -736,7 +763,11 @@ class AutoSwitchController:
             if active.get("source") != "host_live":
                 return
             email = normalize_email(active.get("email"))
-            if not email or email == self._observed_email:
+            if not email:
+                return
+            if email == self._observed_email:
+                if not view.get("switchPending"):
+                    self._update_buffer_arm(view, float(self._now_ms()))
                 return
             previous = self._observed_email
             self._observed_email = email
@@ -749,24 +780,52 @@ class AutoSwitchController:
             )
             if previous:
                 self._reset_evidence()
+                self._reset_buffer_arm()
             if external_change or matches_commit:
                 now = float(self._now_ms())
                 self._save(lambda cur: {
                     **cur,
                     "cooldownUntilMs": max(cur.get("cooldownUntilMs") or 0.0, now + self._cooldown_ms) if external_change else cur.get("cooldownUntilMs"),
+                    "manualPinnedEmail": email if external_change else cur.get("manualPinnedEmail"),
                     "lastEvent": {**cur["lastEvent"], "outcome": "verified"} if (matches_commit and isinstance(cur.get("lastEvent"), dict)) else cur.get("lastEvent"),
                 })
             if previous or email == self._expected_email:
                 self._expected_email = None
+            if not view.get("switchPending"):
+                self._update_buffer_arm(view, float(self._now_ms()))
 
-    def record_commit(self, target_email: str, event_key: str | None = None, event: dict[str, Any] | None = None) -> bool:
+    def current_manual_pin(self) -> str | None:
+        with self._lock:
+            return normalize_email(self._config.get("manualPinnedEmail")) or None
+
+    def restore_manual_pin(self, previous_pin: str | None, *, expected_current: str | None) -> bool:
+        norm_prev = normalize_email(previous_pin) or None
+        norm_expected = normalize_email(expected_current) or None
+        with self._lock:
+            self._expected_email = None
+            return self._save(lambda cur: {
+                **cur,
+                "manualPinnedEmail": norm_prev if (normalize_email(cur.get("manualPinnedEmail")) or None) == norm_expected else cur.get("manualPinnedEmail"),
+            })
+
+    def record_commit(
+        self,
+        target_email: str,
+        event_key: str | None = None,
+        event: dict[str, Any] | None = None,
+        *,
+        manual: bool = False,
+    ) -> bool:
         with self._lock:
             self._reset_evidence()
-            self._expected_email = normalize_email(target_email) or None
+            self._reset_buffer_arm()
+            norm_target = normalize_email(target_email) or None
+            self._expected_email = norm_target
             now = float(self._now_ms())
             return self._save(lambda cur: {
                 **cur,
                 "cooldownUntilMs": max(cur.get("cooldownUntilMs") or 0.0, now + self._cooldown_ms),
+                "manualPinnedEmail": norm_target if manual else None,
                 "handledEvents": ([k for k in cur["handledEvents"] if k != event_key] + [event_key])[-100:] if event_key else cur["handledEvents"],
                 "lastEvent": _project_last_event(event) if event else cur.get("lastEvent"),
             })
@@ -775,15 +834,27 @@ class AutoSwitchController:
         if self._closed.is_set():
             return self.state()
         self._sync()
-        saved = self._save(lambda cur: {
-            **cur,
-            "enabled": patch["enabled"] if isinstance(patch.get("enabled"), bool) else cur["enabled"],
-            "lowQuotaThresholdPct": (
-                normalize_threshold(patch["lowQuotaThresholdPct"])
-                if "lowQuotaThresholdPct" in patch and patch["lowQuotaThresholdPct"] is not None
-                else cur["lowQuotaThresholdPct"]
-            ),
-        })
+        has_proactive = isinstance(patch.get("proactiveEarliestReset"), bool)
+
+        def _mutate(cur: dict[str, Any]) -> dict[str, Any]:
+            next_enabled = patch["enabled"] if isinstance(patch.get("enabled"), bool) else cur["enabled"]
+            next_explicit = True if has_proactive else (cur.get("proactiveEarliestResetExplicit") is True)
+            next_proactive = patch["proactiveEarliestReset"] if has_proactive else (cur.get("proactiveEarliestReset") is True)
+            next_pin = None if (has_proactive and patch["proactiveEarliestReset"] is True) else cur.get("manualPinnedEmail")
+            return {
+                **cur,
+                "enabled": next_enabled,
+                "proactiveEarliestReset": next_proactive,
+                "proactiveEarliestResetExplicit": next_explicit,
+                "manualPinnedEmail": next_pin,
+                "lowQuotaThresholdPct": (
+                    normalize_threshold(patch["lowQuotaThresholdPct"])
+                    if "lowQuotaThresholdPct" in patch and patch["lowQuotaThresholdPct"] is not None
+                    else cur["lowQuotaThresholdPct"]
+                ),
+            }
+
+        saved = self._save(_mutate)
         if saved and self._config["enabled"]:
             self.start()
             self.nudge()
@@ -796,22 +867,62 @@ class AutoSwitchController:
                 return acc
         return None
 
+    def _active_quota_fresh_and_readable(self, active: dict[str, Any] | None, now_ms: float) -> bool:
+        if not is_fresh_account(active, now_ms, self._max_candidate_age_ms) or not evaluate_gemini_eligibility(active, now_ms)["eligible"]:
+            return False
+        pool = _gemini_pool(active) or {}
+        weekly = pool.get("weekly") or {}
+        five_hour = pool.get("fiveHour") or {}
+        return _finite(weekly.get("remainingPct")) is not None and _finite(five_hour.get("remainingPct")) is not None
+
     def _buffer_breached(self, view: dict[str, Any], now_ms: float) -> bool:
         active = self._active_account(view)
-        if not is_fresh_account(active, now_ms, self._max_candidate_age_ms) or not evaluate_gemini_eligibility(active, now_ms)["eligible"]:
+        if not self._active_quota_fresh_and_readable(active, now_ms):
             return False
         pool = _gemini_pool(active) or {}
         weekly = pool.get("weekly") or {}
         five_hour = pool.get("fiveHour") or {}
         w_pct = _finite(weekly.get("remainingPct"))
         h_pct = _finite(five_hour.get("remainingPct"))
-        if w_pct is None or h_pct is None:
-            return False
+        assert w_pct is not None and h_pct is not None
         return w_pct < TAIL_WEEKLY_THRESHOLD_PCT or (not _reset_passed(five_hour, now_ms) and h_pct <= self._config["lowQuotaThresholdPct"])
+
+    def _update_buffer_arm(self, view: dict[str, Any], now_ms: float) -> bool:
+        """Edge-triggered low-quota buffer arming bound to the live active account."""
+        active_email = normalize_email((view.get("active") or {}).get("email"))
+        if not active_email:
+            return False
+        with self._lock:
+            if self._buffer_armed_email != active_email:
+                self._buffer_armed_email = active_email
+                self._buffer_armed = None
+            active = self._active_account(view)
+            if not self._active_quota_fresh_and_readable(active, now_ms):
+                return False
+            breached = self._buffer_breached(view, now_ms)
+            if not breached:
+                self._buffer_armed = True
+                return False
+            if self._buffer_armed is None:
+                # Entered this account already inside the low-quota buffer (manual switch or restart):
+                # respect the user's choice until quota recovers healthy or hits confirmed exhaustion.
+                self._buffer_armed = False
+                return False
+            return self._buffer_armed is True
+
+    def _is_active_manually_pinned(self, view: dict[str, Any]) -> bool:
+        active_email = normalize_email((view.get("active") or {}).get("email"))
+        pinned = normalize_email(self._config.get("manualPinnedEmail"))
+        return bool(active_email and pinned and active_email == pinned)
 
     def _qualifies_proactively(self, view: dict[str, Any], target: dict[str, Any], now_ms: float) -> bool:
         active = self._active_account(view)
-        if not self._config["enabled"] or not is_fresh_account(active, now_ms, self._max_candidate_age_ms):
+        if (
+            not self._config["enabled"]
+            or self._config.get("proactiveEarliestReset") is not True
+            or self._is_active_manually_pinned(view)
+            or not is_fresh_account(active, now_ms, self._max_candidate_age_ms)
+        ):
             return False
         if not evaluate_gemini_eligibility(active, now_ms)["eligible"]:
             return False
@@ -914,7 +1025,8 @@ class AutoSwitchController:
             low_quota_threshold_pct=self._config["lowQuotaThresholdPct"],
             allow_assumed_weekly_reset=False,
         )
-        need_switch_now = bool(event_key or self._buffer_breached(view, now_ms))
+        armed_buffer_breach = self._update_buffer_arm(view, now_ms)
+        need_switch_now = bool(event_key or armed_buffer_breach)
         if self._on_needs_refresh and need_switch_now and not ready_normal and view.get("directBackupQueryEnabled") is True:
             try:
                 self._on_needs_refresh()
@@ -922,6 +1034,7 @@ class AutoSwitchController:
                 if not can_commit():
                     return
                 now_ms = float(self._now_ms())
+                armed_buffer_breach = self._update_buffer_arm(view, now_ms)
             except Exception:
                 pass
 
@@ -938,7 +1051,7 @@ class AutoSwitchController:
             self._update_status("watching", "quota_block_unconfirmed")
             return
 
-        buffer_hit = not confirmed and self._buffer_breached(view, now_ms)
+        buffer_hit = not confirmed and armed_buffer_breach
         proactive = not confirmed and not buffer_hit
         chosen = self.select_candidate(view, now_ms, for_proactive=True) if proactive else (normal or fallback)
         if proactive and (not chosen or not self._qualifies_proactively(view, chosen, now_ms)):
@@ -951,6 +1064,7 @@ class AutoSwitchController:
             return
 
         trigger = "quota_blocked" if confirmed else ("low_quota_buffer" if buffer_hit else "proactive_earliest_reset")
+        is_tail_fallback = bool(not proactive and not normal and fallback is not None)
         source_email = normalize_email((view.get("active") or {}).get("email"))
         target_email = chosen["email"]
         self._update_status("switching")
@@ -968,16 +1082,22 @@ class AutoSwitchController:
                 return "restart_pending"
             check_now = float(self._now_ms())
             # Re-verify target eligibility & trigger condition before writing credentials / restarting Desktop!
+            if is_tail_fallback:
+                if self.select_candidate(current, check_now, for_proactive=False) is not None:
+                    return "target_not_eligible"
             reselected = self.select_candidate(
                 current,
                 check_now,
                 for_proactive=proactive,
-                tail_only=bool(not normal and fallback is not None),
+                tail_only=is_tail_fallback,
             )
             if not reselected or normalize_email(reselected.get("email")) != normalize_email(target_email):
                 return "target_not_eligible"
             if proactive and not self._qualifies_proactively(current, reselected, check_now):
                 return "target_not_eligible"
+            if trigger == "low_quota_buffer":
+                if not self._buffer_breached(current, check_now):
+                    return "quota_block_recovered"
             if trigger == "quota_blocked":
                 cur_active = self._active_account(current)
                 if cur_active is not None and not has_exhausted_gemini_window(cur_active, check_now):
@@ -985,6 +1105,10 @@ class AutoSwitchController:
             live_act = trajectory_activity(
                 (self._probe_trajectories(now_ms=float(self._now_ms()), failure_window_ms=self._failure_window_ms, summaries_only=True)).get("trajectories") or []
             )
+            if not can_commit():
+                return "auto_switch_aborted"
+            if proactive and not self._qualifies_proactively(current, reselected, float(self._now_ms())):
+                return "target_not_eligible"
             if not live_act["idleVerified"]:
                 self._reset_idle()
                 return "generation_in_progress" if live_act["anyRunning"] else "idle_unverified"

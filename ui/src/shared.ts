@@ -161,6 +161,22 @@ export interface TelemetrySnapshot {
   binding_mode?: "explicit" | "auto_restored" | "unbound" | string;
   session_title?: string | null;
   recent_sessions?: SidebarSessionItem[];
+  last_activation?: {
+    seq: number;
+    session_key: string;
+    codex_enabled: boolean;
+    at: number;
+  } | null;
+  last_sync?: {
+    seq: number;
+    session_key: string;
+    at: number;
+  } | null;
+  last_invocation?: {
+    seq: number;
+    session_key: string;
+    started_at_ms: number;
+  } | null;
   quota?: QuotaPayload | null;
   defaults: {
     default_model?: string | null;
@@ -381,6 +397,7 @@ export interface QuotaPayload {
   reset_credits?: ResetCreditItem[];
   quota_guard?: QuotaGuardPayload | null;
   fetched_at?: number;
+  next_auto_refresh_at?: number | null;
   reason?: string;
 }
 
@@ -1804,12 +1821,37 @@ export function getExhaustedQuotaWaitUntil(
   return null;
 }
 
+export const EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC = 900;
+
+export function getExhaustedQuotaNextProbeAt(
+  quota: QuotaPayload | null | undefined,
+  nowSec = Date.now() / 1000,
+): number | null {
+  const waitUntil = getExhaustedQuotaWaitUntil(quota, nowSec);
+  if (waitUntil === null) return null;
+  if (
+    typeof quota?.next_auto_refresh_at === "number" &&
+    Number.isFinite(quota.next_auto_refresh_at) &&
+    quota.next_auto_refresh_at > 0
+  ) {
+    return Math.min(waitUntil, quota.next_auto_refresh_at);
+  }
+  const fetchedAt =
+    typeof quota?.fetched_at === "number" && Number.isFinite(quota.fetched_at) && quota.fetched_at > 0
+      ? quota.fetched_at
+      : null;
+  if (fetchedAt === null) return null;
+  return Math.min(waitUntil, fetchedAt + EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC);
+}
+
 export function shouldAutoRefreshQuota(
   quota: QuotaPayload | null | undefined,
   nowSec = Date.now() / 1000,
 ): boolean {
   if (!quota || !quota.available) return true;
-  return getExhaustedQuotaWaitUntil(quota, nowSec) === null;
+  const nextProbeAt = getExhaustedQuotaNextProbeAt(quota, nowSec);
+  if (nextProbeAt === null) return true;
+  return nowSec >= nextProbeAt;
 }
 
 export function isQuotaResetPassed(

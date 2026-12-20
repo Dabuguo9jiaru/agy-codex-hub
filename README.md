@@ -78,7 +78,7 @@ git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git
 ### 3. 配置协作规则与自检（推荐）
 - **Rule**：复制 [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - **Skill**：复制 [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
-- **Hook（可选）**：参考 [examples/hooks/hooks.json](./examples/hooks/hooks.json) 合并 `inject_session_key.py`，自动补全会话 `session_key`
+- **Hook（推荐）**：参考 [examples/hooks/hooks.json](./examples/hooks/hooks.json) 合并到 `~/.gemini/config/hooks.json`——`PreInvocation`（`track_conversation.py`）在每次发消息时 0 Token 自动同步侧栏跟随当前对话，`PreToolUse`（`inject_session_key.py`）自动补全工具调用的 `session_key`
 
 ```powershell
 python run_server.py --doctor        # 环境与配置自检

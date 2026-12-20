@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 import re
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from .agy_bridge import AgyBridge, BridgeUnavailable, RestartRelease, switcher_disabled
 from .tool_registry import TOOL_SPECS
@@ -56,6 +56,8 @@ _REASONS = frozenset("""
     target_auth_invalid missing_target_refresh_token already_active invalid_confirmation_id
     weekly_exhausted_waiting_reset weekly_exhausted_unknown_reset cycle_cache_valid already_calibrated cooldown
     rate_limited_429 direct_query_disabled refresh_blocked stale_discarded auth_invalid refresh_failed
+    oauth_client_unavailable oauth_server_bind_failed oauth_access_denied oauth_callback_error
+    oauth_exchange_failed oauth_userinfo_failed oauth_enroll_failed oauth_timeout
 """.split()) | frozenset(UNAVAILABLE)
 _SUMMARIES = {
     "get_overview": "AGY account overview.",
@@ -63,6 +65,7 @@ _SUMMARIES = {
     "switch_account": "AGY account switch result.",
     "set_auto_switch": "AGY auto-switch settings.",
     "remove_account": "AGY account removal result.",
+    "oauth_login": "AGY OAuth login status.",
 }
 _UNSAFE_LABEL = re.compile(
     r"[\x00-\x1f\x7f/\\:=]|\b(?:oauth|access[_ -]?token|refresh[_ -]?token|bearer|token|secret|password|stack trace)\b"
@@ -108,6 +111,17 @@ def _account_id(value: Any) -> str | None:
 
 def _label(value: Any) -> str | None:
     return value if isinstance(value, str) and 0 < len(value) <= 120 and not _UNSAFE_LABEL.search(value) else None
+
+
+def _oauth_auth_url(value: Any) -> str | None:
+    if not isinstance(value, str) or not (40 <= len(value) <= 2048):
+        return None
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return None
+    parsed = urlparse(value)
+    if parsed.scheme != "https" or parsed.netloc != "accounts.google.com" or parsed.path != "/o/oauth2/v2/auth":
+        return None
+    return value
 
 
 def _epoch_ms(value: Any) -> int | None:
@@ -259,7 +273,7 @@ def _auto(value: Any, unavailable: str | None = None) -> dict:
     at = _number(event.get("atMs"))
     return {
         "enabled": value.get("enabled") is True,
-        "proactiveEarliestReset": value.get("enabled") is True,
+        "proactiveEarliestReset": value.get("proactiveEarliestReset") is True,
         "lowQuotaThresholdPct": threshold if threshold is not None and 0 <= threshold <= 50 else 10,
         "status": _field_enum("autoSwitchState", "status", value.get("status"), "error" if unavailable else "disabled"),
         "reasonCode": unavailable or _enum(value.get("reasonCode"), _REASONS),
@@ -328,6 +342,18 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
             "reason": reason,
             "removedEmail": _email(data.get("removedEmail")),
         }
+    if method == "oauth_login":
+        status = "failed" if unavailable else _enum(data.get("status"), fields["status"]["enum"], "failed")
+        reason = unavailable or _enum(data.get("reason"), _REASONS)
+        return {
+            **result,
+            "status": status,
+            "reason": reason,
+            "authUrl": _oauth_auth_url(data.get("authUrl")) if status == "pending" else None,
+            "email": _email(data.get("email")) if status == "completed" else None,
+            "existed": bool(data.get("existed") is True) if status == "completed" else False,
+            "expiresAtMs": _epoch_ms(data.get("expiresAtMs")) if status == "pending" else None,
+        }
     status = _enum(data.get("status"), fields["status"]["enum"], "failed")
     reason = unavailable or _enum(data.get("reason"), _REASONS)
     if method == "refresh_quota":
@@ -373,7 +399,9 @@ def call_tool(name: str, args: Any, *, busy: bool, bridge: AgyBridge | None
         if field["type"] == "boolean" and type(value) is not bool:
             raise ValueError("Invalid AGY tool arguments.")
         if field["type"] == "string" and (
-            not isinstance(value, str) or not field["minLength"] <= len(value) <= field["maxLength"]
+            not isinstance(value, str)
+            or not field["minLength"] <= len(value) <= field["maxLength"]
+            or ("enum" in field and value not in field["enum"])
         ):
             raise ValueError("Invalid AGY tool arguments.")
     raw, release = None, None

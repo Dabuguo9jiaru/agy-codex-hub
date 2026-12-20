@@ -1,13 +1,16 @@
 import io
 import json
+import os
 from pathlib import Path
 import re
 import runpy
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
+from codex_mcp import sidebar_state
 from examples.hooks.inject_session_key import PASS_THROUGH, SESSION_KEY_TOOLS, process_hook_payload
 
 
@@ -276,12 +279,326 @@ class SessionHookCLITests(unittest.TestCase):
                     self.assert_hook_output(raw, PASS_THROUGH)
 
 
+class PreInvocationTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.root / "shared state" / "codex-mcp-sidebar-state.json"
+        self.script = HOOK_DIR / "track_conversation.py"
+        self.payload = {"conversationId": CONVERSATION_ID, "invocationNum": 0}
+        self.env = dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root))
+        for key in ("CODEX_SIDEBAR_STATE_FILE", "CODEX_TELEMETRY_FILE"):
+            self.env.pop(key, None)
+
+    def run_hook(self, payload, *, explicit=True):
+        command = [sys.executable, str(self.script)]
+        if explicit:
+            command.extend(["--state-file", str(self.path)])
+        result = subprocess.run(
+            command, input=payload if isinstance(payload, bytes) else json.dumps(payload).encode(),
+            capture_output=True, cwd=self.root, env=self.env, timeout=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, b"")
+        self.assertEqual(result.stdout, b"{}\n")
+
+    def test_cli_tracks_every_root_turn_without_rebinding(self):
+        sidebar_state.record_sidebar_activation(self.path, "chat:active", False)
+        sidebar_state.record_sidebar_sync(self.path, "chat:sync")
+        sidebar_state.record_last_bound_session(self.path, "chat:bound")
+        before = sidebar_state.read_sidebar_state(self.path)
+        before["future_field"] = {"nested": [1, 2]}
+        self.path.write_text(json.dumps(before), encoding="utf-8")
+        for seq, root in enumerate(("", "  " + CONVERSATION_ID.upper() + "  "), 1):
+            self.run_hook({**self.payload, "rootConversationId": root})
+            state = sidebar_state.read_sidebar_state(self.path)
+            event = state.pop("last_invocation")
+            self.assertEqual(state, before)
+            self.assertEqual(event["session_key"], CONVERSATION_ID)
+            self.assertEqual(event["seq"], seq)
+            self.assertIs(type(event["started_at_ms"]), int)
+            self.assertGreater(event["started_at_ms"], 0)
+
+    def test_cli_ignores_invalid_input_subagents_and_followups(self):
+        for payload in (
+            [], {}, {"conversationId": CONVERSATION_ID},
+            {**self.payload, "rootConversationId": "parent"},
+            *({**self.payload, "conversationId": key} for key in ("conv-temp", "bad key", None)),
+            *({**self.payload, "invocationNum": n} for n in (False, 1, -1, 0.0, "0", None)),
+            b"{", b"\xff", {**self.payload, "extra": float("nan")},
+        ):
+            with self.subTest(payload=payload):
+                self.run_hook(payload)
+                self.assertFalse(self.path.exists())
+
+    def test_cli_leaves_corrupt_and_future_state_untouched(self):
+        self.path.parent.mkdir()
+        for raw in (b"{", b'{"schema_version":2,"unknown":42}'):
+            self.path.write_bytes(raw)
+            self.run_hook(self.payload)
+            self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_cli_fails_open_when_another_process_holds_lock(self):
+        with sidebar_state.locked_state_file(self.path):
+            self.run_hook(self.payload)
+            self.assertFalse(self.path.exists())
+        self.run_hook(self.payload)
+        self.assertEqual(sidebar_state.get_last_sidebar_invocation(self.path)["seq"], 1)
+
+    def test_cli_discovers_first_enabled_configured_server(self):
+        config = self.root / ".gemini" / "config" / "mcp_config.json"
+        config.parent.mkdir(parents=True)
+        other = {"env": {"CODEX_TELEMETRY_FILE": "other/log.jsonl"}}
+        self.env["TEST_LOG_DIR"] = str(self.path.parent)
+        config.write_text(json.dumps({"mcpServers": {
+            "unrelated": other,
+            "codex": {**other, "disabled": True},
+            "codex-dev": {**other, "enabled": False},
+            "codex-mcp": {"env": {"CODEX_TELEMETRY_FILE": "$MISSING_HOOK_VAR_9/log.jsonl"}},
+            "custom": {"args": [r"C:\repo\run_server.py"], "env": {"CODEX_TELEMETRY_FILE": "$TEST_LOG_DIR/log.jsonl"}},
+            "agy-codex-hub": other,
+        }}), encoding="utf-8")
+        self.run_hook(self.payload, explicit=False)
+        self.assertEqual(sidebar_state.get_last_sidebar_invocation(self.path)["session_key"], CONVERSATION_ID)
+
+    def test_path_precedence_relative_config_and_fallback(self):
+        config = self.root / "nested" / "mcp_config.json"
+        config.parent.mkdir()
+        config.write_text(json.dumps({"mcpServers": {
+            "CODEX": {"env": {"CODEX_TELEMETRY_FILE": "logs/log.jsonl"}},
+        }}), encoding="utf-8")
+        resolve = sidebar_state.resolve_sidebar_state_path
+        with mock.patch.dict(os.environ, self.env, clear=True), mock.patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(resolve(config_paths=[]), self.root / ".gemini" / "config" / self.path.name)
+            self.assertEqual(resolve(config_paths=[self.root / "missing", config]), config.parent / "logs" / self.path.name)
+            os.environ["CODEX_TELEMETRY_FILE"] = str(self.root / "env" / "log.jsonl")
+            self.assertEqual(resolve(config_paths=[config]), self.root / "env" / self.path.name)
+            os.environ["CODEX_SIDEBAR_STATE_FILE"] = str(self.root / "custom.json")
+            self.assertEqual(resolve(), self.root / "custom.json")
+            self.assertEqual(resolve(self.path), self.path)
+
+    def test_execution_imports_only_lightweight_modules(self):
+        program = """
+import runpy, sys
+from pathlib import Path
+process = runpy.run_path(sys.argv[1])["process_pre_invocation_payload"]
+result = process({"conversationId": "chat:a", "invocationNum": 0}, state_path=Path(sys.argv[2]), started_at_ms=123)
+print(result)
+print(sorted(set(sys.modules) & {"codex_mcp.client", "codex_mcp.discovery", "codex_mcp.telemetry", "codex_mcp.git_audit"}))
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(self.script), str(self.path)],
+            cwd=self.root, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["{}", "[]"])
+        self.assertEqual(sidebar_state.get_last_sidebar_invocation(self.path)["started_at_ms"], 123)
+
+    def _write_transcript(self, name: str, steps: list[dict]) -> Path:
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(json.dumps(step) + "\n" for step in steps), encoding="utf-8")
+        return path
+
+    def test_transcript_gating_allows_real_user_turns_and_blocks_background_wakeups(self):
+        extract = sidebar_state.extract_user_invocation_session_key
+
+        # Turn 0 user input + SessionStart SYSTEM_SDK injection -> allowed.
+        t_turn0 = self._write_transcript("turn0.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "hi"},
+            {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "snapshot"},
+        ])
+        self.assertEqual(
+            extract({
+                "conversationId": "chat:fg",
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "transcriptPath": str(t_turn0),
+                "lastUserInput": "hi",
+            }, flush_retry_delays=()),
+            "chat:fg",
+        )
+
+        # Turn N user input after previous model turn -> allowed (even with trailing system notice).
+        t_turn_n = self._write_transcript("turn_n.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+            {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE"},
+        ])
+        self.assertEqual(
+            extract({
+                "conversationId": "chat:fg",
+                "invocationNum": 0,
+                "initialNumSteps": 4,
+                "transcriptPath": str(t_turn_n),
+                "lastUserInput": "next",
+            }, flush_retry_delays=()),
+            "chat:fg",
+        )
+
+        # Background timer / task completion reactive wakeup (no USER_INPUT after last MODEL step) -> blocked!
+        t_bg_wakeup = self._write_transcript("bg_wakeup.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC"},
+            {"step_index": 3, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+            {"step_index": 4, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "[Message] timer fired"},
+        ])
+        self.assertIsNone(
+            extract({
+                "conversationId": "chat:bg",
+                "invocationNum": 0,
+                "initialNumSteps": 5,
+                "transcriptPath": str(t_bg_wakeup),
+                "lastUserInput": "old user prompt still cached",
+            }, flush_retry_delays=()),
+        )
+
+        # Subagent / checkpoint / error-retry starts (even without rootConversationId) -> blocked!
+        for name, steps in (
+            ("subagent.jsonl", [
+                {"step_index": 0, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE"},
+                {"step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE"},
+            ]),
+            ("checkpoint.jsonl", [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+                {"step_index": 2, "source": "SYSTEM", "type": "CHECKPOINT"},
+                {"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE"},
+            ]),
+            ("error_retry.jsonl", [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+                {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+                {"step_index": 2, "source": "SYSTEM", "type": "ERROR_MESSAGE"},
+            ]),
+        ):
+            with self.subTest(name=name):
+                path = self._write_transcript(name, steps)
+                self.assertIsNone(
+                    extract({
+                        "conversationId": "chat:bg",
+                        "invocationNum": 0,
+                        "initialNumSteps": len(steps),
+                        "transcriptPath": str(path),
+                        "lastUserInput": "cached",
+                    }, flush_retry_delays=()),
+                )
+
+    def test_transcript_gating_handles_large_files_lag_and_concurrent_steps(self):
+        extract = sidebar_state.extract_user_invocation_session_key
+
+        # Large (>128 KB) transcript: backward chunked scan still locates turn boundary accurately.
+        big_padding = "x" * 70_000
+        t_large = self._write_transcript("large.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": big_padding},
+            {"step_index": 1, "source": "MODEL", "type": "GENERIC", "content": big_padding},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "done"},
+            {"step_index": 3, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "bg timer"},
+        ])
+        self.assertIsNone(extract({
+            "conversationId": "chat:bg",
+            "invocationNum": 0,
+            "initialNumSteps": 4,
+            "transcriptPath": str(t_large),
+            "lastUserInput": "old",
+        }, flush_retry_delays=()))
+
+        # Concurrent newer step (step_index >= initialNumSteps) is ignored so Turn N USER_INPUT still passes.
+        t_concurrent = self._write_transcript("concurrent.jsonl", [
+            {"step_index": 0, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+            {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+        ])
+        self.assertEqual(
+            extract({
+                "conversationId": "chat:fg",
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "transcriptPath": str(t_concurrent),
+                "lastUserInput": "hello",
+            }, flush_retry_delays=()),
+            "chat:fg",
+        )
+
+        # Turn 0 before transcript file is created: allow only with non-empty lastUserInput.
+        missing = self.root / "not_created_yet.jsonl"
+        self.assertEqual(
+            extract({
+                "conversationId": "chat:new",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "transcriptPath": str(missing),
+                "lastUserInput": "hello new chat",
+            }, flush_retry_delays=()),
+            "chat:new",
+        )
+        self.assertIsNone(
+            extract({
+                "conversationId": "chat:subagent",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "transcriptPath": str(missing),
+                "lastUserInput": "",
+            }, flush_retry_delays=()),
+        )
+
+        # Turn N flush lag (transcript only has up to step 1 MODEL while initialNumSteps=3): fail closed.
+        t_lagged = self._write_transcript("lagged.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+        ])
+        self.assertIsNone(
+            extract({
+                "conversationId": "chat:bg",
+                "invocationNum": 0,
+                "initialNumSteps": 3,
+                "transcriptPath": str(t_lagged),
+                "lastUserInput": "cached",
+            }, flush_retry_delays=()),
+        )
+
+        # End-to-end CLI: background wakeup does NOT overwrite foreground user's last_invocation.
+        t_fg = self._write_transcript("e2e_fg.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+        ])
+        t_bg = self._write_transcript("e2e_bg.jsonl", [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE"},
+            {"step_index": 2, "source": "SYSTEM", "type": "SYSTEM_MESSAGE"},
+        ])
+        self.run_hook({
+            "conversationId": "chat:fg",
+            "invocationNum": 0,
+            "initialNumSteps": 1,
+            "transcriptPath": str(t_fg),
+            "lastUserInput": "hello",
+        })
+        before_bg = sidebar_state.get_last_sidebar_invocation(self.path)
+        self.assertEqual(before_bg["session_key"], "chat:fg")
+        self.run_hook({
+            "conversationId": "chat:bg",
+            "invocationNum": 0,
+            "initialNumSteps": 3,
+            "transcriptPath": str(t_bg),
+            "lastUserInput": "old",
+        })
+        self.assertEqual(sidebar_state.get_last_sidebar_invocation(self.path), before_bg)
+
+        # Minimal payload without transcriptPath still rejects explicit blank lastUserInput.
+        self.assertIsNone(extract({"conversationId": "chat:x", "invocationNum": 0, "lastUserInput": "   "}))
+
+
 class SessionHookTemplateTests(unittest.TestCase):
     def test_configuration(self):
         config = json.loads((HOOK_DIR / "hooks.json").read_text(encoding="utf-8"))
         self.assertEqual(set(config), {"codex-session-key"})
         group = config["codex-session-key"]
         self.assertIs(group["enabled"], True)
+        self.assertEqual(group["PreInvocation"], [{
+            "type": "command",
+            "command": 'python "/absolute/path/to/agy-codex-hub/examples/hooks/track_conversation.py"',
+            "timeout": 2,
+        }])
         entry, = group["PreToolUse"]
         matcher = re.compile(entry["matcher"])
         self.assertEqual(entry["hooks"], [{

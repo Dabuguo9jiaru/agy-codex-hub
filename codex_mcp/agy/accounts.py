@@ -732,6 +732,79 @@ class NativeAccountsManager:
                 return {"ok": True, "cleared": True}
             return {"ok": True, "cleared": False}
 
+    def enroll_oauth_account(
+        self,
+        *,
+        email: str,
+        name: str = "",
+        access_token: str = "",
+        refresh_token: str = "",
+        expires_at: Any = None,
+        id_token: str = "",
+        oauth_slot: Any = None,
+        oauth_client_key: Any = None,
+        oauth_client_id: Any = None,
+        auth_method: Any = None,
+    ) -> dict[str, Any]:
+        norm_email = normalize_email(email)
+        clean_refresh = str(refresh_token or "").strip()
+        if not norm_email:
+            return {"ok": False, "reason": "oauth_userinfo_failed"}
+        if not clean_refresh:
+            return {"ok": False, "reason": "missing_target_refresh_token"}
+
+        now = self._now_ms()
+        slot = infer_oauth_slot(
+            oauth_slot=oauth_slot,
+            oauth_client_key=oauth_client_key,
+            oauth_client_id=oauth_client_id,
+        )
+        client_key = str(oauth_client_key or "").strip() or (
+            "antigravity_enterprise" if slot == "unified" else "antigravity_default"
+        )
+        resolved_auth_method = normalize_auth_method(auth_method, "consumer")
+
+        with self._lock:
+            store = self._load_store()
+            existed = norm_email in store["accounts"] and isinstance(store["accounts"].get(norm_email), dict)
+            rec = store["accounts"].get(norm_email) if existed else None
+            if not isinstance(rec, dict):
+                rec = _sanitize_imported_account(norm_email, {"email": norm_email, "addedAtMs": now})
+                store["accounts"][norm_email] = rec
+
+            clean_name = str(name or "").strip()
+            if clean_name:
+                rec["name"] = clean_name
+
+            prev_cred = rec.get("credential") if isinstance(rec.get("credential"), dict) else {}
+            cred: dict[str, Any] = {
+                "accessToken": str(access_token or prev_cred.get("accessToken") or ""),
+                "refreshToken": clean_refresh,
+                "expiresAt": expires_at if expires_at is not None else prev_cred.get("expiresAt"),
+                "idToken": str(id_token or prev_cred.get("idToken") or ""),
+                "authMethod": resolved_auth_method,
+            }
+            if slot == "unified":
+                cred["writerId"] = normalize_unified_writer_id(prev_cred.get("writerId")) or generate_unified_writer_id()
+            rec["credential"] = cred
+            rec["oauthSlot"] = slot
+            rec["oauthClientKey"] = client_key
+            if oauth_client_id:
+                rec["oauthClientId"] = str(oauth_client_id).strip()
+            if not rec.get("suspended"):
+                rec["authInvalid"] = False
+                rec["authError"] = None
+
+            saved = self._save_store(store)
+            if not saved:
+                return {"ok": False, "reason": "oauth_enroll_failed"}
+            return {
+                "ok": True,
+                "email": norm_email,
+                "accountScopeKey": rec.get("accountScopeKey") or build_account_scope_key(norm_email),
+                "existed": existed,
+            }
+
     def remove_account(self, email_or_id: str) -> dict[str, Any]:
         with self._lock:
             store = self._load_store()
@@ -1123,26 +1196,36 @@ class NativeAccountsManager:
             # Immediately persist refreshed/rotated OAuth credentials before calling CloudCode,
             # so a subsequent CloudCode 403/429/network failure never drops a rotated refreshToken.
             persisted_cred = False
+            expected_rt = refresh_tok
             with self._lock:
                 cred_store_data = self._load_store()
                 if cred_store_data.get("_readFailed") is not True:
                     cred_rec = cred_store_data["accounts"].get(target_email)
                     if cred_rec is not None:
                         t_cred = cred_rec.get("credential") if isinstance(cred_rec.get("credential"), dict) else {}
-                        prev_rt = str(t_cred.get("refreshToken") or refresh_tok or "").strip()
-                        new_rt = str(refreshed.get("refreshToken") or "").strip()
-                        t_cred["accessToken"] = refreshed["accessToken"]
-                        t_cred["refreshToken"] = new_rt or prev_rt
-                        if new_rt and prev_rt and new_rt != prev_rt:
-                            t_cred["rotatedFromRefreshToken"] = prev_rt
-                        t_cred["expiresAt"] = refreshed["expiresAt"]
-                        if refreshed.get("idToken"):
-                            t_cred["idToken"] = refreshed["idToken"]
-                        cred_rec["credential"] = t_cred
-                        cred_rec["oauthSlot"] = refreshed.get("oauthSlot") or cred_rec.get("oauthSlot")
-                        cred_rec["oauthClientKey"] = refreshed.get("oauthClientKey") or cred_rec.get("oauthClientKey")
-                        cred_rec["oauthClientId"] = refreshed.get("oauthClientId") or cred_rec.get("oauthClientId")
-                        persisted_cred = bool(self._save_store(cred_store_data))
+                        cur_rt = str(t_cred.get("refreshToken") or "").strip()
+                        if cur_rt and cur_rt != refresh_tok:
+                            # A concurrent OAuth re-enrollment replaced refreshToken while refresh was in flight;
+                            # preserve the newer credential instead of clobbering it.
+                            persisted_cred = True
+                            expected_rt = ""
+                        else:
+                            prev_rt = cur_rt or refresh_tok
+                            new_rt = str(refreshed.get("refreshToken") or "").strip()
+                            final_rt = new_rt or prev_rt
+                            t_cred["accessToken"] = refreshed["accessToken"]
+                            t_cred["refreshToken"] = final_rt
+                            if new_rt and prev_rt and new_rt != prev_rt:
+                                t_cred["rotatedFromRefreshToken"] = prev_rt
+                            t_cred["expiresAt"] = refreshed["expiresAt"]
+                            if refreshed.get("idToken"):
+                                t_cred["idToken"] = refreshed["idToken"]
+                            cred_rec["credential"] = t_cred
+                            cred_rec["oauthSlot"] = refreshed.get("oauthSlot") or cred_rec.get("oauthSlot")
+                            cred_rec["oauthClientKey"] = refreshed.get("oauthClientKey") or cred_rec.get("oauthClientKey")
+                            cred_rec["oauthClientId"] = refreshed.get("oauthClientId") or cred_rec.get("oauthClientId")
+                            persisted_cred = bool(self._save_store(cred_store_data))
+                            expected_rt = final_rt
             if not persisted_cred:
                 return {"ok": False, "reason": "refresh_failed"}
             quota_res = self._cloudcode_quota_fn(
@@ -1156,15 +1239,17 @@ class NativeAccountsManager:
                 target_rec = fresh_store["accounts"].get(target_email)
                 if target_rec is not None:
                     t_cred = target_rec.get("credential") if isinstance(target_rec.get("credential"), dict) else {}
-                    t_cred["accessToken"] = refreshed["accessToken"]
-                    t_cred["refreshToken"] = refreshed["refreshToken"]
-                    t_cred["expiresAt"] = refreshed["expiresAt"]
-                    if refreshed.get("idToken"):
-                        t_cred["idToken"] = refreshed["idToken"]
-                    target_rec["credential"] = t_cred
-                    target_rec["oauthSlot"] = refreshed.get("oauthSlot") or target_rec.get("oauthSlot")
-                    target_rec["oauthClientKey"] = refreshed.get("oauthClientKey") or target_rec.get("oauthClientKey")
-                    target_rec["oauthClientId"] = refreshed.get("oauthClientId") or target_rec.get("oauthClientId")
+                    cur_rt = str(t_cred.get("refreshToken") or "").strip()
+                    if expected_rt and (not cur_rt or cur_rt == expected_rt):
+                        t_cred["accessToken"] = refreshed["accessToken"]
+                        t_cred["refreshToken"] = refreshed.get("refreshToken") or expected_rt
+                        t_cred["expiresAt"] = refreshed["expiresAt"]
+                        if refreshed.get("idToken"):
+                            t_cred["idToken"] = refreshed["idToken"]
+                        target_rec["credential"] = t_cred
+                        target_rec["oauthSlot"] = refreshed.get("oauthSlot") or target_rec.get("oauthSlot")
+                        target_rec["oauthClientKey"] = refreshed.get("oauthClientKey") or target_rec.get("oauthClientKey")
+                        target_rec["oauthClientId"] = refreshed.get("oauthClientId") or target_rec.get("oauthClientId")
                     if quota_res.get("projectId"):
                         target_rec["projectId"] = quota_res["projectId"]
                     if quota_res.get("tierId"):

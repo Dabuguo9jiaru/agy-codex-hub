@@ -39,6 +39,12 @@ const {
   needsConfigSyncNotice,
   updatePendingConfigSync,
   decideModelContextAction,
+  decideSidebarActivationSync,
+  decideSidebarInvocationSync,
+  decideSidebarStatusSync,
+  normalizeSidebarActivation,
+  normalizeSidebarInvocation,
+  normalizeSidebarSync,
 } = mod;
 
 const baseInput = {
@@ -51,8 +57,6 @@ const baseInput = {
     orchestration_note: "",
   },
   pendingConfigSync: null,
-  shouldAutoAttachUnboundSync: false,
-  autoSyncContextAttached: false,
   hasAgyAlert: false,
   hasCodexGuardPaused: false,
   hasQuotaDecisions: false,
@@ -187,21 +191,11 @@ assert.deepEqual(
   { kind: "attach", reason: "temp_override", key: "conv-abc123456789" },
 );
 
-// 9. Unbound Follow-Conversation -> unbound_sync pill; once permanent key arrives, clears even before prefs catch up.
+// 9. Unbound sidebar attaches zero identity-sync pills (A+B1 relies on PreInvocation hook); mismatched prefs stay skip_stale.
 assert.deepEqual(
   decideModelContextAction({
     ...baseInput,
     hostBoundSessionKey: null,
-    shouldAutoAttachUnboundSync: true,
-  }),
-  { kind: "attach", reason: "unbound_sync", key: "" },
-);
-assert.deepEqual(
-  decideModelContextAction({
-    ...baseInput,
-    hostBoundSessionKey: "0933734b-32bf-4b26-93a6-5c3ecc2582db",
-    prefs: { ...baseInput.prefs, session_key: null },
-    autoSyncContextAttached: true,
   }),
   { kind: "empty" },
 );
@@ -210,7 +204,6 @@ assert.deepEqual(
     ...baseInput,
     hostBoundSessionKey: "0933734b-32bf-4b26-93a6-5c3ecc2582db",
     prefs: { ...baseInput.prefs, session_key: "other-session-id" },
-    autoSyncContextAttached: false,
   }),
   { kind: "skip_stale" },
 );
@@ -240,10 +233,104 @@ assert.deepEqual(
   decideModelContextAction({
     ...baseInput,
     hostBoundSessionKey: null,
-    shouldAutoAttachUnboundSync: false,
     hasAgyAlert: true,
   }),
   { kind: "attach", reason: "quota_alert", key: "" },
+);
+
+// 12. Sidebar /codex activation sync (live poll + strict B1 pageBootMs boundary + host isolation).
+const nowT = 1_800_000_000;
+const bootMs = nowT * 1000;
+assert.equal(normalizeSidebarActivation({ seq: 0, session_key: "chat-a", codex_enabled: true, at: nowT }), null);
+assert.equal(normalizeSidebarActivation({ seq: 1, session_key: "conv-temp", codex_enabled: true, at: nowT }), null);
+
+// Live /codex activation while sidebar is open & unbound -> binds, switches to session view, advances seq.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 1, session_key: "chat-a", codex_enabled: true, at: nowT },
+    lastSeenSeq: 0,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    pageBootMs: bootMs,
+  }),
+  { kind: "apply", nextSeenSeq: 1, sessionKey: "chat-a", codexEnabled: true, switchToSessionView: true },
+);
+
+// Already-seen seq -> ignored.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 1, session_key: "chat-a", codex_enabled: true, at: nowT },
+    lastSeenSeq: 1,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 1 },
+);
+
+// Host context pinned to a different conversation -> never hijacks chat-b.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 2, session_key: "chat-a", codex_enabled: true, at: nowT },
+    lastSeenSeq: 1,
+    initialized: true,
+    hostContextSessionKey: "chat-b",
+    hostBoundSessionKey: "chat-b",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 2 },
+);
+
+// Cold boot with pre-reload activation (even 15s ago) while unbound -> ignored under strict B1.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 5, session_key: "chat-old", codex_enabled: true, at: nowT - 15 },
+    lastSeenSeq: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 5 },
+);
+
+// Cold boot with post-boot /codex activation (fired after pageBootMs before first poll) -> applies immediately.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 6, session_key: "chat-fresh", codex_enabled: true, at: nowT + 1 },
+    lastSeenSeq: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    pageBootMs: bootMs,
+  }),
+  { kind: "apply", nextSeenSeq: 6, sessionKey: "chat-fresh", codexEnabled: true, switchToSessionView: true },
+);
+
+// Live disable for chat-a must NOT disturb a sidebar bound to chat-b, but DOES apply to chat-a.
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 7, session_key: "chat-a", codex_enabled: false, at: nowT + 2 },
+    lastSeenSeq: 6,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-b",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 7 },
+);
+assert.deepEqual(
+  decideSidebarActivationSync({
+    activation: { seq: 7, session_key: "chat-a", codex_enabled: false, at: nowT + 2 },
+    lastSeenSeq: 6,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+    pageBootMs: bootMs,
+  }),
+  { kind: "apply", nextSeenSeq: 7, sessionKey: "chat-a", codexEnabled: false, switchToSessionView: false },
 );
 
 // 11. Pending config takes precedence over quota_alert (config text already includes quota/decision lines).
@@ -273,7 +360,224 @@ assert.equal(
   true,
 );
 
-console.log(JSON.stringify({ ok: true, cases: 12 }));
+// 13. PreInvocation active-conversation tracking (`last_invocation`, A + B1):
+//     strict cold-boot B1 boundary, post-boot first message accepted before first poll,
+//     A -> B -> A switching across permanent sessions, hostContext & conv-* protection.
+assert.equal(normalizeSidebarInvocation({ seq: 0, session_key: "chat-a", started_at_ms: bootMs }), null);
+assert.equal(normalizeSidebarInvocation({ seq: 1, session_key: "conv-temp", started_at_ms: bootMs }), null);
+assert.equal(normalizeSidebarInvocation({ seq: 1, session_key: "chat-a", started_at_ms: 0 }), null);
+assert.deepEqual(normalizeSidebarInvocation({ seq: 2, session_key: " chat-a ", started_at_ms: bootMs + 0.8 }), {
+  seq: 2,
+  session_key: "chat-a",
+  started_at_ms: bootMs,
+});
+
+// Cold boot with pre-reload invocation (even 1ms before bootMs) -> strict B1 ignore, advances baseline.
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 3, session_key: "chat-prev", started_at_ms: bootMs - 1 },
+    lastSeenSeq: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 3 },
+);
+
+// Cold boot with post-reload first message (started_at_ms >= bootMs, sent before first poll returned) -> binds immediately!
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 4, session_key: "chat-a", started_at_ms: bootMs + 250 },
+    lastSeenSeq: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    pageBootMs: bootMs,
+  }),
+  { kind: "bind", nextSeenSeq: 4, sessionKey: "chat-a" },
+);
+
+// Live same-session message -> refresh without re-binding.
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 5, session_key: "chat-a", started_at_ms: bootMs + 5000 },
+    lastSeenSeq: 4,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+    pageBootMs: bootMs,
+  }),
+  { kind: "refresh", nextSeenSeq: 5, sessionKey: "chat-a" },
+);
+
+// Live message in another permanent conversation (A -> B -> A) -> follows automatically!
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 6, session_key: "chat-b", started_at_ms: bootMs + 10000 },
+    lastSeenSeq: 5,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+    pageBootMs: bootMs,
+  }),
+  { kind: "bind", nextSeenSeq: 6, sessionKey: "chat-b" },
+);
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 7, session_key: "chat-a", started_at_ms: bootMs + 15000 },
+    lastSeenSeq: 6,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-b",
+    pageBootMs: bootMs,
+  }),
+  { kind: "bind", nextSeenSeq: 7, sessionKey: "chat-a" },
+);
+
+// Pending un-adopted conv-* temp override must NOT be overwritten by hook event before adoption.
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 8, session_key: "chat-a", started_at_ms: bootMs + 20000 },
+    lastSeenSeq: 7,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "conv-temp123456",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 8 },
+);
+
+// Conflicting hostContextSessionKey always wins.
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 9, session_key: "chat-a", started_at_ms: bootMs + 25000 },
+    lastSeenSeq: 8,
+    initialized: true,
+    hostContextSessionKey: "chat-b",
+    hostBoundSessionKey: "chat-b",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 9 },
+);
+
+// Delayed pre-boot invocation arriving AFTER initialization (e.g. slow hook write after B activated) -> still ignored under strict B1.
+assert.deepEqual(
+  decideSidebarInvocationSync({
+    invocation: { seq: 10, session_key: "chat-prev", started_at_ms: bootMs - 1 },
+    lastSeenSeq: 9,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-b",
+    pageBootMs: bootMs,
+  }),
+  { kind: "ignore", nextSeenSeq: 10 },
+);
+
+// 14. Plain status sync (`last_sync`) reconciliation: cold boot ignored, live binds only when unbound,
+//     never hijacks another permanent session or `conv-*` temp override, and refreshes same-session ack.
+assert.equal(normalizeSidebarSync({ seq: 0, session_key: "chat-a", at: nowT }), null);
+assert.equal(normalizeSidebarSync({ seq: 1, session_key: "conv-temp", at: nowT }), null);
+assert.deepEqual(normalizeSidebarSync({ seq: 2, session_key: " chat-a ", at: nowT + 0.9 }), {
+  seq: 2,
+  session_key: "chat-a",
+  at: nowT,
+});
+
+// Cold boot establishes seq baseline only -> ignore (no cross-chat leak).
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 3, session_key: "chat-old", at: nowT },
+    lastSeenSeq: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+  }),
+  { kind: "ignore", nextSeenSeq: 3 },
+);
+
+// Live sync while completely unbound -> bind without switching view.
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 4, session_key: "chat-a", at: nowT + 5 },
+    lastSeenSeq: 3,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+  }),
+  { kind: "bind", nextSeenSeq: 4, sessionKey: "chat-a" },
+);
+
+// Live sync for already-bound same session -> refresh (clears pending disable/config ack).
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 5, session_key: "chat-a", at: nowT + 10 },
+    lastSeenSeq: 4,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+  }),
+  { kind: "refresh", nextSeenSeq: 5, sessionKey: "chat-a" },
+);
+
+// Live sync from another conversation must NOT hijack a bound sidebar or a `conv-*` temp override.
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 6, session_key: "chat-b", at: nowT + 12 },
+    lastSeenSeq: 5,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+  }),
+  { kind: "ignore", nextSeenSeq: 6 },
+);
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 7, session_key: "chat-b", at: nowT + 14 },
+    lastSeenSeq: 6,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "conv-temp123456",
+  }),
+  { kind: "ignore", nextSeenSeq: 7 },
+);
+
+// Host context pinned to chat-b -> rejects sync for chat-a even if hostBoundSessionKey is null.
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 8, session_key: "chat-a", at: nowT + 16 },
+    lastSeenSeq: 7,
+    initialized: true,
+    hostContextSessionKey: "chat-b",
+    hostBoundSessionKey: null,
+  }),
+  { kind: "ignore", nextSeenSeq: 8 },
+);
+
+// Auto-restored permanent session (passed as effectiveBoundKey = hostBound ?? currentSession) must NOT be hijacked by chat-b,
+// while a matching sync for chat-a refreshes cleanly.
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 9, session_key: "chat-b", at: nowT + 18 },
+    lastSeenSeq: 8,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+  }),
+  { kind: "ignore", nextSeenSeq: 9 },
+);
+assert.deepEqual(
+  decideSidebarStatusSync({
+    sync: { seq: 10, session_key: "chat-a", at: nowT + 20 },
+    lastSeenSeq: 9,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+  }),
+  { kind: "refresh", nextSeenSeq: 10, sessionKey: "chat-a" },
+);
+
+console.log(JSON.stringify({ ok: true, cases: 14 }));
 """
 
 
@@ -305,7 +609,7 @@ class UiContextSyncTests(unittest.TestCase):
         )
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertTrue(payload.get("ok"))
-        self.assertEqual(payload.get("cases"), 12)
+        self.assertEqual(payload.get("cases"), 14)
 
     def test_ui_entrypoints_csp_guard_and_version_sync(self) -> None:
         from codex_mcp.__version__ import __version__
@@ -652,8 +956,6 @@ const base = {
     sessionKey,
     baseline: { codex_enabled: false, delegation_strategy: "balanced", orchestration_note: "" },
   },
-  shouldAutoAttachUnboundSync: true,
-  autoSyncContextAttached: false,
   hasAgyAlert: false,
   hasCodexGuardPaused: true,
   hasQuotaDecisions: true,
@@ -793,7 +1095,7 @@ assert.equal(orbMod.resolveOrbPhase(false, "waiting_reset", []), "waiting_reset"
 assert.equal(orbMod.resolveOrbPhase(false, "completed", []), "completed");
 assert.equal(orbMod.resolveOrbPhase(false, "failed", []), "failed");
 
-// 3. Exhausted quota suppresses auto-refresh until recorded reset time arrives
+// 3. Exhausted quota throttles auto-refresh to 15m silent-reset probes until recorded reset arrives
 const nowSec = 1_800_000_000;
 const weeklyExhaustedFuture = {
   available: true,
@@ -803,6 +1105,22 @@ const weeklyExhaustedFuture = {
 };
 assert.equal(sharedMod.shouldAutoRefreshQuota(weeklyExhaustedFuture, nowSec), false);
 assert.equal(sharedMod.isQuotaResetPassed(weeklyExhaustedFuture, nowSec), false);
+
+// Once 15m probe interval elapses, auto-refresh wakes up to detect unannounced silent resets
+const weeklyProbeDue = {
+  ...weeklyExhaustedFuture,
+  fetched_at: nowSec - 905,
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(weeklyProbeDue, nowSec), true);
+assert.equal(sharedMod.isQuotaResetPassed(weeklyProbeDue, nowSec), false);
+
+// Backend-provided next_auto_refresh_at is honored as single source of truth
+const backendHintedFuture = {
+  ...weeklyProbeDue,
+  next_auto_refresh_at: nowSec + 120,
+};
+assert.equal(sharedMod.shouldAutoRefreshQuota(backendHintedFuture, nowSec), false);
+assert.equal(sharedMod.shouldAutoRefreshQuota(backendHintedFuture, nowSec + 120), true);
 
 const weeklyResetArrived = {
   ...weeklyExhaustedFuture,
@@ -819,6 +1137,7 @@ const fiveHExhaustedFuture = {
 };
 assert.equal(sharedMod.shouldAutoRefreshQuota(fiveHExhaustedFuture, nowSec), false);
 assert.equal(sharedMod.isQuotaResetPassed(fiveHExhaustedFuture, nowSec), false);
+assert.equal(sharedMod.shouldAutoRefreshQuota({ ...fiveHExhaustedFuture, fetched_at: nowSec - 905 }, nowSec), true);
 
 const healthyQuota = {
   available: true,

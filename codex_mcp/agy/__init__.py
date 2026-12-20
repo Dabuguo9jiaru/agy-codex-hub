@@ -14,9 +14,11 @@ from .auto_switch import (
     select_auto_switch_candidate,
 )
 from .credentials import SystemCredentialStore, infer_oauth_slot
+from .oauth_login import AgyOAuthLoginManager
 from .service import AgyService
 
 __all__ = [
+    "AgyOAuthLoginManager",
     "AgyService",
     "AutoSwitchController",
     "DEFAULT_LOW_QUOTA_THRESHOLD_PCT",

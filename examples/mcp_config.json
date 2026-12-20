@@ -48,7 +48,8 @@
         "agy-app-refresh-quota": { "approval_mode": "approve" },
         "agy-app-switch-account": { "approval_mode": "approve" },
         "agy-app-set-auto-switch": { "approval_mode": "approve" },
-        "agy-app-remove-account": { "approval_mode": "approve" }
+        "agy-app-remove-account": { "approval_mode": "approve" },
+        "agy-app-oauth-login": { "approval_mode": "approve" }
       }
     }
   }

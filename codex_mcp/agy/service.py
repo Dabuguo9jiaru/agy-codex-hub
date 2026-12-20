@@ -24,6 +24,7 @@ from .auto_switch import (
 from .credentials import normalize_email
 from .host_api import connect_local_host, probe_language_server
 from .launcher import relaunch_desktop_host, resolve_desktop_executable, resolve_desktop_host_pid
+from .oauth_login import AgyOAuthLoginManager
 
 _CONFIRMATION_TTL_MS = 120_000
 _MAX_EPOCH_MS = 8_640_000_000_000_000
@@ -349,6 +350,7 @@ class AgyService:
         relaunch_fn: Callable[..., dict[str, Any]] | None = None,
         now_ms_fn: Callable[[], int] | None = None,
         max_candidate_age_ms: float = 300_000,
+        oauth_login_manager: AgyOAuthLoginManager | None = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
         self._is_codex_busy = is_codex_busy
@@ -371,6 +373,11 @@ class AgyService:
         self._manual_busy = False
         self._confirmations: dict[str, dict[str, Any]] = {}
         self._staged_restarts: dict[str, dict[str, Any]] = {}
+        self.oauth_login_manager = oauth_login_manager or AgyOAuthLoginManager(
+            on_enroll=self.manager.enroll_oauth_account,
+            prefer_unified_fn=self.manager.cred_store.is_unified_session_active,
+            now_ms_fn=self._now_ms,
+        )
 
         self.auto_switch = AutoSwitchController(
             data_dir=self.data_dir,
@@ -389,6 +396,7 @@ class AgyService:
         self.auto_switch.start()
 
     def close(self) -> None:
+        self.oauth_login_manager.close()
         self.auto_switch.close()
         with self._op_lock:
             for release_id in list(self._staged_restarts):
@@ -561,13 +569,17 @@ class AgyService:
             ), None
 
         if switch_res.get("ok") and switch_res.get("restartPending") and staged_called:
+            prev_pin = self.auto_switch.current_manual_pin()
+            expected_pin = normalize_email(target_email) if (on_commit is None and trigger == "manual") else None
             if release_id in self._staged_restarts:
                 self._staged_restarts[release_id]["fromEmail"] = switch_res.get("fromEmail") or active_email or ""
                 self._staged_restarts[release_id]["preSnapshot"] = switch_res.get("preSnapshot")
+                self._staged_restarts[release_id]["prevManualPinnedEmail"] = prev_pin
+                self._staged_restarts[release_id]["committedManualPinnedEmail"] = expected_pin
             if on_commit is not None:
                 on_commit()
             else:
-                self.auto_switch.record_commit(target_email)
+                self.auto_switch.record_commit(target_email, manual=(trigger == "manual"))
             return self._switch_result(
                 "restart_scheduled",
                 None,
@@ -611,6 +623,11 @@ class AgyService:
                 rolled_back = bool(restored.get("ok"))
             except Exception:
                 rolled_back = False
+        if rolled_back or snapshot is None:
+            self.auto_switch.restore_manual_pin(
+                staged.get("prevManualPinnedEmail"),
+                expected_current=staged.get("committedManualPinnedEmail"),
+            )
         self.manager._record_switch_failure(
             str(staged.get("fromEmail") or ""), staged["targetEmail"], self._now_ms(),
             staged.get("trigger") or "manual", reason, rolled_back,
@@ -772,8 +789,8 @@ class AgyService:
             patch: dict[str, Any] = {}
             if isinstance(args.get("enabled"), bool):
                 patch["enabled"] = args["enabled"]
-            elif isinstance(args.get("proactiveEarliestReset"), bool):
-                patch["enabled"] = args["proactiveEarliestReset"]
+            if isinstance(args.get("proactiveEarliestReset"), bool):
+                patch["proactiveEarliestReset"] = args["proactiveEarliestReset"]
             if "lowQuotaThresholdPct" in args:
                 patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
             auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
@@ -800,6 +817,15 @@ class AgyService:
                 "removedEmail": None,
             }
 
+    def oauth_login(self, *, action: str) -> dict[str, Any]:
+        if action == "start":
+            return self.oauth_login_manager.start()
+        if action == "cancel":
+            return self.oauth_login_manager.cancel()
+        if action == "status":
+            return self.oauth_login_manager.status()
+        raise ValueError(f"Unknown AGY oauth_login action: {action}")
+
     def call(self, method: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         if method == "get_overview":
             return self.get_overview(include_auto_switch=args.get("includeAutoSwitch") is True), None
@@ -814,4 +840,6 @@ class AgyService:
             return self.set_auto_switch(args), None
         if method == "remove_account":
             return self.remove_account(account_id=str(args.get("accountId") or "")), None
+        if method == "oauth_login":
+            return self.oauth_login(action=str(args.get("action") or "status")), None
         raise ValueError(f"Unknown AGY method: {method}")

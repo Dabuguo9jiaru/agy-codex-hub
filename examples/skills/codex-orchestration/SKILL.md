@@ -15,11 +15,12 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
    - 每条对话无论是否自定义配置，都以 Antigravity 宿主提供的本对话永久 **`Conversation ID`** 作为唯一主键，并在调用以下 8 个支持会话键的工具时**必须始终透传 `session_key="<conversation-id>"`**（即使处于「跟随全局设置」也绝不省略，彻底消除 `session_key=null` 跨对话串台）：`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`（注意：`codex-task-status`、`codex-cancel-task`、`codex-manage-threads` 不接受 `session_key`，切勿传入）。
    - 若上下文中出现右侧栏附着的临时 `[Codex Session Config | session_key=<conv-xxx>]` 且与 `<conversation-id>` 不同：无论 `codex_enabled` 为 `true` 还是 `false`，均先调用一次 `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-xxx>")` 将覆写原子迁移到永久主键（`agy-codex-open-status` 不拉起 `codex.exe`、不执行 Codex，确保预先关闭 Codex 的配置永久落盘到 `<conversation-id>`）；若为 `codex_enabled=false`，随后直接本地完成任务，严禁调用任何 Codex 执行工具。
    - **右侧面板同步**（`agy-codex-open-status` 仅做轻量本地元数据同步，绝不拉起 `codex.exe`、消耗 0 Codex 额度，且优先于 Codex 执行工具短路限制）：
-     - *显式同步 / 临时键迁移*：当用户主动请求打开/同步 **AGY-Codex Status**（如点击侧栏「同步本对话记录」）或需执行临时 `conv-*` 键的一次性迁移（带 `adopt_session_key`）时，直接调用 `agy-codex-open-status(session_key="<conversation-id>", ...)`（不受 `codex_enabled=false` 或反重力档位限制）。
+     - *零 Token `PreInvocation` 自动跟随（推荐）*：在 `~/.gemini/config/hooks.json` 安装 `examples/hooks/track_conversation.py`（`PreInvocation`），每次发消息（`invocationNum == 0`）本地记录活跃 `conversationId`，0 Token、0 工具调用、0 上下文胶囊，使右侧 **AGY-Codex Status** 自动跟随重载与跨对话切换。
+     - *显式同步 / 临时键迁移*：当用户主动请求打开/同步 **AGY-Codex Status**（如点击侧栏「同步对话」）或需执行临时 `conv-*` 键的一次性迁移（带 `adopt_session_key`）时，直接调用 `agy-codex-open-status(session_key="<conversation-id>", ...)`（不受 `codex_enabled=false` 或反重力档位限制）。
      - *「跟随对话」重启自动重绑*：当上下文出现 `[Codex Sidebar Sync Required | view=session | unbound=true]`（开启「跟随对话」后重启反重力/插件或重开面板时由侧栏自动挂载），或 `codex-list-models` 返回 `user_prefs.sidebar_default_view == "session"` 且重启后本会话尚未调用 `agy-codex-open-status` 时，在本轮开始时并行调用一次 `agy-codex-open-status(session_key="<conversation-id>")`（即使 `codex_enabled=false`、Track S 或 Low 档也生效），无需用户手动点「同步对话」即可自动恢复跟踪。
      - *首次使用自动同步*：在未触发上述显式/迁移同步或两种「跟随对话」自动重绑条件时，仅在**经 `codex-list-models` 预检（或当前上下文）确认 `codex_enabled=true` 且未触发 Low 短路后**，在本对话首次发起实际 Codex 方案/执行调用时（如随 `codex-ask` 或用户显式点名直通 `codex-run-task(execution_track="direct")` 并行）调用一次 `agy-codex-open-status(session_key="<conversation-id>")` 完成自动绑定；除上述两种「跟随对话」自动重绑触发条件外，绝不在确认启用前自动同步，Track S 本地任务、关闭 Codex、Low 短路时绝不触发自动同步（若此前已执行 `adopt_session_key` 迁移，则视为已完成首次绑定）。
-     - *按需挂载的侧栏上下文胶囊*：对话已绑定永久主键且处于稳态时，右侧栏会自动清空输入框胶囊（避免每轮重复附带）；仅在需要模型介入时按语义短时挂载并在绑定/工具调用/恢复后自动清除：未绑定自动重绑（`AGY-Codex 自动跟随本对话`）、临时 `conv-*` 迁移或刚在侧栏开启/修改路由策略与备注（`AGY-Codex 对话配置`）、以及活跃的 AGY/Codex 配额预警或侧栏离线决策（`AGY-Codex 配额提醒`）。输入框未挂载胶囊不代表本对话关闭了 Codex，始终以 `codex-list-models(session_key="<conversation-id>")` 与服务端持久化状态为唯一真源。
-     - *可选兜底*：在 `~/.gemini/config/hooks.json` 安装 `examples/hooks/inject_session_key.py`（`PreToolUse`），当 8 个 Codex 会话工具的 `session_key` 缺失、`null` 或空白且宿主 `conversationId` 合法时自动补齐。
+     - *按需挂载的侧栏上下文胶囊*：对话已绑定永久主键且处于稳态时，右侧栏会自动清空输入框胶囊（避免每轮重复附带）；仅在需要模型介入时按语义短时挂载并在工具调用/恢复后自动清除：临时 `conv-*` 迁移或刚在侧栏开启/修改路由策略与备注（`AGY-Codex 对话配置`）、以及活跃的 AGY/Codex 配额预警或侧栏离线决策（`AGY-Codex 配额提醒`）。输入框未挂载胶囊不代表本对话关闭了 Codex，始终以 `codex-list-models(session_key="<conversation-id>")` 与服务端持久化状态为唯一真源。
+     - *可选 `PreToolUse` 兜底*：在 `~/.gemini/config/hooks.json` 安装 `examples/hooks/inject_session_key.py`（`PreToolUse`），当 8 个 Codex 会话工具的 `session_key` 缺失、`null` 或空白且宿主 `conversationId` 合法时自动补齐。
 2. **第 1 级 · Codex 启停总开关（`codex_enabled`，默认全局关闭）与动态 5h 额度护栏 / 耗尽处置**：
    - **默认全局 `codex_enabled=false`**：新对话默认不调用 Codex，仅在当前对话通过侧栏顶端开关（仅对当前对话生效）或发送 `/codex`（调用 `agy-codex-open-status(session_key="<conversation-id>", enable_codex=true)` 开启本对话并自动打开右侧边栏跟随本对话记录）后才启用。
    - 若本对话或继承的全局配置为 `codex_enabled=false`（不使用 Codex），**严禁调用任何 Codex 执行工具**，工作由反重力本地完成（后端 5 个执行工具硬拦截返回 `CODEX_DISABLED`）；若同时触发下方 AGY 模型额度预警/耗尽，则优先遵循 `agy_quota_disposition` 提示或询问用户。
@@ -76,7 +77,7 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
      - **阶段 2 · 全量执行交 Codex（`execute`）**：拍板后反重力**严禁直接修改业务代码**，将全部开发/重构/测试执行派给 Codex（传 `execution_track="dual_plan"`；预计 <2.5 分钟优先用 `codex-run-task`，长任务用 `codex-start-task`）。
      - **阶段 3 · 反重力严格验收与隔离终审（`review`）**：Codex 完成后，反重力读全部改动、跑测试验收；不通过则明确列问题让 Codex 同线程返工；测试通过且存在代码写入时**必须**调用独立只读 `codex-review`（最多 2 轮），通过则本地交付。
 2. **模型与推理配置（`mode` · 保持 Schema v3 精简 3 阶段）**：
-   - **`auto`（分级编排）**：常规调用省略 `reasoning_effort`，由服务端按 3 个工作阶段自动应用：`plan`（`codex-ask`）、`execute`（`codex-run-task`/`codex-start-task`）、`review`（`codex-review`）。
+   - **`auto`（分级编排）**：常规调用省略 `reasoning_effort`，由服务端按 3 个工作阶段自动应用：`plan`（`codex-ask`）、`execute`（`codex-run-task`/`codex-start-task`）、`review`（`codex-review`）。若用户在对话中显式指定思考强度（`low`/`medium`/`high`/`xhigh`/`max`/`ultra`/`persistent`），直接透传 `reasoning_effort` 覆盖当前阶段默认值（`persistent` 仅用于 `codex-start-task` 长任务，且目标模型需支持该档位，如 `gpt-6.3-astra`）。
    - **`manual`（固定模型）**：由服务端自动强制使用用户指定的 `manual_model` 与 `manual_reasoning_effort`。
 
 ---
@@ -102,8 +103,8 @@ description: Playbook for Antigravity x local Codex per-conversation, two-track 
 ## 5. 强制模型与配额可见性汇报
 
 每次调用 Codex 后，回复中必须明确标出工具返回的实际模型、思考强度与关键状态，例如：
-- 方案：`已完成方案对撞（codex-ask，gpt-6.2-sol / high，thread：<id>）`
-- 编码：`已委派 Codex（gpt-6.2-sol / low，thread：<id>，track：dual_plan，scope：codex_mcp/）完成后端实现...`
+- 方案：`已完成方案对撞（codex-ask，gpt-6.3-astra / xhigh，thread：<id>）`
+- 编码：`已委派 Codex（gpt-6.3-astra / high，thread：<id>，track：dual_plan，scope：codex_mcp/）完成后端实现...`
 - 越界：`直通审计触发升轨（track_audit：escalated，原因：EXCEEDED_MAX_LINES），已补充独立终审...`
-- 终审：`已完成独立终审（codex-review，第 1/2 轮，gpt-6.2-sol / medium，结论：PASS，挡上线 0 / 建议 2）`
+- 终审：`已完成独立终审（codex-review，第 1/2 轮，gpt-6.3-astra / high，结论：PASS，挡上线 0 / 建议 2）`
 - 若返回包含 `quota_warning`，主动提示用户当前 5h 额度剩余百分比。

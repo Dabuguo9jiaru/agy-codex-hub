@@ -1080,22 +1080,46 @@ class TestQuotaDecisions(unittest.TestCase):
 
     def test_exhausted_quota_suppresses_auto_refresh_until_recorded_reset_time(self) -> None:
         now = time.time()
-        # 1. Weekly exhausted with future weekly reset, even if 5h reset already passed & cache age > 120s
+        # 1. Weekly exhausted with future weekly reset and fresh probe (<15m): suppresses auto-refresh
         weekly_exhausted = {
             "available": True,
             "account_id": "default",
-            "fetched_at": now - 600,
+            "fetched_at": int(now - 600),
             "ordinary_usage_allowed": False,
-            "primary": {"remaining_percent": 52, "used_percent": 48, "resets_at": now - 60},
-            "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": now + 3600},
+            "primary": {"remaining_percent": 52, "used_percent": 48, "resets_at": int(now - 60)},
+            "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(now + 3600)},
         }
         self.client._quota_cache = (time.monotonic() - 600, weekly_exhausted)
         with mock.patch.object(self.client, "_fetch_rate_limits_live") as live_mock:
             res = self.client.get_rate_limits(force=False)
             live_mock.assert_not_called()
             self.assertEqual(res["secondary"]["remaining_percent"], 0)
+            self.assertEqual(res["next_auto_refresh_at"], int(weekly_exhausted["fetched_at"] + 900))
+
+        # 1b. Once the 15m silent-reset probe interval elapses, auto-refresh runs a live probe
+        weekly_probe_due = {
+            **weekly_exhausted,
+            "fetched_at": int(now - 905),
+        }
+        self.client._quota_cache = (time.monotonic() - 905, weekly_probe_due)
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value=weekly_probe_due) as live_mock:
+            self.client.get_rate_limits(force=False)
+            live_mock.assert_called_once()
+
+        # 1c. When recorded reset is sooner than the 15m probe window, next_auto_refresh_at caps at resets_at
+        weekly_reset_soon = {
+            **weekly_exhausted,
+            "fetched_at": int(now - 60),
+            "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(now + 120)},
+        }
+        self.client._quota_cache = (time.monotonic() - 60, weekly_reset_soon)
+        with mock.patch.object(self.client, "_fetch_rate_limits_live") as live_mock:
+            res = self.client.get_rate_limits(force=False)
+            live_mock.assert_not_called()
+            self.assertEqual(res["next_auto_refresh_at"], int(weekly_reset_soon["secondary"]["resets_at"]))
 
         # Manual force=True still triggers live refresh
+        self.client._quota_cache = (time.monotonic() - 60, weekly_exhausted)
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value=weekly_exhausted) as live_mock:
             self.client.get_rate_limits(force=True)
             live_mock.assert_called_once()
@@ -1103,40 +1127,106 @@ class TestQuotaDecisions(unittest.TestCase):
         # 2. Once recorded weekly reset time has passed, auto-refresh resumes immediately
         weekly_reset_passed = {
             **weekly_exhausted,
-            "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": now - 10},
+            "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(now - 10)},
         }
         self.client._quota_cache = (time.monotonic() - 5, weekly_reset_passed)
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": True, "account_id": "default"}) as live_mock:
             self.client.get_rate_limits(force=False)
             live_mock.assert_called_once()
 
-        # 3. Weekly > 0 but 5h exhausted with future 5h reset -> suppresses auto-refresh until 5h reset
+        # 3. Weekly > 0 but 5h exhausted with future 5h reset -> suppresses within 15m, probes after 15m
         five_h_exhausted = {
             "available": True,
             "account_id": "default",
-            "fetched_at": now - 600,
+            "fetched_at": int(now - 600),
             "ordinary_usage_allowed": True,
-            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": now + 1800},
-            "secondary": {"remaining_percent": 40, "used_percent": 60, "resets_at": now + 86400},
+            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": int(now + 1800)},
+            "secondary": {"remaining_percent": 40, "used_percent": 60, "resets_at": int(now + 86400)},
         }
         self.client._quota_cache = (time.monotonic() - 600, five_h_exhausted)
         with mock.patch.object(self.client, "_fetch_rate_limits_live") as live_mock:
-            self.client.get_rate_limits(force=False)
+            res = self.client.get_rate_limits(force=False)
             live_mock.assert_not_called()
+            self.assertEqual(res["next_auto_refresh_at"], int(five_h_exhausted["fetched_at"] + 900))
+
+        five_h_probe_due = {**five_h_exhausted, "fetched_at": int(now - 905)}
+        self.client._quota_cache = (time.monotonic() - 905, five_h_probe_due)
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value=five_h_probe_due) as live_mock:
+            self.client.get_rate_limits(force=False)
+            live_mock.assert_called_once()
 
         # 4. Weekly > 0 and 5h > 0 with stale cache (>120s) -> refreshes normally
         healthy_stale = {
             "available": True,
             "account_id": "default",
-            "fetched_at": now - 600,
+            "fetched_at": int(now - 600),
             "ordinary_usage_allowed": True,
-            "primary": {"remaining_percent": 50, "used_percent": 50, "resets_at": now + 1800},
-            "secondary": {"remaining_percent": 40, "used_percent": 60, "resets_at": now + 86400},
+            "primary": {"remaining_percent": 50, "used_percent": 50, "resets_at": int(now + 1800)},
+            "secondary": {"remaining_percent": 40, "used_percent": 60, "resets_at": int(now + 86400)},
         }
         self.client._quota_cache = (time.monotonic() - 600, healthy_stale)
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value=healthy_stale) as live_mock:
             self.client.get_rate_limits(force=False)
             live_mock.assert_called_once()
+
+    def test_live_quota_recovery_clears_persisted_pause_even_when_codex_disabled(self) -> None:
+        now = int(time.time())
+        self.client.set_prefs({"codex_enabled": False})
+        stale_pause = {
+            "paused": True,
+            "account_id": "default",
+            "threshold_percent": 5.0,
+            "triggered_at": now - 3600,
+            "resets_at": now + 3 * 86400,
+            "resets_at_iso": "2026-12-20T01:31:30+00:00",
+            "reset_estimated": False,
+            "primary_remaining_percent": 52,
+            "primary_used_percent": 48,
+            "reason": "weekly_quota_exhausted",
+        }
+        with self.client._lifecycle_lock:
+            self.client._set_quota_guard_state_locked(stale_pause)
+        self.assertTrue(self.client._quota_guard_path.is_file())
+        self.assertTrue(self.client.is_codex_quota_known_unavailable())
+
+        # Defense-in-depth: even before live reconciliation clears disk pause, a fresher recovered cache unlocks reads
+        recovered_cache = {
+            "available": True,
+            "account_id": "default",
+            "ordinary_usage_allowed": True,
+            "primary": {"remaining_percent": 100, "used_percent": 0, "resets_at": now + 5 * 3600},
+            "secondary": {"remaining_percent": 99, "used_percent": 1, "resets_at": now + 7 * 86400},
+            "fetched_at": now,
+        }
+        self.client._quota_cache = (time.monotonic(), recovered_cache)
+        self.assertFalse(self.client.is_codex_quota_known_unavailable())
+        cached_guard = self.client._read_cached_quota_guard({**self.client.get_prefs(), "codex_enabled": True})
+        self.assertFalse(cached_guard["paused"])
+        self.assertEqual(cached_guard["strategy_tier"], "normal")
+
+        # Live refresh while codex_enabled=False must also clear persisted pause state on disk and in memory
+        with (
+            mock.patch.object(self.client, "ensure_started"),
+            mock.patch.object(
+                self.client,
+                "_request",
+                return_value={
+                    "ordinaryUsageAllowed": True,
+                    "rateLimits": {
+                        "planType": "plus",
+                        "primary": {"usedPercent": 0, "windowDurationMins": 300, "resetsAt": now + 5 * 3600},
+                        "secondary": {"usedPercent": 1, "windowDurationMins": 10080, "resetsAt": now + 7 * 86400},
+                    },
+                    "rateLimitResetCredits": {"availableCount": 1, "credits": []},
+                },
+            ),
+        ):
+            payload = self.client._fetch_rate_limits_live()
+        self.assertTrue(payload["available"])
+        self.assertNotIn("next_auto_refresh_at", payload)
+        self.assertIsNone(self.client._quota_guard_state)
+        self.assertFalse(self.client._quota_guard_path.is_file())
+        self.assertFalse(self.client.is_codex_quota_known_unavailable())
 
 
 if __name__ == "__main__":

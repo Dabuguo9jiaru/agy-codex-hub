@@ -208,6 +208,16 @@ export interface AgySetAutoSwitchPayload {
   directBackupQueryEnabled?: boolean;
 }
 
+export interface AgyOAuthLoginPayload {
+  schemaVersion: 1;
+  status: "idle" | "pending" | "completed" | "failed" | "cancelled" | "expired";
+  reason: string | null;
+  authUrl: string | null;
+  email: string | null;
+  existed: boolean;
+  expiresAtMs: number | null;
+}
+
 export const AGY_ACCOUNTS_CSS = `
 .agy-root { display: grid; gap: 10px; min-width: 0; }
 .agy-root > * { min-width: 0; }
@@ -808,6 +818,43 @@ function isTrustedGoogleChooserUrl(url: string | null | undefined): url is strin
   }
 }
 
+function isTrustedGoogleOAuthUrl(url: string | null | undefined): url is string {
+  if (!url) return false;
+  try {
+    const parsed = new URL(url);
+    return (
+      parsed.protocol === "https:" &&
+      parsed.hostname === "accounts.google.com" &&
+      parsed.pathname === "/o/oauth2/v2/auth"
+    );
+  } catch {
+    return false;
+  }
+}
+
+function oauthLoginReasonMessage(reason: string | null | undefined): string {
+  switch (reason) {
+    case "oauth_client_unavailable":
+      return t("agyOAuthErrClientUnavail");
+    case "oauth_server_bind_failed":
+      return t("agyOAuthErrBindFailed");
+    case "oauth_access_denied":
+      return t("agyOAuthErrDenied");
+    case "oauth_timeout":
+      return t("agyOAuthErrTimeout");
+    case "missing_target_refresh_token":
+      return t("agyOAuthErrNoRefresh");
+    case "oauth_exchange_failed":
+      return t("agyOAuthErrExchange");
+    case "oauth_userinfo_failed":
+      return t("agyOAuthErrUserinfo");
+    case "oauth_enroll_failed":
+      return t("agyOAuthErrEnroll");
+    default:
+      return t("agyOAuthErrGeneric");
+  }
+}
+
 function buildFallbackChooserUrl(email: string | null): string | null {
   if (!email) return null;
   const params = new URLSearchParams({
@@ -847,6 +894,9 @@ export class AgyAccountsController {
   private autoSwitchSaving = false;
   private showAddGuide = false;
   private showAdvanced = false;
+  private oauthLogin: AgyOAuthLoginPayload | null = null;
+  private oauthBusy = false;
+  private oauthPollTimer: number | null = null;
   private lastSwitchHandoff: { targetEmail: string | null; handoffUrl: string | null } | null = null;
   private pollErrorCount = 0;
   private disposed = false;
@@ -871,8 +921,16 @@ export class AgyAccountsController {
   public dispose(): void {
     this.disposed = true;
     this.stopPolling();
+    this.stopOAuthPolling();
     this.hostEl = null;
     this.lastHtml = "";
+  }
+
+  private stopOAuthPolling(): void {
+    if (this.oauthPollTimer !== null) {
+      window.clearTimeout(this.oauthPollTimer);
+      this.oauthPollTimer = null;
+    }
   }
 
   public stopPolling(): void {
@@ -1002,7 +1060,36 @@ export class AgyAccountsController {
     }
     if (action === "toggle-add-guide") {
       this.showAddGuide = !this.showAddGuide;
+      if (this.showAddGuide && this.oauthLogin && this.oauthLogin.status !== "pending") {
+        this.oauthLogin = null;
+      }
       this.render();
+      return true;
+    }
+    if (action === "start-oauth-login") {
+      await this.startOAuthLogin();
+      return true;
+    }
+    if (action === "cancel-oauth-login") {
+      await this.cancelOAuthLogin();
+      return true;
+    }
+    if (action === "open-oauth-url") {
+      const url = this.oauthLogin?.authUrl || button.dataset.agyUrl || "";
+      if (isTrustedGoogleOAuthUrl(url)) {
+        await openExternalLink(this.app, url);
+      }
+      return true;
+    }
+    if (action === "copy-oauth-url") {
+      const url = this.oauthLogin?.authUrl || button.dataset.agyUrl || "";
+      if (isTrustedGoogleOAuthUrl(url)) {
+        await copyWithFeedback(url, t("agyOAuthUrlCopied"));
+      }
+      return true;
+    }
+    if (action === "detect-desktop-account") {
+      await this.refreshAllAccounts();
       return true;
     }
     if (action === "toggle-advanced") {
@@ -1024,6 +1111,12 @@ export class AgyAccountsController {
       const auto = this.overview?.autoSwitch;
       if (!auto || this.autoSwitchSaving) return true;
       await this.updateAutoSwitch({ enabled: !auto.enabled });
+      return true;
+    }
+    if (action === "toggle-proactive") {
+      const auto = this.overview?.autoSwitch;
+      if (!auto || !auto.enabled || this.autoSwitchSaving) return true;
+      await this.updateAutoSwitch({ proactiveEarliestReset: !auto.proactiveEarliestReset });
       return true;
     }
     if (action === "toggle-direct-query") {
@@ -1064,6 +1157,143 @@ export class AgyAccountsController {
       return true;
     }
     return false;
+  }
+
+  private async startOAuthLogin(): Promise<void> {
+    if (this.oauthBusy) return;
+    this.oauthBusy = true;
+    this.showAddGuide = true;
+    this.render();
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
+        arguments: { action: "start" },
+      });
+      if (this.disposed) return;
+      const data = !res?.isError ? extractStructuredPayload<AgyOAuthLoginPayload>(res) : null;
+      if (!data) {
+        this.oauthLogin = {
+          schemaVersion: 1,
+          status: "failed",
+          reason: "bridge_unavailable",
+          authUrl: null,
+          email: null,
+          existed: false,
+          expiresAtMs: null,
+        };
+        showToast(t("agyOAuthErrGeneric"), true);
+        return;
+      }
+      this.oauthLogin = data;
+      if (data.status === "pending" && isTrustedGoogleOAuthUrl(data.authUrl)) {
+        showToast(t("agyOAuthStartedToast"));
+        this.scheduleOAuthPoll();
+        await openExternalLink(this.app, data.authUrl);
+      } else if (data.status === "failed" || data.status === "expired") {
+        showToast(oauthLoginReasonMessage(data.reason), true);
+      }
+    } catch {
+      if (!this.disposed) {
+        this.oauthLogin = {
+          schemaVersion: 1,
+          status: "failed",
+          reason: "bridge_unavailable",
+          authUrl: null,
+          email: null,
+          existed: false,
+          expiresAtMs: null,
+        };
+        showToast(t("agyOAuthErrGeneric"), true);
+      }
+    } finally {
+      this.oauthBusy = false;
+      if (!this.disposed) this.render();
+    }
+  }
+
+  private scheduleOAuthPoll(): void {
+    this.stopOAuthPolling();
+    if (this.disposed) return;
+    this.oauthPollTimer = window.setTimeout(() => {
+      this.oauthPollTimer = null;
+      if (!this.disposed) void this.pollOAuthLogin();
+    }, 1500);
+  }
+
+  private async pollOAuthLogin(): Promise<void> {
+    if (this.disposed) return;
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
+        arguments: { action: "status" },
+      });
+      if (this.disposed) return;
+      const data = !res?.isError ? extractStructuredPayload<AgyOAuthLoginPayload>(res) : null;
+      if (!data) {
+        this.scheduleOAuthPoll();
+        return;
+      }
+      this.oauthLogin = data;
+      if (data.status === "pending") {
+        this.render();
+        this.scheduleOAuthPoll();
+        return;
+      }
+      this.stopOAuthPolling();
+      if (data.status === "completed") {
+        const email = data.email || "";
+        showToast(
+          t(data.existed ? "agyOAuthSuccessUpdated" : "agyOAuthSuccessNew", { email }),
+        );
+        this.showAddGuide = false;
+        this.oauthLogin = null;
+        await this.fetchOverview(true, { force: true });
+      } else if (data.status === "failed" || data.status === "expired") {
+        showToast(oauthLoginReasonMessage(data.reason), true);
+        this.render();
+      } else {
+        this.render();
+      }
+    } catch {
+      if (!this.disposed && this.oauthLogin?.status === "pending") {
+        this.scheduleOAuthPoll();
+      }
+    }
+  }
+
+  private async cancelOAuthLogin(): Promise<void> {
+    if (this.oauthBusy) return;
+    this.oauthBusy = true;
+    this.stopOAuthPolling();
+    this.render();
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
+        arguments: { action: "cancel" },
+      });
+      if (this.disposed) return;
+      const data = !res?.isError ? extractStructuredPayload<AgyOAuthLoginPayload>(res) : null;
+      this.oauthLogin = data;
+      if (data?.status === "completed") {
+        const email = data.email || "";
+        showToast(t(data.existed ? "agyOAuthSuccessUpdated" : "agyOAuthSuccessNew", { email }));
+        this.showAddGuide = false;
+        this.oauthLogin = null;
+        await this.fetchOverview(true, { force: true });
+      } else if (data?.status === "cancelled" || data?.status === "idle") {
+        showToast(t("agyOAuthCancelledToast"));
+      } else {
+        showToast(oauthLoginReasonMessage(data?.reason), true);
+      }
+    } catch {
+      if (!this.disposed) {
+        this.oauthLogin = null;
+        showToast(t("agyOAuthErrGeneric"), true);
+      }
+    } finally {
+      this.oauthBusy = false;
+      if (!this.disposed) this.render();
+    }
   }
 
   private async refreshAllAccounts(): Promise<void> {
@@ -1637,18 +1867,43 @@ export class AgyAccountsController {
           </button>
         </div>
       </div>
-      ${this.showAddGuide ? `<div class="agy-banner is-info" role="status">
-        <div class="agy-banner-title">${escapeHtml(t("agyAddGuideTitle"))}</div>
-        <div class="agy-banner-desc">${escapeHtml(t("agyAddGuideDesc"))}</div>
-        <div class="agy-banner-actions">
-          <button type="button" class="btn btn-primary" data-agy-action="open-chooser" data-agy-url="https://accounts.google.com/AccountChooser?continue=https%3A%2F%2Fantigravity.google.com%2F">${ICONS.externalLink}<span>${escapeHtml(t("agyAddGuideOpenGoogle"))}</span></button>
-          <button type="button" class="btn btn-subtle" data-agy-action="toggle-add-guide">${escapeHtml(t("agyAddGuideDone"))}</button>
-        </div>
-      </div>` : ""}
+      ${this.buildAddGuideBannerHtml()}
       ${bannerHtml}
       ${offloadHtml}
       ${autoHtml}
       ${cardsHtml}
+    </div>`;
+  }
+
+  private buildAddGuideBannerHtml(): string {
+    if (!this.showAddGuide && this.oauthLogin?.status !== "pending") {
+      return "";
+    }
+    const oa = this.oauthLogin;
+    if (oa?.status === "pending" && isTrustedGoogleOAuthUrl(oa.authUrl)) {
+      return `<div class="agy-banner is-info" role="status">
+        <div class="agy-banner-title">${escapeHtml(t("agyOAuthPendingTitle"))}</div>
+        <div class="agy-banner-desc">${escapeHtml(t("agyOAuthPendingDesc"))}</div>
+        <div class="agy-banner-actions">
+          <button type="button" class="btn btn-primary" data-agy-action="open-oauth-url" data-agy-url="${escapeHtml(oa.authUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("agyOAuthReopenBtn"))}</span></button>
+          <button type="button" class="btn btn-subtle" data-agy-action="copy-oauth-url" data-agy-url="${escapeHtml(oa.authUrl)}">${ICONS.copy}<span>${escapeHtml(t("agyOAuthCopyUrlBtn"))}</span></button>
+          <button type="button" class="btn btn-subtle" data-agy-action="cancel-oauth-login" ${this.oauthBusy ? "disabled" : ""}>${escapeHtml(t("agyOAuthCancelBtn"))}</button>
+        </div>
+      </div>`;
+    }
+    const errText =
+      oa && (oa.status === "failed" || oa.status === "expired")
+        ? oauthLoginReasonMessage(oa.reason)
+        : "";
+    return `<div class="agy-banner ${errText ? "is-warn" : "is-info"}" role="status">
+      <div class="agy-banner-title">${escapeHtml(t("agyAddGuideTitle"))}</div>
+      <div class="agy-banner-desc">${escapeHtml(t("agyAddGuideDesc"))}</div>
+      ${errText ? `<div class="agy-banner-desc" style="color: var(--fg-err);">${escapeHtml(errText)}</div>` : ""}
+      <div class="agy-banner-actions">
+        <button type="button" class="btn btn-primary" data-agy-action="start-oauth-login" ${this.oauthBusy ? "disabled" : ""}>${ICONS.externalLink}<span>${escapeHtml(this.oauthBusy ? t("agyOAuthStarting") : t("agyAddGuideOpenGoogle"))}</span></button>
+        <button type="button" class="btn btn-subtle" data-agy-action="detect-desktop-account" ${this.refreshingAll ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("agyAddGuideDetectDesktop"))}</span></button>
+        <button type="button" class="btn btn-subtle" data-agy-action="toggle-add-guide">${escapeHtml(t("agyAddGuideDone"))}</button>
+      </div>
     </div>`;
   }
 
@@ -1811,6 +2066,9 @@ export class AgyAccountsController {
     const summaryChips: string[] = [
       `<span class="agy-pill mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>`,
     ];
+    if (auto.enabled && auto.proactiveEarliestReset) {
+      summaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
+    }
     if (shortCand) {
       summaryChips.push(
         `<span class="agy-pill is-accent" title="${escapeHtml(auto.nextCandidate?.email || "")}">${escapeHtml(t("agyAutoNextShort", { name: shortCand }))}</span>`,
@@ -1823,6 +2081,15 @@ export class AgyAccountsController {
 
     const advancedHtml = this.showAdvanced
       ? `<div class="agy-adv-panel">
+          <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
+            <div class="agy-toggle-text">
+              <span class="agy-toggle-label">${escapeHtml(t("agyAutoProactiveLabel"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyAutoProactiveDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${auto.proactiveEarliestReset}" aria-label="${escapeHtml(t("agyAutoProactiveLabel"))}" data-agy-action="toggle-proactive" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
           <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
             <div class="agy-toggle-text">
               <span class="agy-toggle-label">${escapeHtml(t("agyAutoBufferLabel"))}</span>
@@ -1971,7 +2238,10 @@ export class AgyAccountsController {
     let orderPillHtml = "";
     if (!acc.isActive) {
       if (isUnavailableForSwitch || switchOrder === null) {
-        orderPillHtml = `<span class="agy-pill is-rank" title="${escapeHtml(t("agySwitchOrderUnavailableTip"))}">${escapeHtml(t("agySwitchOrderUnavailable"))}</span>`;
+        const pendingCalibration = acc.switchable && acc.switchGroup === "unavailable";
+        const label = pendingCalibration ? t("agySwitchOrderPendingCal") : t("agySwitchOrderUnavailable");
+        const tip = pendingCalibration ? t("agySwitchOrderPendingCalTip") : t("agySwitchOrderUnavailableTip");
+        orderPillHtml = `<span class="agy-pill is-rank" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
       } else if (isNextCand) {
         orderPillHtml = `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: switchOrder }))}</span>`;
       } else if (isTail) {

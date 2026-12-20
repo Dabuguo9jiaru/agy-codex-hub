@@ -1,22 +1,36 @@
 """Zero-dependency official OpenAI Codex MCP server package."""
 
+from importlib import import_module
+
 from codex_mcp.__version__ import __version__
-from codex_mcp.client import CodexAppServerClient, _PendingRequest
-from codex_mcp.discovery import (
-    _extract_windowsapps_root_from_config,
-    _parse_version_tuple,
-    _query_appx_install_location,
-    find_codex_exe,
-    read_codex_defaults,
-)
-from codex_mcp.git_audit import (
-    _file_fingerprint,
-    _git_root,
-    _run_git,
-    compute_git_delta,
-    get_git_status_map,
-)
-from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+
+
+_LAZY_EXPORTS = {
+    "CodexAppServerClient": "client",
+    "_PendingRequest": "client",
+    "_extract_windowsapps_root_from_config": "discovery",
+    "_parse_version_tuple": "discovery",
+    "_query_appx_install_location": "discovery",
+    "find_codex_exe": "discovery",
+    "read_codex_defaults": "discovery",
+    "_file_fingerprint": "git_audit",
+    "_git_root": "git_audit",
+    "_run_git": "git_audit",
+    "compute_git_delta": "git_audit",
+    "get_git_status_map": "git_audit",
+    "TelemetryStore": "telemetry",
+    "_normalize_token_usage": "telemetry",
+}
+
+
+def __getattr__(name: str):
+    module = _LAZY_EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(f".{module}", __name__), name)
+    globals()[name] = value
+    return value
+
 
 __all__ = [
     "__version__",

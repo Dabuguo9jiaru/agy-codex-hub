@@ -78,7 +78,7 @@ Register `"agy-codex-hub"` in `~/.gemini/config/mcp_config.json` (copy the full 
 ### 3. Install Orchestrator Rules & Verify (Recommended)
 - **Rule**: Copy [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - **Skill**: Copy [examples/skills/codex-orchestration/SKILL.md](./examples/skills/codex-orchestration/SKILL.md) → `~/.gemini/config/skills/codex-orchestration/SKILL.md`
-- **Hook (Optional)**: Merge `inject_session_key.py` from [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json` for automatic `session_key` fallback
+- **Hooks (Recommended)**: Merge [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json` — `PreInvocation` (`track_conversation.py`) tracks the active conversation at 0 tokens so the sidebar follows reloads and chat switches automatically, and `PreToolUse` (`inject_session_key.py`) fills missing `session_key` arguments
 
 ```powershell
 python run_server.py --doctor        # Environment & config diagnostics

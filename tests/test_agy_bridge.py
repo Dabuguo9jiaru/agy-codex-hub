@@ -211,6 +211,26 @@ class TestAvailability(unittest.TestCase):
                 )
                 self.assertEqual(reply["structuredContent"]["reason"], expected)
 
+    def test_set_auto_switch_projects_proactive_independently(self):
+        for args, enabled, proactive in (
+            ({"proactiveEarliestReset": True}, False, True),
+            ({"enabled": True, "proactiveEarliestReset": False}, True, False),
+            ({"enabled": True}, True, False),
+        ):
+            with self.subTest(args=args):
+                bridge = mock.Mock()
+                bridge.call.return_value = ({"autoSwitch": {
+                    **args, "proactiveEarliestResetExplicit": True, "manualPinnedEmail": "pinned@example.test",
+                }}, None)
+                reply, _ = agy_tools.call_tool("agy-app-set-auto-switch", args, busy=False, bridge=bridge)
+                bridge.call.assert_called_once_with("set_auto_switch", args)
+                state = reply["structuredContent"]["autoSwitch"]
+                self.assertIs(state["enabled"], enabled)
+                self.assertIs(state["proactiveEarliestReset"], proactive)
+                self.assertNotIn("proactiveEarliestResetExplicit", state)
+                self.assertNotIn("manualPinnedEmail", state)
+        self.assertFalse(agy_tools._auto({"enabled": True, "proactiveEarliestReset": 1})["proactiveEarliestReset"])
+
     def test_set_auto_switch_accepts_direct_backup_query_alone_or_with_settings(self):
         for args in (
             {"directBackupQueryEnabled": True},

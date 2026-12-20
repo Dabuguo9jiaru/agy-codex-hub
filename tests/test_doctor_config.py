@@ -111,6 +111,21 @@ class TestDoctorConfig(unittest.TestCase):
         script.touch()
         self.assertEqual(collect_config_warnings(), [])
 
+    def test_flat_pre_invocation_checks_script_even_without_pre_tool_use(self) -> None:
+        script = self.root / "hook scripts" / "track_conversation.py"
+        group = {"PreInvocation": [
+            None, {"command": "python unrelated.py"},
+            {"type": "command", "command": f'python "{script}" --token {SECRET}'},
+        ]}
+        self.write_json(self.hooks, {"tracker": group, "disabled": {**group, "enabled": False}})
+        warning, = collect_config_warnings()
+        self.assertIn("PreInvocation", warning)
+        self.assertIn("track_conversation.py", warning)
+        self.assertNotIn(SECRET, warning)
+        script.parent.mkdir()
+        script.touch()
+        self.assertEqual(collect_config_warnings(), [])
+
     def test_unquoted_relative_hook_path_and_disabled_hook_group(self) -> None:
         script = self.root / "hooks" / "inject_session_key.py"
         command = "python hooks/inject_session_key.py"

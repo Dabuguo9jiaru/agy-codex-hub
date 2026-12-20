@@ -1124,19 +1124,28 @@ def _record_sidebar_binding(client: CodexAppServerClient, session_key: str | Non
 
 
 def _sidebar_telemetry(
-    client: CodexAppServerClient, *, limit: int, session_key: str | None, session_only: bool, binding_mode: str,
+    client: CodexAppServerClient,
+    *,
+    limit: int,
+    session_key: str | None,
+    session_only: bool,
+    binding_mode: str,
+    include_last_activation: bool = True,
 ) -> dict[str, Any]:
     snap = client.get_telemetry(limit=limit, session_key=session_key, session_only=session_only)
     title = None
     if session_key:
         title = (snap.get("session_titles") or {}).get(session_key) or resolve_session_titles([session_key]).get(session_key)
-    return {
+    snapshot = {
         **snap,
         "resolved_session_key": session_key,
         "binding_mode": binding_mode,
         "session_title": title,
         "recent_sessions": client.list_recent_sidebar_sessions(limit=8, include_key=session_key),
     }
+    if include_last_activation:
+        snapshot["last_activation"] = client.get_last_sidebar_activation()
+    return snapshot
 
 
 def _call_tool(
@@ -1255,13 +1264,15 @@ def _call_tool(
                     if adopt_key else client.get_prefs(session_key=session_key)
                 )
                 quota_unavailable = client.is_codex_quota_known_unavailable(prefs)
-                if enable_codex is not None:
-                    if enable_codex is True and quota_unavailable:
-                        if prefs.get("codex_enabled"):
-                            prefs = client.set_prefs({"codex_enabled": False}, session_key=session_key)
-                    else:
-                        prefs = client.set_prefs({"codex_enabled": enable_codex}, session_key=session_key)
-                _record_sidebar_binding(client, session_key)
+                activation = enable_codex
+                if enable_codex is True and quota_unavailable:
+                    activation = False if prefs.get("codex_enabled") else None
+                if activation is not None:
+                    prefs, _ = client.apply_sidebar_codex_activation(session_key, activation)
+                if has_enable_codex:
+                    _record_sidebar_binding(client, session_key)
+                else:
+                    client.record_sidebar_sync(session_key)
                 binding_mode = "explicit"
                 session_only = True
             else:
@@ -1274,7 +1285,12 @@ def _call_tool(
                 session_only = prefs.get("sidebar_default_view") != "all"
                 binding_mode = "unbound"
             snapshot = _sidebar_telemetry(
-                client, limit=limit, session_key=session_key, session_only=session_only, binding_mode=binding_mode,
+                client,
+                limit=limit,
+                session_key=session_key,
+                session_only=session_only,
+                binding_mode=binding_mode,
+                include_last_activation=False,
             )
             result = {
                 **snapshot,
@@ -1303,9 +1319,12 @@ def _call_tool(
                 session_key, _ = client.resolve_sidebar_session()
                 if session_key:
                     binding_mode = "auto_restored"
-            return _sidebar_telemetry(
+            snapshot = _sidebar_telemetry(
                 client, limit=limit, session_key=session_key, session_only=session_only, binding_mode=binding_mode,
             )
+            snapshot["last_sync"] = client.get_last_sidebar_sync()
+            snapshot["last_invocation"] = client.get_last_sidebar_invocation()
+            return snapshot
         return {**client.get_telemetry(limit=limit), "account_pool": client.get_accounts_status()}
     if name == "codex_clear_telemetry":
         return client.clear_telemetry()

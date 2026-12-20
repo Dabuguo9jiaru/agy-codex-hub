@@ -61,12 +61,13 @@ TOOL_SPECS = (
     ToolSpec("codex_app_agy_switch_account", "agy-app-switch-account", app_only=True, agy_method="switch_account"),
     ToolSpec("codex_app_agy_set_auto_switch", "agy-app-set-auto-switch", app_only=True, agy_method="set_auto_switch"),
     ToolSpec("codex_app_agy_remove_account", "agy-app-remove-account", app_only=True, agy_method="remove_account"),
+    ToolSpec("codex_app_agy_oauth_login", "agy-app-oauth-login", app_only=True, agy_method="oauth_login"),
 )
 
 
 def _validate_specs() -> None:
-    if len(TOOL_SPECS) != 38:
-        raise ValueError("Expected exactly 38 MCP tools")
+    if len(TOOL_SPECS) != 39:
+        raise ValueError("Expected exactly 39 MCP tools")
     for field in ("internal_id", "public_name"):
         if len({getattr(spec, field) for spec in TOOL_SPECS}) != len(TOOL_SPECS):
             raise ValueError(f"Duplicate MCP tool {field}")

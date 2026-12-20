@@ -559,6 +559,62 @@
           "removedEmail": { "type": ["string", "null"] }
         }
       }
+    },
+    "oauth_login": {
+      "title": "AGY OAuth Browser Login",
+      "description": "Start, poll, or cancel a local loopback Google OAuth login flow to enroll a new AGY account without signing out of Antigravity Desktop.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["start", "status", "cancel"],
+            "minLength": 1,
+            "maxLength": 16
+          }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "status", "reason", "authUrl", "email", "existed", "expiresAtMs"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["idle", "pending", "completed", "failed", "cancelled", "expired"]
+          },
+          "reason": {
+            "type": ["string", "null"],
+            "enum": [
+              null,
+              "oauth_client_unavailable",
+              "oauth_server_bind_failed",
+              "oauth_access_denied",
+              "oauth_callback_error",
+              "oauth_exchange_failed",
+              "oauth_userinfo_failed",
+              "oauth_enroll_failed",
+              "oauth_timeout",
+              "missing_target_refresh_token",
+              "disabled_by_env",
+              "bridge_unavailable",
+              "duplicate_owner"
+            ]
+          },
+          "authUrl": { "type": ["string", "null"] },
+          "email": { "type": ["string", "null"] },
+          "existed": { "type": "boolean" },
+          "expiresAtMs": { "type": ["number", "null"] }
+        }
+      }
     }
   }
 }

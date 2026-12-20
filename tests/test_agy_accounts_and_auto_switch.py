@@ -14,6 +14,7 @@ from codex_mcp.agy.accounts import (
     evaluate_direct_refresh_policy,
 )
 from codex_mcp.agy.auto_switch import (
+    AutoSwitchController,
     RESET_CALIBRATION_GRACE_MS,
     WEEKLY_CYCLE_MS,
     project_weekly_window,
@@ -912,3 +913,421 @@ class TestNativeAccountsAndAutoSwitch(unittest.TestCase):
         self.assertFalse(res_fr["ok"])
         self.assertEqual(res_fr["reason"], "refresh_failed")
         self.assertEqual(cc_called, [])
+
+
+class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.data_dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_controller(
+        self,
+        *,
+        clock: list[int],
+        view_fn,
+        commit_fn,
+        read_host_quota_fn=None,
+    ) -> AutoSwitchController:
+        def _probe(**kwargs):
+            if kwargs.get("identity_only"):
+                return {"activeEmail": (view_fn().get("active") or {}).get("email")}
+            return {"trajectories": []}
+
+        ctrl = AutoSwitchController(
+            data_dir=self.data_dir,
+            read_overview=view_fn,
+            probe_trajectories=_probe,
+            read_host_quota=read_host_quota_fn or (lambda v: next(
+                (a for a in v["accounts"] if a["email"] == (v.get("active") or {}).get("email")), None
+            )),
+            commit_switch=commit_fn,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+            idle_required_ms=30_000,
+            cooldown_ms=180_000,
+        )
+        ctrl.start = lambda: None  # keep ticks deterministic in unit tests
+        self.addCleanup(ctrl.close)
+        return ctrl
+
+    def _acc(
+        self,
+        acc_id: str,
+        email: str,
+        *,
+        active: bool = False,
+        h_pct: float = 100.0,
+        w_pct: float = 100.0,
+        w_reset_offset_h: float = 100.0,
+        now: int,
+        base_now: int | None = None,
+    ) -> dict:
+        anchor = base_now if base_now is not None else now
+        return {
+            "accountId": acc_id,
+            "email": email,
+            "isActive": active,
+            "switchable": not active,
+            "hasRefreshToken": True,
+            "quotaUpdatedAtMs": now - 5_000,
+            "pools": [
+                {
+                    "poolKey": "shared_gemini_main",
+                    "label": "Gemini",
+                    "fiveHour": {"remainingPct": h_pct, "resetAtMs": anchor + 3 * 3600_000, "isResetPassed": False},
+                    "weekly": {"remainingPct": w_pct, "resetAtMs": anchor + int(w_reset_offset_h * 3600_000), "isResetPassed": False},
+                }
+            ],
+        }
+
+    def test_default_proactive_off_and_legacy_config_migrates_to_off(self) -> None:
+        # Legacy switcher-config.json saved proactiveEarliestReset=True without explicit flag -> migrates to False.
+        (self.data_dir / "switcher-config.json").write_text(
+            json.dumps({"schemaVersion": 1, "enabled": True, "proactiveEarliestReset": True, "lowQuotaThresholdPct": 10}),
+            encoding="utf-8",
+        )
+        clock = [1_800_000_000_000]
+        commits: list[dict] = []
+
+        def view_fn():
+            return {
+                "active": {"email": "rank2@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("r2", "rank2@example.test", active=True, h_pct=100.0, w_pct=100.0, w_reset_offset_h=160.0, now=clock[0]),
+                    self._acc("r1", "rank1@example.test", active=False, h_pct=80.0, w_pct=75.0, w_reset_offset_h=96.0, now=clock[0]),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=lambda req: (commits.append(req) or {"status": "restart_scheduled"}))
+        self.assertTrue(ctrl.state()["enabled"])
+        self.assertFalse(ctrl.state()["proactiveEarliestReset"])
+
+        # After cooldown & 40s continuous idle, healthy rank2 is NOT preempted by rank1.
+        ctrl.record_commit("rank2@example.test", manual=True)
+        clock[0] += 181_000
+        ctrl.evaluate_once()
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        clock[0] += 35_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+        self.assertEqual(ctrl.state()["status"], "watching")
+
+    def test_optional_proactive_toggle_and_manual_pin_protection(self) -> None:
+        clock = [1_800_000_000_000]
+        commits: list[dict] = []
+        active_state = {"email": "rank2@example.test", "h_pct": 100.0, "w_pct": 100.0}
+
+        def view_fn():
+            return {
+                "active": {"email": active_state["email"], "source": "host_live"},
+                "accounts": [
+                    self._acc("r2", "rank2@example.test", active=(active_state["email"] == "rank2@example.test"), h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=160.0, now=clock[0]),
+                    self._acc("r1", "rank1@example.test", active=(active_state["email"] == "rank1@example.test"), h_pct=80.0, w_pct=75.0, w_reset_offset_h=96.0, now=clock[0]),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_fn(req):
+            err = req["check"](view_fn, "before_credential_write")
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=commit_fn)
+        ctrl.configure({"enabled": True, "proactiveEarliestReset": True})
+        self.assertTrue(ctrl.state()["proactiveEarliestReset"])
+
+        # Manual switch to rank2 pins rank2: proactive preemption stays blocked even with proactiveEarliestReset=True.
+        ctrl.record_commit("rank2@example.test", manual=True)
+        clock[0] += 181_000
+        ctrl.evaluate_once()
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        clock[0] += 35_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+
+        # Once rank2 drops into low-quota buffer (5h <= 10%), protective switch commits and clears the manual pin.
+        active_state["h_pct"] = 8.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "rank1@example.test")
+        self.assertIsNone(ctrl._config.get("manualPinnedEmail"))
+
+        # Without a manual pin, proactive preemption DOES trigger after 30s idle when proactiveEarliestReset=True.
+        commits.clear()
+        active_state["email"] = "rank2@example.test"
+        active_state["h_pct"] = 100.0
+        ctrl.configure({"proactiveEarliestReset": True})  # clears pin
+        clock[0] += 181_000
+        ctrl.evaluate_once()  # starts idle timer
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        clock[0] += 15_000
+        ctrl.evaluate_once()
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "rank1@example.test")
+
+    def test_edge_triggered_buffer_arm_respects_manual_switch_into_low_account(self) -> None:
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        commits: list[dict] = []
+        active_state = {"h_pct": 8.0, "w_pct": 50.0}
+
+        def view_fn():
+            return {
+                "active": {"email": "low@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("low", "low@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=120.0, now=clock[0], base_now=base_now),
+                    self._acc("bk", "bk@example.test", active=False, h_pct=90.0, w_pct=80.0, w_reset_offset_h=100.0, now=clock[0], base_now=base_now),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_fn(req):
+            err = req["check"](view_fn, "before_credential_write")
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=commit_fn)
+        ctrl.configure({"enabled": True, "lowQuotaThresholdPct": 10})
+        ctrl.record_commit("low@example.test", manual=True)
+        clock[0] += 181_000
+
+        # Account was already at 8% (<= 10%) on first observation -> stays on it across ticks.
+        ctrl.evaluate_once()
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+
+        # If it hits 0% exhaustion, confirmed quota_blocked STILL switches to protect the user.
+        active_state["h_pct"] = 0.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # unconfirmed 1st sample
+        self.assertEqual(commits, [])
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # confirmed 2nd sample -> commits
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "bk@example.test")
+
+        # Separate path: if it recovers healthy (60%) and later drops to 8%, edge-triggered buffer DOES fire.
+        commits.clear()
+        ctrl.record_commit("low@example.test", manual=True)
+        active_state["h_pct"] = 8.0
+        clock[0] += 181_000
+        ctrl.evaluate_once()  # disarmed
+        self.assertEqual(commits, [])
+        active_state["h_pct"] = 60.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # arms
+        self.assertEqual(commits, [])
+        active_state["h_pct"] = 9.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # newly crossed -> switches
+        self.assertEqual(len(commits), 1)
+
+    def test_pre_check_aborts_on_buffer_recovery_and_normal_recovery_over_tail(self) -> None:
+        # 1. low_quota_buffer recovers from 8% -> 65% before credential write => quota_block_recovered.
+        clock = [1_800_000_000_000]
+        active_state = {"h_pct": 80.0, "w_pct": 80.0}
+        pre_check_reasons: list[str | None] = []
+
+        def view_buf():
+            return {
+                "active": {"email": "a@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("a", "a@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=120.0, now=clock[0]),
+                    self._acc("b", "b@example.test", active=False, h_pct=90.0, w_pct=80.0, w_reset_offset_h=100.0, now=clock[0]),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_buf(req):
+            # Simulate quota recovering right before pre_check executes.
+            active_state["h_pct"] = 65.0
+            reason = req["check"](view_buf, "before_credential_write")
+            pre_check_reasons.append(reason)
+            return {"status": "blocked", "reason": reason}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_buf, commit_fn=commit_buf)
+        ctrl.configure({"enabled": True, "lowQuotaThresholdPct": 10})
+        ctrl.evaluate_once()  # healthy -> arms buffer
+        active_state["h_pct"] = 8.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()
+        self.assertEqual(pre_check_reasons, ["quota_block_recovered"])
+
+        # 2. tail_fallback chosen during quota_blocked, then a normal Tier 0 candidate recovers before commit => target_not_eligible.
+        base_now = clock[0]
+        normal_recovered = {"ready": False}
+        tail_reasons: list[str | None] = []
+
+        def view_tail():
+            accs = [
+                self._acc("a", "a@example.test", active=True, h_pct=0.0, w_pct=50.0, w_reset_offset_h=120.0, now=clock[0], base_now=base_now),
+                self._acc("tail", "tail@example.test", active=False, h_pct=80.0, w_pct=3.0, w_reset_offset_h=90.0, now=clock[0], base_now=base_now),
+            ]
+            if normal_recovered["ready"]:
+                accs.append(self._acc("norm", "norm@example.test", active=False, h_pct=90.0, w_pct=80.0, w_reset_offset_h=100.0, now=clock[0], base_now=base_now))
+            return {
+                "active": {"email": "a@example.test", "source": "host_live"},
+                "accounts": accs,
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_tail(req):
+            normal_recovered["ready"] = True
+            reason = req["check"](view_tail, "before_credential_write")
+            tail_reasons.append(reason)
+            return {"status": "blocked", "reason": reason}
+
+        ctrl2 = self._make_controller(clock=clock, view_fn=view_tail, commit_fn=commit_tail)
+        ctrl2.configure({"enabled": True})
+        clock[0] += 5_000
+        ctrl2.evaluate_once()  # 1st exhaustion sample (unconfirmed)
+        clock[0] += 5_000
+        ctrl2.evaluate_once()  # 2nd exhaustion sample -> attempts tail commit -> normal recovered -> blocked
+        self.assertEqual(tail_reasons, ["target_not_eligible"])
+
+    def test_review_round1_blockers_cooldown_arming_pin_rollback_and_final_probe_race(self) -> None:
+        # 1. Healthy sample observed DURING cooldown must still arm buffer so drop after cooldown switches.
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        active_state = {"h_pct": 60.0, "w_pct": 80.0}
+        commits: list[dict] = []
+
+        def view_cd():
+            return {
+                "active": {"email": "rank2@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("r2", "rank2@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=160.0, now=clock[0], base_now=base_now),
+                    self._acc("r1", "rank1@example.test", active=False, h_pct=85.0, w_pct=80.0, w_reset_offset_h=96.0, now=clock[0], base_now=base_now),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_cd(req):
+            err = req["check"](view_cd, "before_credential_write")
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_cd, commit_fn=commit_cd)
+        ctrl.configure({"enabled": True, "lowQuotaThresholdPct": 10})
+        ctrl.record_commit("rank2@example.test", manual=True)
+        # During 180s cooldown (at +60s), active is observed healthy (60%) -> arms buffer!
+        clock[0] += 60_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+        # By +181s (cooldown over), active dropped to 8% -> buffer was armed -> triggers switch!
+        active_state["h_pct"] = 8.0
+        clock[0] += 121_000
+        ctrl.evaluate_once()
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "rank1@example.test")
+
+        # 2. Disabling proactiveEarliestReset during final summaries_only probe aborts before_restart!
+        pro_reasons: list[str | None] = []
+        ctrl_race = None
+
+        def probe_race(**kwargs):
+            if kwargs.get("identity_only"):
+                return {"activeEmail": "rank2@example.test"}
+            if kwargs.get("summaries_only") and ctrl_race is not None:
+                ctrl_race.configure({"proactiveEarliestReset": False})
+            return {"trajectories": []}
+
+        def view_race():
+            return {
+                "active": {"email": "rank2@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("r2", "rank2@example.test", active=True, h_pct=90.0, w_pct=90.0, w_reset_offset_h=160.0, now=clock[0], base_now=base_now),
+                    self._acc("r1", "rank1@example.test", active=False, h_pct=90.0, w_pct=90.0, w_reset_offset_h=96.0, now=clock[0], base_now=base_now),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_race(req):
+            reason = req["check"](view_race, "before_restart")
+            pro_reasons.append(reason)
+            return {"status": "blocked", "reason": reason}
+
+        ctrl_race = AutoSwitchController(
+            data_dir=self.data_dir / "race",
+            read_overview=view_race,
+            probe_trajectories=probe_race,
+            read_host_quota=lambda v: v["accounts"][0],
+            commit_switch=commit_race,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+            idle_required_ms=30_000,
+            cooldown_ms=180_000,
+        )
+        ctrl_race.start = lambda: None
+        self.addCleanup(ctrl_race.close)
+        ctrl_race.configure({"enabled": True, "proactiveEarliestReset": True})
+        ctrl_race.evaluate_once()
+        clock[0] += 10_000
+        ctrl_race.evaluate_once()
+        clock[0] += 10_000
+        ctrl_race.evaluate_once()
+        clock[0] += 15_000
+        ctrl_race.evaluate_once()
+        self.assertEqual(pro_reasons, ["auto_switch_aborted"])
+
+        # 3. Rollback via AgyService._compensate_restart restores original manualPinnedEmail!
+        svc_dir = self.data_dir / "pin_rb"
+        cred = SystemCredentialStore(platform="linux", home_dir=svc_dir / "home", disable_os_keyring=True)
+        mgr = NativeAccountsManager(data_dir=svc_dir, credential_store=cred, disable_legacy_migration=True, now_ms_fn=lambda: clock[0])
+        st = mgr._load_store()
+        st["activeAccountEmail"] = "a@example.test"
+        st["accounts"] = {
+            "a@example.test": {"email": "a@example.test", "accountScopeKey": "acc-a", "credential": {"refreshToken": "rt-a"}},
+            "b@example.test": {"email": "b@example.test", "accountScopeKey": "acc-b", "credential": {"refreshToken": "rt-b"}},
+        }
+        mgr._save_store(st)
+        fake_exe = svc_dir / "Antigravity.exe"
+        fake_exe.write_text("exe", encoding="utf-8")
+        svc = AgyService(
+            data_dir=svc_dir,
+            accounts_manager=mgr,
+            resolve_executable_fn=lambda: str(fake_exe),
+            get_host_pid_fn=lambda _exe: 1234,
+            relaunch_fn=lambda **_k: {"ok": False, "reason": "switch_failed"},
+            now_ms_fn=lambda: clock[0],
+        )
+        svc.auto_switch.start = lambda: None
+        self.addCleanup(svc.close)
+        svc.auto_switch.configure({"enabled": True, "proactiveEarliestReset": True})
+        svc.auto_switch.record_commit("a@example.test", manual=True)
+        self.assertEqual(svc.auto_switch.current_manual_pin(), "a@example.test")
+
+        # Attempt manual switch to B, then abort/fail restart -> rollback restores pin to A!
+        res, release_id = svc.switch_account(account_id="b@example.test")
+        self.assertEqual(res["status"], "restart_scheduled")
+        self.assertIsNotNone(release_id)
+        self.assertEqual(svc.auto_switch.current_manual_pin(), "b@example.test")
+        svc.finish_restart(release_id, go=False)
+        self.assertEqual(svc.auto_switch.current_manual_pin(), "a@example.test")

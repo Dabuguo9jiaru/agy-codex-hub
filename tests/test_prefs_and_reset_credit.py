@@ -1501,22 +1501,45 @@ class TestTiboResetMonitor(ClientTestCase):
         self.assertEqual(status["last_reset_source"], "official_post")
 
     def test_silent_reset_exclusions_and_thresholds(self):
-        for account, initial, final, due, manual, credits in (
-            ("expired", 45, 100, 0, False, 1),
-            ("near", 45, 100, 3599, False, 1),
-            ("manual", 45, 100, 7200, True, 1),
-            ("spent", 45, 100, 7200, False, 0),
-            ("too small", 98, 99.5, 7200, False, 1),
-            ("not full", 20, 99.4, 7200, False, 1),
-            ("already full", 99, 100, 7200, False, 1),
+        for account, initial, final, due_before, due_after, manual, credits in (
+            ("expired", 45, 100, 0, 7 * 86400, False, 1),
+            ("near", 45, 100, 3599, 7 * 86400, False, 1),
+            ("manual", 45, 100, 7200, 7 * 86400, True, 1),
+            ("spent", 45, 100, 7200, 7 * 86400, False, 0),
+            ("too small", 98, 99.5, 7200, 7 * 86400, False, 1),
+            ("promo same cycle", 20, 60, 7200, 7200, False, 1),
+            ("minor same cycle", 88, 96, 7200, 7200, False, 1),
+            ("already full", 99, 100, 7200, 7 * 86400, False, 1),
         ):
             with self.subTest(account=account):
-                self.observe(initial, account=account, due=due)
-                self.assertIsNone(self.observe(final, account=account, manual=manual, credits=credits))
+                self.observe(initial, account=account, due=due_before)
+                self.assertIsNone(
+                    self.observe(final, account=account, due=due_after, manual=manual, credits=credits)
+                )
         self.observe(30, account="A", due=3600)
         self.assertIsNone(self.observe(100, account="B"))
         self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
-        self.assertIsNotNone(self.observe(99.5, account="A"))
+        self.assertIsNotNone(self.observe(99.5, account="A", due=3600))
+
+    def test_silent_reset_detects_post_reset_partial_usage_and_cycle_shift(self):
+        # 1. Exhausted 0% -> 99% with weekly reset shifted forward (+4 days): real-world 1% post-reset usage
+        self.observe(0, account="shifted-99", due=3 * 86400)
+        event_99 = self.observe(99, account="shifted-99", due=7 * 86400)
+        self.assertIsNotNone(event_99)
+        self.assertEqual(event_99["prev_weekly_remaining_percent"], 0)
+        self.assertEqual(event_99["curr_weekly_remaining_percent"], 99)
+
+        # 2. Exhausted 0% -> 70% with weekly reset shifted forward: heavy post-reset usage before delayed poll
+        self.observe(0, account="shifted-70", due=3 * 86400)
+        event_70 = self.observe(70, account="shifted-70", due=7 * 86400)
+        self.assertIsNotNone(event_70)
+        self.assertEqual(event_70["curr_weekly_remaining_percent"], 70)
+
+        # 3. In-place refill (same resets_at) with 1% or 5% already consumed before poll
+        self.observe(0, account="inplace-99", due=3 * 86400)
+        self.assertIsNotNone(self.observe(99, account="inplace-99", due=3 * 86400))
+        self.observe(0, account="inplace-95", due=3 * 86400)
+        self.assertIsNotNone(self.observe(95, account="inplace-95", due=3 * 86400))
 
     def test_duplicate_wave_and_hour(self):
         self.observe(45)
@@ -1955,6 +1978,156 @@ class TestTiboResetMonitor(ClientTestCase):
         self.assertEqual(after["last_official_reset"]["reset_at"], sched)
         self.assertEqual(after["last_reset_at"], sched)
         self.assertEqual(after["last_reset_source"], "official_post")
+
+    def test_terse_reset_landing_phrasing_and_jina_headers(self):
+        # Real-world terse @thsottiaux phrasing: "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra."
+        pub = 1797658903  # 2026-12-19T05:41:43Z = 2026-12-18 21:41:43 PST
+        self.clock.return_value = pub + 3600
+        text = "Tibo @thsottiaux OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra."
+        status = self.refresh(self.post(text, "2134162240869916889", published_at=pub))
+        self.assertTrue(status["has_alert"])
+        self.assertEqual(status["plan_status"], "scheduled")
+        plan = status["active_plan"]
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["scope"], "global")
+        self.assertEqual(plan["source_timezone"], "PST")
+        self.assertEqual(plan["scheduled_iso"], "2026-12-20T00:00:00+00:00")
+        self.assertEqual(plan["time_phrase"], "tomorrow by 4pm PST")
+        self.assertTrue(tibo.classify_reset_post(text))
+
+        # Other terse launch/completion variants and markdown footer trimming
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Reset landing by 5am UTC.", "2", published_at=self.published))["scheduled_iso"],
+            "2026-12-02T05:00:00+00:00",
+        )
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Reset just landed!", "3", published_at=self.published))["kind"],
+            "completed",
+        )
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Factory reset coming tomorrow at 4pm PST", "4", published_at=self.published))["kind"],
+            "irrelevant",
+        )
+        md = (
+            "[](https://x.com/thsottiaux/status/2134162240869916889) [Tibo](https://x.com/thsottiaux) "
+            "[@thsottiaux](https://x.com/thsottiaux) [9h](https://x.com/thsottiaux/status/2134162240869916889) "
+            "OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.\n"
+            "## Log in or sign up for X\nPassword reset help"
+        )
+        parsed = tibo.parse_markdown_timeline(md)
+        self.assertEqual(len(parsed), 1)
+        self.assertNotIn("Log in or sign up", parsed[0]["text"])
+        self.assertNotIn("Password reset", parsed[0]["text"])
+
+        # Jina Reader requests must include markdown format + no-cache + retry once on transient SSL EOF
+        seen_requests = []
+
+        class _FakeResp:
+            headers = type("H", (), {"get_content_charset": lambda self: "utf-8"})()
+
+            def read(self, _n):
+                return b"ok-body"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_urlopen(req, timeout=None):
+            seen_requests.append((req, timeout))
+            if len(seen_requests) == 1:
+                raise tibo.urllib.error.URLError("SSL EOF")
+            return _FakeResp()
+
+        with mock.patch("codex_mcp.tibo_monitor.urllib.request.urlopen", side_effect=fake_urlopen), \
+             mock.patch("codex_mcp.tibo_monitor.time.sleep"):
+            body = tibo._default_http_get("https://r.jina.ai/https://x.com/thsottiaux", timeout_sec=8.0)
+        self.assertEqual(body, "ok-body")
+        self.assertEqual(len(seen_requests), 2)
+        req0, timeout0 = seen_requests[0]
+        self.assertGreaterEqual(timeout0, 20.0)
+        self.assertEqual(req0.get_header("X-return-format"), "markdown")
+        self.assertEqual(req0.get_header("X-no-cache"), "true")
+        self.assertEqual(req0.get_header("X-timeout"), "15")
+
+    def test_announced_rollout_suppresses_false_unannounced_reset_and_back_to_100_completes(self):
+        # 1. Tibo announces "Reset landing tomorrow by 4pm PST" (deadline = 2026-12-20T00:00:00Z)
+        pub = 1797658903  # 2026-12-19T05:41:43Z
+        deadline = 1797724800  # 2026-12-20T00:00:00Z
+        rollout_ts = 1797717082  # 2026-12-19T21:51:22Z (~2h before 4pm PST deadline)
+        confirm_ts = 1797718871  # 2026-12-19T22:21:11Z ("Back to 100%.")
+
+        self.clock.return_value = pub + 600
+        announce = self.post(
+            "Tibo @thsottiaux OK fine. Reset landing tomorrow by 4pm PST. Merry GPT-6.3 Astra.",
+            "2134162240869916889",
+            published_at=pub,
+        )
+        status = self.refresh(announce)
+        self.assertEqual(status["plan_status"], "scheduled")
+        self.assertEqual(status["active_plan"]["scheduled_at"], deadline)
+
+        # 2. User account refills early at 21:51Z during the announced "by 4pm PST" window -> NOT unannounced!
+        self.clock.return_value = rollout_ts - 3600
+        self.mon.observe_quota(
+            account_id="default", account_label="Default", observed_at=self.clock.return_value,
+            secondary={"remaining_percent": 43, "resets_at": rollout_ts + 100 * 3600},
+            reset_credits_available=1,
+        )
+        self.clock.return_value = rollout_ts
+        inferred = self.mon.observe_quota(
+            account_id="default", account_label="Default", observed_at=rollout_ts,
+            secondary={"remaining_percent": 100, "resets_at": rollout_ts + 7 * 86400},
+            reset_credits_available=1,
+        )
+        self.assertIsNone(inferred)
+
+        # 3. Tibo posts "Back to 100%. What will you do this weekend?" at 22:21Z -> closes active plan cleanly
+        self.clock.return_value = confirm_ts + 60
+        confirm = self.post(
+            "Tibo @thsottiaux Back to 100%. What will you do this weekend?",
+            "2134413765903069224",
+            published_at=confirm_ts,
+        )
+        # Feed arrives newest-first just like Jina/X timelines
+        after_confirm = self.refresh(confirm, announce)
+        self.assertIsNone(after_confirm["active_plan"])
+        self.assertIsNone(after_confirm["inferred_reset"])
+        self.assertFalse(after_confirm["has_alert"])
+        self.assertEqual(after_confirm["plan_status"], "quiet")
+        self.assertEqual(after_confirm["last_reset_source"], "official_post")
+        self.assertEqual(after_confirm["last_official_reset"]["id"], "2134413765903069224")
+        self.assertEqual(after_confirm["last_official_reset"]["reset_at"], confirm_ts)
+
+        # 4. Standalone "Back to 100%" with NO prior active plan must NOT false-positive as a reset
+        fresh = tibo.TiboResetMonitor(self.root / "standalone-100.json", fetcher=self.feed)
+        self.feed.return_value = json.dumps([confirm])
+        standalone = fresh.get_status(force=True)
+        self.assertIsNone(standalone["last_official_reset"])
+        self.assertEqual(standalone["plan_status"], "quiet")
+
+        # 5. Retroactive reconciliation: if quota jump was recorded before Tibo's completion post was polled,
+        # polling the official post removes the false unannounced alert.
+        retro_path = self.root / "retro-reconcile.json"
+        retro = tibo.TiboResetMonitor(retro_path, fetcher=self.feed)
+        self.clock.return_value = rollout_ts - 3600
+        retro.observe_quota(
+            account_id="default", observed_at=self.clock.return_value,
+            secondary={"remaining_percent": 40, "resets_at": rollout_ts + 100 * 3600},
+        )
+        self.clock.return_value = rollout_ts
+        self.assertIsNotNone(retro.observe_quota(
+            account_id="default", observed_at=rollout_ts,
+            secondary={"remaining_percent": 100, "resets_at": rollout_ts + 7 * 86400},
+        ))
+        self.assertEqual(retro.get_status()["plan_status"], "inferred_reset")
+        self.clock.return_value = confirm_ts + 60
+        self.feed.return_value = json.dumps([confirm, announce])
+        reconciled = retro.get_status(force=True)
+        self.assertIsNone(reconciled["inferred_reset"])
+        self.assertFalse(reconciled["has_alert"])
+        self.assertEqual(reconciled["last_reset_source"], "official_post")
 
 
 class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):

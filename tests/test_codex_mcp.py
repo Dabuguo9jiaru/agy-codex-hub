@@ -23,6 +23,7 @@ if str(MCP_DIR) not in sys.path:
 
 import codex_client
 import codex_mcp.client as codex_mcp_client
+from codex_mcp import sidebar_state
 from codex_mcp.prefs import REASONING_EFFORTS
 import run_server
 
@@ -35,6 +36,84 @@ def _set_fixture_git_head(root: Path) -> None:
     tree = git_output("write-tree")
     revision = git_output("commit-tree", tree, "-m", "Initial fixture")
     git_output("update-ref", "HEAD", revision)
+
+
+class TestSidebarState(unittest.TestCase):
+    def setUp(self):
+        self.path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "codex-mcp-sidebar-state.json"
+
+    def test_client_prefers_explicit_sidebar_state_over_telemetry_path(self):
+        with mock.patch.dict(os.environ, {
+            "CODEX_TELEMETRY_FILE": str(self.path.parent / "telemetry.jsonl"),
+            "CODEX_SIDEBAR_STATE_FILE": str(self.path.parent / "custom-state.json"),
+        }):
+            client = codex_client.CodexAppServerClient()
+            self.addCleanup(client.shutdown)
+            self.assertEqual(client._sidebar_state_path, sidebar_state.resolve_sidebar_state_path())
+
+    def test_normalize_invocation(self):
+        raw = {"seq": 3, "session_key": " chat:a ", "started_at_ms": 101.5}
+        self.assertEqual(sidebar_state.normalize_sidebar_invocation(raw), {
+            "seq": 3, "session_key": "chat:a", "started_at_ms": 101,
+        })
+        for field, values in (
+            ("seq", [True, 0, -1, 1.5, "1"]),
+            ("session_key", ["conv-temp", "bad key", "ab", "x" * 65, None]),
+            ("started_at_ms", [True, -1, 0, "1", float("inf"), float("nan")]),
+        ):
+            for value in values:
+                with self.subTest(field=field, value=value):
+                    self.assertIsNone(sidebar_state.normalize_sidebar_invocation({**raw, field: value}))
+
+    def test_all_writers_protect_unreadable_and_unsupported_state(self):
+        self.assertEqual(sidebar_state.read_sidebar_state(self.path), {})
+        for raw in (b"{", b"[]", b"null", b'{"schema_version":true}', b'{"schema_version":2}',
+                    b'{"schema_version":1,"unknown":NaN}', b"\xff"):
+            with self.subTest(raw=raw):
+                self.path.write_bytes(raw)
+                self.assertIsNone(sidebar_state.read_sidebar_state(self.path))
+                self.assertFalse(sidebar_state.record_last_bound_session(self.path, "chat:a"))
+                self.assertIsNone(sidebar_state.record_sidebar_activation(self.path, "chat:a", False))
+                self.assertIsNone(sidebar_state.record_sidebar_sync(self.path, "chat:a"))
+                self.assertIsNone(sidebar_state.record_sidebar_invocation(self.path, "chat:a"))
+                self.assertEqual(self.path.read_bytes(), raw)
+
+    def test_concurrent_process_and_thread_updates_do_not_lose_events(self):
+        program = """
+from pathlib import Path
+import sys
+from codex_mcp.sidebar_state import record_sidebar_invocation
+for i in range(10):
+    print(record_sidebar_invocation(Path(sys.argv[1]), "chat:turn", timeout_sec=5)["seq"])
+"""
+        def write_invocations():
+            child = subprocess.run(
+                [sys.executable, "-c", program, str(self.path)], cwd=MCP_DIR,
+                capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(child.returncode, 0, child.stderr)
+            return list(map(int, child.stdout.splitlines()))
+
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            processes = [pool.submit(write_invocations) for _ in range(3)]
+            syncs = list(pool.map(lambda i: sidebar_state.record_sidebar_sync(self.path, f"chat:{i}"), range(10)))
+        self.assertEqual(sorted(seq for proc in processes for seq in proc.result()), list(range(1, 31)))
+        self.assertEqual(sorted(event["seq"] for event in syncs), list(range(1, 11)))
+        self.assertEqual(sidebar_state.get_last_sidebar_invocation(self.path)["seq"], 30)
+        self.assertEqual(sidebar_state.get_last_sidebar_sync(self.path)["seq"], 10)
+
+    def test_thread_lock_timeout_is_bounded_and_recoverable(self):
+        def contend():
+            with self.assertRaises(TimeoutError):
+                with sidebar_state.locked_state_file(self.path, timeout_sec=0.05):
+                    self.fail("lock acquired while held by another thread")
+            return sidebar_state.record_sidebar_invocation(self.path, "chat:a", timeout_sec=0.05)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with sidebar_state.locked_state_file(self.path):
+                self.assertIsNone(pool.submit(contend).result(timeout=2))
+                self.assertFalse(self.path.exists())
+        self.assertEqual(sidebar_state.record_sidebar_invocation(self.path, "chat:a")["seq"], 1)
 
 
 class TestCodexDiscoveryAndConfig(unittest.TestCase):
@@ -1133,7 +1212,8 @@ class TestAppServerClient(unittest.TestCase):
             replace.assert_called_once()
         self.assertEqual(result, {"text": "done"})
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), saved)
-        self.assertEqual(list(path.parent.glob(path.name + ".*")), [])
+        # The stable lock must survive replacement and be the only sibling, even on failure.
+        self.assertEqual(list(path.parent.glob(path.name + ".*")), [path.with_name(path.name + ".lock")])
 
     def test_sidebar_all_view_opens_global_live_and_latest_records(self) -> None:
         self.client.set_prefs({"sidebar_default_view": "all"})
@@ -1197,6 +1277,184 @@ class TestAppServerClient(unittest.TestCase):
         })
         self.assertNotIn("codex_activated", disabled)
         self.assertIs(disabled["prefs"]["codex_enabled"], False)
+
+    def test_open_status_persists_and_returns_each_explicit_activation(self) -> None:
+        path = Path(self.tmp) / "codex-mcp-sidebar-state.json"
+        for seq, enabled in enumerate((True, False), start=1):
+            result = run_server._call_tool(self.client, "agy-codex-open-status", {
+                "session_key": "chat:a", "enable_codex": enabled,
+            })
+            state = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(state["schema_version"], 1)
+            self.assertEqual(state["last_bound_session_key"], "chat:a")
+            self.assertIsInstance(state["last_bound_at"], int)
+            self.assertGreater(state["last_bound_at"], 0)
+            expected = {"seq": seq, "session_key": "chat:a", "codex_enabled": enabled, "at": state["last_bound_at"]}
+            self.assertEqual(state["last_activation"], expected)
+            self.assertNotIn("last_activation", result)
+            self.assertNotIn("last_sync", result)
+            self.assertNotIn("last_invocation", result)
+            snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {})
+            self.assertEqual(snapshot["last_activation"], expected)
+            self.assertIs(snapshot["last_activation"]["codex_enabled"], enabled)
+
+    def test_sidebar_binding_and_telemetry_preserve_activation_across_sessions(self) -> None:
+        self.client.set_prefs({"codex_enabled": False})
+        opened = run_server._call_tool(self.client, "agy-codex-open-status", {
+            "session_key": "chat:a", "enable_codex": True,
+        })
+        self.assertNotIn("last_activation", opened)
+        activation = self.client.get_last_sidebar_activation()
+        self.assertIsNotNone(activation)
+        self.client.record_last_bound_session("chat:b")
+        self.assertEqual(self.client.get_last_sidebar_activation(), activation)
+        for session_only in (False, True):
+            snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {
+                "session_only": session_only, "session_key": "chat:b",
+            })
+            self.assertEqual(snapshot["last_activation"], activation)
+            self.assertEqual(snapshot["resolved_session_key"], "chat:b")
+        self.assertTrue(self.client.get_prefs("chat:a")["codex_enabled"])
+        self.assertFalse(self.client.get_prefs("chat:b")["codex_enabled"])
+        self.assertFalse(self.client.get_prefs()["codex_enabled"])
+
+    def test_sidebar_activation_rejects_invalid_events_and_temporary_keys(self) -> None:
+        raw = {"seq": 4, "session_key": " chat:a ", "codex_enabled": True, "at": 123.5}
+        normalize = codex_mcp_client._normalize_sidebar_activation
+        self.assertEqual(normalize(raw), {**raw, "session_key": "chat:a", "at": 123})
+        for field, invalid in (
+            ("seq", True), ("seq", 0), ("seq", 1.5), ("session_key", "conv-temp"),
+            ("codex_enabled", 1), ("at", True), ("at", 0), ("at", float("inf")), ("at", float("nan")),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.assertIsNone(normalize({**raw, field: invalid}))
+        self.assertIsNone(self.client.record_sidebar_activation("conv-temp", True))
+        self.assertIsNone(self.client.get_last_sidebar_activation())
+
+    def test_plain_open_status_records_sync_only_and_exposes_it_in_app_telemetry(self) -> None:
+        self.client.set_prefs({"codex_enabled": False}, session_key="chat:sync")
+        prefs_before = self.client._prefs_path.read_bytes()
+        activation = self.client.record_sidebar_activation("chat:other", True)
+        self.assertIsNotNone(activation)
+        with mock.patch.object(self.client, "set_prefs", wraps=self.client.set_prefs) as set_prefs:
+            for seq in (1, 2):
+                opened = run_server._call_tool(self.client, "agy-codex-open-status", {"session_key": "chat:sync"})
+                self.assertNotIn("last_sync", opened)
+                self.assertNotIn("codex_activated", opened)
+                self.assertNotIn("last_activation", opened)
+                state = json.loads(self.client._sidebar_state_path.read_text(encoding="utf-8"))
+                self.assertEqual(state["schema_version"], 1)
+                self.assertEqual(state["last_bound_session_key"], "chat:sync")
+                self.assertGreater(state["last_bound_at"], 0)
+                self.assertEqual(state["last_activation"], activation)
+                expected = {"seq": seq, "session_key": "chat:sync", "at": state["last_bound_at"]}
+                self.assertEqual(state["last_sync"], expected)
+            set_prefs.assert_not_called()
+        self.assertEqual(self.client._prefs_path.read_bytes(), prefs_before)
+        for session_only in (False, True):
+            snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {
+                "session_only": session_only, "session_key": "chat:other",
+            })
+            self.assertEqual(snapshot["last_sync"], expected)
+            self.assertEqual(snapshot["last_activation"], activation)
+
+    def test_invocation_is_app_only_and_independent_of_selected_session(self) -> None:
+        expected = {"seq": 1, "session_key": "chat:turn", "started_at_ms": 123456}
+        self.assertEqual(self.client.record_sidebar_invocation("chat:turn", started_at_ms=123456), expected)
+        for args in ({"session_key": "chat:a"}, {"session_key": "chat:b", "enable_codex": True}):
+            opened = run_server._call_tool(self.client, "agy-codex-open-status", args)
+            self.assertNotIn("last_invocation", opened)
+            self.assertNotIn("last_sync", opened)
+        for session_only in (False, True):
+            snapshot = run_server._call_tool(self.client, "agy-codex-app-get-telemetry", {
+                "session_only": session_only, "session_key": "chat:other",
+            })
+            self.assertEqual(snapshot["last_invocation"], expected)
+            self.assertEqual(snapshot["last_activation"]["session_key"], "chat:b")
+            self.assertEqual(snapshot["last_sync"]["session_key"], "chat:a")
+            self.assertEqual(snapshot["resolved_session_key"], "chat:other")
+
+    def test_sidebar_sync_rejects_invalid_events_and_temporary_keys(self) -> None:
+        raw = {"seq": 4, "session_key": " chat:sync ", "at": 123.5}
+        normalize = codex_mcp_client._normalize_sidebar_sync
+        self.assertEqual(normalize(raw), {"seq": 4, "session_key": "chat:sync", "at": 123})
+        self.assertIsNone(normalize([]))
+        self.assertIsNone(normalize({}))
+        for field, invalid in (
+            ("seq", True), ("seq", 0), ("seq", -1), ("seq", 1.5),
+            ("at", True), ("at", 0), ("at", -1), ("at", "123"), ("at", float("inf")), ("at", float("nan")),
+        ):
+            with self.subTest(field=field, invalid=invalid):
+                self.assertIsNone(normalize({**raw, field: invalid}))
+        for key in (None, 123, "", "   ", "bad key", "conv-temp", " conv-temp "):
+            with self.subTest(key=key):
+                self.assertIsNone(normalize({**raw, "session_key": key}))
+                self.assertIsNone(self.client.record_sidebar_sync(key))
+        self.assertIsNone(self.client.get_last_sidebar_sync())
+        self.assertFalse(self.client._sidebar_state_path.exists())
+
+    def test_sidebar_sync_activation_and_binding_preserve_each_other(self) -> None:
+        path = self.client._sidebar_state_path
+        path.write_text(json.dumps({"schema_version": 1, "extra": "preserve"}), encoding="utf-8")
+        sync = self.client.record_sidebar_sync("chat:first")
+        activation = self.client.record_sidebar_activation("chat:active", True)
+        self.assertEqual(sync["seq"], 1)
+        self.assertEqual(activation["seq"], 1)
+        self.assertEqual(self.client.get_last_sidebar_sync(), sync)
+        sync = self.client.record_sidebar_sync("chat:second")
+        self.assertEqual(sync["seq"], 2)
+        self.client.record_last_bound_session("chat:bound")
+        state = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(state["last_bound_session_key"], "chat:bound")
+        self.assertEqual(state["last_activation"], activation)
+        self.assertEqual(state["last_sync"], sync)
+        self.assertEqual(state["extra"], "preserve")
+
+    def test_quota_blocked_enable_does_not_record_sidebar_sync(self) -> None:
+        with mock.patch.object(self.client, "is_codex_quota_known_unavailable", return_value=True):
+            for enabled in (False, True):
+                with self.subTest(enabled=enabled):
+                    self.client.set_prefs({"codex_enabled": enabled}, session_key="chat:blocked")
+                    opened = run_server._call_tool(self.client, "agy-codex-open-status", {
+                        "session_key": "chat:blocked", "enable_codex": True,
+                    })
+                    self.assertTrue(opened["codex_quota_unavailable"])
+                    self.assertIsNone(self.client.get_last_sidebar_sync())
+
+    def test_open_status_records_only_forced_disable_when_quota_blocks_enabled_session(self) -> None:
+        with mock.patch.object(self.client, "is_codex_quota_known_unavailable", return_value=True):
+            result = run_server._call_tool(self.client, "agy-codex-open-status", {
+                "session_key": "chat:a", "enable_codex": True,
+            })
+        self.assertIs(result["prefs"]["codex_enabled"], False)
+        self.assertNotIn("last_activation", result)
+        activation = self.client.get_last_sidebar_activation()
+        self.assertIsNotNone(activation)
+        self.assertIs(activation["codex_enabled"], False)
+        self.assertEqual(activation["session_key"], "chat:a")
+
+    def test_concurrent_sidebar_codex_activation_preserves_prefs_and_event_order(self) -> None:
+        errors: list[Exception] = []
+        values = [True, False, True, False, True, False]
+
+        def worker(val: bool) -> None:
+            try:
+                self.client.apply_sidebar_codex_activation("chat:race", val)
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker, args=(v,)) for v in values]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        final_prefs = self.client.get_prefs(session_key="chat:race")
+        last_act = self.client.get_last_sidebar_activation()
+        self.assertIsNotNone(last_act)
+        self.assertEqual(last_act["session_key"], "chat:race")
+        self.assertEqual(last_act["seq"], len(values))
+        self.assertIs(last_act["codex_enabled"], final_prefs["codex_enabled"])
 
     def test_models_and_status_expose_only_current_session_prefs_and_status_telemetry(self) -> None:
         self.client.set_prefs({"codex_enabled": False, "orchestration_note": "Visible guidance"}, session_key="chat:one")
@@ -1703,6 +1961,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "agy-app-switch-account",
                 "agy-app-set-auto-switch",
                 "agy-app-remove-account",
+                "agy-app-oauth-login",
             ],
         )
         self.assertNotIn("_meta", by_name["codex-ask"])
@@ -1742,6 +2001,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "agy-app-refresh-quota",
             "agy-app-switch-account",
             "agy-app-set-auto-switch",
+            "agy-app-remove-account",
+            "agy-app-oauth-login",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
@@ -2565,6 +2826,8 @@ class TestGovernanceExtensions(unittest.TestCase):
         self.assertTrue(sc["codex_quota_unavailable"])
         self.assertFalse(sc["prefs"]["codex_enabled"])
         self.assertNotIn("codex_activated", sc)
+        self.assertNotIn("last_activation", sc)
+        self.assertIsNone(self.client.get_last_sidebar_activation())
 
         # Adding a second enabled account with quota immediately re-enables Codex tool configuration.
         second_home = Path(self.tmp) / "codex-acc2"

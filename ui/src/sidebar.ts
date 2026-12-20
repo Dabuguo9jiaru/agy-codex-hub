@@ -4,9 +4,16 @@ import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import {
   captureConfigSyncSnapshot,
   decideModelContextAction,
+  decideSidebarActivationSync,
+  decideSidebarInvocationSync,
+  decideSidebarStatusSync,
   isCodexQuotaKnownUnavailable,
+  normalizeSidebarActivation,
+  normalizeSidebarInvocation,
+  normalizeSidebarSync,
   updatePendingConfigSync,
   type PendingConfigSyncState,
+  type SidebarInvocationEvent,
 } from "./context-sync.js";
 import { QUOTA_DECISIONS_CSS, QuotaDecisionsController } from "./quota-decisions.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
@@ -483,6 +490,10 @@ body {
 .sb-chip-account {
   flex: 0 1 auto; min-width: 64px; overflow-x: clip; overflow-y: visible;
 }
+.sb-chip-session {
+  flex: 0 1 auto; min-width: 48px; max-width: 148px; overflow-x: clip; overflow-y: visible;
+  color: var(--fg-muted); background: var(--fg-surface-2);
+}
 .sb-chip-text {
   display: block; padding-block: 2px; margin-block: -2px;
   overflow-x: clip; overflow-y: visible; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
@@ -498,9 +509,11 @@ body {
   .sb-group-main { gap: 3px; }
   .sb-group-main .sb-chip { padding: 2px 5px; }
   .sb-group-main .sb-chip-account { min-width: 0; }
+  .sb-group-main .sb-chip-session { min-width: 36px; max-width: 96px; }
   .sb-group-main .sb-chip-auto,
   .sb-group-main .sb-chip-secondary { display: none; }
   .sb-group-bar.has-dirty .sb-chip-switch,
+  .sb-group-bar.has-dirty .sb-chip-session,
   .sb-group-bar.has-dirty .sb-chip-strat,
   .sb-group-bar.has-dirty .sb-chip-scope { display: none; }
 }
@@ -810,6 +823,10 @@ type HotSidebarState = {
   hostBoundSessionKey?: string | null;
   sessionBindingMode?: "explicit" | "auto_restored" | "unbound";
   pendingConfigSync?: PendingConfigSyncState;
+  pageBootMs?: number;
+  lastSeenActivationSeq?: number;
+  lastSeenSyncSeq?: number;
+  lastSeenInvocationSeq?: number;
   activeDrawer: "accounts" | "agy" | "quota" | "model" | null;
   telemetryViewMode: "session" | "all";
   hasUserToggledView: boolean;
@@ -913,10 +930,6 @@ let selectedCreditId = "";
 let lastQuotaGuardKey = "";
 let lastCodexQuotaUnavailable = false;
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
-const SIDEBAR_SESSION_STORAGE = "codex_mcp_sidebar_session_key";
-const SIDEBAR_HOST_SESSION_STORAGE = "codex_mcp_sidebar_host_session_key";
-const SIDEBAR_SESSION_MODE_STORAGE = "codex_mcp_sidebar_session_mode";
-const SIDEBAR_TEMP_OVERRIDE_STORAGE = "codex_mcp_sidebar_temp_override_key";
 
 function loadSessionStorageKey(storageKey: string): string | null {
   try {
@@ -998,25 +1011,36 @@ let runningTipIndex = Math.floor(Math.random() * 9);
 let lastBannerSig = "";
 let displayedRecord: TelemetryRecord | null = null;
 let dismissedRecordId: string | null = loadSessionStorageKey("codex_mcp_dismissed_record_id");
-let currentSessionKey: string | null = hotState?.sessionKey ?? loadSessionStorageKey(SIDEBAR_SESSION_STORAGE);
-const storedSessionMode = hotState?.sessionBindingMode ?? loadSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE);
+let currentSessionKey: string | null = hotState?.sessionKey ?? null;
+const storedSessionMode = hotState?.sessionBindingMode ?? null;
 let sessionBindingMode: "explicit" | "auto_restored" | "unbound" = currentSessionKey
   ? storedSessionMode === "auto_restored"
     ? "auto_restored"
     : "explicit"
   : "unbound";
-let hostBoundSessionKey: string | null =
-  hotState !== undefined
-    ? hotState.hostBoundSessionKey ?? null
-    : loadSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE);
+let hostBoundSessionKey: string | null = hotState?.hostBoundSessionKey ?? null;
+let hostContextSessionKey: string | null = null;
+const pageBootMs: number =
+  typeof hotState?.pageBootMs === "number" && Number.isFinite(hotState.pageBootMs) && hotState.pageBootMs > 0
+    ? hotState.pageBootMs
+    : Date.now();
+let activationSyncInitialized = Boolean(hotState && typeof hotState.lastSeenActivationSeq === "number");
+let lastSeenActivationSeq = hotState?.lastSeenActivationSeq ?? 0;
+let statusSyncInitialized = Boolean(hotState && typeof hotState.lastSeenSyncSeq === "number");
+let lastSeenSyncSeq = hotState?.lastSeenSyncSeq ?? 0;
+let invocationSyncInitialized = Boolean(hotState && typeof hotState.lastSeenInvocationSeq === "number");
+let lastSeenInvocationSeq = hotState?.lastSeenInvocationSeq ?? 0;
+let pendingInvocationWhileSaving: SidebarInvocationEvent | null = null;
+let draftSessionKey: string | null = hostBoundSessionKey;
+let suppressTempReplayForKey: string | null = null;
 let currentSessionTitle: string | null = null;
 let recentSessions: SidebarSessionItem[] = [];
 let bindingGeneration = 0;
 const pendingToolInputGensByKey = new Map<string, number>();
+const pendingTempAdoptionByKey = new Map<string, string>();
 let pendingAnonToolInputGen: number | null = null;
 let viewPersistInFlight = false;
 let viewPersistQueuedMode: TelemetryViewMode | null = null;
-let autoSyncContextAttached = false;
 let pendingConfigSync: PendingConfigSyncState = hotState?.pendingConfigSync ?? null;
 let lastSyncedContextSig = "";
 let lastSyncedContextKey = "";
@@ -1070,29 +1094,38 @@ function commitSessionKey(
   ) {
     return false;
   }
+  const hostBoundChanged = Boolean(opts.isHostConfirmed && hostBoundSessionKey !== nextKey);
   if (opts.isHostConfirmed) {
     hostBoundSessionKey = nextKey;
-    saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, nextKey);
   }
   const keyChanged = currentSessionKey !== nextKey;
   if (!keyChanged) {
-    if (mode === "explicit" && sessionBindingMode !== "explicit") {
+    const modeUpgraded = mode === "explicit" && sessionBindingMode !== "explicit";
+    if (modeUpgraded) {
       sessionBindingMode = "explicit";
-      saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, "explicit");
     }
-    return false;
+    return hostBoundChanged || modeUpgraded;
   }
   currentSessionKey = nextKey;
   currentSessionTitle = null;
   sessionBindingMode = mode;
-  saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, nextKey);
-  saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, mode);
   onSidebarSessionIdentityChanged();
   quotaDecisionsCtrl.onSessionKeyChanged();
   return true;
 }
 
+function getBoundSessionDisplayLabel(): string | null {
+  if (!currentSessionKey || currentSessionKey.startsWith("conv-")) return null;
+  return (
+    currentSessionTitle ||
+    snapshot?.session_titles?.[currentSessionKey] ||
+    recentSessions.find((s) => s.session_key === currentSessionKey)?.title ||
+    currentSessionKey.slice(0, 8)
+  );
+}
+
 function syncSessionMetadataFromSnapshot(data: TelemetrySnapshot): void {
+  const prevLabel = getBoundSessionDisplayLabel();
   if (Array.isArray(data.recent_sessions)) {
     recentSessions = data.recent_sessions;
   }
@@ -1104,6 +1137,10 @@ function syncSessionMetadataFromSnapshot(data: TelemetrySnapshot): void {
       recentSessions.find((s) => s.session_key === activeKey)?.title ||
       null;
     currentSessionTitle = titleFromSnap;
+  }
+  if (getBoundSessionDisplayLabel() !== prevLabel) {
+    renderTopCodexToggle();
+    renderEffectiveStatusBar();
   }
 }
 
@@ -1170,24 +1207,6 @@ function syncCodexQuotaUnavailableBoundary(): void {
     renderHeaderPills();
     void syncConversationContext(prefsData);
   }
-}
-
-function shouldAutoAttachUnboundSync(): boolean {
-  return Boolean(
-    prefsLoaded &&
-      !isSidebarCodexQuotaUnavailable() &&
-      !currentSessionKey &&
-      prefsData.codex_enabled &&
-      telemetryViewMode === "session" &&
-      (prefsData.sidebar_default_view === "session" || hasUserToggledView),
-  );
-}
-
-function buildUnboundSyncContextText(): string {
-  return [
-    "[Codex Sidebar Sync Required | view=session | unbound=true]",
-    `The user enabled "Follow Conversation" (sidebar_default_view=session) and this AGY-Codex Status side pane is currently unbound (e.g. after Antigravity/plugin restart or reopening). Call ${MCP_TOOLS.OPEN_STATUS}(session_key="<conversation-id>") once at the start of this turn (in parallel with your first tool call; never launches codex.exe and works even when codex_enabled=false) to automatically bind this pane to the current conversation.`,
-  ].join("\n");
 }
 
 function generateSessionKey(): string {
@@ -1335,8 +1354,6 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
           hostBoundSessionKey: key,
           prefs: nextPrefs,
           pendingConfigSync,
-          shouldAutoAttachUnboundSync: shouldAutoAttachUnboundSync(),
-          autoSyncContextAttached,
           hasAgyAlert: Boolean(agyAlert),
           hasCodexGuardPaused,
           hasQuotaDecisions,
@@ -1359,10 +1376,6 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
 
         const caps = app.getHostCapabilities();
         if (!caps?.updateModelContext) {
-          if (autoSyncContextAttached) {
-            autoSyncContextAttached = false;
-            renderState(true);
-          }
           if (decision.kind === "attach" || (lastSyncedContextSig !== "" && lastSyncedContextSig !== "empty")) {
             ok = false;
           }
@@ -1371,26 +1384,20 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
 
         if (decision.kind === "attach") {
           const label =
-            decision.reason === "unbound_sync"
-              ? t("sbSyncContextLabel")
-              : decision.reason === "quota_alert"
-                ? t("sbQuotaContextLabel")
-                : t("sbSessionContextLabel");
-          const text =
-            decision.reason === "unbound_sync"
-              ? buildUnboundSyncContextText()
-              : decision.key
-                ? buildModelContextText(decision.key, nextPrefs, {
-                    includeDisableAck: decision.reason === "pending_config" && !nextPrefs.codex_enabled,
-                  })
-                : agyAlert
-                  ? buildUnboundAgyAlertText(agyAlert)
-                  : "";
+            decision.reason === "quota_alert"
+              ? t("sbQuotaContextLabel")
+              : t("sbSessionContextLabel");
+          const text = decision.key
+            ? buildModelContextText(decision.key, nextPrefs, {
+                includeDisableAck: decision.reason === "pending_config" && !nextPrefs.codex_enabled,
+              })
+            : agyAlert
+              ? buildUnboundAgyAlertText(agyAlert)
+              : "";
           if (!text) {
             continue;
           }
           const nextSig = `${decision.reason}:${label}:${text}`;
-          const wasAutoSync = autoSyncContextAttached;
           if (nextSig !== lastSyncedContextSig) {
             await app.updateModelContext({
               content: [
@@ -1404,20 +1411,14 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
             lastSyncedContextSig = nextSig;
             lastSyncedContextKey = decision.key;
           }
-          const nextAutoSync = decision.reason === "unbound_sync";
-          autoSyncContextAttached = nextAutoSync;
-          if (wasAutoSync !== nextAutoSync) renderState(true);
           continue;
         }
 
-        const wasAutoSync = autoSyncContextAttached;
         if (lastSyncedContextSig !== "empty") {
           await app.updateModelContext({ content: [] });
           lastSyncedContextSig = "empty";
           lastSyncedContextKey = "";
         }
-        autoSyncContextAttached = false;
-        if (wasAutoSync) renderState(true);
       } catch {
         ok = false;
       }
@@ -1679,6 +1680,10 @@ function renderEffectiveStatusBar(): void {
       : isUnboundDefaultOff
         ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchUnbound"))}</span>`
         : `<span class="sb-chip sb-chip-switch is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
+  const boundLabel = getBoundSessionDisplayLabel();
+  const boundSessionChip = boundLabel
+    ? `<span class="sb-chip sb-chip-session" title="${escapeHtml(t("sbStatusBoundSessionTitle", { title: boundLabel }))}"><span class="sb-chip-text">${escapeHtml(boundLabel)}</span></span>`
+    : "";
   const customScopeChip = isCustom
     ? `<span class="sb-chip sb-chip-scope is-custom">${escapeHtml(t("sbSessionScopeCustom"))}</span>`
     : "";
@@ -1718,6 +1723,7 @@ function renderEffectiveStatusBar(): void {
       <span class="sb-group-label">${escapeHtml(t("sbStatusPrefix"))}</span>
       ${switchChip}
       ${dirtyChip}
+      ${boundSessionChip}
       ${customScopeChip}
       ${detailChips}
     </span>
@@ -1889,13 +1895,17 @@ function renderTopCodexToggle(): void {
   const quotaUnavailable = isSidebarCodexQuotaUnavailable();
   const isEnabled = prefsData.codex_enabled === true && !quotaUnavailable;
   const busy = Boolean(inFlightSessionSave);
-  const title = quotaUnavailable
+  const boundLabel = getBoundSessionDisplayLabel();
+  const baseTitle = quotaUnavailable
     ? t("sbTopCodexToggleQuotaUnavailableTitle")
     : isEnabled
       ? t("sbTopCodexToggleOnTitle")
       : !currentSessionKey
         ? t("sbTopCodexToggleUnboundTitle")
         : t("sbTopCodexToggleOffTitle");
+  const title = !quotaUnavailable && boundLabel
+    ? `${t("sbTopCodexToggleBoundPrefix", { title: boundLabel })} · ${baseTitle}`
+    : baseTitle;
   setElementHtmlIfChanged(
     host,
     `<button type="button" role="switch" id="sb-codex-toggle" class="sb-codex-toggle ${isEnabled ? "is-on" : ""}" aria-checked="${isEnabled}" data-quota-unavailable="${quotaUnavailable ? "1" : "0"}" title="${escapeHtml(title)}" ${busy ? "disabled" : ""}>
@@ -2443,7 +2453,7 @@ function renderDrawer(): void {
         ${modelDirty ? `<div class="sb-unsaved-hint">${escapeHtml(t("sbUnsavedSaveHint"))}</div>` : ""}
         ${modelDirty ? `<button type="button" class="btn btn-subtle" id="sb-discard-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
         ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
-        <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
+        <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) || prefsLoading || Boolean(hostBoundSessionKey && draftSessionKey !== hostBoundSessionKey) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
       </div>
     </div>
   </div>`;
@@ -2585,7 +2595,7 @@ function renderStatusBanner(isRunning: boolean): void {
 function renderSourceTagChip(rec: TelemetryRecord | null, isOwnedByCurrentSession: boolean): string {
   if (telemetryViewMode === "session") {
     if (!currentSessionKey) return "";
-    const label = currentSessionTitle || snapshot?.session_titles?.[currentSessionKey] || currentSessionKey.slice(0, 8);
+    const label = getBoundSessionDisplayLabel() || currentSessionKey.slice(0, 8);
     const tip = `${t("sbSessionBoundLabel")} · ${label}`;
     return `<span class="sb-chip sb-chip-source is-on" title="${escapeHtml(tip)}"><span class="sb-chip-dot"></span><span class="sb-chip-text">${escapeHtml(label)}</span></span>`;
   }
@@ -2664,7 +2674,6 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         currentSessionTitle || "",
         Boolean(prefsData.codex_enabled),
         canMessage,
-        autoSyncContextAttached,
         recoveredQuota ? (quotaData?.primary?.remaining_percent ?? "r") : "",
       ]);
   if (!force && sig === lastRenderSig) {
@@ -3047,7 +3056,7 @@ function scheduleSidebarTelemetryPoll(fastRetry = false): void {
     telemetryPollTimer = null;
   }
   if (document.hidden || lifecycleAbort.signal.aborted) return;
-  const delayMs = liveCallId || fastRetry ? 1000 : 3500;
+  const delayMs = liveCallId || fastRetry ? 1000 : 2500;
   telemetryPollTimer = window.setTimeout(() => {
     telemetryPollTimer = null;
     if (!document.hidden && !lifecycleAbort.signal.aborted) {
@@ -3056,19 +3065,161 @@ function scheduleSidebarTelemetryPoll(fastRetry = false): void {
   }, delayMs);
 }
 
-async function fetchTelemetry(
-  force = true,
-  opts?: { autoResolve?: boolean },
-): Promise<void> {
+function reconcileSidebarActivation(rawActivation: unknown): boolean {
+  if (inFlightSessionSave) {
+    return false;
+  }
+  const decision = decideSidebarActivationSync({
+    activation: normalizeSidebarActivation(rawActivation),
+    lastSeenSeq: lastSeenActivationSeq,
+    initialized: activationSyncInitialized,
+    hostContextSessionKey,
+    hostBoundSessionKey,
+    pageBootMs,
+  });
+  activationSyncInitialized = true;
+  lastSeenActivationSeq = decision.nextSeenSeq;
+  if (decision.kind !== "apply") {
+    return false;
+  }
+  const prevBoundKey = hostBoundSessionKey;
+  const switchedSession = prevBoundKey !== decision.sessionKey;
+  if (decision.switchToSessionView) {
+    telemetryViewMode = "session";
+    hasAppliedDefaultView = true;
+  }
+  const changed = commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+  // Always bump bindingGeneration and prefsReqSeq so any in-flight save or stale prefs for another session
+  // (or an older prefs read for the same session) cannot overwrite this newly arrived activation state.
+  bumpBindingGeneration(telemetryViewMode === "session" && (changed || decision.switchToSessionView));
+  prefsReqSeq += 1;
+  suppressTempReplayForKey = decision.sessionKey;
+  if (switchedSession) {
+    draftSessionKey = null;
+  }
+  if (pendingConfigSync?.sessionKey === decision.sessionKey || decision.codexEnabled) {
+    pendingConfigSync = null;
+  }
+  void fetchPrefs(switchedSession, { force: true });
+  refreshQuotaDecisionsScoped(true);
+  renderState(true);
+  void fetchTelemetry(true);
+  return true;
+}
+
+function reconcileSidebarInvocation(rawInvocation: unknown): boolean {
+  const normalized = normalizeSidebarInvocation(rawInvocation);
+  if (inFlightSessionSave) {
+    if (normalized && normalized.seq > lastSeenInvocationSeq) {
+      pendingInvocationWhileSaving = normalized;
+    }
+    return false;
+  }
+  const effectiveBoundKey = hostBoundSessionKey ?? currentSessionKey ?? null;
+  const decision = decideSidebarInvocationSync({
+    invocation: normalized,
+    lastSeenSeq: lastSeenInvocationSeq,
+    initialized: invocationSyncInitialized,
+    hostContextSessionKey,
+    hostBoundSessionKey: effectiveBoundKey,
+    pageBootMs,
+  });
+  invocationSyncInitialized = true;
+  lastSeenInvocationSeq = decision.nextSeenSeq;
+  if (decision.kind === "ignore") {
+    return false;
+  }
+  if (decision.kind === "refresh") {
+    if (!hostBoundSessionKey && currentSessionKey === decision.sessionKey) {
+      commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+    }
+    void fetchPrefs(false, { force: true });
+    refreshQuotaDecisionsScoped(true);
+    return false;
+  }
+  const prevBoundKey = hostBoundSessionKey;
+  const switchedSession = prevBoundKey !== decision.sessionKey;
+  const changed = commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+  bumpBindingGeneration(telemetryViewMode === "session" && (changed || switchedSession));
+  prefsReqSeq += 1;
+  suppressTempReplayForKey = decision.sessionKey;
+  if (switchedSession) {
+    draftSessionKey = null;
+    if (pendingConfigSync && pendingConfigSync.sessionKey !== decision.sessionKey) {
+      pendingConfigSync = null;
+    }
+  }
+  void fetchPrefs(switchedSession, { force: true });
+  refreshQuotaDecisionsScoped(true);
+  renderState(true);
+  void fetchTelemetry(true);
+  return true;
+}
+
+function flushPendingInvocationAfterSave(): void {
+  if (inFlightSessionSave || !pendingInvocationWhileSaving) return;
+  const queued = pendingInvocationWhileSaving;
+  pendingInvocationWhileSaving = null;
+  reconcileSidebarInvocation(queued);
+}
+
+function reconcileSidebarStatusSync(rawSync: unknown): boolean {
+  if (inFlightSessionSave) {
+    return false;
+  }
+  const effectiveBoundKey = hostBoundSessionKey ?? currentSessionKey ?? null;
+  const decision = decideSidebarStatusSync({
+    sync: normalizeSidebarSync(rawSync),
+    lastSeenSeq: lastSeenSyncSeq,
+    initialized: statusSyncInitialized,
+    hostContextSessionKey,
+    hostBoundSessionKey: effectiveBoundKey,
+  });
+  statusSyncInitialized = true;
+  lastSeenSyncSeq = decision.nextSeenSeq;
+  if (decision.kind === "ignore") {
+    return false;
+  }
+  if (decision.kind === "refresh") {
+    if (!hostBoundSessionKey && currentSessionKey === decision.sessionKey) {
+      commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+    }
+    const clearedPending = pendingConfigSync?.sessionKey === decision.sessionKey;
+    if (clearedPending) {
+      pendingConfigSync = null;
+    }
+    if (prefsLoaded && clearedPending) {
+      void syncConversationContext(prefsData);
+    }
+    void fetchPrefs(false, { force: true });
+    refreshQuotaDecisionsScoped(true);
+    return false;
+  }
+  const prevBoundKey = hostBoundSessionKey;
+  const switchedSession = prevBoundKey !== decision.sessionKey;
+  const changed = commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+  bumpBindingGeneration(telemetryViewMode === "session" && changed);
+  prefsReqSeq += 1;
+  suppressTempReplayForKey = decision.sessionKey;
+  if (switchedSession) {
+    draftSessionKey = null;
+  }
+  if (pendingConfigSync?.sessionKey === decision.sessionKey) {
+    pendingConfigSync = null;
+  }
+  void fetchPrefs(switchedSession, { force: true });
+  refreshQuotaDecisionsScoped(true);
+  renderState(true);
+  void fetchTelemetry(true);
+  return true;
+}
+
+async function fetchTelemetry(force = true): Promise<void> {
   const mode = telemetryViewMode;
   const boundKey = currentSessionKey;
-  const autoResolve = Boolean(opts?.autoResolve && mode === "session" && !boundKey);
-  if (mode === "session" && !boundKey && !autoResolve) {
-    renderState();
-    return;
-  }
+  const activationProbeOnly = mode === "session" && !boundKey;
   const gen = bindingGeneration;
-  const reqKey = `${gen}:${mode}:${boundKey || (autoResolve ? "__auto__" : "")}`;
+  const reqKey = `${gen}:${mode}:${boundKey || (activationProbeOnly ? "__probe__" : "")}`;
   if (!force && telemetryInFlightKey === reqKey) {
     return;
   }
@@ -3079,8 +3230,8 @@ async function fetchTelemetry(
     const args: Record<string, unknown> =
       mode === "all"
         ? { limit: 10, session_only: false }
-        : autoResolve
-          ? { limit: 10, session_only: true, auto_resolve_session: true }
+        : activationProbeOnly
+          ? { limit: 1, session_only: true }
           : {
               limit: 10,
               session_key: boundKey,
@@ -3096,14 +3247,37 @@ async function fetchTelemetry(
       const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
       if (rawData) {
         const data = normalizeTelemetrySnapshot(rawData);
-        if (
-          autoResolve &&
-          !currentSessionKey &&
-          typeof data.resolved_session_key === "string" &&
-          data.resolved_session_key.trim()
-        ) {
-          const restoredMode = data.binding_mode === "auto_restored" ? "auto_restored" : "explicit";
-          commitSessionKey(data.resolved_session_key.trim(), restoredMode);
+        if (reconcileSidebarActivation(data.last_activation)) {
+          const inv = normalizeSidebarInvocation(data.last_invocation);
+          if (
+            inv &&
+            inv.seq > lastSeenInvocationSeq &&
+            (inv.session_key === hostBoundSessionKey || (!invocationSyncInitialized && inv.started_at_ms < pageBootMs))
+          ) {
+            lastSeenInvocationSeq = inv.seq;
+          }
+          invocationSyncInitialized = true;
+          if (!statusSyncInitialized) {
+            reconcileSidebarStatusSync(data.last_sync);
+          }
+          loadedOk = true;
+          return;
+        }
+        if (reconcileSidebarInvocation(data.last_invocation)) {
+          if (!statusSyncInitialized) {
+            reconcileSidebarStatusSync(data.last_sync);
+          }
+          loadedOk = true;
+          return;
+        }
+        if (reconcileSidebarStatusSync(data.last_sync)) {
+          loadedOk = true;
+          return;
+        }
+        if (activationProbeOnly) {
+          loadedOk = true;
+          renderState();
+          return;
         }
         const prevActiveCount = snapshot?.active_calls?.length ?? 0;
         syncSessionMetadataFromSnapshot(data);
@@ -3121,9 +3295,7 @@ async function fetchTelemetry(
   } finally {
     if (seq === telemetryReqSeq) {
       telemetryInFlightKey = null;
-      if (telemetryViewMode === "all" || currentSessionKey) {
-        scheduleSidebarTelemetryPoll(!loadedOk && !snapshot);
-      }
+      scheduleSidebarTelemetryPoll(!loadedOk && !snapshot);
     }
   }
 }
@@ -3461,10 +3633,14 @@ async function fetchTiboStatus(force = false): Promise<void> {
   }
 }
 
-async function fetchPrefs(resetDraft = false): Promise<void> {
+async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promise<void> {
+  if (!resetDraft && !opts?.force && inFlightSessionSave) {
+    return;
+  }
   const sessionKey = hostBoundSessionKey;
-  const inflightKey = `${sessionKey || ""}:${resetDraft ? "1" : "0"}`;
-  if (!resetDraft && prefsInFlightPromise && prefsInFlightKey === inflightKey) {
+  const gen = bindingGeneration;
+  const inflightKey = `${gen}:${sessionKey || ""}:${resetDraft ? "1" : "0"}`;
+  if (!resetDraft && !opts?.force && prefsInFlightPromise && prefsInFlightKey === inflightKey) {
     return prefsInFlightPromise;
   }
   const seq = ++prefsReqSeq;
@@ -3480,13 +3656,19 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
       name: MCP_TOOLS.APP_GET_PREFS,
       arguments: sessionKey ? { session_key: sessionKey } : {},
     });
-    if (seq !== prefsReqSeq) return;
+    if (seq !== prefsReqSeq || gen !== bindingGeneration || sessionKey !== hostBoundSessionKey) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
+    const returnedKey =
+      typeof data?.session_key === "string" && data.session_key.trim() ? data.session_key.trim() : null;
+    if (data && returnedKey !== (sessionKey || null)) {
+      return;
+    }
     if (data && !res?.isError) {
-      if (!resetDraft && activeDrawer) {
+      const sameDraftSession = draftSessionKey === (sessionKey || null);
+      if (!resetDraft && activeDrawer && sameDraftSession) {
         syncDraftFromDom();
       }
-      const hadUnsavedLocalEdits = !resetDraft && prefsLoaded && hasActiveDrawerUnsavedChanges();
+      const hadUnsavedLocalEdits = !resetDraft && prefsLoaded && sameDraftSession && hasActiveDrawerUnsavedChanges();
       const prevEnabled = prefsData.codex_enabled;
       prefsLoaded = true;
       prefsLoadFailed = false;
@@ -3509,6 +3691,7 @@ async function fetchPrefs(resetDraft = false): Promise<void> {
       }
       if (resetDraft || !hadUnsavedLocalEdits) {
         draftPrefs = structuredClone(prefsData);
+        draftSessionKey = sessionKey || null;
         syncedDraftFromServer = true;
       }
       renderHeaderPills();
@@ -3608,6 +3791,7 @@ async function savePrefs(
   options: { accountOnly?: boolean; strategyOnly?: boolean; exhaustedOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
   const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
+  const gen = bindingGeneration;
   const saveId = options.accountOnly ? 0 : ++latestSessionSaveId;
   const prevConfigSnapshot = captureConfigSyncSnapshot(prefsData);
   const targetKey = typeof payload.session_key === "string" && payload.session_key.trim() ? payload.session_key.trim() : null;
@@ -3621,12 +3805,14 @@ async function savePrefs(
     if (saveRecord && inFlightSessionSave === saveRecord) {
       inFlightSessionSave = null;
     }
-    if (!options.accountOnly && seq !== prefsReqSeq) {
+    if (!options.accountOnly && (seq !== prefsReqSeq || gen !== bindingGeneration)) {
       if (
         saveRecord &&
         saveRecord.saveId === latestSessionSaveId &&
+        !saveRecord.payload.reset_session_override &&
         hostBoundSessionKey &&
         !hostBoundSessionKey.startsWith("conv-") &&
+        hostBoundSessionKey !== suppressTempReplayForKey &&
         targetKey &&
         targetKey !== hostBoundSessionKey &&
         targetKey.startsWith("conv-")
@@ -3642,9 +3828,11 @@ async function savePrefs(
             })
             .catch(() => {});
         }
+        flushPendingInvocationAfterSave();
         return replayedOk;
       }
       if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
+      flushPendingInvocationAfterSave();
       return false;
     }
     const data = extractStructuredPayload<UserPrefsPayload>(res);
@@ -3670,7 +3858,6 @@ async function savePrefs(
         prefsData = normalized;
         if (normalized.session_key && !(normalized.session_key.startsWith("conv-") && !normalized.has_session_override)) {
           hostBoundSessionKey = normalized.session_key;
-          saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, normalized.session_key);
           if (!currentSessionKey) {
             commitSessionKey(normalized.session_key, "explicit", { isHostConfirmed: true });
             if (telemetryViewMode === "session") {
@@ -3678,14 +3865,13 @@ async function savePrefs(
             }
           }
         }
-        if (normalized.has_session_override && hostBoundSessionKey?.startsWith("conv-")) {
-          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, hostBoundSessionKey);
-        }
         if (options.strategyOnly) {
           draftPrefs.delegation_strategy = normalized.delegation_strategy;
+          draftSessionKey = hostBoundSessionKey || null;
         }
         if (options.exhaustedOnly) {
           draftPrefs.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
+          draftSessionKey = hostBoundSessionKey || null;
         }
         pendingConfigSync = updatePendingConfigSync(
           pendingConfigSync,
@@ -3708,7 +3894,6 @@ async function savePrefs(
         prefsData = normalized;
         if (normalized.session_key && !(normalized.session_key.startsWith("conv-") && !normalized.has_session_override)) {
           hostBoundSessionKey = normalized.session_key;
-          saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, normalized.session_key);
           if (!currentSessionKey) {
             commitSessionKey(normalized.session_key, "explicit", { isHostConfirmed: true });
             if (telemetryViewMode === "session") {
@@ -3716,22 +3901,17 @@ async function savePrefs(
             }
           }
         }
-        if (normalized.has_session_override && hostBoundSessionKey?.startsWith("conv-")) {
-          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, hostBoundSessionKey);
-        } else if (!normalized.has_session_override) {
-          saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
+        if (!normalized.has_session_override) {
           if (hostBoundSessionKey?.startsWith("conv-")) {
             if (currentSessionKey === hostBoundSessionKey) {
               currentSessionKey = null;
-              saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, null);
-              saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, null);
               onSidebarSessionIdentityChanged();
             }
             hostBoundSessionKey = null;
-            saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, null);
           }
         }
         draftPrefs = structuredClone(prefsData);
+        draftSessionKey = hostBoundSessionKey || null;
         if (savedRightDraft) {
           draftPrefs.quota_guard_5h_min_remaining_percent = savedRightDraft.quota_guard_5h_min_remaining_percent;
           draftPrefs.tibo_monitor_enabled = savedRightDraft.tibo_monitor_enabled;
@@ -3758,9 +3938,11 @@ async function savePrefs(
       renderState(true);
       if (!contextSynced) {
         showToast(t("sbContextBindFailed"));
+        flushPendingInvocationAfterSave();
         return false;
       }
       showToast(options.toastOnSuccess || t("sbSavedToast"));
+      flushPendingInvocationAfterSave();
       return true;
     } else {
       const errText = Array.isArray(res?.content)
@@ -3768,6 +3950,7 @@ async function savePrefs(
         : "";
       if (activeDrawer === "model" || activeDrawer === "quota") renderDrawer();
       showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+      flushPendingInvocationAfterSave();
       return false;
     }
   } catch (err) {
@@ -3775,6 +3958,7 @@ async function savePrefs(
       inFlightSessionSave = null;
       if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
     }
+    flushPendingInvocationAfterSave();
     if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
@@ -4034,8 +4218,6 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.codexExhaustedFix === "sb") {
     if (inFlightSessionSave) return;
     const sessionKey = hostBoundSessionKey || generateSessionKey();
-    hostBoundSessionKey = sessionKey;
-    saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, sessionKey);
     await savePrefs(
       { session_key: sessionKey, quota_exhausted_behavior: "ask_user" },
       { exhaustedOnly: true, toastOnSuccess: t("sbExhaustedSwitchedToAskToast") },
@@ -4087,6 +4269,10 @@ root.addEventListener("click", async (event) => {
             hostBoundSessionKey,
             sessionBindingMode,
             pendingConfigSync,
+            pageBootMs,
+            lastSeenActivationSeq,
+            lastSeenSyncSeq,
+            lastSeenInvocationSeq,
             activeDrawer,
             telemetryViewMode,
             hasUserToggledView,
@@ -4288,6 +4474,9 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-tibo-check-now") {
     triggerButtonSpin(button);
+    if (quotaData?.mode !== "api_key") {
+      await fetchQuota(true);
+    }
     await fetchTiboStatus(true);
     showToast(t("updated"));
     return;
@@ -4427,6 +4616,7 @@ root.addEventListener("click", async (event) => {
     activeDrawer = "agy";
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
+    draftSessionKey = hostBoundSessionKey || null;
     renderHeaderPills();
     renderDrawer();
     void agyCtrl.fetchOverview(false);
@@ -4459,6 +4649,7 @@ root.addEventListener("click", async (event) => {
     }
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
+    draftSessionKey = hostBoundSessionKey || null;
     renderHeaderPills();
     renderDrawer();
     if (activeDrawer === "agy") {
@@ -4508,8 +4699,6 @@ root.addEventListener("click", async (event) => {
       return;
     }
     const sessionKey = hostBoundSessionKey || generateSessionKey();
-    hostBoundSessionKey = sessionKey;
-    saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, sessionKey);
     const saved = await savePrefs(
       { session_key: sessionKey, codex_enabled: nextEnabled },
       { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
@@ -4549,6 +4738,7 @@ root.addEventListener("click", async (event) => {
     activeDrawer = null;
     confirmResetOpen = false;
     draftPrefs = structuredClone(prefsData);
+    draftSessionKey = hostBoundSessionKey || null;
     renderHeaderPills();
     renderDrawer();
     return;
@@ -4667,14 +4857,13 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "sb-save-model-prefs") {
-    if (inFlightSessionSave) return;
+    if (inFlightSessionSave || prefsLoading) return;
+    if (hostBoundSessionKey && draftSessionKey !== hostBoundSessionKey) return;
     ++prefsReqSeq;
     prefsLoading = false;
     prefsLoadFailed = false;
     renderViewControls();
     const sessionKey = hostBoundSessionKey || generateSessionKey();
-    hostBoundSessionKey = sessionKey;
-    saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, sessionKey);
     syncDraftFromDom();
     const effectiveEnabled = prefsData.codex_enabled === true;
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
@@ -4865,7 +5054,7 @@ window.addEventListener("focus", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
     if (hasAppliedDefaultView || prefsLoaded) {
-      void fetchTelemetry(false, { autoResolve: true });
+      void fetchTelemetry(false);
       refreshQuotaDecisionsScoped(true);
       quotaDecisionsCtrl.syncPolling();
     }
@@ -4914,10 +5103,6 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
       currentSessionKey = permanentKey;
       hostBoundSessionKey = permanentKey;
       sessionBindingMode = "explicit";
-      saveSessionStorageKey(SIDEBAR_SESSION_STORAGE, permanentKey);
-      saveSessionStorageKey(SIDEBAR_HOST_SESSION_STORAGE, permanentKey);
-      saveSessionStorageKey(SIDEBAR_SESSION_MODE_STORAGE, "explicit");
-      saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
       onSidebarSessionIdentityChanged();
       // Self-heal adoption happened after an explicit tool call saw no override yet:
       // only notify the model once if the adopted override actually enabled Codex.
@@ -4942,12 +5127,39 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
 app.ontoolinput = (params) => {
   const args = params?.arguments as Record<string, unknown> | undefined;
   const rawKey = typeof args?.session_key === "string" ? args.session_key.trim() : "";
+  if (rawKey && hostContextSessionKey && rawKey !== hostContextSessionKey) {
+    return;
+  }
   if (args?.enable_codex === true) {
     telemetryViewMode = "session";
     hasAppliedDefaultView = true;
   }
   if (rawKey && HOST_SESSION_KEY_RE.test(rawKey)) {
+    const prevBound = hostBoundSessionKey;
+    const prevLiveTempKey =
+      !rawKey.startsWith("conv-") &&
+      typeof args?.enable_codex !== "boolean" &&
+      !args?.adopt_session_key &&
+      currentSessionKey &&
+      currentSessionKey.startsWith("conv-") &&
+      Boolean(prefsData.has_session_override)
+        ? currentSessionKey
+        : null;
     const keyChanged = commitSessionKey(rawKey, "explicit", { isHostConfirmed: true });
+    if (prevLiveTempKey) {
+      pendingTempAdoptionByKey.set(rawKey, prevLiveTempKey);
+      if (pendingTempAdoptionByKey.size > 16) {
+        const oldestKey = pendingTempAdoptionByKey.keys().next().value;
+        if (oldestKey) pendingTempAdoptionByKey.delete(oldestKey);
+      }
+    }
+    if (typeof args?.enable_codex === "boolean" && !rawKey.startsWith("conv-")) {
+      suppressTempReplayForKey = rawKey;
+      pendingTempAdoptionByKey.delete(rawKey);
+    }
+    if (prevBound !== hostBoundSessionKey) {
+      draftSessionKey = null;
+    }
     const clearedPending =
       !rawKey.startsWith("conv-") &&
       (pendingConfigSync?.sessionKey === rawKey || args?.enable_codex === true);
@@ -4957,8 +5169,9 @@ app.ontoolinput = (params) => {
     if (keyChanged || args?.enable_codex === true) {
       bumpBindingGeneration(telemetryViewMode === "session");
       renderState(true);
+      scheduleSidebarTelemetryPoll(true);
     }
-    if (prefsLoaded && (autoSyncContextAttached || clearedPending)) {
+    if (prefsLoaded && clearedPending) {
       void syncConversationContext(prefsData);
     }
     pendingToolInputGensByKey.set(rawKey, bindingGeneration);
@@ -5018,6 +5231,41 @@ app.ontoolresult = (result) => {
   if (recordedGen !== null && recordedGen !== bindingGeneration) {
     return;
   }
+  if (hostContextSessionKey && incomingKey && incomingKey !== hostContextSessionKey) {
+    return;
+  }
+  const resultAct = normalizeSidebarActivation(data.last_activation);
+  if (recordedGen === null && resultAct && resultAct.seq <= lastSeenActivationSeq) {
+    return;
+  }
+  if (
+    recordedGen === null &&
+    incomingKey &&
+    hostBoundSessionKey &&
+    !hostBoundSessionKey.startsWith("conv-") &&
+    incomingKey !== hostBoundSessionKey
+  ) {
+    const isFreshLiveActivation = Boolean(
+      data.codex_activated &&
+        !hostContextSessionKey &&
+        resultAct &&
+        resultAct.session_key === incomingKey &&
+        resultAct.seq > lastSeenActivationSeq,
+    );
+    if (!isFreshLiveActivation) {
+      return;
+    }
+  }
+  if (incomingKey && resultAct && resultAct.session_key === incomingKey) {
+    if (resultAct.seq > lastSeenActivationSeq) {
+      lastSeenActivationSeq = resultAct.seq;
+    }
+    activationSyncInitialized = true;
+  } else if (!incomingKey && resultAct) {
+    if (reconcileSidebarActivation(resultAct)) {
+      return;
+    }
+  }
 
   syncSessionMetadataFromSnapshot(data);
 
@@ -5061,12 +5309,15 @@ app.ontoolresult = (result) => {
 
   const prevKey = currentSessionKey;
   const prevHadOverride = Boolean(prefsData.has_session_override);
-  const storedTempKey = loadSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE);
+  const stashedTempKey = incomingKey ? pendingTempAdoptionByKey.get(incomingKey) ?? null : null;
+  if (incomingKey) {
+    pendingTempAdoptionByKey.delete(incomingKey);
+  }
   const candidateTempKey =
     prevKey && prevKey.startsWith("conv-") && prevHadOverride
       ? prevKey
-      : storedTempKey && storedTempKey.startsWith("conv-")
-        ? storedTempKey
+      : stashedTempKey && stashedTempKey.startsWith("conv-")
+        ? stashedTempKey
         : null;
 
   let shouldRepollAll = false;
@@ -5076,6 +5327,9 @@ app.ontoolresult = (result) => {
     if (data.codex_activated) {
       telemetryViewMode = "session";
       hasAppliedDefaultView = true;
+      if (!incomingKey.startsWith("conv-")) {
+        suppressTempReplayForKey = incomingKey;
+      }
     } else if (!hasUserToggledView && effectiveDefaultView === "session") {
       telemetryViewMode = "session";
     }
@@ -5106,6 +5360,8 @@ app.ontoolresult = (result) => {
     incomingBindingMode === "explicit" &&
     incomingKey &&
     !incomingKey.startsWith("conv-") &&
+    !data.codex_activated &&
+    incomingKey !== suppressTempReplayForKey &&
     candidateTempKey &&
     candidateTempKey !== incomingKey &&
     data.prefs &&
@@ -5129,15 +5385,13 @@ app.ontoolresult = (result) => {
     prefsLoading = false;
     prefsLoadFailed = false;
     if (data.prefs) {
-      if (activeDrawer) {
+      const sameDraftSession = draftSessionKey === (hostBoundSessionKey || null);
+      if (activeDrawer && sameDraftSession) {
         syncDraftFromDom();
       }
-      const hadUnsavedLocalEdits = prefsLoaded && hasActiveDrawerUnsavedChanges();
+      const hadUnsavedLocalEdits = prefsLoaded && sameDraftSession && hasActiveDrawerUnsavedChanges();
       prefsLoaded = true;
       prefsData = normalizePrefs(data.prefs);
-      if (incomingKey && !incomingKey.startsWith("conv-") && prefsData.has_session_override) {
-        saveSessionStorageKey(SIDEBAR_TEMP_OVERRIDE_STORAGE, null);
-      }
       if (
         incomingBindingMode === "explicit" &&
         incomingKey &&
@@ -5146,8 +5400,9 @@ app.ontoolresult = (result) => {
       ) {
         pendingConfigSync = null;
       }
-      if (!hasPendingUserSave && (!hadUnsavedLocalEdits || wasLoading || currentSessionKey !== prevKey)) {
+      if (!hasPendingUserSave && (!hadUnsavedLocalEdits || wasLoading || !sameDraftSession || currentSessionKey !== prevKey)) {
         draftPrefs = structuredClone(prefsData);
+        draftSessionKey = hostBoundSessionKey || null;
       }
       renderHeaderPills();
       if (activeDrawer) renderDrawer();
@@ -5161,7 +5416,7 @@ app.ontoolresult = (result) => {
   renderState(true);
   if (shouldRepollAll || (telemetryViewMode === "all" && (!snapshot || !(snapshot.history?.length || snapshot.active_calls?.length)))) {
     void fetchTelemetry();
-  } else if (telemetryViewMode === "all" || currentSessionKey) {
+  } else {
     scheduleSidebarTelemetryPoll();
   }
 };
@@ -5169,6 +5424,7 @@ app.ontoolresult = (result) => {
 function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
   const hostKey = extractHostConversationKey(ctx);
   if (!hostKey) return;
+  hostContextSessionKey = hostKey;
   if (!commitSessionKey(hostKey, "explicit", { isHostConfirmed: true })) return;
   bumpBindingGeneration(telemetryViewMode === "session");
   if (deferFetch) return;

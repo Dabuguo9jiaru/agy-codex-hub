@@ -20,6 +20,7 @@ import threading
 import time
 from typing import Any, Callable, Iterator
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -177,7 +178,7 @@ def _schedule_time(text: str, published: int | None, *, future: bool) -> dict[st
         if date and date.start() <= clock.start() < date.end():
             continue
         prefix = text[:clock.start()]
-        modifier = re.search(r"(?:\bat\s+)?(" + _APPROX + r")?$", prefix, re.I)
+        modifier = re.search(r"(?:\b(?:at|by)\s+)?(" + _APPROX + r")?$", prefix, re.I)
         if clock["minute"] or clock["ampm"] or clock["zone"] or modifier[0]:
             break
     else:
@@ -238,7 +239,10 @@ _LIMIT = r"(?:rate[ -]?limits?|usage(?: limits?)?|quotas?|limits?)"
 _TARGET = re.compile(
     rf"\b(?:global|codex|{_LIMIT})\s+(?:(?:codex|global|{_LIMIT}|will|be|have|been|are|were)\s+){{0,5}}reset(?:s|ting)?\b|"
     rf"\breset(?:s|ting)?\s+(?:(?:the|our|all|your|everyone's|codex|global)\s+)*(?:{_LIMIT}|codex)\b|"
-    r"\breset(?:s|ting)?\s+(?:for everyone|globally|again|by eod|will land)\b"
+    r"\breset(?:s|ting)?\s+(?:for everyone|globally|again|by eod|"
+    r"(?:(?:will|is|are|just|now|already)\s+)*(?:land(?:s|ed|ing)?|drop(?:s|ped|ping)?|hit(?:s|ting)?|"
+    r"roll(?:s|ed|ing)?\s+out|go(?:es|ing)?\s+live|com(?:es|ing)|happen(?:s|ing)?|scheduled|rescheduled|live)|"
+    r"(?:tomorrow|today|tonight|soon|in\s+\d|at\s+\d|by\s+\d))\b"
 )
 _CANCEL = re.compile(
     r"\b(?:cancel(?:l?ed|l?ing)?|called off|postponed|scrapped|"
@@ -247,15 +251,21 @@ _CANCEL = re.compile(
 )
 _DONE = re.compile(
     r"\b(?:(?:have|has|just|already|we've|been|did)\s+(?:just |now |already )?reset|"
-    r"completed|done|live now|is live|rolled out|right now|is out|happened|yesterday|"
+    r"completed|done|live now|is live|rolled out|right now|is out|happened|yesterday|landed|dropped|"
     r"reset (?:is )?(?:complete|live|now)|(?:limits|quotas) (?:are|were) reset|"
     r"enjoy (?:the |your )?reset|resetting\b.{0,40}\bnow)\b"
 )
 _FUTURE = re.compile(
     r"\b(?:will|we'll|going to|scheduled|rescheduled|moving|moved|planning to|resetting|coming|upcoming|"
+    r"landing|dropping|hitting|rolling out|going live|"
     r"we're doing|we are doing|soon|later|tonight|tomorrow|eod)\b"
 )
 _FUTURE_PASSIVE = re.compile(r"\b(?:will|going to) be (?:completed|done|live)\b")
+_BACK_TO_FULL = re.compile(r"\bback\s+to\s+100%(?!\w)", re.I)
+_DEADLINE_PHRASE = re.compile(r"\bby\b", re.I)
+_OFFICIAL_EARLY_ROLLOUT_SEC = 6 * 3600
+_OFFICIAL_POST_ROLLOUT_SEC = 12 * 3600
+_UNCONFIRMED_ROLLOUT_SEC = 36 * 3600
 
 
 def extract_reset_event(post: dict[str, Any]) -> dict[str, Any]:
@@ -272,8 +282,8 @@ def extract_reset_event(post: dict[str, Any]) -> dict[str, Any]:
     event = dict(kind="irrelevant", scope="unknown", evidence=[], scheduled_at=None,
                  scheduled_iso=None, time_precision="unknown", source_timezone=None, time_phrase=None)
     if not reset or re.search(
-        r"\b(?:passwords?|settings?|git|context|cache|sessions?)\s+reset\b|"
-        r"\breset(?:ting)? (?:your |the )?(?:passwords?|settings?|context|cache|sessions?)\b", text
+        r"\b(?:passwords?|settings?|git|context|cache|sessions?|factory|devices?|branch(?:es)?|repos?|workspaces?)\s+reset\b|"
+        r"\breset(?:ting)? (?:your |the )?(?:passwords?|settings?|context|cache|sessions?|devices?|branch(?:es)?|repos?|workspaces?)\b", text
     ):
         return event
 
@@ -564,7 +574,7 @@ def parse_markdown_timeline(body: str) -> list[dict[str, Any]]:
         if group["published"] is None:
             group["published"] = _parse_timestamp(label) or _snowflake_timestamp(pid) or _parse_relative_age(label)
         end = links[idx + 1].start() if idx + 1 < len(links) else len(body)
-        snippet = body[link.end():end]
+        snippet = re.split(r"\r?\n#{1,3}\s+", body[link.end():end], maxsplit=1)[0]
         snippet = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", snippet)
         snippet = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", snippet)
         snippet = _clean_text(snippet)
@@ -603,18 +613,41 @@ def parse_feed_payload(body: str) -> list[dict[str, Any]]:
     return parse_markdown_timeline(stripped)
 
 
+def _is_jina_reader_url(url: str) -> bool:
+    return urllib.parse.urlsplit(url).netloc.lower() == "r.jina.ai"
+
+
 def _default_http_get(url: str, timeout_sec: float = 8.0) -> str:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (compatible; AGYCodexHub/2.5; +https://github.com/Dabuguo9jiaru/agy-codex-hub)",
-            "Accept": "application/rss+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
-        },
-    )
-    with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
-        raw = resp.read(512 * 1024)
-        encoding = resp.headers.get_content_charset() or "utf-8"
-        return raw.decode(encoding, errors="replace")
+    is_jina = _is_jina_reader_url(url)
+    headers = {
+        "User-Agent": "Mozilla/5.0 (compatible; AGYCodexHub/2.5; +https://github.com/Dabuguo9jiaru/agy-codex-hub)",
+        "Accept": "application/rss+xml, application/xml, application/json, text/html;q=0.9, */*;q=0.8",
+    }
+    if is_jina:
+        # Request raw markdown with links preserved and bypass stale error snapshots on r.jina.ai.
+        headers.update({
+            "X-Return-Format": "markdown",
+            "X-No-Cache": "true",
+            "X-Timeout": "15",
+        })
+    effective_timeout = max(timeout_sec, 20.0) if is_jina else timeout_sec
+    attempts = 2 if is_jina else 1
+    last_exc: Exception | None = None
+    for attempt in range(attempts):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
+                raw = resp.read(512 * 1024)
+                encoding = resp.headers.get_content_charset() or "utf-8"
+                return raw.decode(encoding, errors="replace")
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, OSError) as exc:
+            last_exc = exc
+            if attempt + 1 >= attempts:
+                raise
+            time.sleep(0.5)
+    raise last_exc or OSError("Request failed")
 
 
 _CACHE_LOCK = threading.Lock()
@@ -792,20 +825,90 @@ class TiboResetMonitor:
         return ts > 0 and 0 <= (now - ts) <= OFFICIAL_RESET_HISTORY_MAX_AGE_SEC
 
     @classmethod
+    def _official_reset_covers(cls, state: dict[str, Any], detected_at: int) -> bool:
+        """Return True if an observed early quota refill falls inside an announced official reset wave."""
+        if detected_at <= 0:
+            return False
+
+        def _covers_scheduled(plan: dict[str, Any] | None) -> bool:
+            if not isinstance(plan, dict) or not plan.get("author_verified"):
+                return False
+            pub = int(plan.get("published_at") or 0)
+            sched = int(plan.get("scheduled_at") or 0)
+            if pub <= 0 or sched <= 0:
+                return False
+            if _DEADLINE_PHRASE.search(str(plan.get("time_phrase") or "")):
+                return pub < detected_at <= sched + _OFFICIAL_POST_ROLLOUT_SEC
+            earliest = max(pub + 60, sched - _OFFICIAL_EARLY_ROLLOUT_SEC)
+            return earliest <= detected_at <= sched + _OFFICIAL_POST_ROLLOUT_SEC
+
+        for plan in state.get("active_plans") or ():
+            if _covers_scheduled(plan):
+                return True
+
+        pending = state.get("unconfirmed_plan")
+        if isinstance(pending, dict) and pending.get("author_verified"):
+            pub = int(pending.get("published_at") or 0)
+            if pub > 0 and pub + 60 <= detected_at <= pub + _UNCONFIRMED_ROLLOUT_SEC:
+                return True
+
+        last = state.get("last_known_reset")
+        if isinstance(last, dict) and last.get("author_verified"):
+            if _covers_scheduled(last):
+                return True
+            reset_at = cls._official_reset_ts(last)
+            if reset_at > 0 and (reset_at - _OFFICIAL_EARLY_ROLLOUT_SEC) <= detected_at <= (reset_at + _OFFICIAL_POST_ROLLOUT_SEC):
+                return True
+
+        return False
+
+    @classmethod
     def _record_posts(cls, state: dict[str, Any], posts: list[dict[str, Any]], now: int) -> None:
         state["posts"] = posts
-        for post in posts:
+        ordered = sorted(
+            posts,
+            key=lambda p: (int(p.get("published_at") or 0), str(p.get("id") or "").zfill(20)),
+        )
+        for post in ordered:
             published = post["published_at"]
             if not post["author_verified"] or not published or published > now:
                 continue
             event = extract_reset_event(post)
+            if event["kind"] == "irrelevant" and _BACK_TO_FULL.search(str(post.get("text") or "")):
+                # Tibo frequently confirms an announced global rollout with a terse "Back to 100%." follow-up.
+                last = state.get("last_known_reset")
+                pending = state.get("unconfirmed_plan")
+                follows_plan = (
+                    any(
+                        (p.get("published_at") or 0) < published <= (p.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
+                        for p in state["active_plans"]
+                    )
+                    or (
+                        isinstance(pending, dict)
+                        and (pending.get("published_at") or 0) < published <= (pending.get("published_at") or 0) + 48 * 3600
+                    )
+                    or (
+                        isinstance(last, dict)
+                        and bool(last.get("scheduled_at"))
+                        and (last.get("published_at") or 0) < published <= (last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
+                    )
+                )
+                if follows_plan:
+                    event = {**event, "kind": "completed", "scope": "global", "evidence": ["back to 100%"]}
             if event["scope"] not in {"weekly", "global"}:
                 continue
             item = {**post, **event, "matched_keywords": event["evidence"]}
             if event["kind"] == "completed":
                 if now - published <= OFFICIAL_RESET_HISTORY_MAX_AGE_SEC:
                     completed = {**item, "reset_at": published, "reset_iso": _iso(published)}
-                    if published > cls._official_reset_ts(state["last_known_reset"]):
+                    prev_last = state["last_known_reset"]
+                    supersedes_promoted_deadline = (
+                        isinstance(prev_last, dict)
+                        and bool(prev_last.get("scheduled_at"))
+                        and published > int(prev_last.get("published_at") or 0)
+                        and published <= int(prev_last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
+                    )
+                    if published > cls._official_reset_ts(prev_last) or supersedes_promoted_deadline:
                         state["last_known_reset"] = completed
             if event["kind"] in {"scheduled", "cancelled", "completed"}:
                 if now - published > OFFICIAL_RESET_HISTORY_MAX_AGE_SEC:
@@ -823,6 +926,11 @@ class TiboResetMonitor:
                         state["unconfirmed_plan"] = item
                     elif event["scheduled_at"] > now:
                         state["active_plans"] = [item]
+        if state["inferred_resets"]:
+            state["inferred_resets"] = [
+                e for e in state["inferred_resets"]
+                if not cls._official_reset_covers(state, int(e.get("detected_at") or 0))
+            ]
 
     def _prune_plans(self, now: int) -> bool:
         changed = False
@@ -851,6 +959,14 @@ class TiboResetMonitor:
         last = self._state.get("last_known_reset")
         if last is not None and not self._is_recent_official_history(last, now):
             self._state["last_known_reset"] = None
+            changed = True
+        inferred_before = self._state.get("inferred_resets") or []
+        inferred_kept = [
+            e for e in inferred_before
+            if not self._official_reset_covers(self._state, int(e.get("detected_at") or 0))
+        ]
+        if len(inferred_kept) != len(inferred_before):
+            self._state["inferred_resets"] = inferred_kept
             changed = True
         return changed
 
@@ -887,11 +1003,23 @@ class TiboResetMonitor:
             redeemed = credits is not None and reset_credits_available is not None and reset_credits_available < credits
             history = self._state["inferred_resets"]
             event = None
+            same_account = prev.get("account_fingerprint") == account_fingerprint
+            early_before_due = due is not None and due - now >= 3600
+            cycle_shifted = resets_at is not None and due is not None and resets_at - due >= 3600
+            delta = (remaining - prev_rem) if prev_rem is not None else None
+            cycle_shifted_refill = (
+                cycle_shifted and prev_rem is not None and prev_rem <= 98 and delta is not None and delta >= 2
+            )
+            in_place_refill = (
+                prev_rem is not None and prev_rem <= 98 and delta is not None
+                and ((remaining >= 99 and delta >= 2) or (remaining >= 95 and delta >= 10))
+            )
             if (
-                prev.get("account_fingerprint") == account_fingerprint
-                and prev_rem is not None and prev_rem <= 98 and remaining >= 99.5 and remaining - prev_rem >= 2
-                and due is not None and due - now >= 3600
+                same_account
+                and early_before_due
+                and (cycle_shifted_refill or in_place_refill)
                 and not was_manual_reset_credit and not redeemed
+                and not self._official_reset_covers(self._state, now)
                 and not any(
                     item["account_id"] == account_id and (
                         now - item["detected_at"] < 3600 or item["prev_weekly_resets_at"] == due
@@ -976,7 +1104,11 @@ class TiboResetMonitor:
                 active = {**plan, "dismissed": plan["id"] in dismissed}
                 break
 
-        history = [{**e, "dismissed": e["id"] in dismissed} for e in state["inferred_resets"]]
+        history = [
+            {**e, "dismissed": e["id"] in dismissed}
+            for e in state["inferred_resets"]
+            if not self._official_reset_covers(state, int(e.get("detected_at") or 0))
+        ]
         latest = max(history, key=lambda e: (e["detected_at"], e["id"]), default=None)
         inferred = max(
             (e for e in history if 0 <= now - e["detected_at"] < 86400),

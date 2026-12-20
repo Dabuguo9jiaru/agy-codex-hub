@@ -63,10 +63,8 @@ from codex_mcp.prefs import (
     effective_codex_guard_threshold,
     _locked_prefs,
     _resolve_project_directory,
-    _write_prefs_atomic,
     normalize_project_key,
     read_prefs,
-    validate_session_key,
     write_prefs,
 )
 from codex_mcp.routing import (
@@ -75,6 +73,12 @@ from codex_mcp.routing import (
     get_routing_policy,
     validate_and_build_blind_plan_prompt,
     validate_direct_scope,
+)
+from codex_mcp import sidebar_state
+from codex_mcp.sidebar_state import (
+    normalize_sidebar_activation as _normalize_sidebar_activation,
+    normalize_sidebar_sync as _normalize_sidebar_sync,
+    permanent_session_key as _permanent_session_key,
 )
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 from codex_mcp.tibo_monitor import TiboResetMonitor
@@ -107,6 +111,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 _HARD_QUOTA_REASONS = frozenset({"usage_limit_exceeded", "ordinary_usage_blocked", "weekly_quota_exhausted"})
 QUOTA_RESET_RESUME_DELAY_SEC = 60
+EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC = 900
 
 
 def _build_quota_disposition(
@@ -229,16 +234,6 @@ def _build_agy_quota_disposition(
         "recommended_choice": choices[0],
         "available_choices": choices,
     }
-
-
-def _permanent_session_key(value: Any) -> str | None:
-    if not isinstance(value, str):
-        return None
-    try:
-        key = validate_session_key(value)
-    except ValueError:
-        return None
-    return None if key.startswith("conv-") else key
 
 
 def _withdrawn_jobs_for_session(jobs: list[dict[str, Any]], session_key: str | None) -> list[dict[str, Any]]:
@@ -380,7 +375,12 @@ class CodexAppServerClient:
         self._reset_credit_in_progress = False
         self._reset_credit_redeemed_refresh = False
         self.telemetry = TelemetryStore()
-        self._sidebar_state_path = self._prefs_path.with_name("codex-mcp-sidebar-state.json")
+        explicit_state = os.environ.get("CODEX_SIDEBAR_STATE_FILE", "").strip()
+        self._sidebar_state_path = (
+            sidebar_state.resolve_sidebar_state_path(explicit_state)
+            if explicit_state
+            else self._prefs_path.resolve().with_name("codex-mcp-sidebar-state.json")
+        )
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._quota_guard_path = self.telemetry.path.parent / "codex-mcp-quota-guard.json"
         self.account_pool = AccountPoolStore(self.telemetry.path.parent / "codex-mcp-account-pool.json")
@@ -3346,34 +3346,45 @@ class CodexAppServerClient:
                     progressed.append(ready)
         return progressed
 
-    def _read_sidebar_state(self) -> dict[str, Any]:
-        try:
-            state = json.loads(self._sidebar_state_path.read_text(encoding="utf-8"))
-        except (FileNotFoundError, ValueError):
-            return {}
-        return state if isinstance(state, dict) and state.get("schema_version", 1) == 1 else {}
+    def _read_sidebar_state(self) -> dict[str, Any] | None:
+        return sidebar_state.read_sidebar_state(self._sidebar_state_path)
 
     def record_last_bound_session(self, session_key: str) -> None:
-        key = _permanent_session_key(session_key)
-        if not key:
-            return
-        path = self._sidebar_state_path
-        try:
-            # The prefs helpers lock by path across threads/processes and replace atomically.
-            with _locked_prefs(path):
-                state = self._read_sidebar_state()
-                state.update(schema_version=1, last_bound_session_key=key, last_bound_at=int(time.time()))
-                _write_prefs_atomic(path, state)
-        except OSError:
-            # Remembering the sidebar selection must never block a Codex call.
-            pass
+        sidebar_state.record_last_bound_session(self._sidebar_state_path, session_key)
+
+    def record_sidebar_activation(self, session_key: str, codex_enabled: bool) -> dict[str, Any] | None:
+        return sidebar_state.record_sidebar_activation(self._sidebar_state_path, session_key, codex_enabled)
+
+    def apply_sidebar_codex_activation(
+        self, session_key: str, codex_enabled: bool,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        """Atomically persist session codex_enabled and its monotonic sidebar activation under one lock."""
+        with self._lifecycle_lock:
+            prefs = self.set_prefs({"codex_enabled": bool(codex_enabled)}, session_key=session_key)
+            activation = self.record_sidebar_activation(session_key, bool(codex_enabled))
+            return prefs, activation
+
+    def get_last_sidebar_activation(self) -> dict[str, Any] | None:
+        return sidebar_state.get_last_sidebar_activation(self._sidebar_state_path)
+
+    def record_sidebar_sync(self, session_key: str) -> dict[str, Any] | None:
+        return sidebar_state.record_sidebar_sync(self._sidebar_state_path, session_key)
+
+    def get_last_sidebar_sync(self) -> dict[str, Any] | None:
+        return sidebar_state.get_last_sidebar_sync(self._sidebar_state_path)
+
+    def record_sidebar_invocation(
+        self, session_key: str, *, started_at_ms: int | None = None, timeout_sec: float = 0.35,
+    ) -> dict[str, Any] | None:
+        return sidebar_state.record_sidebar_invocation(
+            self._sidebar_state_path, session_key, started_at_ms=started_at_ms, timeout_sec=timeout_sec,
+        )
+
+    def get_last_sidebar_invocation(self) -> dict[str, Any] | None:
+        return sidebar_state.get_last_sidebar_invocation(self._sidebar_state_path)
 
     def _last_bound_session(self) -> str | None:
-        try:
-            with _locked_prefs(self._sidebar_state_path):
-                return _permanent_session_key(self._read_sidebar_state().get("last_bound_session_key"))
-        except OSError:
-            return None
+        return sidebar_state.get_last_bound_session(self._sidebar_state_path)
 
     def resolve_sidebar_session(self) -> tuple[str | None, str]:
         snapshot = self.telemetry.get_snapshot(limit=50, session_only=False)
@@ -3481,6 +3492,7 @@ class CodexAppServerClient:
                     cached_quota["quota_guard"] = self.evaluate_quota_guard(
                         quota=cached_quota, session_key=session_key,
                     )
+                    self._attach_quota_refresh_hint(cached_quota)
             finally:
                 self._lifecycle_lock.release()
         else:
@@ -3488,6 +3500,7 @@ class CodexAppServerClient:
                 cached_quota = dict(self._quota_cache[1]) if self._quota_cache else None
                 if cached_quota is not None:
                     cached_quota["quota_guard"] = dict(self._quota_guard_state or {})
+                    self._attach_quota_refresh_hint(cached_quota)
         if cached_quota is not None:
             snap["quota"] = cached_quota
         return snap
@@ -4538,6 +4551,59 @@ class CodexAppServerClient:
             "exhausted_behavior": eff_prefs.get("quota_exhausted_behavior", DEFAULT_PREFS["quota_exhausted_behavior"]),
         }
 
+    @staticmethod
+    def _is_snapshot_recovered_from_pause(
+        snapshot: dict[str, Any] | None,
+        pause: dict[str, Any] | None,
+        threshold: float,
+    ) -> bool:
+        if not snapshot or snapshot.get("available") is not True or snapshot.get("ordinary_usage_allowed") is False:
+            return False
+        primary = (snapshot.get("primary") or {}).get("remaining_percent")
+        weekly = (snapshot.get("secondary") or {}).get("remaining_percent")
+        reason = (pause or {}).get("reason")
+        return (
+            type(primary) in (int, float) and primary > threshold
+            and (reason not in _HARD_QUOTA_REASONS or (type(weekly) in (int, float) and weekly > 0))
+        )
+
+    @staticmethod
+    def _is_snapshot_fresher_than_pause(
+        snapshot: dict[str, Any] | None,
+        pause: dict[str, Any] | None,
+        *,
+        allow_equal_or_unfetched: bool = False,
+    ) -> bool:
+        if not isinstance(snapshot, dict) or snapshot.get("available") is not True:
+            return False
+        triggered_at = float((pause or {}).get("triggered_at") or 0)
+        fetched_at = float(snapshot.get("fetched_at") or 0)
+        if fetched_at > triggered_at:
+            return True
+        return allow_equal_or_unfetched and (not fetched_at or fetched_at >= triggered_at)
+
+    def _reconcile_persisted_pause_locked(
+        self,
+        account_id: str,
+        snapshot: dict[str, Any] | None,
+        *,
+        threshold: float,
+    ) -> bool:
+        """Clear a stale persisted pause when a fresh live snapshot proves the account recovered."""
+        with self._state_lock:
+            pause = dict(self._quota_guard_state) if self._quota_guard_state else None
+        if not pause or not pause.get("paused") or pause.get("account_id") not in (None, account_id):
+            return False
+        if (
+            self._is_snapshot_fresher_than_pause(snapshot, pause, allow_equal_or_unfetched=True)
+            and self._is_snapshot_recovered_from_pause(snapshot, pause, threshold)
+        ):
+            with self._state_lock:
+                self._pending_rotation_after_drain = None
+            self._set_quota_guard_state_locked(None)
+            return True
+        return False
+
     def is_codex_quota_known_unavailable(self, prefs: dict[str, Any] | None = None) -> bool:
         """Return True only when all enabled Codex accounts are freshly known to have no usable quota."""
         if self._allow_api_key():
@@ -4577,9 +4643,21 @@ class CodexAppServerClient:
             acc for acc in (pool_status.get("accounts") or [])
             if acc.get("enabled", True) is not False
         ]
+        matched_active_live = (
+            quota.get("available") is True
+            and quota.get("account_id", active_id) == active_id
+        )
+        pause_superseded = bool(
+            pause.get("paused")
+            and pause.get("account_id") in (None, active_id)
+            and matched_active_live
+            and self._is_snapshot_fresher_than_pause(quota, pause)
+            and self._is_snapshot_recovered_from_pause(quota, pause, threshold)
+        )
         pause_active = bool(
             pause.get("paused")
             and pause.get("account_id") in (None, active_id)
+            and not pause_superseded
             and reset_active(pause.get("resets_at"))
         )
         if not enabled_accounts:
@@ -4631,7 +4709,15 @@ class CodexAppServerClient:
 
         guard.update(active=True, strategy_tier="unknown")
         now = time.time()
-        if pause.get("paused") and pause.get("account_id") in (None, account["id"]):
+        matched_live = quota.get("available") is True and quota.get("account_id", account["id"]) == account["id"]
+        pause_superseded = bool(
+            pause.get("paused")
+            and pause.get("account_id") in (None, account["id"])
+            and matched_live
+            and self._is_snapshot_fresher_than_pause(quota, pause)
+            and self._is_snapshot_recovered_from_pause(quota, pause, threshold)
+        )
+        if pause.get("paused") and pause.get("account_id") in (None, account["id"]) and not pause_superseded:
             guard.update(
                 paused=True, reason=pause.get("reason") or "5h_quota_low",
                 primary_remaining_percent=pause.get("primary_remaining_percent"),
@@ -4639,7 +4725,7 @@ class CodexAppServerClient:
                 triggered_at=pause.get("triggered_at"), reset_estimated=pause.get("reset_estimated", False),
             )
             reset = self._parse_reset_timestamp(pause.get("resets_at"))
-        elif quota.get("available") is True and quota.get("account_id", account["id"]) == account["id"]:
+        elif matched_live:
             primary = quota.get("primary") or {}
             secondary = quota.get("secondary") or {}
             remaining = primary.get("remaining_percent")
@@ -4770,14 +4856,7 @@ class CodexAppServerClient:
                 return candidate
 
         def quota_recovered(snapshot: dict[str, Any] | None, pause: dict[str, Any]) -> bool:
-            if not snapshot or not snapshot.get("available") or snapshot.get("ordinary_usage_allowed") is False:
-                return False
-            primary = (snapshot.get("primary") or {}).get("remaining_percent")
-            weekly = (snapshot.get("secondary") or {}).get("remaining_percent")
-            return (
-                type(primary) in (int, float) and primary > threshold
-                and (pause.get("reason") not in _HARD_QUOTA_REASONS or (type(weekly) in (int, float) and weekly > 0))
-            )
+            return self._is_snapshot_recovered_from_pause(snapshot, pause, threshold)
 
         def persisted_view(pause: dict[str, Any]) -> dict[str, Any]:
             next_acc = find_rotation(pause)
@@ -5043,6 +5122,34 @@ class CodexAppServerClient:
                 return ref_resets
         return None
 
+    def _exhausted_quota_next_probe_at(
+        self, payload: dict[str, Any] | None, now_ts: float | None = None
+    ) -> float | None:
+        """Return the next automatic probe timestamp while quota is exhausted before its reset.
+
+        Throttles exhausted polling to EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC (15m) so background
+        polling stays quiet without blinding unannounced silent-reset detection, while still
+        refreshing immediately once the recorded reset timestamp arrives.
+        """
+        wait_until = self._exhausted_quota_wait_until(payload, now_ts=now_ts)
+        if wait_until is None:
+            return None
+        fetched_at = payload.get("fetched_at") if isinstance(payload, dict) else None
+        fetched_ts = float(fetched_at) if isinstance(fetched_at, (int, float)) else None
+        if fetched_ts is None or fetched_ts <= 0:
+            return None
+        return min(wait_until, fetched_ts + EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC)
+
+    def _attach_quota_refresh_hint(
+        self, payload: dict[str, Any], now_ts: float | None = None
+    ) -> dict[str, Any]:
+        next_probe = self._exhausted_quota_next_probe_at(payload, now_ts=now_ts)
+        if next_probe is not None:
+            payload["next_auto_refresh_at"] = int(math.ceil(next_probe))
+        else:
+            payload.pop("next_auto_refresh_at", None)
+        return payload
+
     def _is_quota_window_expired(self, payload: dict[str, Any] | None, now_ts: float | None = None) -> bool:
         """Return True if a cached 5h or weekly window has passed its reset timestamp since fetched_at."""
         if not isinstance(payload, dict) or not payload.get("available"):
@@ -5238,8 +5345,14 @@ class CodexAppServerClient:
                 _defer_withdrawal=_defer_withdrawal,
             )
             if payload.get("available") and guard.get("reason") == "codex_disabled":
-                # Keep active account card/pool runtime freshly synced even when Codex execution is disabled.
+                # Keep persisted pause & active account pool runtime freshly synced even when Codex is disabled.
                 eff_prefs = self.get_prefs(session_key=session_key)
+                eff_threshold, _, _ = effective_codex_guard_threshold(eff_prefs)
+                self._reconcile_persisted_pause_locked(
+                    active_identity[0],
+                    payload,
+                    threshold=eff_threshold,
+                )
                 self._record_live_quota_to_pool_locked(
                     active_identity[0],
                     payload,
@@ -5254,6 +5367,7 @@ class CodexAppServerClient:
                     if self._maybe_proactive_rotate_earliest_reset():
                         rotated_to = self.account_pool.get_active_account(self.get_prefs().get("codex_accounts"))["id"]
             result_payload = {**payload, "quota_guard": guard}
+            self._attach_quota_refresh_hint(result_payload)
             if rotated_to and rotated_to != payload.get("account_id"):
                 result_payload["rotated_to_account_id"] = rotated_to
             return result_payload
@@ -5273,16 +5387,22 @@ class CodexAppServerClient:
         if not force and cached is not None and cached[1].get("account_id", identity[0]) == identity[0]:
             age = now - cached[0]
             cached_payload = {**cached[1], "account_id": identity[0]}
-            if self._exhausted_quota_wait_until(cached_payload) is not None:
-                cached_payload["quota_guard"] = self.evaluate_quota_guard(
-                    quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
-                )
-                return cached_payload
-            window_expired = self._is_quota_window_expired(cached_payload)
+            now_wall = time.time()
+            if self._exhausted_quota_wait_until(cached_payload, now_ts=now_wall) is not None:
+                next_probe = self._exhausted_quota_next_probe_at(cached_payload, now_ts=now_wall)
+                if next_probe is not None and now_wall < next_probe and age < EXHAUSTED_QUOTA_PROBE_INTERVAL_SEC:
+                    cached_payload["quota_guard"] = self.evaluate_quota_guard(
+                        quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
+                    )
+                    self._attach_quota_refresh_hint(cached_payload, now_ts=now_wall)
+                    return cached_payload
+                return self._fetch_rate_limits_live(auto_switch=True, session_key=session_key)
+            window_expired = self._is_quota_window_expired(cached_payload, now_ts=now_wall)
             if not window_expired and age < 120.0:
                 cached_payload["quota_guard"] = self.evaluate_quota_guard(
                     quota=cached_payload, prefs=prefs, session_key=session_key, _expected_identity=identity
                 )
+                self._attach_quota_refresh_hint(cached_payload, now_ts=now_wall)
                 if age < 25.0:
                     return cached_payload
                 # Stale-While-Revalidate (25s–120s): return cached immediately and refresh asynchronously

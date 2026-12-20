@@ -38,12 +38,13 @@ export const MCP_TOOLS = {
   CODEX_APP_ACCOUNTS_SWITCH: "codex-app-accounts-switch",
   CODEX_APP_ACCOUNTS_REMOVE: "codex-app-accounts-remove",
 
-  // Antigravity-specific tools (agy-*, 5)
+  // Antigravity-specific tools (agy-*, 6)
   AGY_APP_OVERVIEW: "agy-app-overview",
   AGY_APP_REFRESH_QUOTA: "agy-app-refresh-quota",
   AGY_APP_SWITCH_ACCOUNT: "agy-app-switch-account",
   AGY_APP_SET_AUTO_SWITCH: "agy-app-set-auto-switch",
   AGY_APP_REMOVE_ACCOUNT: "agy-app-remove-account",
+  AGY_APP_OAUTH_LOGIN: "agy-app-oauth-login",
 } as const;
 
 export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
@@ -85,6 +86,7 @@ export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
   codex_app_agy_switch_account: MCP_TOOLS.AGY_APP_SWITCH_ACCOUNT,
   codex_app_agy_set_auto_switch: MCP_TOOLS.AGY_APP_SET_AUTO_SWITCH,
   codex_app_agy_remove_account: MCP_TOOLS.AGY_APP_REMOVE_ACCOUNT,
+  codex_app_agy_oauth_login: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
 };
 
 export function formatPublicToolName(tool: string | null | undefined): string {

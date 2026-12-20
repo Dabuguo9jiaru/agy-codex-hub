@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .sidebar_state import _matches_codex_server
 from .tool_registry import CORE_DOCTOR_PUBLIC_TOOLS, is_legacy_tool_name, public_name_for
 
 
@@ -30,19 +31,8 @@ def _filename(path: str) -> str:
     return path.replace("\\", "/").rsplit("/", 1)[-1].lower()
 
 
-_KNOWN_SERVER_NAMES = frozenset({
-    "agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp",
-})
-
-
 def _is_codex_server(name: str, server: dict[str, Any]) -> bool:
-    if name.lower() in _KNOWN_SERVER_NAMES:
-        return True
-    args = server.get("args")
-    if isinstance(args, list) and any(
-        isinstance(arg, str) and _filename(arg.strip().strip("\"'")) == "run_server.py"
-        for arg in args
-    ):
+    if _matches_codex_server(name, server):
         return True
     for key in ("enabledTools", "disabledTools"):
         tools = server.get(key)
@@ -84,10 +74,10 @@ def _server_warnings(path: Path) -> Iterable[str]:
 _UNEXPANDED_VAR = re.compile(r"\$(?:\{[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)|%[A-Za-z_][A-Za-z0-9_]*%")
 
 
-def _hook_scripts(command: str) -> Iterable[Path]:
+def _hook_scripts(command: str, filename: str = _HOOK_SCRIPT) -> Iterable[Path]:
     for double_quoted, single_quoted, unquoted in _COMMAND_ARG.findall(command):
         arg = double_quoted or single_quoted or re.sub(r"\\([ \t])", r"\1", unquoted)
-        if _filename(arg) != _HOOK_SCRIPT:
+        if _filename(arg) != filename:
             continue
         expanded = os.path.expanduser(os.path.expandvars(arg))
         if _UNEXPANDED_VAR.search(expanded):
@@ -99,18 +89,21 @@ def _hook_warnings(path: Path, cwd: Path | None) -> Iterable[str]:
     for group in _read_json_object(path).values():
         if not isinstance(group, dict) or group.get("enabled") is False:
             continue
-        entries = group.get("PreToolUse")
-        if not isinstance(entries, list):
-            continue
-        for entry in entries:
-            hooks = entry.get("hooks") if isinstance(entry, dict) else None
-            if not isinstance(hooks, list):
+        for event, filename in (("PreToolUse", _HOOK_SCRIPT), ("PreInvocation", "track_conversation.py")):
+            entries = group.get(event)
+            if not isinstance(entries, list):
                 continue
-            for hook in hooks:
+            if event == "PreToolUse":
+                entries = [
+                    hook for entry in entries
+                    if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
+                    for hook in entry["hooks"]
+                ]
+            for hook in entries:
                 command = hook.get("command") if isinstance(hook, dict) else None
                 if not isinstance(command, str):
                     continue
-                for script in _hook_scripts(command):
+                for script in _hook_scripts(command, filename):
                     if not script.is_absolute() and cwd is None:
                         continue
                     if cwd is not None:
@@ -121,7 +114,7 @@ def _hook_warnings(path: Path, cwd: Path | None) -> Iterable[str]:
                         continue
                     if not exists:
                         yield (
-                            f"{path}: PreToolUse references a missing {_HOOK_SCRIPT}. "
+                            f"{path}: {event} references a missing {filename}. "
                             "Correct the script path in the hook command or restore the script."
                         )
 
