@@ -1,4 +1,4 @@
-"""Defaults, validation and atomic storage for Codex MCP user preferences."""
+"""Defaults, validation and atomic storage for Codex MCP user preferences (Schema v4)."""
 
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -17,10 +17,21 @@ from codex_mcp.git_audit import _git_root
 
 
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
+EXECUTION_BIASES = ("capability_native", "codex_heavy", "agy_heavy")
+AUTONOMY_LEVELS = ("autopilot", "checkpoint", "copilot")
+ELASTICITY_MODES = ("balanced", "conservative", "aggressive")
+_PROFILE_PREF_PATTERN = re.compile(r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$")
+
 DEFAULT_PREFS = {
-    "schema_version": 3,
+    "schema_version": 4,
     "codex_enabled": False,
-    "delegation_strategy": "balanced",
+    "default_profile": "auto",
+    "execution_bias": "capability_native",
+    "default_autonomy": "checkpoint",
+    "quota_elasticity": {
+        "enabled": True,
+        "mode": "balanced",
+    },
     "mode": "auto",
     "manual_model": DEFAULT_PRIMARY_MODEL,
     "manual_reasoning_effort": "medium",
@@ -38,6 +49,12 @@ DEFAULT_PREFS = {
     "account_rotation_enabled": True,
     "account_proactive_earliest_reset": True,
     "codex_accounts": [],
+    "daily_warmup": {
+        "enabled": False,
+        "times": ["08:00"],
+        "account_scope": "all",
+        "account_ids": [],
+    },
     "orchestration_note": "",
     "reset_credit_policy": {
         "allow_model_auto_use": False,
@@ -50,9 +67,22 @@ DEFAULT_PREFS = {
     "session_overrides": {},
 }
 SESSION_PREF_FIELDS = {
-    "codex_enabled", "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
-    "auto_review_model", "auto_effort_by_stage", "block_high_cost_models", "orchestration_note",
-    "quota_exhausted_behavior", "handback_wrapup_owner", "codex_wrapup_reserve_percent",
+    "codex_enabled",
+    "default_profile",
+    "execution_bias",
+    "default_autonomy",
+    "quota_elasticity",
+    "mode",
+    "manual_model",
+    "manual_reasoning_effort",
+    "auto_primary_model",
+    "auto_review_model",
+    "auto_effort_by_stage",
+    "block_high_cost_models",
+    "orchestration_note",
+    "quota_exhausted_behavior",
+    "handback_wrapup_owner",
+    "codex_wrapup_reserve_percent",
 }
 ACCOUNT_PREF_FIELDS = {
     "reset_credit_policy",
@@ -63,6 +93,7 @@ ACCOUNT_PREF_FIELDS = {
     "account_rotation_enabled",
     "account_proactive_earliest_reset",
     "codex_accounts",
+    "daily_warmup",
 }
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 _MAX_SESSION_OVERRIDES = 4096
@@ -119,12 +150,23 @@ _CODEX_ACCOUNT_SCHEMA = {
         "priority": _PRIORITY_SCHEMA,
     },
 }
+_QUOTA_ELASTICITY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "enabled": {"type": "boolean"},
+        "mode": {"type": "string", "enum": list(ELASTICITY_MODES)},
+    },
+}
 PREFS_UPDATE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "codex_enabled": {"type": "boolean"},
-        "delegation_strategy": {"type": "string", "enum": ["balanced", "codex_first"]},
+        "default_profile": {"type": "string", "pattern": r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$"},
+        "execution_bias": {"type": "string", "enum": list(EXECUTION_BIASES)},
+        "default_autonomy": {"type": "string", "enum": list(AUTONOMY_LEVELS)},
+        "quota_elasticity": _QUOTA_ELASTICITY_SCHEMA,
         "mode": {"type": "string", "enum": ["auto", "manual"]},
         "manual_model": {"type": "string"},
         "manual_reasoning_effort": _EFFORT_SCHEMA,
@@ -149,6 +191,24 @@ PREFS_UPDATE_SCHEMA = {
             "type": "array",
             "maxItems": 16,
             "items": _CODEX_ACCOUNT_SCHEMA,
+        },
+        "daily_warmup": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "times": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {"type": "string"},
+                },
+                "account_scope": {"type": "string", "enum": ["all", "selected"]},
+                "account_ids": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string"},
+                },
+            },
         },
         "orchestration_note": {"type": "string"},
         "reset_credit_policy": {
@@ -176,11 +236,15 @@ _SESSION_PREFS_SCHEMA = {
         if key in SESSION_PREF_FIELDS
     },
 }
+_LEGACY_STRATEGY_SCHEMA = {"type": "string", "enum": ["balanced", "codex_first"]}
 _LEGACY_PROJECT_PREFS_SCHEMA = {
     **_SESSION_PREFS_SCHEMA,
     "properties": {
-        key: value for key, value in _SESSION_PREFS_SCHEMA["properties"].items()
-        if key != "codex_enabled"
+        **{
+            key: value for key, value in _SESSION_PREFS_SCHEMA["properties"].items()
+            if key != "codex_enabled"
+        },
+        "delegation_strategy": _LEGACY_STRATEGY_SCHEMA,
     },
 }
 _V1_PREFS_SCHEMA = {
@@ -191,6 +255,10 @@ _V1_PREFS_SCHEMA = {
             if key not in {
                 "auto_effort_by_stage",
                 "codex_enabled",
+                "default_profile",
+                "execution_bias",
+                "default_autonomy",
+                "quota_elasticity",
                 "sidebar_default_view",
                 "quota_guard_5h_min_remaining_percent",
                 "handback_wrapup_owner",
@@ -199,8 +267,10 @@ _V1_PREFS_SCHEMA = {
                 "account_rotation_enabled",
                 "account_proactive_earliest_reset",
                 "codex_accounts",
+                "daily_warmup",
             }
         },
+        "delegation_strategy": _LEGACY_STRATEGY_SCHEMA,
         "auto_effort_by_tier": {
             "type": "object",
             "properties": {
@@ -244,6 +314,8 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
         return [_merge(None, item, item_schema, f"{field}[{idx}]") for idx, item in enumerate(updates)]
     if "enum" in schema and updates not in schema["enum"]:
         raise ValueError(f"{field} must be one of {', '.join(schema['enum'])}.")
+    if "pattern" in schema and not re.fullmatch(schema["pattern"], updates):
+        raise ValueError(f"{field} does not match required format.")
     if (
         (type(updates) is float and not math.isfinite(updates))
         or ("minimum" in schema and updates < schema["minimum"])
@@ -251,6 +323,17 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
     ):
         raise ValueError(f"{field} is outside its allowed range.")
     return updates
+
+
+def _migrate_legacy_strategy(doc: dict[str, Any], field: str) -> None:
+    """Translate legacy v1-v3 `delegation_strategy` into Day-1 v4 `execution_bias` on read."""
+    if "delegation_strategy" not in doc:
+        return
+    raw = doc.pop("delegation_strategy")
+    if raw not in ("balanced", "codex_first"):
+        raise ValueError(f"{field}.delegation_strategy must be one of balanced, codex_first.")
+    if "execution_bias" not in doc:
+        doc["execution_bias"] = "codex_heavy" if raw == "codex_first" else "capability_native"
 
 
 def _resolve_project_directory(cwd: str) -> Path:
@@ -334,7 +417,7 @@ def _load_prefs(path: Path) -> dict[str, Any]:
     if not isinstance(saved, dict):
         raise ValueError("prefs must be of type object.")
     version = saved.pop("schema_version", 1)
-    if type(version) is not int or version not in {1, 2, 3}:
+    if type(version) is not int or version not in {1, 2, 3, 4}:
         raise ValueError(f"Unsupported prefs schema_version: {version!r}")
     if "auto_effort_by_tier" in saved and "auto_effort_by_stage" in saved:
         raise ValueError("prefs cannot mix auto_effort_by_tier and auto_effort_by_stage.")
@@ -343,6 +426,7 @@ def _load_prefs(path: Path) -> dict[str, Any]:
     session_overrides = {}
     if version == 1:
         saved = _merge({}, saved, _V1_PREFS_SCHEMA, "prefs")
+        _migrate_legacy_strategy(saved, "prefs")
         if "auto_effort_by_tier" in saved:
             tiers = saved.pop("auto_effort_by_tier")
             saved["auto_effort_by_stage"] = {
@@ -351,27 +435,35 @@ def _load_prefs(path: Path) -> dict[str, Any]:
                 "review": tiers.get("complex_review") or tiers.get("medium_review") or "medium",
             }
     else:
+        if version in {2, 3}:
+            _migrate_legacy_strategy(saved, "prefs")
         if "project_overrides" in saved:
             legacy_projects = saved.pop("project_overrides")
             if not isinstance(legacy_projects, dict):
                 raise ValueError("prefs.project_overrides must be of type object.")
             for key, patch in legacy_projects.items():
                 _merge({}, patch, _LEGACY_PROJECT_PREFS_SCHEMA, f"prefs.project_overrides[{key!r}]")
-        if version == 3:
+        if version in {3, 4}:
             session_overrides = saved.pop("session_overrides", {})
             if not isinstance(session_overrides, dict):
                 raise ValueError("prefs.session_overrides must be of type object.")
         elif "codex_enabled" in saved:
             raise ValueError("Unknown preference: prefs.codex_enabled")
     prefs = _merge(deepcopy(DEFAULT_PREFS), saved, PREFS_UPDATE_SCHEMA, "prefs")
+    prefs["schema_version"] = 4
     prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
     if legacy_projects is not None:
         prefs["project_overrides"] = legacy_projects
     overrides = prefs["session_overrides"]
-    for raw_key, patch in session_overrides.items():
+    for raw_key, raw_patch in session_overrides.items():
         key = validate_session_key(raw_key)
         if key in overrides:
             raise ValueError(f"Duplicate session_key in prefs.session_overrides: {key!r}.")
+        if not isinstance(raw_patch, dict):
+            raise ValueError(f"prefs.session_overrides[{key!r}] must be of type object.")
+        patch = deepcopy(raw_patch)
+        if version == 3:
+            _migrate_legacy_strategy(patch, f"prefs.session_overrides[{key!r}]")
         overrides[key] = _merge(
             {**_session_snapshot(prefs), "quota_exhausted_behavior": DEFAULT_PREFS["quota_exhausted_behavior"]},
             patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]",
@@ -428,12 +520,7 @@ def _write_prefs_atomic(path: Path, prefs: dict[str, Any]) -> None:
 
 
 def adopt_session_override(path: Path, *, source_key: str, target_key: str) -> dict[str, Any]:
-    """Migrate a temporary `conv-*` sidebar override onto a permanent conversation key.
-
-    Only temporary `conv-*` source keys are accepted so callers cannot steal overrides from
-    another permanent conversation. If `target_key` already has a persisted override, its
-    existing configuration is preserved while the temporary `source_key` entry is cleaned up.
-    """
+    """Migrate a temporary `conv-*` sidebar override onto a permanent conversation key."""
     source_key = validate_session_key(source_key)
     target_key = validate_session_key(target_key)
     if not source_key.startswith("conv-"):
@@ -487,5 +574,6 @@ def write_prefs(
                     raise ValueError(f"session_overrides is limited to {_MAX_SESSION_OVERRIDES} entries.")
                 overrides[key] = _session_snapshot(prefs)
             _merge(overrides[key], updates, _SESSION_PREFS_SCHEMA, "prefs")
+        prefs["schema_version"] = 4
         _write_prefs_atomic(path, prefs)
         return _effective_prefs(prefs, key)

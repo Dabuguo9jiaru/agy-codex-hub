@@ -17,17 +17,21 @@ from examples.hooks.inject_session_key import PASS_THROUGH, SESSION_KEY_TOOLS, p
 HOOK_DIR = Path(__file__).resolve().parents[1] / "examples" / "hooks"
 CONVERSATION_ID = "Session-123._:abc"
 SESSION_TOOLS = (
+    "codex-route",
     "codex-list-models",
     "codex-ask",
     "codex-run-task",
     "codex-start-task",
+    "codex-dispatch-wave",
     "codex-review",
     "codex-generate-image",
     "agy-codex-open-status",
     "agy-codex-resolve-quota-decision",
+    "agy-codex-build-decision-card",
 )
 REJECTING_TOOLS = (
     "codex-task-status",
+    "codex-wave-status",
     "codex-cancel-task",
     "codex-manage-threads",
     "codex-use-reset-credit",

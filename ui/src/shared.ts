@@ -119,8 +119,17 @@ export interface TelemetryRecord {
   step_count?: number;
   changed_files?: ChangedFile[];
   diff_stat?: string;
-  execution_track?: "direct" | "dual_plan" | "escalated" | null;
+  execution_track?: "direct" | "dual_plan" | "wave" | "escalated" | null;
   track_reasons?: string[];
+  profile_id?: string | null;
+  collaboration_pattern?: string | null;
+  autonomy_level?: string | null;
+  wave_id?: string | null;
+  review_verdict?: "pass" | "fail" | string | null;
+  blocker_count?: number | null;
+  blocker_categories?: string[];
+  review_round?: number | null;
+  cross_model_verified?: boolean | null;
   started_at?: string | null;
   ended_at?: string | null;
   error?: string | null;
@@ -137,8 +146,68 @@ export interface SidebarSessionItem {
   last_call_at?: string | null;
 }
 
+export interface QualitySummaryPayload {
+  total_reviews: number;
+  round1_reviews: number;
+  round1_passes: number;
+  first_pass_rate: number | null;
+  total_blockers: number;
+  avg_blockers_per_review: number;
+  cross_model_reviews: number;
+  cross_model_rate: number | null;
+  wave_calls: number;
+  top_blocker_categories: { category: string; count: number }[];
+}
+
+export interface ProfileStatsBucket {
+  profile_id: string;
+  calls: number;
+  completed: number;
+  failed: number;
+  reviews: number;
+  round1_reviews: number;
+  round1_passes: number;
+  first_pass_rate: number | null;
+  total_blockers: number;
+  total_tokens: number;
+}
+
+export interface WaveSnapshotPayload {
+  wave_id: string;
+  status: string;
+  profile_id?: string | null;
+  current_layer: number;
+  layer_count: number;
+  elapsed_ms: number;
+  aggregated: {
+    completed_count: number;
+    failed_count: number;
+    skipped_count: number;
+    cancelled_count: number;
+    total_count: number;
+  };
+}
+
+export interface DomainProfilePayload {
+  id: string;
+  name: string;
+  name_zh: string;
+  description: string;
+  description_zh: string;
+  builtin?: boolean;
+  source?: string;
+  default_pattern: string;
+  risk_floor?: string;
+  verification?: {
+    mode: string;
+    reviewer_role: string;
+    blocker_rubric?: string[];
+  };
+}
+
 export interface TelemetrySnapshot {
   active_calls: TelemetryRecord[];
+  active_waves?: WaveSnapshotPayload[];
   stats: {
     today_calls: number;
     total_calls: number;
@@ -154,6 +223,8 @@ export interface TelemetrySnapshot {
     reasoning_output_tokens: number;
     cache_hit_rate: number;
     by_model: TelemetryModelBucket[];
+    by_profile?: ProfileStatsBucket[];
+    quality_summary?: QualitySummaryPayload;
   };
   history: TelemetryRecord[];
   session_titles?: Record<string, string>;
@@ -364,6 +435,54 @@ export interface CodexAutoSwitchState {
   last_event?: CodexAutoSwitchLastEvent | null;
 }
 
+export interface DailyWarmupConfig {
+  enabled: boolean;
+  times: string[];
+  account_scope: "all" | "selected";
+  account_ids: string[];
+}
+
+export interface WarmupRunEntry {
+  account_id: string;
+  label?: string;
+  slot: string;
+  date?: string;
+  status: "ok" | "rate_limited" | "error" | "skipped" | "already_ran" | "in_progress" | string;
+  model?: string | null;
+  duration_ms?: number;
+  quota_refreshed?: boolean;
+  ran_at?: number | null;
+  manual?: boolean;
+  error?: string | null;
+}
+
+export interface WarmupStatusPayload {
+  config: DailyWarmupConfig;
+  target_account_ids: string[];
+  running: boolean;
+  today?: string;
+  next_slot?: string | null;
+  os_sync?: {
+    ok: boolean;
+    mode: "windows_schtasks" | "in_process_only" | string;
+    synced_at?: number | null;
+    tasks?: string[];
+    error?: string | null;
+  } | null;
+  last_by_account?: Record<string, WarmupRunEntry>;
+  today_by_account?: Record<string, WarmupRunEntry[]>;
+  last_batch?: {
+    ran_at: number;
+    date?: string;
+    slot: string;
+    manual?: boolean;
+    total: number;
+    succeeded: number;
+    failed: number;
+    results?: WarmupRunEntry[];
+  } | null;
+}
+
 export interface AccountPoolPayload {
   rotation_enabled: boolean;
   active_account_id: string;
@@ -380,6 +499,7 @@ export interface AccountPoolPayload {
   pending_login?: PendingBrowserLoginPayload | null;
   manual_pin_until?: number | null;
   auto_switch?: CodexAutoSwitchState | null;
+  warmup?: WarmupStatusPayload | null;
   accounts: CodexAccountEntry[];
 }
 
@@ -516,42 +636,81 @@ export interface TiboMonitorPayload {
   error?: string | null;
 }
 
-export interface RoutingStrategyRule {
-  require_backend: boolean;
-  frontend_only_owner?: string;
-  complexity_scope: string;
-  unknown_scope?: string;
+export type ExecutionBias = "capability_native" | "codex_heavy" | "agy_heavy";
+export type AutonomyLevel = "autopilot" | "checkpoint" | "copilot";
+export type ElasticityMode = "balanced" | "conservative" | "aggressive";
+
+export interface QuotaElasticityConfig {
+  enabled: boolean;
+  mode: ElasticityMode;
 }
 
 export interface RoutingPolicyPayload {
   policy_version: string;
+  schema_version?: number;
   simple_owner: string;
-  strategy_rules?: {
-    balanced?: RoutingStrategyRule;
-    codex_first?: RoutingStrategyRule;
-  };
-  track_s: {
+  collaboration_patterns?: string[];
+  execution_biases?: string[];
+  autonomy_levels?: string[];
+  builtin_profiles?: string[];
+  simple_gate?: {
     mode: string;
     max_files: number;
     max_changed_lines: number;
     single_goal: boolean;
-    clear_single_path: boolean;
-    zero_contract_or_arch_change: boolean;
     low_risk_only: boolean;
-    skip_dual_plan: boolean;
-    skip_routine_review: boolean;
     allow_explicit_codex_direct: boolean;
   };
-  track_c: {
-    mode: string;
-    triggers: string[];
-    require_dual_plan: boolean;
-    require_isolated_review_on_write: boolean;
+  wave_dag?: {
+    min_subtasks_auto: number;
+    max_subtasks: number;
+    require_contract_lock: boolean;
+    require_disjoint_write_scopes: boolean;
+  };
+  quota_elasticity?: {
+    default_enabled: boolean;
+    default_mode: ElasticityMode;
+    supported_modes: ElasticityMode[];
   };
 }
 
 export type QuotaExhaustedBehavior = "auto_handback" | "wait_for_reset" | "ask_user";
 export type HandbackWrapupOwner = "antigravity" | "codex";
+
+export function normalizeExecutionBias(raw: unknown): ExecutionBias {
+  if (raw === "codex_heavy") return "codex_heavy";
+  if (raw === "agy_heavy") return "agy_heavy";
+  return "capability_native";
+}
+
+export function normalizeAutonomyLevel(raw: unknown): AutonomyLevel {
+  if (raw === "autopilot") return "autopilot";
+  if (raw === "copilot") return "copilot";
+  return "checkpoint";
+}
+
+export function normalizeDefaultProfile(raw: unknown): string {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "auto" || /^[a-z0-9][a-z0-9_-]{1,47}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return "auto";
+}
+
+export function normalizeQuotaElasticity(raw: unknown): QuotaElasticityConfig {
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    const mode: ElasticityMode =
+      obj.mode === "conservative" ? "conservative" : obj.mode === "aggressive" ? "aggressive" : "balanced";
+    return {
+      enabled: obj.enabled !== false,
+      mode,
+    };
+  }
+  return { enabled: true, mode: "balanced" };
+}
 
 export function normalizeExhaustedBehavior(raw: unknown): QuotaExhaustedBehavior {
   if (raw === "ask_user") return "ask_user";
@@ -571,7 +730,10 @@ export function normalizeWrapupReservePct(raw: unknown): number {
 
 export interface UserPrefsPayload {
   codex_enabled: boolean;
-  delegation_strategy: "balanced" | "codex_first";
+  default_profile: string;
+  execution_bias: ExecutionBias;
+  default_autonomy: AutonomyLevel;
+  quota_elasticity: QuotaElasticityConfig;
   mode: "auto" | "manual";
   manual_model: string | null;
   manual_reasoning_effort: string | null;
@@ -595,6 +757,7 @@ export interface UserPrefsPayload {
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
   codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
+  daily_warmup?: DailyWarmupConfig;
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
   routing_policy?: RoutingPolicyPayload;
@@ -1419,13 +1582,129 @@ function codexEventOutcomeText(outcome: string): string {
   }
 }
 
-function formatCodexResetLine(resetsAt: number | null | undefined, estReset: boolean): string {
+const SCOPED_REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
+
+export function loadScopedPendingRedeemKey(accountId: string | null | undefined): string | null {
+  const aid = (accountId || "").trim();
+  if (!aid) return null;
+  try {
+    const raw = window.localStorage.getItem(SCOPED_REDEEM_KEY_STORAGE);
+    if (!raw || !raw.trim()) return null;
+    if (raw.trim().startsWith("{")) {
+      const parsed = JSON.parse(raw) as { key?: unknown; account_id?: unknown };
+      if (typeof parsed.key === "string" && parsed.key.trim() && parsed.account_id === aid) {
+        return parsed.key.trim();
+      }
+      return null;
+    }
+    // Legacy unscoped key cannot safely be attributed to a specific account in multi-account pools.
+    window.localStorage.removeItem(SCOPED_REDEEM_KEY_STORAGE);
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveScopedPendingRedeemKey(key: string | null, accountId: string | null | undefined): void {
+  try {
+    const aid = (accountId || "").trim();
+    if (key && key.trim() && aid) {
+      window.localStorage.setItem(SCOPED_REDEEM_KEY_STORAGE, JSON.stringify({ key: key.trim(), account_id: aid }));
+    } else {
+      window.localStorage.removeItem(SCOPED_REDEEM_KEY_STORAGE);
+    }
+  } catch {
+    // Ignore storage errors in sandboxed frames.
+  }
+}
+
+const WARMUP_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function normalizeWarmupDraft(raw: Partial<DailyWarmupConfig> | null | undefined): DailyWarmupConfig {
+  const times = Array.isArray(raw?.times)
+    ? Array.from(new Set(raw.times.map((s) => String(s || "").trim()).filter((s) => WARMUP_TIME_RE.test(s)))).sort()
+    : [];
+  return {
+    enabled: Boolean(raw?.enabled),
+    times: times.length ? times.slice(0, 6) : ["08:00"],
+    account_scope: raw?.account_scope === "selected" ? "selected" : "all",
+    account_ids: Array.isArray(raw?.account_ids)
+      ? Array.from(new Set(raw.account_ids.map((s) => String(s || "").trim()).filter(Boolean)))
+      : [],
+  };
+}
+
+export function collectWarmupDraftFromDom(
+  container: ParentNode,
+  prefix: "sb" | "d",
+  base: DailyWarmupConfig,
+): { draft: DailyWarmupConfig; invalidTime: boolean } {
+  const timeInputs = Array.from(container.querySelectorAll<HTMLInputElement>(`[data-codex-warmup-time="${prefix}"]`));
+  let invalidTime = false;
+  const times: string[] = [];
+  if (timeInputs.length > 0) {
+    for (const inp of timeInputs) {
+      const val = (inp.value || "").trim();
+      if (!WARMUP_TIME_RE.test(val)) {
+        invalidTime = true;
+      } else if (!times.includes(val)) {
+        times.push(val);
+      }
+    }
+  } else {
+    times.push(...base.times);
+  }
+  const accCheckboxes = Array.from(container.querySelectorAll<HTMLInputElement>(`[data-codex-warmup-acc="${prefix}"]`));
+  const accountIds =
+    base.account_scope === "selected" && accCheckboxes.length > 0
+      ? accCheckboxes.filter((c) => c.checked).map((c) => c.value).filter(Boolean)
+      : [...base.account_ids];
+  return {
+    draft: {
+      enabled: base.enabled,
+      times: times.length ? [...times].sort().slice(0, 6) : ["08:00"],
+      account_scope: base.account_scope,
+      account_ids: Array.from(new Set(accountIds)),
+    },
+    invalidTime: invalidTime || times.length === 0,
+  };
+}
+
+export function nextSuggestedWarmupSlot(existing: string[]): string {
+  const used = new Set(existing);
+  const last = existing[existing.length - 1] || "08:00";
+  const m = last.match(WARMUP_TIME_RE);
+  const baseMins = m ? Number(m[1]) * 60 + Number(m[2]) : 8 * 60;
+  for (const offset of [300, 360, 240, 180, 120, 60, 30]) {
+    const mins = (baseMins + offset) % (24 * 60);
+    const cand = `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
+    if (!used.has(cand)) return cand;
+  }
+  return "13:00";
+}
+
+function formatCodexResetLine(
+  resetsAt: number | null | undefined,
+  estReset: boolean,
+): string {
   if (estReset) return t("agyResetPassed");
   if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return t("agyResetUnknown");
-  const diffSec = resetsAt - Date.now() / 1000;
+  const nowSec = Date.now() / 1000;
+  const diffSec = resetsAt - nowSec;
   if (diffSec <= 0) return t("agyResetPassed");
   const compact = formatCompactCountdown(resetsAt);
-  return compact ? t("agyResetIn", { time: compact }) : t("agyResetUnknown");
+  if (!compact) return t("agyResetUnknown");
+  const nowDate = new Date(nowSec * 1000);
+  const resetDate = new Date(resetsAt * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const sameDay =
+    nowDate.getFullYear() === resetDate.getFullYear() &&
+    nowDate.getMonth() === resetDate.getMonth() &&
+    nowDate.getDate() === resetDate.getDate();
+  const at = sameDay
+    ? `${pad(resetDate.getHours())}:${pad(resetDate.getMinutes())}`
+    : `${pad(resetDate.getMonth() + 1)}/${pad(resetDate.getDate())} ${pad(resetDate.getHours())}:${pad(resetDate.getMinutes())}`;
+  return t("codexResetAtWithCountdown", { at, eta: compact });
 }
 
 export function renderAccountPoolPanel(
@@ -1438,6 +1717,11 @@ export function renderAccountPoolPanel(
     proactiveEarliestReset?: boolean;
     bufferPct?: number;
     autoSwitchSaving?: boolean;
+    autoDetailsOpen?: boolean;
+    warmupDetailsOpen?: boolean;
+    warmupDraft?: DailyWarmupConfig | null;
+    warmupSaving?: boolean;
+    warmupRunning?: boolean;
     error?: string | null;
     loading?: boolean;
   } = {},
@@ -1528,29 +1812,142 @@ export function renderAccountPoolPanel(
     );
   }
 
+  const autoDetailsOpen = Boolean(opts.autoDetailsOpen);
+  const autoBodyHtml = autoDetailsOpen
+    ? `<div class="agy-adv-panel">
+        <div class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</div>
+        <div class="agy-toggle-row">
+          <div class="agy-toggle-text">
+            <span class="agy-toggle-label">${escapeHtml(t("codexAutoBufferLabel"))}</span>
+            <span class="agy-toggle-desc">${escapeHtml(t("codexAutoBufferDesc"))}</span>
+          </div>
+          <div class="agy-buffer-controls">
+            <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-codex-buffer-input="${prefix}" value="${bufferPct}" ${autoSaving ? "disabled" : ""} />
+            <span class="agy-buffer-unit">%</span>
+            <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
+          </div>
+        </div>
+        ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
+      </div>`
+    : "";
   const autoCardHtml = `<section class="agy-auto-card">
     <div class="agy-auto-head">
       <div class="agy-auto-head-left">
         <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
         <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
+        <span class="agy-pill mono tabular">5H ≤${bufferPct}%</span>
       </div>
-      <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveEnabled}" aria-label="${escapeHtml(t("codexAutoEnableLabel"))}" data-codex-auto-toggle="${prefix}" ${autoSaving ? "disabled" : ""}>
-        <span class="agy-switch-thumb"></span>
-      </button>
-    </div>
-    <div class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</div>
-    <div class="agy-toggle-row">
-      <div class="agy-toggle-text">
-        <span class="agy-toggle-label">${escapeHtml(t("codexAutoBufferLabel"))}</span>
-        <span class="agy-toggle-desc">${escapeHtml(t("codexAutoBufferDesc"))}</span>
-      </div>
-      <div class="agy-buffer-controls">
-        <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-codex-buffer-input="${prefix}" value="${bufferPct}" ${autoSaving ? "disabled" : ""} />
-        <span class="agy-buffer-unit">%</span>
-        <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
+      <div class="agy-auto-head-right">
+        <button type="button" class="agy-adv-btn ${autoDetailsOpen ? "is-open" : ""}" data-codex-auto-details="${prefix}" aria-expanded="${autoDetailsOpen}">
+          <span>${escapeHtml(autoDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+          <span aria-hidden="true">${autoDetailsOpen ? "▴" : "▾"}</span>
+        </button>
+        <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveEnabled}" aria-label="${escapeHtml(t("codexAutoEnableLabel"))}" data-codex-auto-toggle="${prefix}" ${autoSaving ? "disabled" : ""}>
+          <span class="agy-switch-thumb"></span>
+        </button>
       </div>
     </div>
-    ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
+    ${autoBodyHtml}
+  </section>`;
+
+  const warmupStatus = pool?.warmup || null;
+  const savedWarmup: DailyWarmupConfig = warmupStatus?.config || {
+    enabled: false,
+    times: ["08:00"],
+    account_scope: "all",
+    account_ids: [],
+  };
+  const warmupDraft: DailyWarmupConfig = opts.warmupDraft || savedWarmup;
+  const warmupSlots = warmupDraft.times.length ? warmupDraft.times : ["08:00"];
+  const warmupBusy = Boolean(opts.warmupSaving || opts.warmupRunning || warmupStatus?.running || busy);
+  const warmupRunning = Boolean(opts.warmupRunning || warmupStatus?.running);
+  const warmupTargetSet = new Set(warmupStatus?.target_account_ids || []);
+  const osSync = warmupStatus?.os_sync;
+  const warmupMetaLines: string[] = [];
+  if (!savedWarmup.enabled) {
+    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsDisabled"))}</div>`);
+  } else if (osSync?.error) {
+    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsErr", { err: osSync.error }))}</div>`);
+  } else if (osSync?.mode === "windows_schtasks") {
+    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsSynced", { n: osSync.tasks?.length ?? savedWarmup.times.length }))}</div>`);
+  } else {
+    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsFallback"))}</div>`);
+  }
+  if (warmupStatus?.last_batch?.ran_at) {
+    const lb = warmupStatus.last_batch;
+    const age = formatRelativeAge(lb.ran_at) || "0s";
+    warmupMetaLines.push(
+      `<div>${escapeHtml(t("codexWarmupLastBatch", { slot: lb.slot, age, ok: lb.succeeded, total: lb.total }))}</div>`,
+    );
+  }
+  const warmupSlotsHtml = warmupSlots
+    .map(
+      (slot, idx) => `<span class="warmup-slot-pill">
+        <input type="time" class="warmup-time-input mono" data-codex-warmup-time="${prefix}" data-slot-idx="${idx}" value="${escapeHtml(slot)}" ${warmupBusy ? "disabled" : ""} />
+        <button type="button" class="warmup-slot-del" data-codex-warmup-del-slot="${prefix}" data-slot-idx="${idx}" title="${escapeHtml(t("codexWarmupRemoveSlot"))}" ${warmupBusy || warmupSlots.length <= 1 ? "disabled" : ""}>×</button>
+      </span>`,
+    )
+    .join("");
+  const warmupAccCheckboxesHtml =
+    warmupDraft.account_scope === "selected"
+      ? `<div class="warmup-acc-list">${accounts
+          .map((acc) => {
+            const label = (acc.id === "default" && acc.email ? acc.email.split("@")[0] : acc.label) || acc.id;
+            const checked = warmupDraft.account_ids.includes(acc.id);
+            return `<label class="warmup-acc-chk">
+              <input type="checkbox" data-codex-warmup-acc="${prefix}" value="${escapeHtml(acc.id)}" ${checked ? "checked" : ""} ${warmupBusy ? "disabled" : ""} />
+              <span>${escapeHtml(label)}</span>
+            </label>`;
+          })
+          .join("")}</div>`
+      : "";
+  const warmupDetailsOpen = Boolean(opts.warmupDetailsOpen);
+  const warmupSummarySlots = savedWarmup.times.length <= 2
+    ? savedWarmup.times.join(" · ")
+    : `${savedWarmup.times[0]} +${savedWarmup.times.length - 1}`;
+  const warmupBodyHtml = warmupDetailsOpen
+    ? `<div class="agy-adv-panel">
+        <div class="agy-toggle-desc">${escapeHtml(t("codexWarmupDesc"))}</div>
+        <div class="warmup-section">
+          <div class="warmup-label">${escapeHtml(t("codexWarmupTimesLabel"))}</div>
+          <div class="warmup-slots">
+            ${warmupSlotsHtml}
+            ${warmupSlots.length < 6 ? `<button type="button" class="btn btn-subtle" style="height:24px;padding:0 8px;font-size:11px;" data-codex-warmup-add-slot="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupAddSlot"))}</button>` : ""}
+          </div>
+          <div class="warmup-label">${escapeHtml(t("codexWarmupScopeLabel"))}</div>
+          <div class="warmup-scope-row">
+            <button type="button" class="warmup-scope-btn ${warmupDraft.account_scope === "all" ? "is-active" : ""}" data-codex-warmup-scope="${prefix}" data-scope="all" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupScopeAll"))}</button>
+            <button type="button" class="warmup-scope-btn ${warmupDraft.account_scope === "selected" ? "is-active" : ""}" data-codex-warmup-scope="${prefix}" data-scope="selected" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupScopeSelected"))}</button>
+          </div>
+          ${warmupAccCheckboxesHtml}
+          <div class="warmup-actions">
+            <div class="warmup-actions-right">
+              <button type="button" class="btn btn-primary" style="height:26px;padding:0 10px;font-size:11.5px;" data-codex-warmup-save="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupSave"))}</button>
+              <button type="button" class="btn btn-subtle" style="height:26px;padding:0 10px;font-size:11.5px;" data-codex-warmup-run="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(warmupRunning ? t("codexWarmupRunning") : t("codexWarmupRunNow"))}</button>
+            </div>
+          </div>
+        </div>
+        ${warmupMetaLines.length ? `<div class="agy-auto-meta">${warmupMetaLines.join("")}</div>` : ""}
+      </div>`
+    : "";
+  const warmupCardHtml = `<section class="agy-auto-card">
+    <div class="agy-auto-head">
+      <div class="agy-auto-head-left">
+        <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("codexWarmupTitleShort"))}</span></span>
+        <span class="agy-pill ${savedWarmup.enabled ? "is-violet" : ""}">${escapeHtml(savedWarmup.enabled ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
+        ${savedWarmup.enabled ? `<span class="agy-pill is-violet mono tabular" title="${escapeHtml(savedWarmup.times.join(", "))}">${escapeHtml(warmupSummarySlots)}</span>` : ""}
+      </div>
+      <div class="agy-auto-head-right">
+        <button type="button" class="agy-adv-btn ${warmupDetailsOpen ? "is-open" : ""}" data-codex-warmup-details="${prefix}" aria-expanded="${warmupDetailsOpen}">
+          <span>${escapeHtml(warmupDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+          <span aria-hidden="true">${warmupDetailsOpen ? "▴" : "▾"}</span>
+        </button>
+        <button type="button" class="agy-switch" role="switch" aria-checked="${warmupDraft.enabled}" aria-label="${escapeHtml(t("codexWarmupTitle"))}" data-codex-warmup-toggle="${prefix}" ${warmupBusy ? "disabled" : ""}>
+          <span class="agy-switch-thumb"></span>
+        </button>
+      </div>
+    </div>
+    ${warmupBodyHtml}
   </section>`;
 
   const nextCodexId = effectiveAuto.next_candidate?.account_id || pool?.best_account_id || null;
@@ -1635,7 +2032,12 @@ export function renderAccountPoolPanel(
         liveQ?.secondary?.window_minutes,
         t("agyWinWeekly"),
       );
-      const renderBar = (label: string, rem: number | null | undefined, resets: number | null | undefined, estReset: boolean): string => {
+      const renderBar = (
+        label: string,
+        rem: number | null | undefined,
+        resets: number | null | undefined,
+        estReset: boolean,
+      ): string => {
         const raw = clampQuotaRaw(rem);
         const tone = raw === null ? "" : raw <= 0 ? "is-err" : raw <= 25 ? "is-warn" : "is-ok";
         return `<div class="agy-win">
@@ -1647,6 +2049,24 @@ export function renderAccountPoolPanel(
           <div class="agy-win-reset">${escapeHtml(formatCodexResetLine(resets, estReset))}</div>
         </div>`;
       };
+
+      const warmupAccountBadge = (() => {
+        if (!savedWarmup.enabled || !warmupTargetSet.has(acc.id)) return "";
+        const todayRuns = warmupStatus?.today_by_account?.[acc.id] || [];
+        const latestOk = [...todayRuns].reverse().find((r) => r.status === "ok");
+        const latestRun = todayRuns[todayRuns.length - 1];
+        const slotsText = savedWarmup.times.length <= 2
+          ? savedWarmup.times.join("·")
+          : `${savedWarmup.times[0]}+${savedWarmup.times.length - 1}`;
+        const fullSlotsTip = savedWarmup.times.join(", ");
+        if (latestOk) {
+          return `<span class="agy-pill is-ok mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeDone", { slot: latestOk.slot }))}</span>`;
+        }
+        if (latestRun && (latestRun.status === "error" || latestRun.status === "rate_limited")) {
+          return `<span class="agy-pill is-warn" title="${escapeHtml(latestRun.error || fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeErr"))}</span>`;
+        }
+        return `<span class="agy-pill is-violet mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeScheduled", { slots: slotsText }))}</span>`;
+      })();
 
       const statusPill = acc.paused && !pEstReset
         ? `<span class="agy-pill is-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
@@ -1672,7 +2092,8 @@ export function renderAccountPoolPanel(
               <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
               ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
               ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}
-              ${typeof credits === "number" ? `<span class="agy-pill tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+              ${typeof credits === "number" ? `<span class="agy-pill ${credits > 0 ? "is-warn" : ""} tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+              ${warmupAccountBadge}
               ${statusPill}
             </div>
             <div class="agy-card-email" title="${escapeHtml(subEmail)}">${escapeHtml(subEmail)}</div>
@@ -1747,6 +2168,7 @@ export function renderAccountPoolPanel(
     </div>
     ${loginBannerHtml}
     ${autoCardHtml}
+    ${warmupCardHtml}
     ${listBodyHtml}
   </div>`;
 }
@@ -2088,6 +2510,9 @@ export function renderTrackBadge(track?: string | null, reasons?: string[]): str
   if (track === "dual_plan") {
     return `<span class="pill pill-official">${escapeHtml(t("trackDualPlan"))}</span>`;
   }
+  if (track === "wave") {
+    return `<span class="pill pill-official">${escapeHtml(t("trackWave"))}</span>`;
+  }
   if (track === "escalated") {
     const tip = reasons?.length ? reasons.join(", ") : "";
     return `<span class="pill pill-run" title="${escapeHtml(tip)}">${escapeHtml(t("trackEscalated"))}</span>`;
@@ -2224,14 +2649,28 @@ export function normalizeTelemetrySnapshot<T extends Partial<TelemetrySnapshot>>
 
 const effortLevels: readonly string[] = DEFAULT_REASONING_EFFORTS;
 
+export function effortToneClass(effort?: string | null): string {
+  const key = (effort || "").trim().toLowerCase();
+  if (!key) return "";
+  if (key === "minimal" || key === "low") return "is-effort-low";
+  if (key === "medium") return "is-effort-medium";
+  if (key === "high") return "is-effort-high";
+  if (key === "xhigh" || key === "max") return "is-effort-xhigh";
+  if (key === "ultra" || key === "persistent") return "is-effort-ultra";
+  return "";
+}
+
 export function renderEffortPips(effort?: string | null, count?: number): string {
-  const level = effortLevels.indexOf(effort?.toLowerCase() ?? "") + 1;
-  const bars = level
+  const key = effort?.trim().toLowerCase() ?? "";
+  const level = effortLevels.indexOf(key) + 1;
+  const barLevel = level > 0 ? Math.min(4, level) : (key === "max" || key === "ultra" || key === "persistent" ? 4 : 0);
+  const bars = barLevel
     ? `<span class="effort-bars" aria-hidden="true">${[1, 2, 3, 4]
-        .map((i) => `<i class="${i <= Math.min(4, level) ? "on" : ""}" style="height:${4 + i * 2}px"></i>`)
+        .map((i) => `<i class="${i <= barLevel ? "on" : ""}" style="height:${4 + i * 2}px"></i>`)
         .join("")}</span>`
     : "";
-  return `<span class="pill pill-effort">${escapeHtml(effort || "default")}${bars}${count === undefined ? "" : ` · ${formatTokens(count)}`}</span>`;
+  const tone = effortToneClass(effort);
+  return `<span class="pill pill-effort${tone ? ` ${tone}` : ""}">${escapeHtml(effort || "default")}${bars}${count === undefined ? "" : ` · ${formatTokens(count)}`}</span>`;
 }
 
 export function renderColorizedDiff(diffStat: string): string {
@@ -2462,6 +2901,7 @@ export const FROSTED_BASE_CSS = `
   --fg-warn: #b86e14;
   --fg-err: #c93b3b;
   --fg-info: #1b78a8;
+  --fg-violet: #6d4ec7;
   --fg-bar-1: #2f66c4;
   --fg-bar-2: #1d8a5e;
   --fg-shadow: 0 1px 2px rgba(31, 41, 51, 0.035), 0 6px 18px rgba(31, 41, 51, 0.035);
@@ -2500,6 +2940,7 @@ export const FROSTED_BASE_CSS = `
   --fg-warn: #e8b44c;
   --fg-err: #ef7d7d;
   --fg-info: #56bdf0;
+  --fg-violet: #b392f0;
   --fg-bar-1: #6ea8f7;
   --fg-bar-2: #4cc99b;
   --fg-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 10px 28px rgba(0, 0, 0, 0.32);
@@ -2626,14 +3067,19 @@ html, body {
 .pill-info { color: var(--fg-info); background: color-mix(in srgb, var(--fg-info) 12%, transparent); border-color: color-mix(in srgb, var(--fg-info) 26%, transparent); }
 .pill-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, transparent); border-color: color-mix(in srgb, var(--fg-err) 26%, transparent); }
 .pill-official { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 10%, transparent); border-color: color-mix(in srgb, var(--fg-ok) 22%, transparent); }
+.pill-effort.is-effort-low { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-ok) 30%, transparent); }
+.pill-effort.is-effort-medium { color: var(--fg-info); background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-info) 30%, transparent); }
+.pill-effort.is-effort-high { color: var(--fg-warn); background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-warn) 34%, transparent); }
+.pill-effort.is-effort-xhigh { color: var(--fg-violet); background: color-mix(in srgb, var(--fg-violet) 12%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-violet) 34%, transparent); }
+.pill-effort.is-effort-ultra { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-err) 36%, transparent); }
 
 .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
 .dot-pulse { animation: fg-pulse 1.6s ease-in-out infinite; }
 @keyframes fg-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: .4; transform: scale(.82); } }
 
 .effort-bars { display: inline-flex; align-items: flex-end; gap: 2px; margin-left: 2px; }
-.effort-bars i { display: block; width: 2.5px; border-radius: 1px; background: var(--fg-border-strong); }
-.effort-bars i.on { background: var(--fg-text); opacity: 0.82; }
+.effort-bars i { display: block; width: 2.5px; border-radius: 1px; background: color-mix(in srgb, currentColor 24%, var(--fg-border-strong)); }
+.effort-bars i.on { background: currentColor; opacity: 0.9; }
 
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 5px;

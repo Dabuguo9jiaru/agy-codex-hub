@@ -92,7 +92,9 @@ class TestPreferences(ClientTestCase):
         self.assertFalse(self.prefs_path.exists())
 
         self.client.set_prefs({
-            "delegation_strategy": "codex_first",
+            "execution_bias": "codex_heavy",
+            "default_profile": "research_writing",
+            "default_autonomy": "autopilot",
             "mode": "manual",
             "manual_model": "gpt-6.2-astra",
             "orchestration_note": "终审前先检查测试",
@@ -102,7 +104,9 @@ class TestPreferences(ClientTestCase):
             "auto_effort_by_stage": {"review": "ultra"},
             "reset_credit_policy": {"min_5h_remaining_percent": 100, "max_hours_to_weekly_reset": 0},
         })
-        self.assertEqual(updated["delegation_strategy"], "codex_first")
+        self.assertEqual(updated["execution_bias"], "codex_heavy")
+        self.assertEqual(updated["default_profile"], "research_writing")
+        self.assertEqual(updated["default_autonomy"], "autopilot")
         self.assertEqual(updated["auto_effort_by_stage"], {"plan": "medium", "execute": "max", "review": "ultra"})
         self.assertEqual(updated["reset_credit_policy"], {
             **defaults["reset_credit_policy"], "min_5h_remaining_percent": 100, "max_hours_to_weekly_reset": 0,
@@ -110,7 +114,7 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(updated["primary_model"], "gpt-6.2-astra")
         self.assertEqual(updated["effective_mode"], "manual")
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved, {key: updated[key] for key in fields} | {"schema_version": 3, "session_overrides": {}})
+        self.assertEqual(saved, {key: updated[key] for key in fields} | {"schema_version": 4, "session_overrides": {}})
         self.assertEqual(saved["orchestration_note"], "终审前先检查测试")
         new_client = CodexAppServerClient(sys.executable)
         self.addCleanup(new_client.shutdown)
@@ -198,7 +202,7 @@ class TestPreferences(ClientTestCase):
 
                 write_prefs(self.prefs_path, {"orchestration_note": "Save changes"})
                 saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-                self.assertEqual(saved["schema_version"], 3)
+                self.assertEqual(saved["schema_version"], 4)
                 self.assertEqual(saved["auto_effort_by_stage"], expected)
                 self.assertNotIn("auto_effort_by_tier", saved)
 
@@ -229,7 +233,7 @@ class TestPreferences(ClientTestCase):
 
         self.client.set_prefs({"codex_enabled": False}, session_key="legacy-session")
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["schema_version"], 3)
+        self.assertEqual(saved["schema_version"], 4)
         self.assertEqual(saved["project_overrides"], legacy_projects)
         self.assertEqual(saved["session_overrides"]["legacy-session"]["mode"], "auto")
         self.assertNotIn("project_overrides", self.client.get_prefs("legacy-session"))
@@ -240,7 +244,8 @@ class TestPreferences(ClientTestCase):
             {"schema_version": 2, "auto_effort_by_tier": {}, "auto_effort_by_stage": {}},
             {"schema_version": 2, "auto_effort_by_tier": {}},
             {"schema_version": 3, "auto_effort_by_tier": {}, "auto_effort_by_stage": {}},
-            {"schema_version": 4},
+            {"schema_version": 5},
+            {"schema_version": 4, "delegation_strategy": "balanced"},
             {"schema_version": True},
             {"schema_version": 2.0},
             {"schema_version": None},
@@ -343,7 +348,7 @@ class TestPreferences(ClientTestCase):
 
         global_updates = {
             "codex_enabled": False,
-            "delegation_strategy": "codex_first",
+            "execution_bias": "codex_heavy",
             "auto_primary_model": "global-sol",
             "auto_review_model": "global-review",
             "auto_effort_by_stage": {"plan": "high", "execute": "max"},
@@ -361,7 +366,7 @@ class TestPreferences(ClientTestCase):
         self.client.set_prefs({"mode": "manual"}, session_key=other)
         patch = {
             "codex_enabled": True,
-            "delegation_strategy": "balanced",
+            "execution_bias": "capability_native",
             "auto_effort_by_stage": {"plan": "low"},
             "auto_review_model": "",
             "block_high_cost_models": False,
@@ -374,7 +379,7 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(effective["session_key"], key)
         self.assertTrue(effective["has_session_override"])
         self.assertEqual(effective["session_override_count"], 2)
-        self.assertEqual(effective["delegation_strategy"], "balanced")
+        self.assertEqual(effective["execution_bias"], "capability_native")
         self.assertEqual(effective["auto_primary_model"], "global-sol")
         self.assertEqual(effective["auto_review_model"], "")
         self.assertFalse(effective["block_high_cost_models"])
@@ -447,7 +452,7 @@ class TestPreferences(ClientTestCase):
             {key: source_prefs[key] for key in SESSION_PREF_FIELDS},
         )
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["schema_version"], 3)
+        self.assertEqual(saved["schema_version"], 4)
         self.assertNotIn(source_new, saved["session_overrides"])
 
         # Existing permanent override is preserved while stale temporary conv-* entry is cleaned up.

@@ -53,7 +53,10 @@ const baseInput = {
     session_key: "0933734b-32bf-4b26-93a6-5c3ecc2582db",
     has_session_override: false,
     codex_enabled: false,
-    delegation_strategy: "balanced",
+    default_profile: "auto",
+    execution_bias: "capability_native",
+    default_autonomy: "checkpoint",
+    quota_elasticity: { enabled: true, mode: "balanced" },
     orchestration_note: "",
   },
   pendingConfigSync: null,
@@ -115,8 +118,8 @@ assert.deepEqual(
   { kind: "empty" },
 );
 
-// 6. Changing strategy or orchestration_note while Codex ON -> pending_config; reverting clears it.
-const stratChangedPrefs = { ...nextEnabledPrefs, delegation_strategy: "codex_first" };
+// 6. Changing execution_bias / profile / autonomy / elasticity or orchestration_note while Codex ON -> pending_config; reverting clears it.
+const stratChangedPrefs = { ...nextEnabledPrefs, execution_bias: "codex_heavy" };
 const afterStratChange = updatePendingConfigSync(
   null,
   baseInput.hostBoundSessionKey,

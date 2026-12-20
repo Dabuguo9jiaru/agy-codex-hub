@@ -39,10 +39,19 @@ from codex_mcp.account_pool import (
     parse_usage_limit_reset_hint,
 )
 from codex_mcp.agy_sessions import inspect_conversation_states, is_conversation_id, resolve_session_titles
+from codex_mcp.context_pack import (
+    format_context_pack_block,
+    parse_cross_exam_response,
+    validate_and_build_blind_plan_prompt,
+    validate_and_build_cross_exam_prompt,
+    validate_context_pack,
+)
+from codex_mcp.decision_cards import build_decision_card as _build_decision_card
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.doctor import collect_config_warnings
 from codex_mcp.git_audit import (
     _git_root,
+    collect_artifact_context,
     collect_review_context,
     capture_git_baseline,
     compute_git_delta,
@@ -51,6 +60,8 @@ from codex_mcp.git_audit import (
     paths_overlap,
 )
 from codex_mcp.jobs import ExecutionJob, JobManager, execution_stage
+from codex_mcp.playbook import PlaybookStore
+from codex_mcp.profiles import REVIEWER_ROLES, ProfileStore
 from codex_mcp.quota_decisions import (
     QuotaDecisionStore,
     default_decisions_db_path,
@@ -70,8 +81,8 @@ from codex_mcp.prefs import (
 from codex_mcp.routing import (
     EXECUTION_TRACKS,
     audit_track_compliance,
+    decide_route,
     get_routing_policy,
-    validate_and_build_blind_plan_prompt,
     validate_direct_scope,
 )
 from codex_mcp import sidebar_state
@@ -83,6 +94,8 @@ from codex_mcp.sidebar_state import (
 from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
 from codex_mcp.tibo_monitor import TiboResetMonitor
 from codex_mcp.tool_registry import public_name_for
+from codex_mcp.warmup import DailyWarmupManager, normalize_daily_warmup_config
+from codex_mcp.waves import WaveManager
 
 
 DEFAULT_HIGH_COST_MODEL_TOKENS = ("astra",)
@@ -385,8 +398,19 @@ class CodexAppServerClient:
         self._quota_guard_path = self.telemetry.path.parent / "codex-mcp-quota-guard.json"
         self.account_pool = AccountPoolStore(self.telemetry.path.parent / "codex-mcp-account-pool.json")
         self.tibo_monitor = TiboResetMonitor(self.telemetry.path.parent / "codex-mcp-tibo-cache.json")
+        self.profile_store = ProfileStore(self.telemetry.path.parent / "profiles")
+        self.playbook_store = PlaybookStore(self.telemetry.path.parent / "codex-mcp-playbooks.json")
+        self.wave_manager = WaveManager()
+        self.warmup_manager = DailyWarmupManager(
+            state_dir=self.telemetry.path.parent,
+            codex_exe_provider=lambda: self.codex_exe,
+            prefs_provider=self.get_prefs,
+            account_pool=self.account_pool,
+            active_quota_refresher=lambda: self.get_rate_limits(force=True),
+        )
         self._load_quota_disk_cache()
         self._load_quota_guard_disk_state()
+        self.warmup_manager.start_scheduler()
         atexit.register(self.shutdown)
 
     @property
@@ -597,9 +621,16 @@ class CodexAppServerClient:
                 prev_active_id = (
                     self.account_pool.get_active_account(previous)["id"] if any(a["enabled"] for a in previous) else None
                 )
+            if "daily_warmup" in updates:
+                updates = {**updates, "daily_warmup": normalize_daily_warmup_config(updates["daily_warmup"], strict=True)}
             result = self._with_effective_prefs(write_prefs(
                 self._prefs_path, updates, session_key=session_key, reset_session_override=reset_session_override
             ))
+            if "daily_warmup" in updates:
+                try:
+                    self.warmup_manager.sync_schedule(result["daily_warmup"])
+                except Exception:
+                    pass
             if "codex_accounts" in updates:
                 current = self.account_pool.normalize_accounts(result.get("codex_accounts"))
                 next_active_id = self.account_pool.get_active_account(current)["id"]
@@ -949,10 +980,22 @@ class CodexAppServerClient:
                 or not summary.strip()
             ):
                 break
+            raw_cats = parsed.get("blocker_categories")
+            blocker_categories = (
+                [str(c).strip() for c in raw_cats if isinstance(c, str) and c.strip()]
+                if isinstance(raw_cats, list) else []
+            )
+            raw_missing = parsed.get("missing_evidence")
+            missing_evidence = (
+                [str(m).strip() for m in raw_missing if isinstance(m, str) and m.strip()]
+                if isinstance(raw_missing, list) else []
+            )
             return {
                 "verdict": "fail" if blockers else verdict,
                 "blockers": blockers,
                 "suggestions": suggestions,
+                "blocker_categories": blocker_categories,
+                "missing_evidence": missing_evidence,
                 "summary": summary.strip(),
                 "structured": True,
             }
@@ -961,6 +1004,8 @@ class CodexAppServerClient:
             "verdict": "fail",
             "blockers": [],
             "suggestions": [],
+            "blocker_categories": [],
+            "missing_evidence": [],
             "summary": stripped[:600],
             "structured": False,
         }
@@ -1230,6 +1275,10 @@ class CodexAppServerClient:
     def shutdown(self) -> None:
         self._recovery_stop.set()
         self._recovery_wake.set()
+        try:
+            self.warmup_manager.stop_scheduler()
+        except Exception:
+            pass
         with self._recovery_thread_lock:
             recovery = self._recovery_thread
         if recovery is not None and recovery.is_alive() and recovery is not threading.current_thread():
@@ -1239,6 +1288,10 @@ class CodexAppServerClient:
                 return
             self._shutdown_signal.set_result(None)
         self.job_manager.wake_all_waiters(shutdown=True)
+        try:
+            self.wave_manager.shutdown()
+        except Exception:
+            pass
         try:
             self.cancel_browser_account_login()
         except Exception:
@@ -2138,6 +2191,219 @@ class CodexAppServerClient:
         except RuntimeError:
             return False
 
+    def route_task(
+        self,
+        *,
+        task_summary: str = "",
+        session_key: str | None = None,
+        cwd: str | None = None,
+        profile_hint: str | None = None,
+        target_paths: list[str] | None = None,
+        estimated_files: int = 0,
+        estimated_lines: int = 0,
+        subtask_count: int = 1,
+        risk_level: str = "low",
+        risk_signals: list[str] | None = None,
+        needs_agy_capabilities: list[str] | None = None,
+        needs_codex_capabilities: list[str] | None = None,
+        explicit_pattern: str | None = None,
+        explicit_codex_direct: bool = False,
+    ) -> dict[str, Any]:
+        """Deterministic v3 router (zero codex.exe startup, <5ms) with live quota elasticity and playbook feedback."""
+        prefs = self.get_prefs(session_key=session_key)
+        cached_quota = self.get_cached_rate_limits()
+        codex_5h = None
+        codex_weekly = None
+        if isinstance(cached_quota, dict) and cached_quota.get("available"):
+            p = cached_quota.get("primary") or {}
+            s = cached_quota.get("secondary") or {}
+            if isinstance(p, dict):
+                codex_5h = p.get("remaining_percent")
+            if isinstance(s, dict):
+                codex_weekly = s.get("remaining_percent")
+        agy_advice = self._agy_offload_advice()
+        agy_5h = agy_advice.get("geminiFiveHourPct") if isinstance(agy_advice, dict) else None
+
+        # Pre-resolve profile so closed-loop playbook hints target the exact profile.
+        effective_default_profile = prefs.get("default_profile") or "auto"
+        if effective_default_profile == "auto" and cwd:
+            try:
+                stored_pb = self.playbook_store.get_playbook(cwd)
+                if stored_pb.get("preferred_profile") and not profile_hint:
+                    effective_default_profile = stored_pb["preferred_profile"]
+            except ValueError:
+                pass
+        prelim_profile, _ = self.profile_store.resolve_profile(
+            task_summary=task_summary,
+            profile_hint=profile_hint,
+            default_profile=effective_default_profile,
+            target_paths=target_paths,
+            cwd=cwd,
+        )
+        recent_records = self.telemetry.read_recent_records(limit=400)
+        playbook_hints = self.playbook_store.compute_closed_loop_hints(
+            cwd=cwd,
+            profile_id=prelim_profile["id"],
+            telemetry_records=recent_records,
+        )
+        result = decide_route(
+            task_summary=task_summary,
+            codex_enabled=bool(prefs["codex_enabled"]),
+            profile_hint=profile_hint,
+            default_profile=effective_default_profile,
+            execution_bias=prefs["execution_bias"],
+            autonomy_level=prefs["default_autonomy"],
+            mode=prefs["mode"],
+            manual_effort=prefs.get("manual_reasoning_effort"),
+            auto_effort_by_stage=prefs.get("auto_effort_by_stage"),
+            quota_elasticity=prefs.get("quota_elasticity"),
+            target_paths=target_paths,
+            estimated_files=estimated_files,
+            estimated_lines=estimated_lines,
+            subtask_count=subtask_count,
+            risk_level=risk_level,
+            risk_signals=risk_signals,
+            needs_agy_capabilities=needs_agy_capabilities,
+            needs_codex_capabilities=needs_codex_capabilities,
+            explicit_pattern=explicit_pattern,
+            explicit_codex_direct=explicit_codex_direct,
+            codex_5h_remaining=codex_5h,
+            codex_weekly_remaining=codex_weekly,
+            agy_5h_remaining=agy_5h,
+            playbook_hints=playbook_hints,
+            cwd=cwd,
+            profile_store=self.profile_store,
+        )
+        result["session_key"] = prefs["session_key"]
+        result["primary_model"] = prefs["primary_model"]
+        result["quota_snapshot"] = {
+            "codex_5h_remaining": codex_5h,
+            "codex_weekly_remaining": codex_weekly,
+            "agy_5h_remaining": agy_5h,
+        }
+        return result
+
+    def list_profiles(self, *, cwd: str | None = None) -> dict[str, Any]:
+        profiles = self.profile_store.list_profiles(cwd=cwd)
+        return {
+            "profiles": profiles,
+            "builtin_count": sum(1 for p in profiles if p.get("builtin")),
+            "custom_count": sum(1 for p in profiles if not p.get("builtin")),
+            "profiles_dir": str(self.profile_store.user_dir),
+        }
+
+    def save_custom_profile(self, profile: dict[str, Any]) -> dict[str, Any]:
+        saved = self.profile_store.save_profile(profile)
+        return {"ok": True, "profile": saved, **self.list_profiles()}
+
+    def delete_custom_profile(self, profile_id: str) -> dict[str, Any]:
+        res = self.profile_store.delete_profile(profile_id)
+        return {"ok": True, **res, **self.list_profiles()}
+
+    def get_playbook_overview(self, *, cwd: str | None = None, profile_id: str | None = None) -> dict[str, Any]:
+        snap = self.telemetry.get_snapshot(limit=50)
+        recent = self.telemetry.read_recent_records(limit=400)
+        active_pb = self.playbook_store.get_playbook(cwd) if cwd else None
+        hints = (
+            self.playbook_store.compute_closed_loop_hints(
+                cwd=cwd,
+                profile_id=profile_id or (active_pb or {}).get("preferred_profile") or "software_engineering",
+                telemetry_records=recent,
+            )
+            if (cwd or profile_id)
+            else None
+        )
+        return {
+            "playbook": active_pb,
+            "playbooks": self.playbook_store.list_playbooks(),
+            "closed_loop_hints": hints,
+            "quality_summary": snap["stats"].get("quality_summary"),
+            "by_profile": snap["stats"].get("by_profile"),
+        }
+
+    def update_playbook(
+        self,
+        *,
+        cwd: str,
+        preferred_profile: str | None = ...,  # type: ignore[assignment]
+        conventions: list[str] | None = None,
+        known_pitfalls: list[str] | None = None,
+        effort_floor_by_profile: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        updated = self.playbook_store.update_playbook(
+            cwd,
+            preferred_profile=preferred_profile,
+            conventions=conventions,
+            known_pitfalls=known_pitfalls,
+            effort_floor_by_profile=effort_floor_by_profile,
+        )
+        return {"ok": True, "playbook": updated, **self.get_playbook_overview(cwd=cwd)}
+
+    def build_decision_card(
+        self,
+        *,
+        goal: str,
+        profile_id: str = "general_auto",
+        consensus_points: list[str] | None = None,
+        forks: list[dict[str, Any]] | None = None,
+        ambiguity_questions: list[dict[str, Any] | str] | None = None,
+        cross_exam_result: dict[str, Any] | None = None,
+        session_key: str | None = None,
+    ) -> dict[str, Any]:
+        card = _build_decision_card(
+            goal=goal,
+            profile_id=profile_id,
+            consensus_points=consensus_points,
+            forks=forks,
+            ambiguity_questions=ambiguity_questions,
+            cross_exam_result=cross_exam_result,
+        )
+        card["session_key"] = session_key
+        return card
+
+    def dispatch_wave(
+        self,
+        *,
+        cwd: str,
+        contract_lock: str,
+        subtasks: list[dict[str, Any]],
+        context_pack: dict[str, Any] | None = None,
+        profile_id: str | None = None,
+        session_key: str | None = None,
+        failure_policy: str = "best_effort",
+        max_parallel: int = 3,
+        allow_high_cost_model: bool = False,
+        timeout_sec: float | None = None,
+    ) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
+        self._ensure_codex_enabled(prefs, session_key, stage="execute")
+        if not os.path.isdir(cwd):
+            raise ValueError(f"Working directory does not exist: {cwd}")
+        return self.wave_manager.dispatch_wave(
+            start_task_fn=self.start_task,
+            task_status_fn=self.task_status,
+            cancel_task_fn=self.cancel_task,
+            cwd=cwd,
+            contract_lock=contract_lock,
+            subtasks=subtasks,
+            context_pack=context_pack,
+            profile_id=profile_id,
+            session_key=prefs["session_key"],
+            failure_policy=failure_policy,
+            max_parallel=max_parallel,
+            allow_high_cost_model=allow_high_cost_model,
+            timeout_sec=timeout_sec,
+        )
+
+    def wave_status(
+        self,
+        *,
+        wave_id: str,
+        wait_sec: float = 0.0,
+        cancel: bool = False,
+    ) -> dict[str, Any]:
+        return self.wave_manager.get_status(wave_id, wait_sec=wait_sec, cancel=cancel)
+
     def ask(
         self,
         *,
@@ -2150,20 +2416,52 @@ class CodexAppServerClient:
         timeout_sec: float | None = None,
         session_key: str | None = None,
         blind_plan: bool = False,
+        mode: str | None = None,
         user_request: str | None = None,
         context_paths: list[str] | None = None,
         constraints: list[str] | None = None,
+        context_pack: dict[str, Any] | None = None,
+        profile_id: str | None = None,
+        dispute_points: list[dict[str, Any]] | None = None,
+        consensus_summary: str | None = None,
     ) -> dict[str, Any]:
-        if blind_plan:
+        effective_mode = (mode or ("blind_plan" if blind_plan else "normal")).strip().lower()
+        if effective_mode not in {"normal", "blind_plan", "cross_exam"}:
+            raise ValueError("Parameter 'mode' must be one of 'normal', 'blind_plan', 'cross_exam'.")
+        if blind_plan and effective_mode == "cross_exam":
+            raise ValueError("Cannot combine blind_plan=True with mode='cross_exam'.")
+        is_blind = effective_mode == "blind_plan" or blind_plan
+        is_cross_exam = effective_mode == "cross_exam"
+        profile = self.profile_store.get_profile(profile_id, cwd=cwd) if profile_id else None
+        dispute_count = 0
+
+        if is_blind:
             if cwd is None and context_paths:
                 cwd = os.getcwd()
             prompt, source = validate_and_build_blind_plan_prompt(
                 prompt=prompt, thread_id=thread_id, user_request=user_request, context_paths=context_paths,
-                constraints=constraints, session_key=session_key, cwd=cwd,
+                constraints=constraints, context_pack=context_pack, profile=profile,
+                session_key=session_key, cwd=cwd,
             )
             thread_id = None
-        elif not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("Parameter 'prompt' must be a non-empty string.")
+        elif is_cross_exam:
+            if cwd is None and context_paths:
+                cwd = os.getcwd()
+            prompt, dispute_count = validate_and_build_cross_exam_prompt(
+                dispute_points=dispute_points,
+                consensus_summary=consensus_summary,
+                context_pack=context_pack,
+                context_paths=context_paths,
+                profile=profile,
+                cwd=cwd,
+            )
+        else:
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise ValueError("Parameter 'prompt' must be a non-empty string.")
+            validated_pack = validate_context_pack(context_pack, blind_mode=False)
+            if validated_pack is not None:
+                prompt = prompt.rstrip() + format_context_pack_block(validated_pack)
+
         prefs = self.get_prefs(session_key=session_key)
         self._ensure_codex_enabled(prefs, session_key, stage="plan")
         if thread_id:
@@ -2193,6 +2491,8 @@ class CodexAppServerClient:
             cwd=target_cwd,
             prompt=prompt,
             thread_id=thread_id,
+            profile_id=profile["id"] if profile else profile_id,
+            autonomy_level=prefs.get("default_autonomy"),
         )
         t0 = time.monotonic()
 
@@ -2219,10 +2519,17 @@ class CodexAppServerClient:
                     before_turn=lambda: self._check_job_enabled(session_key),
                     session_key=session_key, stage="plan",
                 )
-            if blind_plan:
+            if is_blind:
                 res["blind_plan"] = {
                     "enforced": True, "source": source, "fresh_thread": True,
                     "context_paths_count": len(context_paths or []),
+                    "has_context_pack": context_pack is not None,
+                }
+            elif is_cross_exam:
+                parsed_ce = parse_cross_exam_response(res.get("text", ""))
+                res["cross_exam"] = {
+                    **parsed_ce,
+                    "dispute_count": dispute_count,
                 }
             quota_warning = self._build_quota_warning()
             if quota_warning:
@@ -2238,6 +2545,7 @@ class CodexAppServerClient:
                 duration_ms=res.get("duration_ms", 0),
                 token_usage=res.get("token_usage"),
                 summary_preview=res.get("text", ""),
+                profile_id=profile["id"] if profile else profile_id,
             )
             return res
         except Exception as exc:
@@ -2267,6 +2575,9 @@ class CodexAppServerClient:
         timeout_sec: float | None = None,
         session_key: str | None = None,
         execution_track: str | None = None,
+        context_pack: dict[str, Any] | None = None,
+        profile_id: str | None = None,
+        wave_id: str | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
@@ -2286,6 +2597,7 @@ class CodexAppServerClient:
             validate_direct_scope(cwd, allowed_paths)
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
+        validated_pack = validate_context_pack(context_pack, blind_mode=False)
         if thread_id:
             self._hold_job_thread(thread_id)
             self._admit_job(prefs)
@@ -2295,7 +2607,8 @@ class CodexAppServerClient:
             model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
         )
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
-        effective_prompt = self._augment_scoped_prompt(prompt, allowed_paths, forbidden_paths)
+        prompt_with_pack = prompt.rstrip() + format_context_pack_block(validated_pack) if validated_pack else prompt
+        effective_prompt = self._augment_scoped_prompt(prompt_with_pack, allowed_paths, forbidden_paths)
 
         defaults = read_codex_defaults(self._active_codex_home_path())
         call_id = self.telemetry.start_call(
@@ -2309,6 +2622,9 @@ class CodexAppServerClient:
             thread_id=thread_id,
             job_id=_job_id or (self._current_job() or {}).get("job_id"),
             execution_track=execution_track,
+            profile_id=profile_id,
+            wave_id=wave_id,
+            autonomy_level=prefs.get("default_autonomy"),
         )
         t0 = time.monotonic()
 
@@ -2425,6 +2741,9 @@ class CodexAppServerClient:
         timeout_sec: float | None = None,
         session_key: str | None = None,
         execution_track: str | None = None,
+        context_pack: dict[str, Any] | None = None,
+        profile_id: str | None = None,
+        wave_id: str | None = None,
         _resume_claim: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
@@ -2436,6 +2755,7 @@ class CodexAppServerClient:
                 "model": model, "reasoning_effort": reasoning_effort,
                 "allow_high_cost_model": allow_high_cost_model, "timeout_sec": timeout_sec,
                 "session_key": session_key, "execution_track": execution_track,
+                "profile_id": profile_id, "wave_id": wave_id,
             },
         }
         waiting_for_rotation = False
@@ -2501,6 +2821,9 @@ class CodexAppServerClient:
                 timeout_sec=effective_timeout,
                 session_key=session_key,
                 execution_track=execution_track,
+                context_pack=context_pack,
+                profile_id=profile_id,
+                wave_id=wave_id,
                 _telemetry_tool="codex_start_task",
                 _job_id=job.job_id,
                 _execution_options=(guarded_model, reasoning_effort),
@@ -2541,14 +2864,34 @@ class CodexAppServerClient:
         review_round: int = 1,
         timeout_sec: float | None = None,
         session_key: str | None = None,
+        review_mode: str = "code_diff",
+        profile_id: str | None = None,
+        reviewer_role: str | None = None,
+        evidence: dict[str, Any] | None = None,
+        artifact_paths: list[str] | None = None,
+        artifact_text: str | None = None,
+        producer_model: str | None = None,
     ) -> dict[str, Any]:
-        """Run an isolated read-only final review in a brand-new thread against acceptance criteria."""
+        """Run an isolated read-only evidence-backed review (code_diff or non-git artifact_rubric)."""
         prefs = self.get_prefs(session_key=session_key)
         self._ensure_codex_enabled(prefs, session_key, stage="review")
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
         if review_round < 1 or review_round > 2:
             raise ValueError("review_round must be 1 or 2 (max 2 review rounds; escalate to user/Planner if still failing).")
+        if review_mode not in ("code_diff", "artifact_rubric"):
+            raise ValueError("review_mode must be 'code_diff' or 'artifact_rubric'.")
+        if reviewer_role is not None and reviewer_role not in REVIEWER_ROLES:
+            raise ValueError(f"reviewer_role must be one of {', '.join(REVIEWER_ROLES)}.")
+        if evidence is not None and not isinstance(evidence, dict):
+            raise ValueError("evidence must be a JSON object.")
+
+        profile = self.profile_store.get_profile(profile_id, cwd=cwd) if profile_id else None
+        effective_profile_id = profile["id"] if profile else (profile_id or "software_engineering")
+        ver_cfg = (profile or {}).get("verification") or {}
+        effective_role = reviewer_role or ver_cfg.get("reviewer_role") or "skeptic"
+        rubric_items = list(ver_cfg.get("blocker_rubric") or [])
+
         guarded_model, reasoning_effort = self._resolve_execution_options(
             model,
             reasoning_effort,
@@ -2558,36 +2901,84 @@ class CodexAppServerClient:
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
-        context = collect_review_context(cwd, base_ref=base_ref, paths=paths)
-        status_block = "\n".join(context["status_lines"]) or "(working tree clean or non-git directory)"
-        untracked_sections: list[str] = []
-        for item in context["untracked_files"]:
-            untracked_sections.append(f"### Untracked: {item['path']}\n```\n{item['preview']}\n```")
-        untracked_block = "\n\n".join(untracked_sections) if untracked_sections else "(none)"
+        evidence_block = (
+            json.dumps(evidence, ensure_ascii=False, indent=2)[:8000]
+            if isinstance(evidence, dict) and evidence
+            else "(none provided — call out missing verification evidence if critical)"
+        )
+        rubric_block = (
+            "\n".join(f"- {item}" for item in rubric_items)
+            if rubric_items
+            else "- 会导致算错钱、丢数据、越权、破坏约定接口、发错消息、功能明显未满足验收标准或引发发布事故"
+        )
+        role_desc = {
+            "skeptic": "独立只读终审专家（持怀疑态度，用事实和触发条件说话）",
+            "security_redteam": "红队安全审计专家（优先寻找越权、注入、路径逃逸、fail-open 与敏感泄露）",
+            "peer_reviewer": "顶会/专业领域审稿人（Reviewer #2，严格核验逻辑闭环、声明与证据一致性、引用与实验设计）",
+            "verifier_test_author": "对抗测试与验证专家（核验根因消除、边界反例、并发竞态与可复现回归证据）",
+            "architecture_critic": "系统架构评审专家（核验模块边界、接口契约演进、耦合风险与不可逆决策）",
+        }.get(effective_role, "独立只读终审专家")
+
+        if review_mode == "artifact_rubric":
+            art_ctx = collect_artifact_context(
+                cwd, artifact_paths=artifact_paths or paths, artifact_text=artifact_text,
+            )
+            artifact_sections = [
+                f"### Artifact: {item['path']}\n```\n{item['preview']}\n```"
+                for item in art_ctx["artifacts"]
+            ]
+            if art_ctx["inline_text"]:
+                artifact_sections.append(f"### Inline Artifact\n```\n{art_ctx['inline_text']}\n```")
+            subject_block = "\n\n".join(artifact_sections) if artifact_sections else "(no artifact content supplied)"
+            context = {
+                "is_git_repo": False,
+                "status_lines": [item["path"] for item in art_ctx["artifacts"]],
+                "untracked_files": [],
+                "truncated": art_ctx["truncated"],
+                "diff_budget_meta": None,
+            }
+            subject_section = f"## 审查产物（artifact_rubric）\n{subject_block}\n"
+        else:
+            context = collect_review_context(cwd, base_ref=base_ref, paths=paths)
+            status_block = "\n".join(context["status_lines"]) or "(working tree clean or non-git directory)"
+            untracked_sections: list[str] = []
+            for item in context["untracked_files"]:
+                untracked_sections.append(f"### Untracked: {item['path']}\n```\n{item['preview']}\n```")
+            untracked_block = "\n\n".join(untracked_sections) if untracked_sections else "(none)"
+            subject_section = (
+                f"## 审查范围（paths）\n{', '.join(paths) if paths else '全量工作区改动'}\n\n"
+                f"## Git Status\n{status_block}\n\n"
+                f"## Git Diff Stat\n{context['diff_stat'] or '(empty)'}\n\n"
+                f"## Git Diff\n```diff\n{context['diff_text'] or '(empty)'}\n```\n\n"
+                f"## 未跟踪新文件预览\n{untracked_block}\n"
+            )
 
         review_prompt = (
-            "你是独立只读终审专家（只看不改，严禁修改任何文件）。\n"
-            f"当前为第 {review_round}/2 轮终审。请对照下方验收标准，逐条审查本次全部改动（包括 git diff 与未跟踪的新文件），"
-            "必要时可在只读模式下检查相关源码文件以确认事实。\n\n"
+            f"你是{role_desc}（只看不改，严禁修改任何文件；领域画像：`{effective_profile_id}`，角色：`{effective_role}`）。\n"
+            f"当前为第 {review_round}/2 轮终审。请对照下方验收标准、领域阻断标准与执行实证，逐条审查提交产物，"
+            "必要时可在只读模式下检查相关源码或文件以确认事实。\n\n"
             "问题严格分为两级：\n"
-            "1. blockers（【挡上线】）：会导致算错钱、丢数据、越权、破坏约定接口、发错消息、功能明显未满足验收标准或引发发布事故，且必须讲清触发条件与具体文件位置。\n"
+            "1. blockers（【挡上线】）：满足下方领域阻断标准或明显未满足验收标准，必须讲清触发条件与具体位置。\n"
             "2. suggestions（【建议】）：代码风格、可维护性或锦上添花的优化项，不挡上线。\n\n"
             "请务必输出一个合法 JSON 代码块（```json ... ```），结构严格如下：\n"
             "{\n"
             '  "verdict": "pass" | "fail",\n'
             '  "summary": "一句话中文结论",\n'
             '  "blockers": [{"title": "...", "file": "...", "trigger": "...", "detail": "..."}],\n'
-            '  "suggestions": [{"title": "...", "file": "...", "detail": "..."}]\n'
+            '  "suggestions": [{"title": "...", "file": "...", "detail": "..."}],\n'
+            '  "blocker_categories": ["contract_break" | "logic_bug" | "edge_case" | "security" | "missing_evidence" | "claim_mismatch"],\n'
+            '  "missing_evidence": ["缺失的关键实证项（如有）"]\n'
             "}\n"
             "规则：只要 blockers 非空，verdict 必须为 \"fail\"；若无 blockers，verdict 必须为 \"pass\"。\n\n"
             f"## 验收标准\n{acceptance_criteria.strip()}\n\n"
-            f"## 审查范围（paths）\n{', '.join(paths) if paths else '全量工作区改动'}\n\n"
-            f"## Git Status\n{status_block}\n\n"
-            f"## Git Diff Stat\n{context['diff_stat'] or '(empty)'}\n\n"
-            f"## Git Diff\n```diff\n{context['diff_text'] or '(empty)'}\n```\n\n"
-            f"## 未跟踪新文件预览\n{untracked_block}\n"
+            f"## 领域阻断标准（Blocker Rubric）\n{rubric_block}\n\n"
+            f"## 执行与实证证据（Evidence Packet）\n```json\n{evidence_block}\n```\n\n"
+            f"{subject_section}"
         )
 
+        cross_model_verified = bool(
+            isinstance(producer_model, str) and producer_model.strip() and producer_model.strip().lower() != "codex"
+        )
         defaults = read_codex_defaults(self._active_codex_home_path())
         call_id = self.telemetry.start_call(
             tool="codex_review",
@@ -2596,8 +2987,11 @@ class CodexAppServerClient:
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
             sandbox="read-only",
             cwd=cwd,
-            prompt=f"[Review round {review_round}/2] {acceptance_criteria}",
+            prompt=f"[Review round {review_round}/2 | {effective_profile_id} | {review_mode}] {acceptance_criteria}",
             thread_id=None,
+            profile_id=effective_profile_id,
+            autonomy_level=prefs.get("default_autonomy"),
+            review_round=review_round,
         )
         t0 = time.monotonic()
 
@@ -2629,16 +3023,25 @@ class CodexAppServerClient:
                     "verdict": parsed["verdict"],
                     "blockers": parsed["blockers"],
                     "suggestions": parsed["suggestions"],
+                    "blocker_categories": parsed.get("blocker_categories", []),
+                    "missing_evidence": parsed.get("missing_evidence", []),
                     "review_summary": parsed["summary"],
                     "structured_review": parsed["structured"],
                     "review_round": review_round,
                     "max_rounds": 2,
+                    "review_mode": review_mode,
+                    "profile_id": effective_profile_id,
+                    "reviewer_role": effective_role,
+                    "has_evidence": bool(evidence),
+                    "cross_model_verified": cross_model_verified,
                     "is_git_repo": context["is_git_repo"],
                     "reviewed_status_count": len(context["status_lines"]),
                     "untracked_files_count": len(context["untracked_files"]),
                     "context_truncated": context["truncated"],
                 }
             )
+            if context.get("diff_budget_meta") is not None:
+                res["diff_budget_meta"] = context["diff_budget_meta"]
             quota_warning = self._build_quota_warning()
             if quota_warning:
                 res["quota_warning"] = quota_warning
@@ -2653,6 +3056,12 @@ class CodexAppServerClient:
                 duration_ms=res.get("duration_ms", 0),
                 token_usage=res.get("token_usage"),
                 summary_preview=f"[{parsed['verdict'].upper()}] {parsed['summary'] or res.get('text', '')}",
+                profile_id=effective_profile_id,
+                review_verdict=parsed["verdict"],
+                blocker_count=len(parsed["blockers"]),
+                blocker_categories=parsed.get("blocker_categories", []),
+                review_round=review_round,
+                cross_model_verified=cross_model_verified,
             )
             return res
         except Exception as exc:
@@ -3481,6 +3890,9 @@ class CodexAppServerClient:
             if isinstance(key := entry.get("session_key"), str) and key
         }
         snap["session_titles"] = resolve_session_titles(session_keys)
+        snap["active_waves"] = self.wave_manager.list_active_waves(
+            session_key=session_key, session_only=session_only,
+        )
         self._project_quota_decisions_onto_history(
             snap.get("history") or [],
             session_key=session_key if session_only else None,
@@ -4150,7 +4562,44 @@ class CodexAppServerClient:
                 active_jobs=self.has_active_codex_work(),
             )
         status["pending_login"] = self.get_pending_login_status()
+        status["warmup"] = self.get_warmup_status(prefs=prefs)
         return status
+
+    def get_warmup_status(self, *, prefs: dict[str, Any] | None = None) -> dict[str, Any]:
+        cur = prefs if prefs is not None else self.get_prefs()
+        return self.warmup_manager.get_status(
+            config=cur.get("daily_warmup"),
+            configured_accounts=cur.get("codex_accounts"),
+        )
+
+    def configure_daily_warmup(self, config: dict[str, Any]) -> dict[str, Any]:
+        normalized = normalize_daily_warmup_config(config, strict=True)
+        prefs = self.set_prefs({"daily_warmup": normalized})
+        return {
+            "ok": True,
+            "warmup": self.get_warmup_status(prefs=prefs),
+            "pool": self.get_accounts_status(),
+        }
+
+    def run_warmup_now(
+        self,
+        *,
+        account_ids: list[str] | None = None,
+        slot: str | None = None,
+    ) -> dict[str, Any]:
+        prefs = self.get_prefs()
+        run_res = self.warmup_manager.run_warmup(
+            slot=slot,
+            manual=True,
+            account_ids=account_ids,
+            config_override=prefs.get("daily_warmup"),
+            configured_accounts=prefs.get("codex_accounts"),
+        )
+        return {
+            **run_res,
+            "warmup": self.get_warmup_status(prefs=prefs),
+            "pool": self.get_accounts_status(),
+        }
 
     def import_account(
         self,

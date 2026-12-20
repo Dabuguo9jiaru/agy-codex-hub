@@ -14,8 +14,8 @@ from codex_mcp.doctor import collect_config_warnings
 
 
 CORE_TOOLS = [
-    "codex-list-models", "codex-ask", "codex-run-task", "codex-start-task",
-    "codex-review", "codex-task-status", "agy-codex-open-status",
+    "codex-route", "codex-list-models", "codex-ask", "codex-run-task", "codex-start-task",
+    "codex-dispatch-wave", "codex-wave-status", "codex-review", "codex-task-status", "agy-codex-open-status",
 ]
 SECRET = "private-test-token"
 

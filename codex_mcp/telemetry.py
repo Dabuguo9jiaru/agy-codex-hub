@@ -61,6 +61,11 @@ class TelemetryStore:
         job_id: str | None = None,
         session_key: str | None = None,
         execution_track: str | None = None,
+        profile_id: str | None = None,
+        collaboration_pattern: str | None = None,
+        autonomy_level: str | None = None,
+        wave_id: str | None = None,
+        review_round: int | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -72,6 +77,11 @@ class TelemetryStore:
             "tool": tool,
             "execution_track": execution_track,
             "track_reasons": None,
+            "profile_id": profile_id,
+            "collaboration_pattern": collaboration_pattern,
+            "autonomy_level": autonomy_level,
+            "wave_id": wave_id,
+            "review_round": review_round,
             "status": "running",
             "timestamp": now_dt.isoformat(timespec="seconds"),
             "started_mono": now,
@@ -144,6 +154,15 @@ class TelemetryStore:
         wrapup_owner: str | None = None,
         resets_at: int | None = None,
         resets_at_iso: str | None = None,
+        profile_id: str | None = None,
+        collaboration_pattern: str | None = None,
+        autonomy_level: str | None = None,
+        wave_id: str | None = None,
+        review_verdict: str | None = None,
+        blocker_count: int | None = None,
+        blocker_categories: list[str] | None = None,
+        review_round: int | None = None,
+        cross_model_verified: bool | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -173,6 +192,29 @@ class TelemetryStore:
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": error,
             }
+            eff_profile = profile_id or active.get("profile_id")
+            if eff_profile:
+                record["profile_id"] = eff_profile
+            eff_pattern = collaboration_pattern or active.get("collaboration_pattern")
+            if eff_pattern:
+                record["collaboration_pattern"] = eff_pattern
+            eff_autonomy = autonomy_level or active.get("autonomy_level")
+            if eff_autonomy:
+                record["autonomy_level"] = eff_autonomy
+            eff_wave = wave_id or active.get("wave_id")
+            if eff_wave:
+                record["wave_id"] = eff_wave
+            if review_verdict:
+                record["review_verdict"] = review_verdict
+            if isinstance(blocker_count, int):
+                record["blocker_count"] = blocker_count
+            if blocker_categories:
+                record["blocker_categories"] = list(blocker_categories)
+            eff_round = review_round if review_round is not None else active.get("review_round")
+            if isinstance(eff_round, int):
+                record["review_round"] = eff_round
+            if isinstance(cross_model_verified, bool):
+                record["cross_model_verified"] = cross_model_verified
             if wrapup_summary:
                 record["wrapup_summary"] = wrapup_summary[:1200]
             if wrapup_owner:
@@ -298,6 +340,11 @@ class TelemetryStore:
             self._line_count = None
             logging.warning("Could not append or trim telemetry: %s", exc)
 
+    def read_recent_records(self, limit: int = 500) -> list[dict[str, Any]]:
+        with self._lock:
+            records = self._read_records_locked()
+        return list(records[-max(1, limit):])
+
     def _read_records_locked(self) -> list[dict[str, Any]]:
         try:
             info = self.path.stat()
@@ -373,6 +420,14 @@ class TelemetryStore:
         output_tokens = 0
         reasoning_output_tokens = 0
         model_buckets: dict[str, dict[str, Any]] = {}
+        profile_buckets: dict[str, dict[str, Any]] = {}
+        blocker_cat_counts: dict[str, int] = {}
+        total_reviews = 0
+        round1_reviews = 0
+        round1_passes = 0
+        total_blockers = 0
+        cross_model_reviews = 0
+        wave_calls = 0
         durations: list[int] = []
 
         for rec in records:
@@ -426,9 +481,75 @@ class TelemetryStore:
             eff = rec.get("reasoning_effort") or "unknown"
             bucket["efforts"][eff] = bucket["efforts"].get(eff, 0) + 1
 
+            if rec.get("wave_id"):
+                wave_calls += 1
+            pid = rec.get("profile_id") or "unclassified"
+            pb = profile_buckets.setdefault(
+                pid,
+                {
+                    "profile_id": pid,
+                    "calls": 0,
+                    "completed": 0,
+                    "failed": 0,
+                    "reviews": 0,
+                    "round1_reviews": 0,
+                    "round1_passes": 0,
+                    "total_blockers": 0,
+                    "total_tokens": 0,
+                },
+            )
+            pb["calls"] += 1
+            if completed:
+                pb["completed"] += 1
+            elif is_hard_failed:
+                pb["failed"] += 1
+            pb["total_tokens"] += t_tok
+
+            if rec.get("tool") == "codex_review" and completed:
+                total_reviews += 1
+                pb["reviews"] += 1
+                b_cnt = int(rec.get("blocker_count") or 0)
+                total_blockers += b_cnt
+                pb["total_blockers"] += b_cnt
+                if int(rec.get("review_round") or 1) == 1:
+                    round1_reviews += 1
+                    pb["round1_reviews"] += 1
+                    if rec.get("review_verdict") == "pass":
+                        round1_passes += 1
+                        pb["round1_passes"] += 1
+                if rec.get("cross_model_verified") is True:
+                    cross_model_reviews += 1
+                for cat in rec.get("blocker_categories") or []:
+                    if isinstance(cat, str) and cat.strip():
+                        key = cat.strip()
+                        blocker_cat_counts[key] = blocker_cat_counts.get(key, 0) + 1
+
         by_model = sorted(model_buckets.values(), key=lambda b: (b["calls"], b["total_tokens"]), reverse=True)
         for b in by_model:
             b["avg_duration_ms"] = int(b["total_duration_ms"] / b["calls"]) if b["calls"] else 0
+
+        by_profile = sorted(profile_buckets.values(), key=lambda b: (b["calls"], b["total_tokens"]), reverse=True)
+        for pb in by_profile:
+            pb["first_pass_rate"] = (
+                round((pb["round1_passes"] / pb["round1_reviews"]) * 100, 1) if pb["round1_reviews"] else None
+            )
+
+        top_blocker_categories = [
+            {"category": cat, "count": cnt}
+            for cat, cnt in sorted(blocker_cat_counts.items(), key=lambda kv: (-kv[1], kv[0]))[:6]
+        ]
+        quality_summary = {
+            "total_reviews": total_reviews,
+            "round1_reviews": round1_reviews,
+            "round1_passes": round1_passes,
+            "first_pass_rate": round((round1_passes / round1_reviews) * 100, 1) if round1_reviews else None,
+            "total_blockers": total_blockers,
+            "avg_blockers_per_review": round(total_blockers / total_reviews, 2) if total_reviews else 0.0,
+            "cross_model_reviews": cross_model_reviews,
+            "cross_model_rate": round((cross_model_reviews / total_reviews) * 100, 1) if total_reviews else None,
+            "wave_calls": wave_calls,
+            "top_blocker_categories": top_blocker_categories,
+        }
 
         cache_hit_rate = round((cached_input_tokens / input_tokens) * 100, 1) if input_tokens > 0 else 0.0
         avg_duration_ms = int(total_duration_ms / total_calls) if total_calls else 0
@@ -452,6 +573,8 @@ class TelemetryStore:
                 "reasoning_output_tokens": reasoning_output_tokens,
                 "cache_hit_rate": cache_hit_rate,
                 "by_model": by_model,
+                "by_profile": by_profile,
+                "quality_summary": quality_summary,
             },
             "history": history,
             "defaults": defaults or {},

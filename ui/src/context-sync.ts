@@ -1,6 +1,13 @@
+export type ExecutionBiasLike = "capability_native" | "codex_heavy" | "agy_heavy";
+export type AutonomyLevelLike = "autopilot" | "checkpoint" | "copilot";
+export type QuotaElasticityLike = { enabled?: boolean; mode?: "balanced" | "conservative" | "aggressive" };
+
 export type ConfigSyncSnapshot = {
   codex_enabled: boolean;
-  delegation_strategy: "balanced" | "codex_first";
+  default_profile: string;
+  execution_bias: ExecutionBiasLike;
+  default_autonomy: AutonomyLevelLike;
+  quota_elasticity_key: string;
   orchestration_note: string;
 };
 
@@ -24,7 +31,10 @@ export type ContextSyncPrefsLike = {
   has_session_override?: boolean;
   codex_enabled: boolean;
   global_codex_enabled?: boolean;
-  delegation_strategy: "balanced" | "codex_first";
+  default_profile?: string;
+  execution_bias?: ExecutionBiasLike;
+  default_autonomy?: AutonomyLevelLike;
+  quota_elasticity?: QuotaElasticityLike;
   orchestration_note?: string;
 };
 
@@ -159,36 +169,50 @@ export function isCodexQuotaKnownUnavailable(input: CodexQuotaAvailabilityInput)
   return false;
 }
 
+function normBias(raw: unknown): ExecutionBiasLike {
+  if (raw === "codex_heavy") return "codex_heavy";
+  if (raw === "agy_heavy") return "agy_heavy";
+  return "capability_native";
+}
+
+function normAutonomy(raw: unknown): AutonomyLevelLike {
+  if (raw === "autopilot") return "autopilot";
+  if (raw === "copilot") return "copilot";
+  return "checkpoint";
+}
+
+function normProfile(raw: unknown): string {
+  const s = typeof raw === "string" ? raw.trim() : "";
+  return s || "auto";
+}
+
+function normElasticityKey(raw: QuotaElasticityLike | undefined): string {
+  const enabled = raw?.enabled !== false;
+  const mode = raw?.mode === "conservative" ? "conservative" : raw?.mode === "aggressive" ? "aggressive" : "balanced";
+  return `${enabled ? "on" : "off"}:${mode}`;
+}
+
 export function captureConfigSyncSnapshot(prefs: ContextSyncPrefsLike): ConfigSyncSnapshot {
   return {
     codex_enabled: Boolean(prefs.codex_enabled),
-    delegation_strategy: prefs.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
+    default_profile: normProfile(prefs.default_profile),
+    execution_bias: normBias(prefs.execution_bias),
+    default_autonomy: normAutonomy(prefs.default_autonomy),
+    quota_elasticity_key: normElasticityKey(prefs.quota_elasticity),
     orchestration_note: (prefs.orchestration_note || "").trim(),
   };
 }
 
-/**
- * Determines whether a sidebar-initiated config change on a permanently bound conversation
- * requires attaching a transient model-context pill so the model learns about it before
- * its next turn.
- *
- * - Any codex_enabled change relative to the conversation's synced baseline attaches a
- *   transient pill:
- *   - false -> true: notify the model that Codex was enabled.
- *   - true -> false: conversation previously joined/enabled Codex, so notify the model
- *     once that Codex was disabled (auto-cleared when acknowledged via agy-codex-open-status).
- *   - false -> true -> false (reverted before sending): matches baseline -> no pill.
- * - While Codex is ON, changing delegation strategy or orchestration note also attaches a
- *   transient pill that clears on the next tool call.
- */
 export function needsConfigSyncNotice(
   baseline: ConfigSyncSnapshot,
   current: ContextSyncPrefsLike,
 ): boolean {
   if (Boolean(current.codex_enabled) !== baseline.codex_enabled) return true;
   if (!current.codex_enabled) return false;
-  const currentStrategy = current.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
-  if (currentStrategy !== baseline.delegation_strategy) return true;
+  if (normProfile(current.default_profile) !== baseline.default_profile) return true;
+  if (normBias(current.execution_bias) !== baseline.execution_bias) return true;
+  if (normAutonomy(current.default_autonomy) !== baseline.default_autonomy) return true;
+  if (normElasticityKey(current.quota_elasticity) !== baseline.quota_elasticity_key) return true;
   if ((current.orchestration_note || "").trim() !== baseline.orchestration_note) return true;
   return false;
 }

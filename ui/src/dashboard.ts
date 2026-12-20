@@ -11,6 +11,7 @@ import {
   applyThemeFromContext,
   clampQuotaRaw,
   CODEX_MARK_SVG,
+  collectWarmupDraftFromDom,
   confirmDialog,
   copyWithFeedback,
   DEFAULT_REASONING_EFFORTS,
@@ -29,8 +30,15 @@ import {
   installInFlightToolQueue,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
+  loadScopedPendingRedeemKey,
+  nextSuggestedWarmupSlot,
+  normalizeWarmupDraft,
   shouldAutoRefreshQuota,
+  normalizeAutonomyLevel,
+  normalizeDefaultProfile,
+  normalizeExecutionBias,
   normalizeExhaustedBehavior,
+  normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
   normalizeTelemetrySnapshot,
   normalizeWrapupOwner,
@@ -52,6 +60,7 @@ import {
   renderTokenBreakdown,
   renderTokenVial,
   renderTrackBadge,
+  saveScopedPendingRedeemKey,
   SHIELD_SVG,
   shortCwd,
   showToast,
@@ -61,6 +70,8 @@ import {
   triggerButtonSpin,
   type AccountPoolPayload,
   type ConsumeResetCreditPayload,
+  type DailyWarmupConfig,
+  type DomainProfilePayload,
   type HealthPayload,
   type ModelListPayload,
   type QuotaPayload,
@@ -528,7 +539,10 @@ const DEFAULT_EFFORTS: string[] = [...DEFAULT_REASONING_EFFORTS];
 const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
-  delegation_strategy: "balanced",
+  default_profile: "auto",
+  execution_bias: "capability_native",
+  default_autonomy: "checkpoint",
+  quota_elasticity: { enabled: true, mode: "balanced" },
   mode: "auto",
   manual_model: "gpt-6.2-sol",
   manual_reasoning_effort: "medium",
@@ -561,23 +575,21 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   }),
 };
 
-function loadPendingRedeemKey(): string | null {
-  try {
-    const val = window.localStorage.getItem(REDEEM_KEY_STORAGE);
-    return val && val.trim() ? val.trim() : null;
-  } catch {
-    return null;
-  }
+function currentDashboardCodexAccountId(): string | null {
+  return (
+    (typeof quotaData?.account_id === "string" && quotaData.account_id.trim()) ||
+    accountPoolData?.active_account_id ||
+    null
+  );
 }
 
-function savePendingRedeemKey(key: string | null): void {
+function loadPendingRedeemKey(accountId?: string | null): string | null {
+  return loadScopedPendingRedeemKey(accountId ?? currentDashboardCodexAccountId());
+}
+
+function savePendingRedeemKey(key: string | null, accountId?: string | null): void {
   pendingRedeemKey = key;
-  try {
-    if (key) window.localStorage.setItem(REDEEM_KEY_STORAGE, key);
-    else window.localStorage.removeItem(REDEEM_KEY_STORAGE);
-  } catch {
-    // Ignore storage errors in sandboxed frames.
-  }
+  saveScopedPendingRedeemKey(key, accountId ?? confirmRedeemAccountId ?? currentDashboardCodexAccountId());
 }
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
@@ -585,7 +597,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
   const stg = src.auto_effort_by_stage;
   return {
     codex_enabled: Boolean(src.codex_enabled),
-    delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
+    default_profile: normalizeDefaultProfile(src.default_profile),
+    execution_bias: normalizeExecutionBias(src.execution_bias),
+    default_autonomy: normalizeAutonomyLevel(src.default_autonomy),
+    quota_elasticity: normalizeQuotaElasticity(src.quota_elasticity),
     mode: src.mode === "manual" ? "manual" : "auto",
     manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
     manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
@@ -645,6 +660,30 @@ let modelsData: ModelListPayload | null = null;
 let threadsData: ThreadListPayload | null = null;
 let systemLoaded = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
+let domainProfiles: DomainProfilePayload[] = [];
+let customProfileEditorOpen = false;
+let customProfileJsonDraft = JSON.stringify(
+  {
+    id: "custom_domain",
+    name: "Custom Domain",
+    name_zh: "自定义专业画像",
+    description: "Tailored dual-model collaboration profile.",
+    default_pattern: "spec_split_parallel",
+    risk_floor: "low",
+    match_signals: { keywords: ["custom"], file_patterns: [] },
+    capability_split: {
+      antigravity_owns: ["discovery_and_synthesis", "human_decision_gates"],
+      codex_owns: ["deep_logic", "adversarial_verification"],
+    },
+    verification: {
+      mode: "artifact_rubric",
+      reviewer_role: "skeptic",
+      blocker_rubric: ["Fails explicit acceptance criteria"],
+    },
+  },
+  null,
+  2,
+);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let confirmResetOpen = false;
 let confirmRedeemAccountId: string | null = null;
@@ -663,7 +702,14 @@ let accountPoolLoading = false;
 let accountBusy = false;
 let loginPollTimer: number | null = null;
 let lastNotifiedLoginTs: number | null = null;
-let pendingRedeemKey: string | null = loadPendingRedeemKey();
+let pendingRedeemKey: string | null = null;
+let warmupDraft: DailyWarmupConfig | null = null;
+let warmupSaving = false;
+let warmupRunning = false;
+let codexAutoDetailsOpen = false;
+let codexWarmupDetailsOpen = false;
+let dAutoCreditDetailsOpen = false;
+let dTiboDetailsOpen = false;
 let updateStatus: UpdateStatusPayload | null = null;
 let checkingUpdate = false;
 let applyingUpdate = false;
@@ -1233,6 +1279,12 @@ function getOrchSupportedEfforts(modelId?: string | null): string[] {
 function syncOrchDraftFromDom(): void {
   const host = document.getElementById("tab-orchestration");
   if (!host || host.hidden) return;
+  const profSel = document.getElementById("d-default-profile") as HTMLSelectElement | null;
+  if (profSel) draftPrefs.default_profile = normalizeDefaultProfile(profSel.value);
+  const elChk = document.getElementById("d-elastic-enabled") as HTMLInputElement | null;
+  if (elChk) draftPrefs.quota_elasticity = { ...normalizeQuotaElasticity(draftPrefs.quota_elasticity), enabled: elChk.checked };
+  const profJsonEl = document.getElementById("d-custom-profile-json") as HTMLTextAreaElement | null;
+  if (profJsonEl) customProfileJsonDraft = profJsonEl.value;
   if (draftPrefs.mode === "manual") {
     const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value;
     const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value;
@@ -1276,6 +1328,11 @@ function renderDashboardCodexAccounts(): void {
     activeQuota: quotaData,
     proactiveEarliestReset: prefsData.account_rotation_enabled !== false,
     bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
+    autoDetailsOpen: codexAutoDetailsOpen,
+    warmupDetailsOpen: codexWarmupDetailsOpen,
+    warmupDraft: warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup),
+    warmupSaving,
+    warmupRunning,
     error: accountPoolError,
     loading: accountPoolLoading,
   });
@@ -1285,7 +1342,12 @@ function isOrchLeftDirty(): boolean {
   if (!prefsLoaded) return false;
   if ((draftPrefs.codex_enabled !== false) !== (prefsData.codex_enabled !== false)) return true;
   if ((draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session")) return true;
-  if (draftPrefs.delegation_strategy !== prefsData.delegation_strategy) return true;
+  if (normalizeDefaultProfile(draftPrefs.default_profile) !== normalizeDefaultProfile(prefsData.default_profile)) return true;
+  if (normalizeExecutionBias(draftPrefs.execution_bias) !== normalizeExecutionBias(prefsData.execution_bias)) return true;
+  if (normalizeAutonomyLevel(draftPrefs.default_autonomy) !== normalizeAutonomyLevel(prefsData.default_autonomy)) return true;
+  const draftEl = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+  const savedEl = normalizeQuotaElasticity(prefsData.quota_elasticity);
+  if (draftEl.enabled !== savedEl.enabled || draftEl.mode !== savedEl.mode) return true;
   if ((draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback")) return true;
   const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
   const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
@@ -1392,12 +1454,20 @@ function renderOrchestration(): void {
         <input id="d-orch-note" class="orch-input" type="text" maxlength="200" placeholder="${escapeHtml(t("sbFieldOrchNotePh"))}" value="${escapeHtml(draftPrefs.orchestration_note)}" />
       </div>`;
 
-  const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const biasVal = normalizeExecutionBias(draftPrefs.execution_bias);
+  const savedBiasVal = normalizeExecutionBias(prefsData.execution_bias);
+  const autonomyVal = normalizeAutonomyLevel(draftPrefs.default_autonomy);
+  const savedAutonomyVal = normalizeAutonomyLevel(prefsData.default_autonomy);
+  const profileVal = normalizeDefaultProfile(draftPrefs.default_profile);
+  const savedProfileVal = normalizeDefaultProfile(prefsData.default_profile);
+  const elasticVal = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+  const savedElasticVal = normalizeQuotaElasticity(prefsData.quota_elasticity);
   const isEnabled = draftPrefs.codex_enabled !== false;
   const savedEnabled = prefsData.codex_enabled !== false;
   const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
-  const savedStratLabel =
-    prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
+  const biasLabelFor = (b: string): string =>
+    b === "codex_heavy" ? t("sbBiasCodexHeavy") : b === "agy_heavy" ? t("sbBiasAgyHeavy") : t("sbBiasNative");
+  const savedStratLabel = `${savedProfileVal} · ${biasLabelFor(savedBiasVal)}`;
   const savedReasoningLabel =
     prefsData.mode === "manual"
       ? t("sbStatusReasoningManual", {
@@ -1409,18 +1479,52 @@ function renderOrchestration(): void {
           efforts: `${prefsData.auto_effort_by_stage.plan}/${prefsData.auto_effort_by_stage.execute}/${prefsData.auto_effort_by_stage.review}`,
         });
   const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
-  const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
-  const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
-  const policyVer = draftPrefs.routing_policy?.policy_version || "v2";
-  const balancedRequireBackend = draftPrefs.routing_policy?.strategy_rules?.balanced?.require_backend !== false;
+  const maxFiles = draftPrefs.routing_policy?.simple_gate?.max_files ?? 2;
+  const maxLines = draftPrefs.routing_policy?.simple_gate?.max_changed_lines ?? 80;
+  const policyVer = draftPrefs.routing_policy?.policy_version || "v3";
   const trackGateText =
-    !isCodexFirst && balancedRequireBackend
-      ? t("trackPolicyBalancedGate")
-      : t("trackPolicyCodexFirstGate");
+    biasVal === "codex_heavy" ? t("trackPolicyCodexFirstGate") : t("trackPolicyBalancedGate");
   const enabledDirty = prefsLoaded && isEnabled !== savedEnabled;
   const viewDirty =
     prefsLoaded && (draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session");
-  const stratDirty = prefsLoaded && draftPrefs.delegation_strategy !== prefsData.delegation_strategy;
+  const stratDirty =
+    prefsLoaded &&
+    (profileVal !== savedProfileVal ||
+      biasVal !== savedBiasVal ||
+      autonomyVal !== savedAutonomyVal ||
+      elasticVal.enabled !== savedElasticVal.enabled ||
+      elasticVal.mode !== savedElasticVal.mode);
+  const biasDesc =
+    biasVal === "codex_heavy"
+      ? t("sbBiasCodexHeavyDesc")
+      : biasVal === "agy_heavy"
+        ? t("sbBiasAgyHeavyDesc")
+        : t("sbBiasNativeDesc");
+  const autonomyDesc =
+    autonomyVal === "autopilot"
+      ? t("sbAutonomyAutopilotDesc")
+      : autonomyVal === "copilot"
+        ? t("sbAutonomyCopilotDesc")
+        : t("sbAutonomyCheckpointDesc");
+  const profileChoices: { id: string; label: string }[] = [
+    { id: "auto", label: t("sbProfileAuto") },
+    ...(domainProfiles.length
+      ? domainProfiles.map((p) => ({ id: p.id, label: `${p.name_zh || p.name} (${p.id})${p.builtin ? "" : " ★"}` }))
+      : (draftPrefs.routing_policy?.builtin_profiles || [
+          "software_engineering",
+          "deep_debugging",
+          "research_writing",
+          "data_ai_automation",
+          "security_audit",
+          "general_auto",
+        ]).map((id) => ({ id, label: id }))),
+  ];
+  if (!profileChoices.some((c) => c.id === profileVal)) {
+    profileChoices.push({ id: profileVal, label: profileVal });
+  }
+  const profileOptsHtml = profileChoices
+    .map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === profileVal ? "selected" : ""}>${escapeHtml(c.label)}</option>`)
+    .join("");
   const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
   const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
   const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
@@ -1466,14 +1570,38 @@ function renderOrchestration(): void {
     </div>
     <div class="orch-toggle-cell is-full ${stratDirty ? "is-dirty" : ""}">
       <div class="orch-toggle-head">
-        <div class="orch-subhead">${escapeHtml(t("sbDelegationTitle"))}</div>
+        <div class="orch-subhead">${escapeHtml(t("sbProfileTitle"))}</div>
         ${stratDirty ? pendingTagHtml : ""}
       </div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-orch-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span></button>
-        <button type="button" class="orch-seg-btn ${isCodexFirst ? "is-active" : ""}" data-orch-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span></button>
+      <div class="orch-field" style="margin-bottom:6px;">
+        <select id="d-default-profile" class="orch-select mono">${profileOptsHtml}</select>
       </div>
-      <p class="orch-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</p>
+      <p class="orch-desc">${escapeHtml(t("sbProfileDesc"))}</p>
+      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbBiasTitle"))}</div>
+      <div class="orch-seg is-3col">
+        <button type="button" class="orch-seg-btn ${biasVal === "capability_native" ? "is-active" : ""}" data-orch-bias="capability_native">${activeMark(biasVal === "capability_native")}<span>${escapeHtml(t("sbBiasNative"))}</span></button>
+        <button type="button" class="orch-seg-btn ${biasVal === "codex_heavy" ? "is-active" : ""}" data-orch-bias="codex_heavy">${activeMark(biasVal === "codex_heavy")}<span>${escapeHtml(t("sbBiasCodexHeavy"))}</span></button>
+        <button type="button" class="orch-seg-btn ${biasVal === "agy_heavy" ? "is-active" : ""}" data-orch-bias="agy_heavy">${activeMark(biasVal === "agy_heavy")}<span>${escapeHtml(t("sbBiasAgyHeavy"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(biasDesc)}</p>
+      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbAutonomyTitle"))}</div>
+      <div class="orch-seg is-3col">
+        <button type="button" class="orch-seg-btn ${autonomyVal === "autopilot" ? "is-active" : ""}" data-orch-autonomy="autopilot">${activeMark(autonomyVal === "autopilot")}<span>${escapeHtml(t("sbAutonomyAutopilot"))}</span></button>
+        <button type="button" class="orch-seg-btn ${autonomyVal === "checkpoint" ? "is-active" : ""}" data-orch-autonomy="checkpoint">${activeMark(autonomyVal === "checkpoint")}<span>${escapeHtml(t("sbAutonomyCheckpoint"))}</span></button>
+        <button type="button" class="orch-seg-btn ${autonomyVal === "copilot" ? "is-active" : ""}" data-orch-autonomy="copilot">${activeMark(autonomyVal === "copilot")}<span>${escapeHtml(t("sbAutonomyCopilot"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(autonomyDesc)}</p>
+      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbElasticityTitle"))}</div>
+      <label class="orch-check" style="margin-bottom:4px;">
+        <input type="checkbox" id="d-elastic-enabled" ${elasticVal.enabled ? "checked" : ""} />
+        <span>${escapeHtml(t("sbElasticityEnable"))}</span>
+      </label>
+      <div class="orch-seg is-3col">
+        <button type="button" class="orch-seg-btn ${elasticVal.mode === "balanced" ? "is-active" : ""}" data-orch-elastic="balanced">${activeMark(elasticVal.mode === "balanced")}<span>${escapeHtml(t("sbElasticityBalanced"))}</span></button>
+        <button type="button" class="orch-seg-btn ${elasticVal.mode === "conservative" ? "is-active" : ""}" data-orch-elastic="conservative">${activeMark(elasticVal.mode === "conservative")}<span>${escapeHtml(t("sbElasticityConservative"))}</span></button>
+        <button type="button" class="orch-seg-btn ${elasticVal.mode === "aggressive" ? "is-active" : ""}" data-orch-elastic="aggressive">${activeMark(elasticVal.mode === "aggressive")}<span>${escapeHtml(t("sbElasticityAggressive"))}</span></button>
+      </div>
+      <p class="orch-desc">${escapeHtml(t("sbElasticityDesc"))}</p>
     </div>
     <div class="orch-toggle-cell is-full ${exhaustedDirty ? "is-dirty" : ""}">
       <div class="orch-toggle-head">
@@ -1522,6 +1650,51 @@ function renderOrchestration(): void {
   const tiboDirty =
     prefsLoaded && (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false);
 
+  const qs = snapshot?.stats?.quality_summary;
+  const firstPassLabel = qs?.first_pass_rate !== null && qs?.first_pass_rate !== undefined ? `${qs.first_pass_rate}%` : "—";
+  const topBlockersLabel = qs?.top_blocker_categories?.length
+    ? qs.top_blocker_categories.slice(0, 3).map((b) => `${b.category}(${b.count})`).join(", ")
+    : "—";
+  const profilesListHtml = domainProfiles.length
+    ? domainProfiles
+        .map(
+          (p) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--fg-border-soft);font-size:var(--fg-fs-xs);">
+            <div><span class="mono" style="font-weight:600;">${escapeHtml(p.id)}</span> <span style="color:var(--fg-muted);">${escapeHtml(p.name_zh || p.name)} · ${escapeHtml(p.default_pattern)}</span></div>
+            ${
+              p.builtin
+                ? `<span class="pill" style="font-size:10px;">built-in</span>`
+                : `<button type="button" class="btn btn-subtle" style="height:22px;padding:0 8px;font-size:11px;" data-delete-profile="${escapeHtml(p.id)}">${escapeHtml(t("v3DeleteProfileBtn"))}</button>`
+            }
+          </div>`,
+        )
+        .join("")
+    : "";
+  const profilesAndQualityHtml = `
+      <div class="orch-setting-block" style="margin-top:8px;">
+        <div class="orch-toggle-head">
+          <div class="orch-subhead">${escapeHtml(t("v3ProfilesTitle"))}</div>
+          <button type="button" class="btn btn-subtle" id="d-toggle-custom-profile" style="height:24px;padding:0 8px;font-size:11px;">${escapeHtml(t("v3AddProfileBtn"))}</button>
+        </div>
+        <p class="orch-desc">${escapeHtml(t("v3ProfilesHint"))}</p>
+        <div style="display:flex;flex-wrap:wrap;gap:10px;margin:6px 0;font-size:var(--fg-fs-xs);color:var(--fg-muted);">
+          <span>${escapeHtml(t("v3QualityFirstPass"))}: <strong class="mono" style="color:var(--fg-text);">${escapeHtml(firstPassLabel)}</strong></span>
+          <span>${escapeHtml(t("v3QualityReviews"))}: <strong class="mono" style="color:var(--fg-text);">${qs?.total_reviews ?? 0}</strong></span>
+          <span>${escapeHtml(t("v3QualityWaveCalls"))}: <strong class="mono" style="color:var(--fg-text);">${qs?.wave_calls ?? 0}</strong></span>
+          <span>${escapeHtml(t("v3QualityTopBlockers"))}: <strong class="mono" style="color:var(--fg-text);">${escapeHtml(topBlockersLabel)}</strong></span>
+        </div>
+        ${profilesListHtml}
+        ${
+          customProfileEditorOpen
+            ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
+                <textarea id="d-custom-profile-json" class="orch-input mono" rows="10" style="width:100%;height:auto;padding:8px;font-size:11px;">${escapeHtml(customProfileJsonDraft)}</textarea>
+                <div style="display:flex;gap:8px;justify-content:flex-end;">
+                  <button type="button" class="btn btn-primary" id="d-save-custom-profile">${escapeHtml(t("v3SaveProfileBtn"))}</button>
+                </div>
+              </div>`
+            : ""
+        }
+      </div>`;
+
   const strategyAndModelHtml = `
       <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
         <div style="display:flex;align-items:center;gap:6px;font-weight:var(--fg-w-semibold);font-size:var(--fg-fs-sm);color:var(--fg-text);">
@@ -1542,7 +1715,8 @@ function renderOrchestration(): void {
           <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
         </div>
         ${modelFields}
-      </div>`;
+      </div>
+      ${profilesAndQualityHtml}`;
 
   const globalStatusHtml = `<div class="orch-status-bar">
     <span style="font-weight:600;color:var(--fg-subtle);">${escapeHtml(t("sbStatusGlobalPrefix"))}</span>
@@ -1583,6 +1757,12 @@ function renderOrchestration(): void {
       <div class="section-head">
         <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("sbQuotaDrawerTitle"))}</h2></span>
         <div class="controls">
+          ${(() => {
+            pendingRedeemKey = loadPendingRedeemKey();
+            const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || accountPoolData?.accounts?.[0] || null;
+            const accLabel = (activeAcc?.id === "default" && activeAcc?.email) || activeAcc?.email || activeAcc?.label || accountPoolData?.active_account_label || "";
+            return accLabel ? `<span class="pill pill-official">${escapeHtml(t("sbQuotaActiveAccount", { label: accLabel }))}</span>` : "";
+          })()}
           ${rightDirty ? `<span class="orch-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
           <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
         </div>
@@ -1618,12 +1798,13 @@ function renderOrchestration(): void {
       }
       <div class="orch-credit-row">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="mono tabular" style="font-size:var(--fg-fs-base);font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+          <span class="pill ${credits > 0 ? "pill-run" : ""} mono tabular" style="font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
         </div>
         <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
           <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
         </button>
       </div>
+      <p class="orch-desc">${escapeHtml(t("sbCreditScopeHint"))}</p>
       ${
         (quotaData?.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown").length >= 2
           ? `<div class="orch-field">
@@ -1671,65 +1852,92 @@ function renderOrchestration(): void {
         <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</p>
         <p class="orch-desc">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</p>
       </div>
-      <div class="orch-setting-block ${creditDirty ? "is-dirty" : ""}">
-        <div class="orch-toggle-head">
-          <div class="orch-subhead">${escapeHtml(t("sbAutoCreditTitle"))}</div>
-          ${creditDirty ? pendingTagHtml : ""}
-        </div>
-        <label class="orch-check">
-          <input type="checkbox" id="d-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
-          <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
-        </label>
-        ${
-          pol.allow_model_auto_use
-            ? `<div class="orch-field orch-field-inline">
-                <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-                <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-              </div>
-              <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
-              ${renderResetScenarioBuilder(pol.scenarios, "d")}`
-            : ""
-        }
-      </div>
-      <div class="orch-setting-block ${tiboDirty ? "is-dirty" : ""}">
-        <div class="orch-toggle-head">
-          <div class="orch-subhead">${escapeHtml(t("tiboMonitorTitle"))}</div>
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            ${draftPrefs.tibo_monitor_enabled !== false ? renderTiboSaysBadge(tiboData) : ""}
-            ${tiboDirty ? pendingTagHtml : ""}
+      <section class="agy-auto-card ${creditDirty ? "is-dirty" : ""}">
+        <div class="agy-auto-head">
+          <div class="agy-auto-head-left">
+            <span class="agy-auto-title">${escapeHtml(t("sbAutoCreditTitle"))}</span>
+            <span class="agy-pill ${pol.allow_model_auto_use ? "is-ok" : ""}">${escapeHtml(pol.allow_model_auto_use ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
+            ${creditDirty ? pendingTagHtml : ""}
+          </div>
+          <div class="agy-auto-head-right">
+            <button type="button" class="agy-adv-btn ${dAutoCreditDetailsOpen ? "is-open" : ""}" data-d-auto-credit-details aria-expanded="${dAutoCreditDetailsOpen}">
+              <span>${escapeHtml(dAutoCreditDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+              <span aria-hidden="true">${dAutoCreditDetailsOpen ? "▴" : "▾"}</span>
+            </button>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${pol.allow_model_auto_use}" aria-label="${escapeHtml(t("sbAutoCreditEnable"))}" data-d-auto-credit-toggle>
+              <span class="agy-switch-thumb"></span>
+            </button>
           </div>
         </div>
-        <label class="orch-check">
-          <input type="checkbox" id="d-tibo-enable-chk" ${draftPrefs.tibo_monitor_enabled !== false ? "checked" : ""} />
-          <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
-        </label>
         ${
-          draftPrefs.tibo_monitor_enabled !== false
-            ? `${renderTiboInsightsCard(tiboData)}
-              ${
-                tiboData?.checked_at
-                  ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
-                      tiboData.active_plan && !tiboData.active_plan.dismissed
-                        ? t("tiboAlertTag")
-                        : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
-                          ? t("tiboInferredAlertTag")
-                          : tiboData.unconfirmed_plan
-                            ? t("tiboUnconfirmedNotice")
-                            : tiboData.ok
-                              ? tiboData.scanned_recent_count
-                                ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
-                                : t("tiboNoAlert")
-                              : t("tiboFetchFailed")
-                    )}</p>`
-                  : ""
-              }
-              <div class="controls" style="justify-content:flex-start;">
-                <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
-                <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+          dAutoCreditDetailsOpen
+            ? `<div class="agy-adv-panel">
+                <div class="agy-toggle-desc">${escapeHtml(t("sbAutoCreditEnable"))}</div>
+                ${
+                  pol.allow_model_auto_use
+                    ? `<div class="orch-field orch-field-inline">
+                        <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                        <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+                      </div>
+                      <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
+                      ${renderResetScenarioBuilder(pol.scenarios, "d")}`
+                    : ""
+                }
               </div>`
             : ""
         }
-      </div>
+      </section>
+      <section class="agy-auto-card ${tiboDirty ? "is-dirty" : ""}">
+        <div class="agy-auto-head">
+          <div class="agy-auto-head-left">
+            <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></span>
+            ${draftPrefs.tibo_monitor_enabled !== false ? renderTiboSaysBadge(tiboData) : `<span class="agy-pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
+            ${tiboDirty ? pendingTagHtml : ""}
+          </div>
+          <div class="agy-auto-head-right">
+            <button type="button" class="agy-adv-btn ${dTiboDetailsOpen ? "is-open" : ""}" data-d-tibo-details aria-expanded="${dTiboDetailsOpen}">
+              <span>${escapeHtml(dTiboDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+              <span aria-hidden="true">${dTiboDetailsOpen ? "▴" : "▾"}</span>
+            </button>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${draftPrefs.tibo_monitor_enabled !== false}" aria-label="${escapeHtml(t("tiboMonitorEnable"))}" data-d-tibo-toggle>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
+        </div>
+        ${
+          dTiboDetailsOpen
+            ? `<div class="agy-adv-panel">
+                <div class="agy-toggle-desc">${escapeHtml(t("tiboMonitorEnable"))}</div>
+                ${
+                  draftPrefs.tibo_monitor_enabled !== false
+                    ? `${renderTiboInsightsCard(tiboData)}
+                      ${
+                        tiboData?.checked_at
+                          ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
+                              tiboData.active_plan && !tiboData.active_plan.dismissed
+                                ? t("tiboAlertTag")
+                                : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
+                                  ? t("tiboInferredAlertTag")
+                                  : tiboData.unconfirmed_plan
+                                    ? t("tiboUnconfirmedNotice")
+                                    : tiboData.ok
+                                      ? tiboData.scanned_recent_count
+                                        ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
+                                        : t("tiboNoAlert")
+                                      : t("tiboFetchFailed")
+                            )}</p>`
+                          : ""
+                      }
+                      <div class="controls" style="justify-content:flex-start;">
+                        <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                        <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+                      </div>`
+                    : ""
+                }
+              </div>`
+            : ""
+        }
+      </section>
       <div class="orch-foot" style="gap:8px;flex-wrap:wrap;align-items:center;">
         ${rightDirty ? `<span class="orch-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</span>` : ""}
         ${rightDirty ? `<button type="button" class="btn btn-subtle" id="d-reset-credit-policy">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
@@ -2869,6 +3077,44 @@ root.addEventListener("click", async (event) => {
     await agyCtrl.handleClick(button);
     return;
   }
+  if (button.hasAttribute("data-d-auto-credit-details")) {
+    syncOrchDraftFromDom();
+    dAutoCreditDetailsOpen = !dAutoCreditDetailsOpen;
+    renderOrchestration();
+    return;
+  }
+  if (button.hasAttribute("data-d-auto-credit-toggle")) {
+    syncOrchDraftFromDom();
+    draftPrefs.reset_credit_policy.allow_model_auto_use = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    renderOrchestration();
+    return;
+  }
+  if (button.hasAttribute("data-d-tibo-details")) {
+    syncOrchDraftFromDom();
+    dTiboDetailsOpen = !dTiboDetailsOpen;
+    renderOrchestration();
+    return;
+  }
+  if (button.hasAttribute("data-d-tibo-toggle")) {
+    syncOrchDraftFromDom();
+    draftPrefs.tibo_monitor_enabled = !(draftPrefs.tibo_monitor_enabled !== false);
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.codexAutoDetails === "d") {
+    codexAutoDetailsOpen = !codexAutoDetailsOpen;
+    renderDashboardCodexAccounts();
+    return;
+  }
+  if (button.dataset.codexWarmupDetails === "d") {
+    if (codexWarmupDetailsOpen) {
+      const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+      warmupDraft = collectWarmupDraftFromDom(document, "d", base).draft;
+    }
+    codexWarmupDetailsOpen = !codexWarmupDetailsOpen;
+    renderDashboardCodexAccounts();
+    return;
+  }
   if (button.dataset.codexAutoToggle === "d") {
     if (accountBusy) return;
     accountBusy = true;
@@ -2881,6 +3127,137 @@ root.addEventListener("click", async (event) => {
       );
     } finally {
       accountBusy = false;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupToggle === "d") {
+    if (warmupSaving || warmupRunning) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft, invalidTime } = collectWarmupDraftFromDom(document, "d", base);
+    const nextEnabled = !draft.enabled;
+    if (nextEnabled && invalidTime) {
+      showToast(t("codexWarmupInvalidTime"), true);
+      return;
+    }
+    if (nextEnabled && draft.account_scope === "selected" && draft.account_ids.length === 0) {
+      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
+    }
+    const nextCfg: DailyWarmupConfig = { ...draft, enabled: nextEnabled };
+    warmupDraft = nextCfg;
+    warmupSaving = true;
+    renderDashboardCodexAccounts();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: { action: "configure", ...nextCfg },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
+        showToast(nextEnabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
+      }
+    } finally {
+      warmupSaving = false;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupAddSlot === "d") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(document, "d", base);
+    if (draft.times.length < 6) {
+      draft.times = [...draft.times, nextSuggestedWarmupSlot(draft.times)].sort();
+      warmupDraft = draft;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupDelSlot === "d") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(document, "d", base);
+    const idx = Number(button.dataset.slotIdx);
+    if (draft.times.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < draft.times.length) {
+      draft.times = draft.times.filter((_, i) => i !== idx);
+      warmupDraft = draft;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupScope === "d") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(document, "d", base);
+    const nextScope = button.dataset.scope === "selected" ? "selected" : "all";
+    draft.account_scope = nextScope;
+    if (nextScope === "selected" && draft.account_ids.length === 0) {
+      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
+    }
+    warmupDraft = draft;
+    renderDashboardCodexAccounts();
+    return;
+  }
+  if (button.dataset.codexWarmupSave === "d") {
+    if (warmupSaving || warmupRunning) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft, invalidTime } = collectWarmupDraftFromDom(document, "d", base);
+    if (invalidTime) {
+      showToast(t("codexWarmupInvalidTime"), true);
+      return;
+    }
+    if (draft.account_scope === "selected" && draft.account_ids.length === 0) {
+      showToast(t("codexWarmupSelectAccountErr"), true);
+      return;
+    }
+    warmupDraft = draft;
+    warmupSaving = true;
+    renderDashboardCodexAccounts();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: { action: "configure", ...draft },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
+        showToast(draft.enabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
+      }
+    } finally {
+      warmupSaving = false;
+      renderDashboardCodexAccounts();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupRun === "d") {
+    if (warmupRunning || warmupSaving) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(document, "d", base);
+    const targetIds = draft.account_scope === "selected" && draft.account_ids.length > 0 ? draft.account_ids : undefined;
+    warmupRunning = true;
+    renderDashboardCodexAccounts();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: targetIds ? { action: "run_now", account_ids: targetIds } : { action: "run_now" },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; batch?: { succeeded?: number; total?: number } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        await fetchQuota(true);
+        showToast(t("codexWarmupRunDoneToast", { ok: payload?.batch?.succeeded ?? 0, total: payload?.batch?.total ?? 0 }));
+      }
+    } finally {
+      warmupRunning = false;
       renderDashboardCodexAccounts();
     }
     return;
@@ -3312,6 +3689,7 @@ root.addEventListener("click", async (event) => {
       renderOrchestration();
       if (!modelsData) void fetchSystem().then(() => renderOrchestration());
       void fetchPrefs();
+      void fetchDomainProfiles();
       if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
     }
     return;
@@ -3319,7 +3697,10 @@ root.addEventListener("click", async (event) => {
   if (button.id === "d-reset-model-prefs") {
     draftPrefs.codex_enabled = prefsData.codex_enabled;
     draftPrefs.sidebar_default_view = prefsData.sidebar_default_view;
-    draftPrefs.delegation_strategy = prefsData.delegation_strategy;
+    draftPrefs.default_profile = prefsData.default_profile;
+    draftPrefs.execution_bias = prefsData.execution_bias;
+    draftPrefs.default_autonomy = prefsData.default_autonomy;
+    draftPrefs.quota_elasticity = structuredClone(prefsData.quota_elasticity);
     draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
     draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
     draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
@@ -3347,10 +3728,67 @@ root.addEventListener("click", async (event) => {
     renderOrchestration();
     return;
   }
-  if (button.dataset.orchStrategy) {
+  if (button.dataset.orchBias) {
     syncOrchDraftFromDom();
-    draftPrefs.delegation_strategy = button.dataset.orchStrategy === "codex_first" ? "codex_first" : "balanced";
+    draftPrefs.execution_bias = normalizeExecutionBias(button.dataset.orchBias);
     renderOrchestration();
+    return;
+  }
+  if (button.dataset.orchAutonomy) {
+    syncOrchDraftFromDom();
+    draftPrefs.default_autonomy = normalizeAutonomyLevel(button.dataset.orchAutonomy);
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.orchElastic) {
+    syncOrchDraftFromDom();
+    const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+    draftPrefs.quota_elasticity = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.orchElastic });
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-toggle-custom-profile") {
+    syncOrchDraftFromDom();
+    customProfileEditorOpen = !customProfileEditorOpen;
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-save-custom-profile") {
+    syncOrchDraftFromDom();
+    try {
+      const parsed = JSON.parse(customProfileJsonDraft);
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.APP_PROFILES,
+        arguments: { action: "save", profile: parsed },
+      });
+      if (res?.isError) {
+        showToast(extractToolError(res) || t("sbSaveFailed"), true);
+      } else {
+        const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
+        if (Array.isArray(data?.profiles)) domainProfiles = data.profiles;
+        customProfileEditorOpen = false;
+        renderOrchestration();
+        showToast(t("sbSavedToast"));
+      }
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t("sbSaveFailed"), true);
+    }
+    return;
+  }
+  if (button.dataset.deleteProfile) {
+    const pid = button.dataset.deleteProfile;
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_PROFILES,
+      arguments: { action: "delete", profile_id: pid },
+    });
+    if (res?.isError) {
+      showToast(extractToolError(res) || t("sbSaveFailed"), true);
+    } else {
+      const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
+      if (Array.isArray(data?.profiles)) domainProfiles = data.profiles;
+      renderOrchestration();
+      showToast(t("updated"));
+    }
     return;
   }
   if (button.dataset.orchExhausted) {
@@ -3456,13 +3894,20 @@ root.addEventListener("click", async (event) => {
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
     const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
     const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
+    const defaultProfile = normalizeDefaultProfile(draftPrefs.default_profile);
+    const executionBias = normalizeExecutionBias(draftPrefs.execution_bias);
+    const defaultAutonomy = normalizeAutonomyLevel(draftPrefs.default_autonomy);
+    const quotaElasticity = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
     if (draftPrefs.mode === "manual") {
       const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
       const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
       await saveDashboardPrefs({
         codex_enabled: enabledVal,
         sidebar_default_view: sidebarView,
-        delegation_strategy: draftPrefs.delegation_strategy,
+        default_profile: defaultProfile,
+        execution_bias: executionBias,
+        default_autonomy: defaultAutonomy,
+        quota_elasticity: quotaElasticity,
         quota_exhausted_behavior: exhaustedBehavior,
         handback_wrapup_owner: wrapupOwner,
         codex_wrapup_reserve_percent: wrapupReserve,
@@ -3481,7 +3926,10 @@ root.addEventListener("click", async (event) => {
       await saveDashboardPrefs({
         codex_enabled: enabledVal,
         sidebar_default_view: sidebarView,
-        delegation_strategy: draftPrefs.delegation_strategy,
+        default_profile: defaultProfile,
+        execution_bias: executionBias,
+        default_autonomy: defaultAutonomy,
+        quota_elasticity: quotaElasticity,
         quota_exhausted_behavior: exhaustedBehavior,
         handback_wrapup_owner: wrapupOwner,
         codex_wrapup_reserve_percent: wrapupReserve,
@@ -3909,6 +4357,22 @@ async function applyPluginUpdate(): Promise<void> {
   }
 }
 
+async function fetchDomainProfiles(): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_PROFILES,
+      arguments: { action: "list" },
+    });
+    const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
+    if (Array.isArray(data?.profiles) && !res?.isError) {
+      domainProfiles = data.profiles;
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  } catch {
+    // Non-fatal: built-in profile IDs fall back from routing_policy.
+  }
+}
+
 async function fetchPrefs(): Promise<void> {
   const seq = ++prefsReqSeq;
   prefsLoading = true;
@@ -3979,8 +4443,8 @@ async function saveDashboardPrefs(
         void fetchDashboardAccountPool();
       } else if (options.strategyOnly) {
         prefsLoadFailed = false;
-        prefsData.delegation_strategy = normalized.delegation_strategy;
-        draftPrefs.delegation_strategy = normalized.delegation_strategy;
+        prefsData.execution_bias = normalized.execution_bias;
+        draftPrefs.execution_bias = normalized.execution_bias;
       } else if (options.exhaustedOnly) {
         prefsLoadFailed = false;
         prefsData.quota_exhausted_behavior = normalized.quota_exhausted_behavior;

@@ -265,6 +265,7 @@ export const AGY_ACCOUNTS_CSS = `
 }
 .agy-auto-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: nowrap; }
 .agy-auto-head-left { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.agy-auto-head-right { display: inline-flex; align-items: center; gap: 6px; flex: none; }
 .agy-auto-title { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); display: inline-flex; align-items: center; gap: 5px; }
 .agy-auto-summary {
   display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
@@ -398,7 +399,41 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-pill.is-warn { color: var(--fg-warn); border-color: color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface)); }
 .agy-pill.is-err { color: var(--fg-err); border-color: color-mix(in srgb, var(--fg-err) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-err) 11%, var(--fg-surface)); }
 .agy-pill.is-accent { color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); }
+.agy-pill.is-violet { color: var(--fg-violet); border-color: color-mix(in srgb, var(--fg-violet) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-violet) 11%, var(--fg-surface)); }
 .agy-pill.is-rank { font-weight: var(--fg-w-semibold); }
+.warmup-section { display: grid; gap: 6px; padding-top: 4px; border-top: 1px dashed var(--fg-border); }
+.warmup-label { font-size: 11px; font-weight: var(--fg-w-semibold); color: var(--fg-muted); }
+.warmup-slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.warmup-slot-pill {
+  display: inline-flex; align-items: center; gap: 3px; padding: 2px 5px;
+  border-radius: 8px; border: 1px solid var(--fg-border-strong); background: var(--fg-surface-2);
+}
+.warmup-time-input {
+  border: none; background: transparent; color: var(--fg-text);
+  font-size: 12px; font-weight: var(--fg-w-medium); padding: 1px 2px; outline: none;
+}
+.warmup-slot-del {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 18px; height: 18px; border: none; border-radius: 5px;
+  background: transparent; color: var(--fg-subtle); cursor: pointer; font-size: 13px; line-height: 1;
+}
+.warmup-slot-del:hover:not(:disabled) { background: color-mix(in srgb, var(--fg-err) 14%, transparent); color: var(--fg-err); }
+.warmup-slot-del:disabled { opacity: 0.35; cursor: not-allowed; }
+.warmup-scope-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.warmup-scope-btn {
+  padding: 3px 9px; border-radius: 7px; font-size: 11.5px; cursor: pointer;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-muted);
+}
+.warmup-scope-btn.is-active {
+  color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); font-weight: var(--fg-w-semibold);
+}
+.warmup-acc-list { display: flex; flex-wrap: wrap; gap: 6px 10px; padding: 4px 2px 2px; }
+.warmup-acc-chk {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fg-text); cursor: pointer;
+}
+.warmup-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
+.warmup-actions-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .agy-quota-box {
   display: grid; gap: 6px; padding: 8px 9px; border-radius: var(--fg-radius-sm);
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
@@ -2081,6 +2116,8 @@ export class AgyAccountsController {
 
     const advancedHtml = this.showAdvanced
       ? `<div class="agy-adv-panel">
+          <div class="agy-toggle-desc">${escapeHtml(t("agyAutoEnableDesc", { pct: bufferPct }))}</div>
+          ${summaryChips.length ? `<div class="agy-auto-chips" style="padding-top:2px;">${summaryChips.join("")}</div>` : ""}
           <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
             <div class="agy-toggle-text">
               <span class="agy-toggle-label">${escapeHtml(t("agyAutoProactiveLabel"))}</span>
@@ -2123,20 +2160,19 @@ export class AgyAccountsController {
         <div class="agy-auto-head-left">
           <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("agyAutoTitle"))}</span></span>
           <span class="agy-pill ${status.cls}">${escapeHtml(status.label)}</span>
+          <span class="agy-pill mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>
         </div>
-        <button type="button" class="agy-switch" role="switch" aria-checked="${auto.enabled}" aria-label="${escapeHtml(t("agyAutoEnableLabel"))}" data-agy-action="toggle-auto" ${this.autoSwitchSaving ? "disabled" : ""}>
-          <span class="agy-switch-thumb"></span>
-        </button>
+        <div class="agy-auto-head-right">
+          <button type="button" class="agy-adv-btn ${this.showAdvanced ? "is-open" : ""}" data-agy-action="toggle-advanced" aria-expanded="${this.showAdvanced}">
+            <span>${escapeHtml(this.showAdvanced ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+            <span aria-hidden="true">${this.showAdvanced ? "▴" : "▾"}</span>
+          </button>
+          <button type="button" class="agy-switch" role="switch" aria-checked="${auto.enabled}" aria-label="${escapeHtml(t("agyAutoEnableLabel"))}" data-agy-action="toggle-auto" ${this.autoSwitchSaving ? "disabled" : ""}>
+            <span class="agy-switch-thumb"></span>
+          </button>
+        </div>
       </div>
-      <div class="agy-toggle-desc">${escapeHtml(t("agyAutoEnableDesc", { pct: bufferPct }))}</div>
       ${alertBannerHtml}
-      <div class="agy-auto-summary">
-        <div class="agy-auto-chips">${summaryChips.join("")}</div>
-        <button type="button" class="agy-adv-btn ${this.showAdvanced ? "is-open" : ""}" data-agy-action="toggle-advanced" aria-expanded="${this.showAdvanced}">
-          <span>${escapeHtml(this.showAdvanced ? t("agyAutoAdvancedHide") : t("agyAutoAdvancedBtn"))}</span>
-          <span aria-hidden="true">${this.showAdvanced ? "▴" : "▾"}</span>
-        </button>
-      </div>
       ${advancedHtml}
     </section>`;
   }

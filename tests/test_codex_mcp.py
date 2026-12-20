@@ -449,7 +449,8 @@ class TestAppServerClient(unittest.TestCase):
             execute.assert_not_called()
             result = ask(blind_plan=True, user_request="Design a cache.", context_paths=["README.md"], cwd=self.tmp)
             self.assertEqual(result["structuredContent"]["blind_plan"], {
-                "enforced": True, "source": "verbatim_input", "fresh_thread": True, "context_paths_count": 1,
+                "enforced": True, "source": "verbatim_input", "fresh_thread": True,
+                "context_paths_count": 1, "has_context_pack": False,
             })
             turn = execute.call_args.kwargs
             self.assertIsNone(turn["thread_id"])
@@ -750,7 +751,7 @@ class TestAppServerClient(unittest.TestCase):
 
     def test_policy_only_returns_session_policy_without_starting_or_querying_codex(self) -> None:
         key = "chat:policy"
-        prefs = self.client.set_prefs({"codex_enabled": True, "delegation_strategy": "codex_first"}, session_key=key)
+        prefs = self.client.set_prefs({"codex_enabled": True, "execution_bias": "codex_heavy"}, session_key=key)
         with (
             mock.patch.object(self.client, "ensure_started") as start,
             mock.patch.object(self.client, "_request") as rpc,
@@ -1923,10 +1924,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(
             list(by_name),
             [
+                "codex-route",
                 "codex-list-models",
                 "codex-ask",
                 "codex-run-task",
                 "codex-start-task",
+                "codex-dispatch-wave",
+                "codex-wave-status",
                 "codex-review",
                 "codex-generate-image",
                 "codex-task-status",
@@ -1951,9 +1955,13 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex-app-accounts-import",
                 "codex-app-accounts-switch",
                 "codex-app-accounts-remove",
+                "codex-app-warmup",
                 "agy-codex-app-quota-decisions",
                 "agy-codex-app-resolve-quota-decision",
                 "agy-codex-resolve-quota-decision",
+                "agy-codex-build-decision-card",
+                "agy-codex-app-profiles",
+                "agy-codex-app-playbook",
                 "codex-app-models",
                 "codex-app-threads",
                 "agy-app-overview",
@@ -1986,6 +1994,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "codex-app-consume-reset-credit",
             "agy-codex-app-get-prefs",
             "agy-codex-app-set-prefs",
+            "agy-codex-app-profiles",
+            "agy-codex-app-playbook",
             "agy-codex-app-check-update",
             "agy-codex-app-apply-update",
             "codex-app-tibo-status",
@@ -2003,16 +2013,19 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "agy-app-set-auto-switch",
             "agy-app-remove-account",
             "agy-app-oauth-login",
+            "codex-app-warmup",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
             self.assertFalse(by_name[name]["inputSchema"]["additionalProperties"])
         self.assertEqual(
             set(by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]),
             {
-                "delegation_strategy", "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
+                "default_profile", "execution_bias", "default_autonomy", "quota_elasticity",
+                "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
                 "tibo_monitor_enabled", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
+                "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "handback_wrapup_owner", "codex_wrapup_reserve_percent",
                 "codex_enabled", "session_key", "reset_session_override",

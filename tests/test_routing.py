@@ -22,25 +22,33 @@ import run_server
 
 class TestBlindPlanValidation(unittest.TestCase):
     def test_rejects_anchoring_in_verbatim_input_and_constraints(self):
-        phrases = (
+        meta_phrases = (
             "Plan A", "方案 A", "方案草稿", "my plan", "I propose", "I drafted", "I recommend",
             "we recommend", "we decided", "preferred approach", "Do you agree", "confirm whether",
-            "我建议采用", "推荐方案", "请按以下方案", "基于我的方案",
-            "方案 二", "方案3", "方案B", "新增字段", "重构为", "改为使用", "采用 Redis 实现",
+            "我建议采用", "推荐方案", "请按以下方案", "基于我的方案", "方案B",
+        )
+        constraint_only_steering = (
+            "方案 二", "方案3", "新增字段", "重构为", "改为使用", "采用 Redis 实现",
             "第一步", "STEP 1", "implement via Redis", "use SQLite instead of Redis", "add field",
             "create module", "architecture should be",
         )
-        for phrase in phrases:
+        for phrase in meta_phrases:
             with self.subTest(phrase=phrase):
                 with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
                     validate_and_build_blind_plan_prompt(user_request=f"Assess this. {phrase} a cache.")
                 with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
                     validate_and_build_blind_plan_prompt(user_request="Design a cache.", constraints=[phrase])
+        for phrase in constraint_only_steering:
+            with self.subTest(steering=phrase):
+                # Allowed in genuine verbatim user_request (v2 fix), still rejected in orchestrator constraints.
+                prompt, source = validate_and_build_blind_plan_prompt(user_request=f"Task: {phrase} for cache.")
+                self.assertEqual(source, "verbatim_input")
+                self.assertIn(phrase, prompt)
+                with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
+                    validate_and_build_blind_plan_prompt(user_request="Design a cache.", constraints=[phrase])
         for constraint in ("RAM < 512 MB\nLatency < 5ms", "RAM < 512 MB\rLatency < 5ms", "RAM < 512 MB\u2028Latency < 5ms"):
             with self.assertRaisesRegex(ValueError, "^BLIND_PLAN_ANCHORING_REJECTED:"):
                 validate_and_build_blind_plan_prompt(user_request="Design a cache.", constraints=[constraint])
-        # Normal verbatim user tech constraints must be allowed in user_request,
-        # while prescriptive implementation steering in constraints is still rejected.
         prompt, source = validate_and_build_blind_plan_prompt(
             user_request="Build a job queue. Use PostgreSQL for persistence.",
         )
@@ -119,59 +127,23 @@ class TestBlindPlanValidation(unittest.TestCase):
 
 class TestRoutingPolicy(unittest.TestCase):
     def test_policy_structure_and_independent_copies(self):
-        expected = {
-            "policy_version": "v2",
-            "simple_owner": "antigravity",
-            "strategy_rules": {
-                "balanced": {
-                    "require_backend": True,
-                    "frontend_only_owner": "antigravity",
-                    "complexity_scope": "backend",
-                    "unknown_scope": "inspect_locally",
-                },
-                "codex_first": {
-                    "require_backend": False,
-                    "complexity_scope": "whole_task",
-                },
-            },
-            "quota_guard": {
-                "scope": "codex_only",
-                "window": "5h",
-                "pause_below_or_equal_percent": 5,
-                "auto_resume_after_reset": True,
-                "resume_delay_sec": 60,
-                "fallback_owner": "antigravity",
-                "exhausted_behavior_default": "auto_handback",
-                "supported_exhausted_behaviors": ["auto_handback", "wait_for_reset", "ask_user"],
-            },
-            "track_s": {
-                "mode": "all_required",
-                "max_files": 2,
-                "max_changed_lines": 80,
-                "single_goal": True,
-                "clear_single_path": True,
-                "zero_contract_or_arch_change": True,
-                "low_risk_only": True,
-                "skip_dual_plan": True,
-                "skip_routine_review": True,
-                "allow_explicit_codex_direct": True,
-            },
-            "track_c": {
-                "mode": "any_trigger",
-                "triggers": [
-                    "multi_goal", "exceeds_file_or_line_budget", "cross_module_or_unclear_scope",
-                    "contract_or_arch_change", "high_risk_or_protected_area", "ambiguous_or_multi_option",
-                ],
-                "require_dual_plan": True,
-                "require_isolated_review_on_write": True,
-            },
-        }
         policy = get_routing_policy()
-        self.assertEqual(policy, expected)
-        policy["strategy_rules"]["balanced"]["require_backend"] = False
-        policy["track_s"]["max_files"] = 99
-        policy["track_c"]["triggers"].clear()
-        self.assertEqual(get_routing_policy(), expected)
+        self.assertEqual(policy["policy_version"], "v3")
+        self.assertEqual(policy["schema_version"], 4)
+        self.assertEqual(policy["simple_owner"], "antigravity")
+        self.assertEqual(
+            policy["collaboration_patterns"],
+            ["solo_fast", "spec_split_parallel", "adversarial_codesign", "producer_critic", "wave_dag"],
+        )
+        self.assertEqual(policy["execution_biases"], ["capability_native", "codex_heavy", "agy_heavy"])
+        self.assertEqual(policy["autonomy_levels"], ["autopilot", "checkpoint", "copilot"])
+        self.assertEqual(policy["simple_gate"]["max_files"], 2)
+        self.assertEqual(policy["simple_gate"]["max_changed_lines"], 80)
+        self.assertEqual(policy["wave_dag"]["max_subtasks"], 6)
+        snapshot = json.dumps(policy, sort_keys=True)
+        policy["simple_gate"]["max_files"] = 99
+        policy["collaboration_patterns"].clear()
+        self.assertEqual(json.dumps(get_routing_policy(), sort_keys=True), snapshot)
 
     def test_direct_scope(self):
         with TemporaryDirectory() as cwd:
@@ -217,7 +189,7 @@ class TestRoutingPolicy(unittest.TestCase):
     def test_track_audit(self):
         base = {"is_git_repo": True, "total_changed_files": 2, "total_changed_lines": 80}
         self.assertEqual(audit_track_compliance("direct", base), {
-            "policy_version": "v2", "declared_track": "direct", "effective_track": "direct",
+            "policy_version": "v3", "declared_track": "direct", "effective_track": "direct",
             "status": "ok", "exceeded": False, "requires_review": False,
             "changed_files_count": 2, "changed_lines_count": 80, "reason_codes": [],
         })
@@ -237,122 +209,100 @@ class TestRoutingPolicy(unittest.TestCase):
                 self.assertTrue(result["requires_review"])
         self.assertFalse(audit_track_compliance("direct", {**base, "is_git_repo": False,
                                                            "total_changed_lines": 81})["requires_review"])
-        for files in (0, 1):
-            result = audit_track_compliance("dual_plan", {**base, "total_changed_files": files,
-                                                          "has_deleted_or_renamed": True})
-            self.assertEqual(result["effective_track"], "dual_plan")
-            self.assertEqual(result["status"], "ok")
-            self.assertEqual(result["reason_codes"], [])
-            self.assertFalse(result["exceeded"])
-            self.assertIs(result["requires_review"], bool(files))
+        for track in ("dual_plan", "wave"):
+            for files in (0, 1):
+                result = audit_track_compliance(track, {**base, "total_changed_files": files,
+                                                        "has_deleted_or_renamed": True})
+                self.assertEqual(result["effective_track"], track)
+                self.assertEqual(result["status"], "ok")
+                self.assertEqual(result["reason_codes"], [])
+                self.assertFalse(result["exceeded"])
+                self.assertIs(result["requires_review"], bool(files))
+        wave_violation = audit_track_compliance("wave", {**base, "scope_violations": [{"path": "bad.py"}]})
+        self.assertEqual(wave_violation["reason_codes"], ["SCOPE_VIOLATION"])
+        self.assertTrue(wave_violation["exceeded"])
 
 
 class TestDecideRoute(unittest.TestCase):
-    def test_balanced_checks_backend_before_complexity_or_direct(self):
-        for backend, route, track, reason in (
-            (False, "local", "local", "frontend_only_local"),
-            ("unknown", "inspect_locally", "inspect", "backend_involvement_unknown"),
-        ):
-            expected = {
-                "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": backend,
-                "route": route, "owner": "antigravity", "track": track, "require_codex": False,
-                "reason": reason, "triggers": [],
-            }
-            with self.subTest(backend=backend):
-                self.assertEqual(decide_route(involves_backend=backend, explicit_codex_direct=True), expected)
-                self.assertEqual(decide_route(
-                    involves_backend=backend, files_count=100, changed_lines=10_000, single_goal=False,
-                    clear_single_path=False, zero_contract_or_arch_change=False, low_risk_only=False,
-                ), expected)
-                if backend == "unknown":
-                    self.assertEqual(decide_route(), expected)
+    def test_codex_disabled_always_routes_local_solo_fast(self):
+        res = decide_route(
+            task_summary="Refactor auth and billing",
+            codex_enabled=False,
+            estimated_files=20,
+            estimated_lines=1000,
+            subtask_count=4,
+            risk_level="high",
+            risk_signals=["auth_security"],
+        )
+        self.assertEqual(res["policy_version"], "v3")
+        self.assertEqual(res["collaboration_pattern"], "solo_fast")
+        self.assertEqual(res["owner"], "antigravity")
+        self.assertFalse(res["require_codex"])
+        self.assertEqual(res["reason"], "codex_disabled_local")
 
-    def test_backend_track_s_inclusive_limits_and_explicit_direct(self):
-        inputs = {"involves_backend": True, "files_count": 2, "changed_lines": 80}
-        self.assertEqual(decide_route(**inputs), {
-            "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
-            "route": "local", "owner": "antigravity", "track": "track_s", "require_codex": False,
-            "reason": "track_s_simple_local", "triggers": [],
-        })
-        self.assertEqual(decide_route(**inputs, explicit_codex_direct=True), {
-            "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
-            "route": "direct", "owner": "codex", "track": "track_s", "require_codex": True,
-            "reason": "explicit_codex_direct", "triggers": [],
-        })
+    def test_simple_inclusive_limits_and_explicit_direct(self):
+        local = decide_route(task_summary="Small helper tweak", estimated_files=2, estimated_lines=80)
+        self.assertEqual(local["collaboration_pattern"], "solo_fast")
+        self.assertEqual(local["owner"], "antigravity")
+        self.assertFalse(local["require_codex"])
 
-    def test_backend_track_c_triggers_override_direct(self):
-        for changes, trigger in (
-            ({"files_count": 2, "changed_lines": 81}, "exceeds_file_or_line_budget"),
-            ({"files_count": 3, "changed_lines": 20}, "exceeds_file_or_line_budget"),
-            ({"single_goal": False}, "multi_goal"),
-            ({"clear_single_path": False}, "cross_module_or_unclear_scope"),
-            ({"zero_contract_or_arch_change": False}, "contract_or_arch_change"),
-            ({"low_risk_only": False}, "high_risk_or_protected_area"),
-        ):
-            with self.subTest(changes=changes):
-                inputs = {"files_count": 1, "changed_lines": 1, **changes}
-                self.assertEqual(decide_route(involves_backend=True, explicit_codex_direct=True, **inputs), {
-                    "policy_version": "v2", "delegation_strategy": "balanced", "involves_backend": True,
-                    "route": "dual_plan", "owner": "codex_collaborative", "track": "track_c",
-                    "require_codex": True, "reason": "track_c_complex", "triggers": [trigger],
-                })
+        direct = decide_route(
+            task_summary="Small helper tweak", estimated_files=2, estimated_lines=80, explicit_codex_direct=True,
+        )
+        self.assertEqual(direct["collaboration_pattern"], "solo_fast")
+        self.assertEqual(direct["owner"], "codex")
+        self.assertEqual(direct["execution_track"], "direct")
+        self.assertTrue(direct["require_codex"])
 
-    def test_mixed_task_uses_backend_counts_for_balanced_and_whole_task_for_codex_first(self):
-        backend = [20, 30]
-        frontend = [200, 300]
-        for strategy, lines, track in (
-            ("balanced", backend, "track_s"),
-            ("codex_first", backend + frontend, "track_c"),
-        ):
-            with self.subTest(strategy=strategy):
-                result = decide_route(
-                    delegation_strategy=strategy, involves_backend=True,
-                    files_count=len(lines), changed_lines=sum(lines),
-                )
-                self.assertEqual(result["track"], track)
+    def test_complex_triggers_and_biases(self):
+        wave = decide_route(
+            task_summary="Build API and worker modules", subtask_count=3, estimated_files=5, estimated_lines=220,
+        )
+        self.assertEqual(wave["collaboration_pattern"], "wave_dag")
+        self.assertEqual(wave["execution_track"], "wave")
+        self.assertTrue(wave["require_contract_lock"])
 
-    def test_codex_first_frontend_collects_all_triggers_in_order(self):
-        self.assertEqual(decide_route(
-            delegation_strategy="codex_first", involves_backend=False, files_count=3, changed_lines=81,
-            single_goal=False, clear_single_path=False, zero_contract_or_arch_change=False, low_risk_only=False,
-        ), {
-            "policy_version": "v2", "delegation_strategy": "codex_first", "involves_backend": False,
-            "route": "dual_plan", "owner": "codex_collaborative", "track": "track_c",
-            "require_codex": True, "reason": "track_c_complex",
-            "triggers": [
-                "multi_goal", "exceeds_file_or_line_budget", "cross_module_or_unclear_scope",
-                "contract_or_arch_change", "high_risk_or_protected_area",
-            ],
-        })
+        codesign = decide_route(
+            task_summary="Migrate persistence schema",
+            estimated_files=1,
+            estimated_lines=10,
+            risk_signals=["schema_migration"],
+        )
+        self.assertEqual(codesign["collaboration_pattern"], "adversarial_codesign")
+        self.assertEqual(codesign["risk_level"], "high")
+        self.assertTrue(codesign["require_blind_plan"])
+        self.assertTrue(codesign["enable_cross_exam"])
 
-    def test_explicit_request_bypasses_only_the_backend_gate(self):
-        for backend in (False, "unknown"):
-            with self.subTest(backend=backend):
-                args = {"involves_backend": backend, "explicit_codex_request": True}
-                self.assertEqual(decide_route(**args)["reason"], "track_s_simple_local")
-                self.assertEqual(decide_route(**args, explicit_codex_direct=True)["route"], "direct")
-                self.assertEqual(decide_route(**args, changed_lines=81)["route"], "dual_plan")
+        agy_heavy = decide_route(
+            task_summary="Implement feature",
+            execution_bias="agy_heavy",
+            estimated_files=4,
+            estimated_lines=180,
+        )
+        self.assertEqual(agy_heavy["collaboration_pattern"], "producer_critic")
 
-    def test_boolean_flags_are_strict_before_backend_gate(self):
-        for name in (
-            "single_goal", "clear_single_path", "zero_contract_or_arch_change",
-            "low_risk_only", "explicit_codex_direct", "explicit_codex_request",
-        ):
-            for backend in (False, "unknown", True):
-                for value in ("false", 0, 1, None, [], {}):
-                    with self.subTest(name=name, backend=backend, value=value):
-                        with self.assertRaisesRegex(ValueError, f"^{name} must be a boolean$"):
-                            decide_route(involves_backend=backend, **{name: value})
+        codex_heavy = decide_route(
+            task_summary="Implement feature",
+            execution_bias="codex_heavy",
+            estimated_files=3,
+            estimated_lines=120,
+        )
+        self.assertEqual(codex_heavy["collaboration_pattern"], "spec_split_parallel")
 
-    def test_invalid_inputs_rejected_before_backend_gate(self):
+    def test_invalid_inputs_rejected(self):
         for name, values in (
-            ("delegation_strategy", ("other", None, [])),
-            ("involves_backend", (0, 1, None, "true", "false", "")),
-            ("files_count", (-1, True, False, 1.0, "1", None)),
-            ("changed_lines", (-1, True, False, 1.0, "1", None)),
+            ("codex_enabled", ("true", 1, None)),
+            ("execution_bias", ("balanced", "codex_first", "other", None)),
+            ("autonomy_level", ("manual", None)),
+            ("risk_level", ("critical", None)),
+            ("explicit_pattern", ("dual_plan", "invalid")),
+            ("estimated_files", (-1, True, 1.5, "1")),
+            ("estimated_lines", (-1, False, "2")),
+            ("subtask_count", (-1, True, "2")),
+            ("explicit_codex_direct", ("true", 1, None)),
         ):
             for value in values:
-                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                with self.subTest(name=name, value=value), self.assertRaises(ValueError):
                     decide_route(**{name: value})
 
 
@@ -653,7 +603,7 @@ class TestExecutionTrack(unittest.TestCase):
         self.assertEqual(effective_prefs, self.client.get_prefs(key))
         self.assertNotIn("routing_policy", effective_prefs)
         saved = json.loads(self.client._prefs_path.read_text(encoding="utf-8"))
-        self.assertEqual(saved["schema_version"], 3)
+        self.assertEqual(saved["schema_version"], 4)
         self.assertNotIn("routing_policy", json.dumps(saved))
         policy = get_routing_policy()
         self.assertEqual(self.client.list_models(key)["routing_policy"], policy)
@@ -759,7 +709,7 @@ class TestExecutionTrack(unittest.TestCase):
                 schema = tool["inputSchema"]
                 self.assertNotIn("execution_track", schema["required"])
                 self.assertEqual(schema["properties"]["execution_track"], {
-                    "type": "string", "enum": ["direct", "dual_plan"],
+                    "type": "string", "enum": ["direct", "dual_plan", "wave"],
                 })
 
     def test_preflight_rejects_both_entry_points_before_execution(self):

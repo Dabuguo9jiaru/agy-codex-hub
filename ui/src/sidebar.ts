@@ -26,9 +26,11 @@ import {
   assembleVerifiedHotReloadBundle,
   clampQuotaRaw,
   confirmDialog,
+  collectWarmupDraftFromDom,
   copyWithFeedback,
   DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
+  effortToneClass,
   escapeHtml,
   extractStructuredPayload,
   extractToolError,
@@ -45,8 +47,15 @@ import {
   installInFlightToolQueue,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
+  loadScopedPendingRedeemKey,
+  nextSuggestedWarmupSlot,
+  normalizeWarmupDraft,
   shouldAutoRefreshQuota,
+  normalizeAutonomyLevel,
+  normalizeDefaultProfile,
+  normalizeExecutionBias,
   normalizeExhaustedBehavior,
+  normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
   normalizeTelemetrySnapshot,
   normalizeWrapupOwner,
@@ -64,6 +73,7 @@ import {
   formatShortDateTime,
   renderTiboInsightsCard,
   renderTiboSaysBadge,
+  saveScopedPendingRedeemKey,
   setElementHtmlIfChanged,
   shortCwd,
   showToast,
@@ -73,6 +83,8 @@ import {
   triggerButtonSpin,
   type AccountPoolPayload,
   type ConsumeResetCreditPayload,
+  type DailyWarmupConfig,
+  type DomainProfilePayload,
   type HotReloadChunkPayload,
   type ModelListPayload,
   type QuotaPayload,
@@ -89,7 +101,10 @@ const DEFAULT_EFFORTS: string[] = [...DEFAULT_REASONING_EFFORTS];
 
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
-  delegation_strategy: "balanced",
+  default_profile: "auto",
+  execution_bias: "capability_native",
+  default_autonomy: "checkpoint",
+  quota_elasticity: { enabled: true, mode: "balanced" },
   mode: "auto",
   manual_model: "gpt-6.2-sol",
   manual_reasoning_effort: "medium",
@@ -490,10 +505,6 @@ body {
 .sb-chip-account {
   flex: 0 1 auto; min-width: 64px; overflow-x: clip; overflow-y: visible;
 }
-.sb-chip-session {
-  flex: 0 1 auto; min-width: 48px; max-width: 148px; overflow-x: clip; overflow-y: visible;
-  color: var(--fg-muted); background: var(--fg-surface-2);
-}
 .sb-chip-text {
   display: block; padding-block: 2px; margin-block: -2px;
   overflow-x: clip; overflow-y: visible; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
@@ -509,11 +520,9 @@ body {
   .sb-group-main { gap: 3px; }
   .sb-group-main .sb-chip { padding: 2px 5px; }
   .sb-group-main .sb-chip-account { min-width: 0; }
-  .sb-group-main .sb-chip-session { min-width: 36px; max-width: 96px; }
   .sb-group-main .sb-chip-auto,
   .sb-group-main .sb-chip-secondary { display: none; }
   .sb-group-bar.has-dirty .sb-chip-switch,
-  .sb-group-bar.has-dirty .sb-chip-session,
   .sb-group-bar.has-dirty .sb-chip-strat,
   .sb-group-bar.has-dirty .sb-chip-scope { display: none; }
 }
@@ -556,6 +565,61 @@ body {
   background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
   border-color: color-mix(in srgb, var(--fg-warn) 40%, transparent);
   font-weight: var(--fg-w-semibold);
+}
+.sb-chip.is-strat-balanced {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
+}
+.sb-chip.is-strat-codex {
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 32%, transparent);
+}
+.sb-chip.is-mode-auto {
+  color: var(--fg-violet);
+  background: color-mix(in srgb, var(--fg-violet) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-violet) 32%, transparent);
+}
+.sb-chip.is-mode-manual {
+  color: var(--fg-info);
+  background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-info) 32%, transparent);
+}
+.sb-chip.is-exhausted-ask {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 34%, transparent);
+}
+.sb-chip.is-exhausted-wait {
+  color: var(--fg-info);
+  background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-info) 32%, transparent);
+}
+.sb-chip.is-effort-low {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
+}
+.sb-chip.is-effort-medium {
+  color: var(--fg-info);
+  background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-info) 32%, transparent);
+}
+.sb-chip.is-effort-high {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 36%, transparent);
+}
+.sb-chip.is-effort-xhigh {
+  color: var(--fg-violet);
+  background: color-mix(in srgb, var(--fg-violet) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-violet) 36%, transparent);
+}
+.sb-chip.is-effort-ultra {
+  color: var(--fg-err);
+  background: color-mix(in srgb, var(--fg-err) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-err) 38%, transparent);
 }
 
 .sb-drawer {
@@ -921,6 +985,7 @@ let tiboPendingForce = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
+let sidebarDomainProfiles: DomainProfilePayload[] = [];
 let modelListSessionKey: string | null = null;
 let modelListAccountId: string | null = null;
 let committedCodexAccountId = "";
@@ -949,23 +1014,15 @@ function saveSessionStorageKey(storageKey: string, val: string | null): void {
   }
 }
 
-function loadPendingRedeemKey(): string | null {
-  try {
-    const val = window.localStorage.getItem(REDEEM_KEY_STORAGE);
-    return val && val.trim() ? val.trim() : null;
-  } catch {
-    return null;
-  }
+function loadPendingRedeemKey(accountId?: string | null): string | null {
+  const aid = accountId ?? currentActiveCodexAccountId();
+  return loadScopedPendingRedeemKey(aid);
 }
 
-function savePendingRedeemKey(key: string | null): void {
+function savePendingRedeemKey(key: string | null, accountId?: string | null): void {
   pendingRedeemKey = key;
-  try {
-    if (key) window.localStorage.setItem(REDEEM_KEY_STORAGE, key);
-    else window.localStorage.removeItem(REDEEM_KEY_STORAGE);
-  } catch {
-    // Ignore storage errors in sandboxed frames.
-  }
+  const aid = accountId ?? confirmRedeemAccountId ?? currentActiveCodexAccountId();
+  saveScopedPendingRedeemKey(key, aid);
 }
 
 let activeDrawer: "accounts" | "agy" | "quota" | "model" | null = hotState?.activeDrawer ?? null;
@@ -974,7 +1031,14 @@ let quotaPoolResyncInFlight = false;
 let confirmResetOpen = false;
 let confirmRedeemAccountId: string | null = null;
 let redeemingCredit = false;
-let pendingRedeemKey: string | null = loadPendingRedeemKey();
+let pendingRedeemKey: string | null = null;
+let warmupDraft: DailyWarmupConfig | null = null;
+let warmupSaving = false;
+let warmupRunning = false;
+let codexAutoDetailsOpen = false;
+let codexWarmupDetailsOpen = false;
+let sbAutoCreditDetailsOpen = false;
+let sbTiboDetailsOpen = false;
 let orb = null as ParticleOrb | null;
 const modelsInFlightByKey = new Map<string, Promise<void>>();
 let accountPoolInFlightPromise: Promise<boolean> | null = null;
@@ -1240,15 +1304,12 @@ function buildModelContextText(
   p: UserPrefsPayload,
   opts: { includeDisableAck?: boolean } = {},
 ): string {
-  const maxFiles = p.routing_policy?.track_s?.max_files ?? 2;
-  const maxLines = p.routing_policy?.track_s?.max_changed_lines ?? 80;
-  const policyVer = p.routing_policy?.policy_version || "v2";
-  const strat = p.delegation_strategy === "codex_first" ? "codex_first" : "balanced";
-  const balancedRequireBackend = p.routing_policy?.strategy_rules?.balanced?.require_backend !== false;
-  const trackClause =
-    strat === "balanced" && balancedRequireBackend
-      ? `track_policy=${policyVer}(balanced:backend_required,frontend_only->antigravity,unknown->inspect_locally; backend_simple->antigravity<=${maxFiles}f/${maxLines}L; backend_complex->dual_plan)`
-      : `track_policy=${policyVer}(codex_first:whole_task; simple->antigravity<=${maxFiles}f/${maxLines}L; complex->dual_plan)`;
+  const policyVer = p.routing_policy?.policy_version || "v3";
+  const profile = normalizeDefaultProfile(p.default_profile);
+  const bias = normalizeExecutionBias(p.execution_bias);
+  const autonomy = normalizeAutonomyLevel(p.default_autonomy);
+  const elastic = normalizeQuotaElasticity(p.quota_elasticity);
+  const routeClause = `policy=${policyVer} | profile=${profile} | execution_bias=${bias} | autonomy=${autonomy} | quota_elasticity=${elastic.enabled ? elastic.mode : "off"}`;
   const exhaustedBehavior = normalizeExhaustedBehavior(p.quota_exhausted_behavior);
   const guard = quotaData?.quota_guard;
   const agyAlert = agyCtrl.getCollapsedAlert();
@@ -1302,26 +1363,26 @@ function buildModelContextText(
   const agyLine = buildAgyAlertLine(agyAlert);
   const decisionLines = quotaDecisionsCtrl.getContextLines(key);
   const decisionSuffix = decisionLines.length ? `\n${decisionLines.join("\n")}` : "";
-  const sessionToolsText = `${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.CODEX_ASK}, ${MCP_TOOLS.CODEX_RUN_TASK}, ${MCP_TOOLS.CODEX_START_TASK}, ${MCP_TOOLS.CODEX_REVIEW}, ${MCP_TOOLS.CODEX_GENERATE_IMAGE}, ${MCP_TOOLS.OPEN_STATUS}, and ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}`;
+  const sessionToolsText = `${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.CODEX_ASK}, ${MCP_TOOLS.CODEX_RUN_TASK}, ${MCP_TOOLS.CODEX_START_TASK}, ${MCP_TOOLS.CODEX_DISPATCH_WAVE}, ${MCP_TOOLS.CODEX_REVIEW}, ${MCP_TOOLS.CODEX_GENERATE_IMAGE}, ${MCP_TOOLS.OPEN_STATUS}, ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, and ${MCP_TOOLS.BUILD_DECISION_CARD}`;
   if (!p.codex_enabled && (p.has_session_override || opts.includeDisableAck)) {
     const ackClause =
       opts.includeDisableAck && !key.startsWith("conv-")
         ? ` Call ${MCP_TOOLS.OPEN_STATUS}(session_key="${key}") once at the start of this turn (lightweight local sync, never launches codex.exe) to acknowledge disabling Codex and clear this notice.`
         : "";
     const disabledGuidance = agyExhausted
-      ? `This conversation has disabled Codex and AGY Gemini is exhausted.${ackClause} Follow the agy_quota directive above instead of running locally on Gemini. If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`
-      : `This conversation has disabled Codex.${ackClause} Do NOT call any Codex execution tools; complete tasks locally on Antigravity (subject to any agy_quota directive above). If you call ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`;
+      ? `This conversation has disabled Codex and AGY Gemini is exhausted.${ackClause} Follow the agy_quota directive above instead of running locally on Gemini. If you call ${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`
+      : `This conversation has disabled Codex.${ackClause} Do NOT call any Codex execution tools; complete tasks locally on Antigravity (subject to any agy_quota directive above). If you call ${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`;
     return [
       `[Codex Session Config | session_key=${key}]`,
-      `codex_enabled=false | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause}${agyLine}${decisionSuffix}`,
+      `codex_enabled=false | ${routeClause} | exhausted_behavior=${exhaustedBehavior}${agyLine}${decisionSuffix}`,
       disabledGuidance,
     ].join("\n");
   }
   if (!p.has_session_override) {
     return [
       `[Codex Session Config | session_key=${key}]`,
-      `prefs_scope=global | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause}${guardLine}${agyLine}${decisionSuffix}`,
-      `This conversation follows AGY-Codex Hub global defaults. Read effective settings via ${MCP_TOOLS.CODEX_LIST_MODELS}(session_key="${key}", policy_only=true). Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
+      `prefs_scope=global | ${routeClause} | exhausted_behavior=${exhaustedBehavior}${guardLine}${agyLine}${decisionSuffix}`,
+      `This conversation follows AGY-Codex Hub global defaults. Call ${MCP_TOOLS.CODEX_ROUTE}(session_key="${key}", ...) for instant v3 routing. Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
     ].join("\n");
   }
   const modelSummary =
@@ -1331,7 +1392,7 @@ function buildModelContextText(
   const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
   return [
     `[Codex Session Config | session_key=${key}]`,
-    `codex_enabled=true | strategy=${strat} | exhausted_behavior=${exhaustedBehavior} | ${trackClause} | ${modelSummary}${guardLine}${agyLine}${decisionSuffix}${noteLine}`,
+    `codex_enabled=true | ${routeClause} | exhausted_behavior=${exhaustedBehavior} | ${modelSummary}${guardLine}${agyLine}${decisionSuffix}${noteLine}`,
     `Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
   ].join("\n");
 }
@@ -1434,7 +1495,10 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
   const stg = src.auto_effort_by_stage;
   return {
     codex_enabled: Boolean(src.codex_enabled),
-    delegation_strategy: src.delegation_strategy === "codex_first" ? "codex_first" : "balanced",
+    default_profile: normalizeDefaultProfile(src.default_profile),
+    execution_bias: normalizeExecutionBias(src.execution_bias),
+    default_autonomy: normalizeAutonomyLevel(src.default_autonomy),
+    quota_elasticity: normalizeQuotaElasticity(src.quota_elasticity),
     mode: src.mode === "manual" ? "manual" : "auto",
     manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
     manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
@@ -1612,8 +1676,14 @@ function hasUnsavedModelChanges(): boolean {
   if (!prefsLoaded) return false;
   const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
   const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
+  const draftEl = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+  const savedEl = normalizeQuotaElasticity(prefsData.quota_elasticity);
   if (
-    draftPrefs.delegation_strategy !== prefsData.delegation_strategy ||
+    normalizeDefaultProfile(draftPrefs.default_profile) !== normalizeDefaultProfile(prefsData.default_profile) ||
+    normalizeExecutionBias(draftPrefs.execution_bias) !== normalizeExecutionBias(prefsData.execution_bias) ||
+    normalizeAutonomyLevel(draftPrefs.default_autonomy) !== normalizeAutonomyLevel(prefsData.default_autonomy) ||
+    draftEl.enabled !== savedEl.enabled ||
+    draftEl.mode !== savedEl.mode ||
     (draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback") ||
     draftWrapupOwner !== savedWrapupOwner ||
     (draftWrapupOwner === "codex" &&
@@ -1671,18 +1741,8 @@ function renderEffectiveStatusBar(): void {
   if (!host) return;
   const isCustom = Boolean(prefsData.has_session_override);
   const quotaUnavailable = isSidebarCodexQuotaUnavailable();
-  const isEnabled = prefsData.codex_enabled !== false && !quotaUnavailable;
-  const isUnboundDefaultOff = !currentSessionKey && !isEnabled;
-  const switchChip = quotaUnavailable
+  const quotaUnavailableChip = quotaUnavailable
     ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchQuotaUnavailable"))}</span>`
-    : isEnabled
-      ? `<span class="sb-chip sb-chip-switch is-on"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOn"))}</span>`
-      : isUnboundDefaultOff
-        ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchUnbound"))}</span>`
-        : `<span class="sb-chip sb-chip-switch is-off"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchOff"))}</span>`;
-  const boundLabel = getBoundSessionDisplayLabel();
-  const boundSessionChip = boundLabel
-    ? `<span class="sb-chip sb-chip-session" title="${escapeHtml(t("sbStatusBoundSessionTitle", { title: boundLabel }))}"><span class="sb-chip-text">${escapeHtml(boundLabel)}</span></span>`
     : "";
   const customScopeChip = isCustom
     ? `<span class="sb-chip sb-chip-scope is-custom">${escapeHtml(t("sbSessionScopeCustom"))}</span>`
@@ -1694,22 +1754,37 @@ function renderEffectiveStatusBar(): void {
     prefsData.quota_exhausted_behavior === "auto_handback";
   const askChip =
     prefsData.quota_exhausted_behavior === "ask_user"
-      ? `<span class="sb-chip sb-chip-secondary">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
+      ? `<span class="sb-chip sb-chip-secondary is-exhausted-ask">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
       : prefsData.quota_exhausted_behavior === "wait_for_reset"
-        ? `<span class="sb-chip sb-chip-secondary">${escapeHtml(t("sbExhaustedWaitChip"))}</span>`
+        ? `<span class="sb-chip sb-chip-secondary is-exhausted-wait">${escapeHtml(t("sbExhaustedWaitChip"))}</span>`
         : isExhaustedMismatch
           ? `<span class="sb-chip is-warn">${escapeHtml(t("sbExhaustedMismatchChip"))}</span>`
           : "";
-  let detailChips = askChip;
-  if (isEnabled) {
-    const stratLabel =
-      prefsData.delegation_strategy === "codex_first" ? t("sbDelegationCodexFirst") : t("sbDelegationBalanced");
-    const modeLabel = prefsData.mode === "manual" ? t("sbModeManual") : t("sbModeAuto");
-    detailChips = `
-      <span class="sb-chip sb-chip-strat">${escapeHtml(stratLabel)}</span>
-      <span class="sb-chip sb-chip-tier">${escapeHtml(modeLabel)}</span>
+  const savedBias = normalizeExecutionBias(prefsData.execution_bias);
+  const savedProf = normalizeDefaultProfile(prefsData.default_profile);
+  const stratLabel =
+    savedProf !== "auto"
+      ? savedProf
+      : savedBias === "codex_heavy"
+        ? t("sbBiasCodexHeavy")
+        : savedBias === "agy_heavy"
+          ? t("sbBiasAgyHeavy")
+          : t("sbBiasNative");
+  const stratToneCls = savedBias === "codex_heavy" ? "is-strat-codex" : "is-strat-balanced";
+  const isManualMode = prefsData.mode === "manual";
+  const modeLabel = isManualMode ? t("sbModeManual") : t("sbModeAuto");
+  const modeToneCls = isManualMode ? "is-mode-manual" : "is-mode-auto";
+  const activeWaves = snapshot?.active_waves || [];
+  const waveChip = activeWaves.length
+    ? `<span class="sb-chip is-strat-codex">Wave ${activeWaves[0].aggregated.completed_count}/${activeWaves[0].aggregated.total_count}</span>`
+    : "";
+  const detailChips = quotaUnavailable
+    ? askChip
+    : `
+      <span class="sb-chip sb-chip-strat ${stratToneCls}">${escapeHtml(stratLabel)}</span>
+      <span class="sb-chip sb-chip-tier ${modeToneCls}">${escapeHtml(modeLabel)}</span>
+      ${waveChip}
       ${askChip}`;
-  }
   const hasDirty = activeDrawer === "model" && hasUnsavedModelChanges();
   const dirtyChip = hasDirty
     ? `<span class="sb-chip is-dirty">${escapeHtml(t("sbUnsavedBadge"))}</span>`
@@ -1721,9 +1796,8 @@ function renderEffectiveStatusBar(): void {
     `<button type="button" class="sb-group-bar ${activeDrawer === "model" ? "is-open" : ""}${hasDirty ? " has-dirty" : ""}" data-drawer="model" title="${escapeHtml(t("sbModelDrawerTitle"))}">
     <span class="sb-group-main">
       <span class="sb-group-label">${escapeHtml(t("sbStatusPrefix"))}</span>
-      ${switchChip}
+      ${quotaUnavailableChip}
       ${dirtyChip}
-      ${boundSessionChip}
       ${customScopeChip}
       ${detailChips}
     </span>
@@ -2072,6 +2146,11 @@ function renderDrawer(): void {
           activeQuota: quotaData,
           proactiveEarliestReset: prefsData.account_rotation_enabled !== false,
           bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
+          autoDetailsOpen: codexAutoDetailsOpen,
+          warmupDetailsOpen: codexWarmupDetailsOpen,
+          warmupDraft: warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup),
+          warmupSaving,
+          warmupRunning,
           error: accountPoolError,
           loading: accountPoolLoading,
         })}
@@ -2083,6 +2162,7 @@ function renderDrawer(): void {
 
   if (activeDrawer === "quota") {
     const q = quotaData;
+    pendingRedeemKey = loadPendingRedeemKey(q?.account_id || currentActiveCodexAccountId());
     if (confirmResetOpen && confirmRedeemAccountId && q?.account_id && confirmRedeemAccountId !== q.account_id) {
       confirmResetOpen = false;
       confirmRedeemAccountId = null;
@@ -2155,12 +2235,13 @@ function renderDrawer(): void {
         <div class="sb-credit-row">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${planBadge}
-            <span class="mono tabular" style="font-size:var(--fg-fs-sm);font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+            <span class="sb-chip ${credits > 0 ? "is-warn" : "is-muted"} mono tabular">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
           </div>
           <button type="button" class="btn btn-subtle" id="sb-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
             <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
           </button>
         </div>
+        <div class="sb-desc">${escapeHtml(t("sbCreditScopeHint"))}</div>
         ${cardSelectHtml}
         ${notExhaustedHtml}
         ${pendingKeyHtml}
@@ -2176,49 +2257,76 @@ function renderDrawer(): void {
               </div>`
             : ""
         }
-        <div class="sb-setting-block ${creditDirty ? "is-dirty" : ""}">
-          <div class="sb-setting-head">
-            <div class="sb-drawer-title">${escapeHtml(t("sbAutoCreditTitle"))}</div>
-            ${creditDirty ? pendingTagHtml : ""}
-          </div>
-          <label class="sb-check">
-            <input type="checkbox" id="sb-auto-credit-chk" ${pol.allow_model_auto_use ? "checked" : ""} />
-            <span>${escapeHtml(t("sbAutoCreditEnable"))}</span>
-          </label>
-          ${
-            pol.allow_model_auto_use
-              ? `<div class="sb-field sb-field-inline">
-                  <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-                  <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-                </div>
-                <div class="sb-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</div>
-                ${renderResetScenarioBuilder(pol.scenarios, "sb")}`
-              : ""
-          }
-        </div>
-        <div class="sb-setting-block ${tiboDirty ? "is-dirty" : ""}">
-          <div class="sb-setting-head">
-            <div class="sb-drawer-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></div>
-            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-              ${tiboOn ? renderTiboSaysBadge(tiboData) : ""}
-              ${tiboDirty ? pendingTagHtml : ""}
+        <section class="agy-auto-card ${creditDirty ? "is-dirty" : ""}">
+          <div class="agy-auto-head">
+            <div class="agy-auto-head-left">
+              <span class="agy-auto-title">${escapeHtml(t("sbAutoCreditTitle"))}</span>
+              <span class="agy-pill ${pol.allow_model_auto_use ? "is-ok" : ""}">${escapeHtml(pol.allow_model_auto_use ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
+              ${creditDirty ? pendingTagHtml : ""}
+            </div>
+            <div class="agy-auto-head-right">
+              <button type="button" class="agy-adv-btn ${sbAutoCreditDetailsOpen ? "is-open" : ""}" data-sb-auto-credit-details aria-expanded="${sbAutoCreditDetailsOpen}">
+                <span>${escapeHtml(sbAutoCreditDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+                <span aria-hidden="true">${sbAutoCreditDetailsOpen ? "▴" : "▾"}</span>
+              </button>
+              <button type="button" class="agy-switch" role="switch" aria-checked="${pol.allow_model_auto_use}" aria-label="${escapeHtml(t("sbAutoCreditEnable"))}" data-sb-auto-credit-toggle>
+                <span class="agy-switch-thumb"></span>
+              </button>
             </div>
           </div>
-          <label class="sb-check">
-            <input type="checkbox" id="sb-tibo-enable-chk" ${tiboOn ? "checked" : ""} />
-            <span>${escapeHtml(t("tiboMonitorEnable"))}</span>
-          </label>
           ${
-            tiboOn
-              ? `${renderTiboInsightsCard(tiboData)}
-                ${tiboStatusLine ? `<div class="sb-desc">${escapeHtml(tiboStatusLine)}</div>` : ""}
-                <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-subtle" id="sb-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
-                  <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+            sbAutoCreditDetailsOpen
+              ? `<div class="agy-adv-panel">
+                  <div class="agy-toggle-desc">${escapeHtml(t("sbAutoCreditEnable"))}</div>
+                  ${
+                    pol.allow_model_auto_use
+                      ? `<div class="sb-field sb-field-inline">
+                          <label for="sb-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                          <input id="sb-cond-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+                        </div>
+                        <div class="sb-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</div>
+                        ${renderResetScenarioBuilder(pol.scenarios, "sb")}`
+                      : ""
+                  }
                 </div>`
               : ""
           }
-        </div>
+        </section>
+        <section class="agy-auto-card ${tiboDirty ? "is-dirty" : ""}">
+          <div class="agy-auto-head">
+            <div class="agy-auto-head-left">
+              <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></span>
+              ${tiboOn ? renderTiboSaysBadge(tiboData) : `<span class="agy-pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
+              ${tiboDirty ? pendingTagHtml : ""}
+            </div>
+            <div class="agy-auto-head-right">
+              <button type="button" class="agy-adv-btn ${sbTiboDetailsOpen ? "is-open" : ""}" data-sb-tibo-details aria-expanded="${sbTiboDetailsOpen}">
+                <span>${escapeHtml(sbTiboDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+                <span aria-hidden="true">${sbTiboDetailsOpen ? "▴" : "▾"}</span>
+              </button>
+              <button type="button" class="agy-switch" role="switch" aria-checked="${tiboOn}" aria-label="${escapeHtml(t("tiboMonitorEnable"))}" data-sb-tibo-toggle>
+                <span class="agy-switch-thumb"></span>
+              </button>
+            </div>
+          </div>
+          ${
+            sbTiboDetailsOpen
+              ? `<div class="agy-adv-panel">
+                  <div class="agy-toggle-desc">${escapeHtml(t("tiboMonitorEnable"))}</div>
+                  ${
+                    tiboOn
+                      ? `${renderTiboInsightsCard(tiboData)}
+                        ${tiboStatusLine ? `<div class="sb-desc">${escapeHtml(tiboStatusLine)}</div>` : ""}
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                          <button type="button" class="btn btn-subtle" id="sb-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                          <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+                        </div>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+        </section>
         <div class="sb-form-foot" style="gap:6px;flex-wrap:wrap;">
           ${quotaDirty ? `<div class="sb-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</div>` : ""}
           ${quotaDirty ? `<button type="button" class="btn btn-subtle" id="sb-discard-credit-policy">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
@@ -2326,12 +2434,18 @@ function renderDrawer(): void {
       </div>
     `;
 
-  const isCodexFirst = draftPrefs.delegation_strategy === "codex_first";
+  const biasVal = normalizeExecutionBias(draftPrefs.execution_bias);
+  const savedBiasVal = normalizeExecutionBias(prefsData.execution_bias);
+  const autonomyVal = normalizeAutonomyLevel(draftPrefs.default_autonomy);
+  const savedAutonomyVal = normalizeAutonomyLevel(prefsData.default_autonomy);
+  const profileVal = normalizeDefaultProfile(draftPrefs.default_profile);
+  const savedProfileVal = normalizeDefaultProfile(prefsData.default_profile);
+  const elasticVal = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+  const savedElasticVal = normalizeQuotaElasticity(prefsData.quota_elasticity);
   const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
   const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
   const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
   const savedEnabled = prefsData.codex_enabled === true;
-  const savedCodexFirst = prefsData.delegation_strategy === "codex_first";
   const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
   const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
   const savedWrapupReservePct = normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent);
@@ -2339,12 +2453,44 @@ function renderDrawer(): void {
   const liveTag = (isLive: boolean, isSelected: boolean): string =>
     isLive && !isSelected ? `<span class="sb-seg-live">${escapeHtml(t("sbEffectiveTag"))}</span>` : "";
   const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
-  const maxFiles = draftPrefs.routing_policy?.track_s?.max_files ?? 2;
-  const maxLines = draftPrefs.routing_policy?.track_s?.max_changed_lines ?? 80;
   const isCustomSession = Boolean(prefsData.has_session_override);
   const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
 
-  const stratDirty = prefsLoaded && isCodexFirst !== savedCodexFirst;
+  const stratDirty =
+    prefsLoaded &&
+    (profileVal !== savedProfileVal ||
+      biasVal !== savedBiasVal ||
+      autonomyVal !== savedAutonomyVal ||
+      elasticVal.enabled !== savedElasticVal.enabled ||
+      elasticVal.mode !== savedElasticVal.mode);
+  const biasDesc =
+    biasVal === "codex_heavy"
+      ? t("sbBiasCodexHeavyDesc")
+      : biasVal === "agy_heavy"
+        ? t("sbBiasAgyHeavyDesc")
+        : t("sbBiasNativeDesc");
+  const sbProfileList = [
+    { id: "auto", label: t("sbProfileAuto") },
+    ...(sidebarDomainProfiles.length
+      ? sidebarDomainProfiles.map((p) => ({
+          id: p.id,
+          label: `${p.name_zh || p.name} (${p.id})${p.builtin ? "" : " ★"}`,
+        }))
+      : (draftPrefs.routing_policy?.builtin_profiles || [
+          "software_engineering",
+          "deep_debugging",
+          "research_writing",
+          "data_ai_automation",
+          "security_audit",
+          "general_auto",
+        ]).map((id) => ({ id, label: id }))),
+  ];
+  if (!sbProfileList.some((p) => p.id === profileVal)) {
+    sbProfileList.push({ id: profileVal, label: profileVal });
+  }
+  const sbProfileOptsHtml = sbProfileList
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === profileVal ? "selected" : ""}>${escapeHtml(p.label)}</option>`)
+    .join("");
   const exhaustedDirty =
     prefsLoaded &&
     (exhaustedVal !== savedExhaustedVal ||
@@ -2380,14 +2526,34 @@ function renderDrawer(): void {
   const strategyAndModelHtml = `
       <div class="sb-setting-block ${stratDirty ? "is-dirty" : ""}">
         <div class="sb-setting-head">
-          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbDelegationTitle"))}</div>
+          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbProfileTitle"))}</div>
           ${stratDirty ? pendingTagHtml : ""}
         </div>
-        <div class="sb-seg">
-          <button type="button" class="sb-seg-btn ${!isCodexFirst ? "is-active" : ""}" data-set-strategy="balanced">${activeMark(!isCodexFirst)}<span>${escapeHtml(t("sbDelegationBalanced"))}</span>${liveTag(!savedCodexFirst, !isCodexFirst)}</button>
-          <button type="button" class="sb-seg-btn ${isCodexFirst ? "is-active" : ""}" data-set-strategy="codex_first">${activeMark(isCodexFirst)}<span>${escapeHtml(t("sbDelegationCodexFirst"))}</span>${liveTag(savedCodexFirst, isCodexFirst)}</button>
+        <div class="sb-field">
+          <select id="sb-default-profile" class="sb-select mono">${sbProfileOptsHtml}</select>
         </div>
-        <div class="sb-desc">${escapeHtml(isCodexFirst ? t("sbDelegationCodexFirstDesc", { files: maxFiles, lines: maxLines }) : t("sbDelegationBalancedDesc", { files: maxFiles, lines: maxLines }))}</div>
+        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbBiasTitle"))}</div>
+        <div class="sb-seg is-3col">
+          <button type="button" class="sb-seg-btn ${biasVal === "capability_native" ? "is-active" : ""}" data-set-bias="capability_native">${activeMark(biasVal === "capability_native")}<span>${escapeHtml(t("sbBiasNative"))}</span>${liveTag(savedBiasVal === "capability_native", biasVal === "capability_native")}</button>
+          <button type="button" class="sb-seg-btn ${biasVal === "codex_heavy" ? "is-active" : ""}" data-set-bias="codex_heavy">${activeMark(biasVal === "codex_heavy")}<span>${escapeHtml(t("sbBiasCodexHeavy"))}</span>${liveTag(savedBiasVal === "codex_heavy", biasVal === "codex_heavy")}</button>
+          <button type="button" class="sb-seg-btn ${biasVal === "agy_heavy" ? "is-active" : ""}" data-set-bias="agy_heavy">${activeMark(biasVal === "agy_heavy")}<span>${escapeHtml(t("sbBiasAgyHeavy"))}</span>${liveTag(savedBiasVal === "agy_heavy", biasVal === "agy_heavy")}</button>
+        </div>
+        <div class="sb-desc">${escapeHtml(biasDesc)}</div>
+        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbAutonomyTitle"))}</div>
+        <div class="sb-seg is-3col">
+          <button type="button" class="sb-seg-btn ${autonomyVal === "autopilot" ? "is-active" : ""}" data-set-autonomy="autopilot">${activeMark(autonomyVal === "autopilot")}<span>${escapeHtml(t("sbAutonomyAutopilot"))}</span>${liveTag(savedAutonomyVal === "autopilot", autonomyVal === "autopilot")}</button>
+          <button type="button" class="sb-seg-btn ${autonomyVal === "checkpoint" ? "is-active" : ""}" data-set-autonomy="checkpoint">${activeMark(autonomyVal === "checkpoint")}<span>${escapeHtml(t("sbAutonomyCheckpoint"))}</span>${liveTag(savedAutonomyVal === "checkpoint", autonomyVal === "checkpoint")}</button>
+          <button type="button" class="sb-seg-btn ${autonomyVal === "copilot" ? "is-active" : ""}" data-set-autonomy="copilot">${activeMark(autonomyVal === "copilot")}<span>${escapeHtml(t("sbAutonomyCopilot"))}</span>${liveTag(savedAutonomyVal === "copilot", autonomyVal === "copilot")}</button>
+        </div>
+        <label class="sb-check" style="margin-top:4px;">
+          <input type="checkbox" id="sb-elastic-enabled" ${elasticVal.enabled ? "checked" : ""} />
+          <span>${escapeHtml(t("sbElasticityEnable"))}</span>
+        </label>
+        <div class="sb-seg is-3col">
+          <button type="button" class="sb-seg-btn ${elasticVal.mode === "balanced" ? "is-active" : ""}" data-set-elastic="balanced">${activeMark(elasticVal.mode === "balanced")}<span>${escapeHtml(t("sbElasticityBalanced"))}</span></button>
+          <button type="button" class="sb-seg-btn ${elasticVal.mode === "conservative" ? "is-active" : ""}" data-set-elastic="conservative">${activeMark(elasticVal.mode === "conservative")}<span>${escapeHtml(t("sbElasticityConservative"))}</span></button>
+          <button type="button" class="sb-seg-btn ${elasticVal.mode === "aggressive" ? "is-active" : ""}" data-set-elastic="aggressive">${activeMark(elasticVal.mode === "aggressive")}<span>${escapeHtml(t("sbElasticityAggressive"))}</span></button>
+        </div>
       </div>
       <div class="sb-setting-block ${exhaustedDirty ? "is-dirty" : ""}">
         <div class="sb-setting-head">
@@ -2810,8 +2976,19 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
       tagParts.push(`<span class="sb-chip is-custom mono">${escapeHtml(rec.model)}</span>`);
     }
     if (rec.reasoning_effort) {
+      const effortKey = rec.reasoning_effort.trim().toLowerCase();
+      const effortCls = effortToneClass(effortKey);
+      const effortIdx = (DEFAULT_REASONING_EFFORTS as readonly string[]).indexOf(effortKey) + 1;
+      const barLevel = effortIdx > 0
+        ? Math.min(4, effortIdx)
+        : (effortKey === "max" || effortKey === "ultra" || effortKey === "persistent" ? 4 : 0);
+      const bars = barLevel
+        ? `<span class="effort-bars" aria-hidden="true">${[1, 2, 3, 4]
+            .map((i) => `<i class="${i <= barLevel ? "on" : ""}" style="height:${4 + i * 2}px"></i>`)
+            .join("")}</span>`
+        : "";
       tagParts.push(
-        `<span class="sb-chip">${escapeHtml(t("sbTaskEffortPrefix"))} <span class="mono">${escapeHtml(rec.reasoning_effort)}</span></span>`,
+        `<span class="sb-chip sb-chip-effort${effortCls ? ` ${effortCls}` : ""}">${escapeHtml(t("sbTaskEffortPrefix"))} <span class="mono">${escapeHtml(rec.reasoning_effort)}</span>${bars}</span>`,
       );
     }
     setElementHtmlIfChanged(tagsEl, tagParts.join(""));
@@ -3300,6 +3477,22 @@ async function fetchTelemetry(force = true): Promise<void> {
   }
 }
 
+async function fetchSidebarProfiles(): Promise<void> {
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_PROFILES,
+      arguments: { action: "list" },
+    });
+    const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
+    if (Array.isArray(data?.profiles) && !res?.isError) {
+      sidebarDomainProfiles = data.profiles;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  } catch {
+    // Fall back gracefully to routing_policy.builtin_profiles.
+  }
+}
+
 function syncDraftFromDom(): void {
   if (activeDrawer === "quota") {
     const chk = document.getElementById("sb-auto-credit-chk") as HTMLInputElement | null;
@@ -3322,6 +3515,10 @@ function syncDraftFromDom(): void {
     }
     syncResetScenariosFromDom(draftPrefs.reset_credit_policy.scenarios, "sb");
   } else if (activeDrawer === "model") {
+    const profSel = document.getElementById("sb-default-profile") as HTMLSelectElement | null;
+    if (profSel) draftPrefs.default_profile = normalizeDefaultProfile(profSel.value);
+    const elChk = document.getElementById("sb-elastic-enabled") as HTMLInputElement | null;
+    if (elChk) draftPrefs.quota_elasticity = { ...normalizeQuotaElasticity(draftPrefs.quota_elasticity), enabled: elChk.checked };
     const wr = (document.getElementById("sb-wrapup-reserve") as HTMLInputElement | null)?.value;
     if (wr !== undefined && wr !== "" && Number.isFinite(Number(wr))) {
       draftPrefs.codex_wrapup_reserve_percent = normalizeWrapupReservePct(wr);
@@ -3421,6 +3618,7 @@ function applyCommittedCodexAccountChange(
   confirmRedeemAccountId = null;
   selectedCreditId = "";
   lastRedeemError = null;
+  pendingRedeemKey = loadPendingRedeemKey(effectiveNext);
   if (changedFromCommitted || changedFromQuota || changedFromPool) {
     quotaReqSeq += 1;
     quotaInFlightByKey.clear();
@@ -3866,7 +4064,7 @@ async function savePrefs(
           }
         }
         if (options.strategyOnly) {
-          draftPrefs.delegation_strategy = normalized.delegation_strategy;
+          draftPrefs.execution_bias = normalized.execution_bias;
           draftSessionKey = hostBoundSessionKey || null;
         }
         if (options.exhaustedOnly) {
@@ -4175,6 +4373,44 @@ root.addEventListener("click", async (event) => {
     await quotaDecisionsCtrl.handleClick(button);
     return;
   }
+  if (button.hasAttribute("data-sb-auto-credit-details")) {
+    syncDraftFromDom();
+    sbAutoCreditDetailsOpen = !sbAutoCreditDetailsOpen;
+    renderDrawer();
+    return;
+  }
+  if (button.hasAttribute("data-sb-auto-credit-toggle")) {
+    syncDraftFromDom();
+    draftPrefs.reset_credit_policy.allow_model_auto_use = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    renderDrawer();
+    return;
+  }
+  if (button.hasAttribute("data-sb-tibo-details")) {
+    syncDraftFromDom();
+    sbTiboDetailsOpen = !sbTiboDetailsOpen;
+    renderDrawer();
+    return;
+  }
+  if (button.hasAttribute("data-sb-tibo-toggle")) {
+    syncDraftFromDom();
+    draftPrefs.tibo_monitor_enabled = !(draftPrefs.tibo_monitor_enabled !== false);
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.codexAutoDetails === "sb") {
+    codexAutoDetailsOpen = !codexAutoDetailsOpen;
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.codexWarmupDetails === "sb") {
+    if (codexWarmupDetailsOpen) {
+      const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+      warmupDraft = collectWarmupDraftFromDom(root, "sb", base).draft;
+    }
+    codexWarmupDetailsOpen = !codexWarmupDetailsOpen;
+    renderDrawer();
+    return;
+  }
   if (button.dataset.codexAutoToggle === "sb") {
     if (accountBusy) return;
     accountBusy = true;
@@ -4187,6 +4423,138 @@ root.addEventListener("click", async (event) => {
       );
     } finally {
       accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupToggle === "sb") {
+    if (warmupSaving || warmupRunning) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft, invalidTime } = collectWarmupDraftFromDom(root, "sb", base);
+    const nextEnabled = !draft.enabled;
+    if (nextEnabled && invalidTime) {
+      showToast(t("codexWarmupInvalidTime"), true);
+      return;
+    }
+    if (nextEnabled && draft.account_scope === "selected" && draft.account_ids.length === 0) {
+      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
+    }
+    const nextCfg: DailyWarmupConfig = { ...draft, enabled: nextEnabled };
+    warmupDraft = nextCfg;
+    warmupSaving = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: { action: "configure", ...nextCfg },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
+        showToast(nextEnabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
+      }
+    } finally {
+      warmupSaving = false;
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupAddSlot === "sb") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
+    if (draft.times.length < 6) {
+      draft.times = [...draft.times, nextSuggestedWarmupSlot(draft.times)].sort();
+      warmupDraft = draft;
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupDelSlot === "sb") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
+    const idx = Number(button.dataset.slotIdx);
+    if (draft.times.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < draft.times.length) {
+      draft.times = draft.times.filter((_, i) => i !== idx);
+      warmupDraft = draft;
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupScope === "sb") {
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
+    const nextScope = button.dataset.scope === "selected" ? "selected" : "all";
+    draft.account_scope = nextScope;
+    if (nextScope === "selected" && draft.account_ids.length === 0) {
+      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
+    }
+    warmupDraft = draft;
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.codexWarmupSave === "sb") {
+    if (warmupSaving || warmupRunning) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft, invalidTime } = collectWarmupDraftFromDom(root, "sb", base);
+    if (invalidTime) {
+      showToast(t("codexWarmupInvalidTime"), true);
+      return;
+    }
+    if (draft.account_scope === "selected" && draft.account_ids.length === 0) {
+      showToast(t("codexWarmupSelectAccountErr"), true);
+      return;
+    }
+    warmupDraft = draft;
+    warmupSaving = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: { action: "configure", ...draft },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
+        showToast(draft.enabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
+      }
+    } finally {
+      warmupSaving = false;
+      renderDrawer();
+    }
+    return;
+  }
+  if (button.dataset.codexWarmupRun === "sb") {
+    if (warmupRunning || warmupSaving) return;
+    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
+    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
+    const targetIds = draft.account_scope === "selected" && draft.account_ids.length > 0 ? draft.account_ids : undefined;
+    warmupRunning = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_WARMUP,
+        arguments: targetIds ? { action: "run_now", account_ids: targetIds } : { action: "run_now" },
+      });
+      const err = extractToolError(res);
+      if (err) {
+        showToast(err, true);
+      } else {
+        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; batch?: { succeeded?: number; total?: number } }>(res);
+        if (payload?.pool) accountPoolData = payload.pool;
+        await fetchQuota(true);
+        showToast(t("codexWarmupRunDoneToast", { ok: payload?.batch?.succeeded ?? 0, total: payload?.batch?.total ?? 0 }));
+      }
+    } finally {
+      warmupRunning = false;
       renderHeaderPills();
       renderDrawer();
     }
@@ -4663,6 +5031,7 @@ root.addEventListener("click", async (event) => {
       }
     }
     if (activeDrawer === "model") {
+      void fetchSidebarProfiles();
       void fetchPrefs(false).then(() => {
         const activeAcc = currentActiveCodexAccountId();
         const activeSession = currentSessionKey || "";
@@ -4711,7 +5080,10 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-discard-model-prefs") {
     draftPrefs.codex_enabled = prefsData.codex_enabled;
-    draftPrefs.delegation_strategy = prefsData.delegation_strategy;
+    draftPrefs.default_profile = prefsData.default_profile;
+    draftPrefs.execution_bias = prefsData.execution_bias;
+    draftPrefs.default_autonomy = prefsData.default_autonomy;
+    draftPrefs.quota_elasticity = structuredClone(prefsData.quota_elasticity);
     draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
     draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
     draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
@@ -4743,9 +5115,22 @@ root.addEventListener("click", async (event) => {
     renderDrawer();
     return;
   }
-  if (button.dataset.setStrategy) {
+  if (button.dataset.setBias) {
     syncDraftFromDom();
-    draftPrefs.delegation_strategy = button.dataset.setStrategy === "codex_first" ? "codex_first" : "balanced";
+    draftPrefs.execution_bias = normalizeExecutionBias(button.dataset.setBias);
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setAutonomy) {
+    syncDraftFromDom();
+    draftPrefs.default_autonomy = normalizeAutonomyLevel(button.dataset.setAutonomy);
+    renderDrawer();
+    return;
+  }
+  if (button.dataset.setElastic) {
+    syncDraftFromDom();
+    const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+    draftPrefs.quota_elasticity = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.setElastic });
     renderDrawer();
     return;
   }
@@ -4866,6 +5251,10 @@ root.addEventListener("click", async (event) => {
     const sessionKey = hostBoundSessionKey || generateSessionKey();
     syncDraftFromDom();
     const effectiveEnabled = prefsData.codex_enabled === true;
+    const defaultProfile = normalizeDefaultProfile(draftPrefs.default_profile);
+    const executionBias = normalizeExecutionBias(draftPrefs.execution_bias);
+    const defaultAutonomy = normalizeAutonomyLevel(draftPrefs.default_autonomy);
+    const quotaElasticity = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
     const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
     const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
@@ -4875,7 +5264,10 @@ root.addEventListener("click", async (event) => {
       await savePrefs({
         session_key: sessionKey,
         codex_enabled: effectiveEnabled,
-        delegation_strategy: draftPrefs.delegation_strategy,
+        default_profile: defaultProfile,
+        execution_bias: executionBias,
+        default_autonomy: defaultAutonomy,
+        quota_elasticity: quotaElasticity,
         quota_exhausted_behavior: exhaustedBehavior,
         handback_wrapup_owner: wrapupOwner,
         codex_wrapup_reserve_percent: wrapupReserve,
@@ -4894,7 +5286,10 @@ root.addEventListener("click", async (event) => {
       await savePrefs({
         session_key: sessionKey,
         codex_enabled: effectiveEnabled,
-        delegation_strategy: draftPrefs.delegation_strategy,
+        default_profile: defaultProfile,
+        execution_bias: executionBias,
+        default_autonomy: defaultAutonomy,
+        quota_elasticity: quotaElasticity,
         quota_exhausted_behavior: exhaustedBehavior,
         handback_wrapup_owner: wrapupOwner,
         codex_wrapup_reserve_percent: wrapupReserve,
@@ -5109,7 +5504,14 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
       pendingConfigSync = normalized.codex_enabled
         ? {
             sessionKey: permanentKey,
-            baseline: { codex_enabled: false, delegation_strategy: "balanced", orchestration_note: "" },
+            baseline: {
+              codex_enabled: false,
+              default_profile: "auto",
+              execution_bias: "capability_native",
+              default_autonomy: "checkpoint",
+              quota_elasticity_key: "on:balanced",
+              orchestration_note: "",
+            },
           }
         : null;
       refreshQuotaDecisionsScoped(true);

@@ -8,14 +8,17 @@ from typing import Any
 
 CODEX_SERVERS = frozenset({"agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp"})
 SESSION_KEY_TOOLS = frozenset({
+    "codex-route",
     "codex-list-models",
     "codex-ask",
     "codex-run-task",
     "codex-start-task",
+    "codex-dispatch-wave",
     "codex-review",
     "codex-generate-image",
     "agy-codex-open-status",
     "agy-codex-resolve-quota-decision",
+    "agy-codex-build-decision-card",
 })
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 

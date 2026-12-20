@@ -19,7 +19,8 @@ from codex_mcp.agy_sessions import resolve_session_titles
 from codex_mcp.agy_tools import TOOLS as AGY_TOOLS, call_tool as call_agy_tool
 from codex_mcp.client import DEFAULT_IMAGE_VARIANTS
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, REASONING_EFFORTS, validate_session_key
-from codex_mcp.routing import EXECUTION_TRACKS, get_routing_policy
+from codex_mcp.profiles import COLLABORATION_PATTERNS, REVIEWER_ROLES, RISK_LEVELS
+from codex_mcp.routing import EXECUTION_TRACKS, MAX_WAVE_SUBTASKS, get_routing_policy
 from codex_mcp.tool_registry import (
     AGY_INTERNAL_TOOLS,
     FAST_INTERNAL_TOOLS as FAST_TOOLS,
@@ -43,7 +44,7 @@ DASHBOARD_URI = "ui://codex/dashboard.html"
 MIME_MCP_APP = "text/html;profile=mcp-app"
 UI_DIST_DIR = Path(__file__).resolve().parent / "ui" / "dist"
 MAX_STRUCTURED_BYTES = 512 * 1024
-AGY_QUOTA_ALERT_TOOLS = HANDOFF_TOOLS | {"codex_start_task"}
+AGY_QUOTA_ALERT_TOOLS = HANDOFF_TOOLS | {"codex_start_task", "codex_dispatch_wave"}
 _AGY_PROVIDER_LOCK = threading.Lock()
 
 RESOURCES: list[dict[str, Any]] = [
@@ -63,7 +64,52 @@ RESOURCES: list[dict[str, Any]] = [
     },
 ]
 
+_CONTEXT_PACK_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Pre-verified neutral factual context bundle (zero solution proposals) to eliminate Codex cold-start discovery.",
+    "properties": {
+        "repo_topology": {"type": "string"},
+        "symbol_signatures": {"type": "array", "items": {"type": "string"}, "maxItems": 40},
+        "failing_logs": {"type": "string"},
+        "existing_contracts": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+        "non_code_sources": {"type": "array", "items": {"type": "string"}, "maxItems": 20},
+        "measured_metrics": {"type": "object"},
+    },
+    "additionalProperties": False,
+}
+
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "codex_route": {
+        "description": (
+            "Deterministic v3 orchestration router (<5ms, never starts codex.exe). Resolves the Domain Profile "
+            "(6 built-in + custom profiles), Collaboration Pattern (solo_fast, spec_split_parallel, adversarial_codesign, "
+            "producer_critic, wave_dag), Autonomy checkpoints, Quota-Elastic effort budget, and Closed-Loop Playbook hints."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task_summary": {"type": "string", "description": "Concise 1-2 line task description for profile matching."},
+                "session_key": {"type": "string"},
+                "cwd": {"type": "string", "description": "Optional workspace directory for repo-local profiles and project playbook lookup."},
+                "profile_hint": {"type": "string", "description": "Optional profile ID or 'auto'."},
+                "target_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 64},
+                "estimated_files": {"type": "integer", "minimum": 0, "default": 0},
+                "estimated_lines": {"type": "integer", "minimum": 0, "default": 0},
+                "subtask_count": {"type": "integer", "minimum": 1, "maximum": 32, "default": 1},
+                "risk_level": {"type": "string", "enum": list(RISK_LEVELS), "default": "low"},
+                "risk_signals": {"type": "array", "items": {"type": "string"}, "maxItems": 24},
+                "needs_agy_capabilities": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                "needs_codex_capabilities": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                "explicit_pattern": {"type": "string", "enum": list(COLLABORATION_PATTERNS)},
+                "explicit_codex_direct": {"type": "boolean", "default": False},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+        },
+    },
     "codex_list_models": {
         "description": (
             "List locally available OpenAI Codex models, supported reasoning efforts, "
@@ -96,10 +142,36 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "prompt": {"type": "string", "minLength": 1},
-                "blind_plan": {"type": "boolean", "default": False, "description": "Enable server-enforced blind Plan B mode (forbids Plan A leakage, thread_id reuse, and free-form prompt)."},
+                "mode": {
+                    "type": "string",
+                    "enum": ["normal", "blind_plan", "cross_exam"],
+                    "default": "normal",
+                    "description": "Ask mode: normal, server-enforced blind_plan, or concise Red/Blue cross_exam on dispute forks.",
+                },
+                "blind_plan": {"type": "boolean", "default": False, "description": "Shorthand for mode='blind_plan' (server-enforced blind Plan B without Plan A leakage or thread reuse)."},
                 "user_request": {"type": "string", "minLength": 1, "description": "Verbatim user request for blind_plan mode."},
-                "context_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Read-only repo-relative paths/files for Codex to inspect in blind_plan mode."},
+                "context_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 32, "description": "Read-only repo-relative paths/files for Codex to inspect."},
                 "constraints": {"type": "array", "items": {"type": "string"}, "maxItems": 20, "description": "Objective external hard constraints (no solution proposals or recommendations)."},
+                "context_pack": _CONTEXT_PACK_SCHEMA,
+                "profile_id": {"type": "string", "description": "Optional Domain Profile ID for domain-framed planning or cross-examination."},
+                "dispute_points": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "description": "1-6 focused fork objects for mode='cross_exam'.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "dimension": {"type": "string"},
+                            "option_a": {"type": "string"},
+                            "option_b": {"type": "string"},
+                            "question": {"type": "string"},
+                        },
+                        "required": ["dimension", "option_a", "option_b"],
+                        "additionalProperties": False,
+                    },
+                },
+                "consensus_summary": {"type": "string", "description": "Brief summary of agreed items so cross_exam focuses strictly on dispute_points."},
                 "session_key": {"type": "string"},
                 "model": {"type": "string", "description": "Optional Codex model id (e.g. gpt-6.2-sol, gpt-6.2-astra)."},
                 "reasoning_effort": {
@@ -144,6 +216,9 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 },
                 "thread_id": {"type": "string", "description": "Optional existing thread_id for rework/follow-up."},
                 "execution_track": {"type": "string", "enum": list(EXECUTION_TRACKS)},
+                "context_pack": _CONTEXT_PACK_SCHEMA,
+                "profile_id": {"type": "string", "description": "Optional Domain Profile ID for telemetry and closed-loop tracking."},
+                "wave_id": {"type": "string", "description": "Optional Wave ID when executed as part of a parallel wave."},
                 "allowed_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -194,6 +269,9 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 },
                 "thread_id": {"type": "string"},
                 "execution_track": {"type": "string", "enum": list(EXECUTION_TRACKS)},
+                "context_pack": _CONTEXT_PACK_SCHEMA,
+                "profile_id": {"type": "string"},
+                "wave_id": {"type": "string"},
                 "allowed_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -221,11 +299,75 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "destructiveHint": False,
         },
     },
+    "codex_dispatch_wave": {
+        "description": (
+            "Dispatch 1-6 contract-locked subtasks as acyclic parallel waves with server-enforced disjoint allowed_paths. "
+            f"Returns wave_id immediately for single-call tracking via {public_name_for('codex_wave_status')}."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "cwd": {"type": "string", "minLength": 1},
+                "contract_lock": {"type": "string", "minLength": 1, "description": "Frozen interface signatures, schemas, and acceptance assertions shared by all subtasks."},
+                "subtasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": MAX_WAVE_SUBTASKS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "title": {"type": "string", "minLength": 1},
+                            "prompt": {"type": "string", "minLength": 1},
+                            "allowed_paths": {"type": "array", "items": {"type": "string"}},
+                            "forbidden_paths": {"type": "array", "items": {"type": "string"}},
+                            "depends_on": {"type": "array", "items": {"type": "string"}},
+                            "sandbox": {"type": "string", "enum": ["workspace-write", "read-only"], "default": "workspace-write"},
+                            "model": {"type": "string"},
+                            "reasoning_effort": {"type": "string", "enum": list(REASONING_EFFORTS)},
+                        },
+                        "required": ["id", "title", "prompt"],
+                        "additionalProperties": False,
+                    },
+                },
+                "context_pack": _CONTEXT_PACK_SCHEMA,
+                "profile_id": {"type": "string"},
+                "session_key": {"type": "string"},
+                "failure_policy": {"type": "string", "enum": ["best_effort", "fail_fast"], "default": "best_effort"},
+                "max_parallel": {"type": "integer", "minimum": 1, "maximum": MAX_WAVE_SUBTASKS, "default": 3},
+                "allow_high_cost_model": {"type": "boolean", "default": False},
+                "timeout_sec": {"type": "number", "minimum": 10, "maximum": 7200, "default": 1800},
+            },
+            "required": ["cwd", "contract_lock", "subtasks"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+        },
+    },
+    "codex_wave_status": {
+        "description": "Check aggregated status, per-subtask git audits, wait for completion, or cancel an active Wave DAG.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "wave_id": {"type": "string", "minLength": 1},
+                "wait_sec": {"type": "number", "minimum": 0, "maximum": 140, "default": 0},
+                "cancel": {"type": "boolean", "default": False},
+            },
+            "required": ["wave_id"],
+            "additionalProperties": False,
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+        },
+    },
     "codex_review": {
         "description": (
-            "Run an isolated read-only final review in a brand-new thread against explicit acceptance criteria. "
-            "Automatically collects git status, git diff, and untracked file previews, and returns structured "
-            "verdict (pass/fail), blockers (【挡上线】), and suggestions (【建议】). Max 2 rounds."
+            "Run an isolated read-only evidence-backed review in a brand-new thread against acceptance criteria and domain rubrics. "
+            "Supports both 'code_diff' (smart priority-budgeted git diff) and 'artifact_rubric' (non-git papers/RFCs/reports/data). "
+            "Returns structured verdict (pass/fail), blockers, suggestions, blocker_categories, and missing_evidence. Max 2 rounds."
         ),
         "inputSchema": {
             "type": "object",
@@ -233,6 +375,26 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "cwd": {"type": "string", "minLength": 1, "description": "Target workspace directory path."},
                 "acceptance_criteria": {"type": "string", "minLength": 1, "description": "Explicit checklist of acceptance criteria to verify."},
                 "session_key": {"type": "string"},
+                "review_mode": {"type": "string", "enum": ["code_diff", "artifact_rubric"], "default": "code_diff"},
+                "profile_id": {"type": "string", "description": "Domain Profile ID supplying blocker rubrics and default reviewer role."},
+                "reviewer_role": {"type": "string", "enum": list(REVIEWER_ROLES)},
+                "evidence": {
+                    "type": "object",
+                    "description": "Execution/verification evidence packet (tests_run, test_output, typecheck, repro_log, metrics_summary, threat_checks, sources_or_citations).",
+                },
+                "artifact_paths": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Relative file paths inside cwd to review in artifact_rubric mode.",
+                },
+                "artifact_text": {
+                    "type": "string",
+                    "description": "Optional inline text/markdown artifact to review in artifact_rubric mode.",
+                },
+                "producer_model": {
+                    "type": "string",
+                    "description": "Model that produced the artifact/code (e.g. 'antigravity' vs 'codex') to track cross-model verification.",
+                },
                 "paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -593,6 +755,30 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True},
     },
+    "codex_app_warmup": {
+        "description": "App-only tool: inspect, configure (multi-slot times, accounts, enable/disable + OS task sync), or manually trigger minimal-token daily Codex warmup.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "configure", "run_now"]},
+                "enabled": {"type": "boolean"},
+                "times": {
+                    "type": "array",
+                    "maxItems": 6,
+                    "items": {"type": "string"},
+                },
+                "account_scope": {"type": "string", "enum": ["all", "selected"]},
+                "account_ids": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": {"type": "string"},
+                },
+                "slot": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
     "codex_app_quota_decisions": {
         "description": "App-only tool: list persisted pending/waiting/recovered quota-interrupt decisions and live availability for the sidebar offline decision card.",
         "inputSchema": {
@@ -646,6 +832,78 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": False},
+    },
+    "codex_build_decision_card": {
+        "description": (
+            "Fold dual-model consensus and synthesize a high-leverage Decision Diff Card + ask_question payload "
+            "(pure local deterministic formatter, <5ms, zero Codex quota)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "goal": {"type": "string", "minLength": 1},
+                "profile_id": {"type": "string", "default": "general_auto"},
+                "session_key": {"type": "string"},
+                "consensus_points": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+                "forks": {
+                    "type": "array",
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "dimension": {"type": "string"},
+                            "option_a": {"type": "string"},
+                            "option_b": {"type": "string"},
+                            "hybrid_proposal": {"type": "string"},
+                            "trade_offs": {"type": "string"},
+                            "recommendation": {"type": "string", "enum": ["option_a", "option_b", "hybrid"]},
+                            "reversible": {"type": "boolean"},
+                            "strongest_counterargument": {"type": "string"},
+                            "failure_mode_if_wrong": {"type": "string"},
+                        },
+                        "required": ["dimension", "option_a", "option_b"],
+                        "additionalProperties": False,
+                    },
+                },
+                "ambiguity_questions": {"type": "array", "maxItems": 4},
+                "cross_exam_result": {"type": "object"},
+            },
+            "required": ["goal"],
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": True, "destructiveHint": False},
+    },
+    "codex_app_profiles": {
+        "description": "App-only tool: list built-in and custom Domain Profiles, or save/delete a custom JSON Domain Profile.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "save", "delete"], "default": "list"},
+                "cwd": {"type": "string"},
+                "profile": {"type": "object"},
+                "profile_id": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
+    "codex_app_playbook": {
+        "description": "App-only tool: inspect closed-loop quality telemetry and read/update per-project Playbook conventions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["overview", "update"], "default": "overview"},
+                "cwd": {"type": "string"},
+                "profile_id": {"type": "string"},
+                "preferred_profile": {"type": ["string", "null"]},
+                "conventions": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                "known_pitfalls": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+                "effort_floor_by_profile": {"type": "object"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
     },
 }
 _TOOL_SCHEMAS["codex_app_models"] = _TOOL_SCHEMAS["codex_list_models"]
@@ -974,6 +1232,12 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     elif tool_name in {"codex_app_accounts_status", "codex_app_accounts_import", "codex_app_accounts_switch", "codex_app_accounts_remove"}:
         pool = data.get("pool") if isinstance(data.get("pool"), dict) else data
         header = f"[Codex Accounts | Active: {pool.get('active_account_id') or 'default'} | Healthy: {pool.get('healthy_accounts', 0)}/{pool.get('total_accounts', 1)}]"
+    elif tool_name == "codex_app_warmup":
+        wu = data.get("warmup") if isinstance(data.get("warmup"), dict) else data
+        cfg = wu.get("config") if isinstance(wu.get("config"), dict) else {}
+        slots = ",".join(cfg.get("times") or []) or "08:00"
+        state_lbl = "ON" if cfg.get("enabled") else "OFF"
+        header = f"[Codex Daily Warmup: {state_lbl} | Slots: {slots}]"
     elif tool_name in {"codex_app_get_prefs", "codex_app_set_prefs", "codex_app_adopt_session"}:
         header = f"[Codex Preferences | Mode: {data.get('effective_mode')} | Model: {data.get('primary_model')}]"
     elif tool_name == "codex_app_quota_decisions":
@@ -986,6 +1250,42 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         header = (
             f"[Quota Decision Resolve | Outcome: {data.get('outcome')} | "
             f"ID: {dec.get('decision_id') or 'none'} | State: {dec.get('state') or 'unknown'}]"
+        )
+    elif tool_name == "codex_route":
+        prof = (data.get("profile") or {}).get("id") or "auto"
+        pat = data.get("collaboration_pattern") or "solo_fast"
+        risk = data.get("risk_level") or "low"
+        eff = (data.get("effort_budget") or {}).get("efforts") or {}
+        zone = (data.get("effort_budget") or {}).get("quota_zone") or "unknown"
+        header = (
+            f"[Codex Route v3 | Profile: {prof} | Pattern: {pat} | Risk: {risk} | "
+            f"Owner: {data.get('owner') or 'antigravity'} | Efforts: {eff.get('plan','?')}/{eff.get('execute','?')}/{eff.get('review','?')} | "
+            f"QuotaZone: {zone}]"
+        )
+    elif tool_name in {"codex_dispatch_wave", "codex_wave_status"}:
+        agg = data.get("aggregated") or {}
+        header = (
+            f"[Codex Wave | ID: {data.get('wave_id')} | Status: {data.get('status')} | "
+            f"Layer: {int(data.get('current_layer', 0)) + 1}/{data.get('layer_count', 1)} | "
+            f"Done: {agg.get('completed_count', 0)}/{agg.get('total_count', 0)} | "
+            f"Failed: {agg.get('failed_count', 0)}]"
+        )
+    elif tool_name == "codex_build_decision_card":
+        header = (
+            f"[Decision Diff Card | Profile: {data.get('profile_id')} | "
+            f"Consensus: {data.get('consensus_count', 0)} | Forks: {data.get('fork_count', 0)} | "
+            f"Irreversible: {data.get('irreversible_fork_count', 0)}]"
+        )
+    elif tool_name == "codex_app_profiles":
+        header = (
+            f"[Domain Profiles | Builtin: {data.get('builtin_count', 0)} | "
+            f"Custom: {data.get('custom_count', 0)}]"
+        )
+    elif tool_name == "codex_app_playbook":
+        qs = data.get("quality_summary") or {}
+        header = (
+            f"[Closed-Loop Playbook | Reviews: {qs.get('total_reviews', 0)} | "
+            f"FirstPass: {qs.get('first_pass_rate')}%]"
         )
     elif tool_name == "codex_review":
         verdict = str(data.get("verdict") or "unknown").upper()
@@ -1152,25 +1452,71 @@ def _call_tool(
     client: CodexAppServerClient, name: str, args: dict[str, Any], *, request_received_at: float | None = None,
 ) -> dict[str, Any]:
     name = require_public_tool_name(name)
+    if name == "codex_route":
+        session_key = _optional_session_key(args)
+        for int_key in ("estimated_files", "estimated_lines", "subtask_count"):
+            if int_key in args and (isinstance(args[int_key], bool) or not isinstance(args[int_key], int)):
+                raise ValueError(f"Parameter '{int_key}' must be an integer.")
+        return client.route_task(
+            task_summary=str(args.get("task_summary") or ""),
+            session_key=session_key,
+            cwd=_optional_str(args, "cwd"),
+            profile_hint=_optional_str(args, "profile_hint"),
+            target_paths=_optional_str_list(args, "target_paths"),
+            estimated_files=int(args.get("estimated_files", 0)),
+            estimated_lines=int(args.get("estimated_lines", 0)),
+            subtask_count=int(args.get("subtask_count", 1)),
+            risk_level=str(args.get("risk_level") or "low"),
+            risk_signals=_optional_str_list(args, "risk_signals"),
+            needs_agy_capabilities=_optional_str_list(args, "needs_agy_capabilities"),
+            needs_codex_capabilities=_optional_str_list(args, "needs_codex_capabilities"),
+            explicit_pattern=_optional_str(args, "explicit_pattern"),
+            explicit_codex_direct=_optional_bool(args, "explicit_codex_direct"),
+        )
     if name in {"codex_list_models", "codex_app_models"}:
         policy_only = _optional_bool(args, "policy_only")
         session_key = _optional_session_key(args)
         if name == "codex_list_models" and not policy_only:
             _record_sidebar_binding(client, session_key)
         return client.list_models(session_key=session_key, policy_only=policy_only)
-    if name in HANDOFF_TOOLS or name in {"codex_start_task", "codex_resolve_quota_decision"}:
+    if name in HANDOFF_TOOLS or name in {"codex_start_task", "codex_dispatch_wave", "codex_resolve_quota_decision"}:
         _record_sidebar_binding(client, _optional_session_key(args))
     if name == "codex_ask":
         blind = _optional_bool(args, "blind_plan")
-        if blind and "prompt" in args:
-            raise ValueError("BLIND_PLAN_VIOLATION: blind_plan forbids free-form prompt; pass verbatim user_request, context_paths, and objective constraints.")
-        return client.ask(
-            **({
+        ask_mode = args.get("mode")
+        if ask_mode is not None and not isinstance(ask_mode, str):
+            raise ValueError("Parameter 'mode' must be a string.")
+        effective_mode = (ask_mode or ("blind_plan" if blind else "normal")).strip().lower()
+        if (blind or effective_mode == "blind_plan") and "prompt" in args:
+            raise ValueError("BLIND_PLAN_VIOLATION: blind_plan forbids free-form prompt; pass verbatim user_request, context_paths, context_pack, and objective constraints.")
+        if effective_mode == "blind_plan":
+            mode_kwargs: dict[str, Any] = {
                 "blind_plan": True,
+                "mode": "blind_plan",
                 "user_request": _optional_str(args, "user_request"),
                 "context_paths": args.get("context_paths"),
                 "constraints": args.get("constraints"),
-            } if blind else {"prompt": _require_str(args, "prompt")}),
+                "context_pack": args.get("context_pack"),
+                "profile_id": _optional_str(args, "profile_id"),
+            }
+        elif effective_mode == "cross_exam":
+            mode_kwargs = {
+                "mode": "cross_exam",
+                "dispute_points": args.get("dispute_points"),
+                "consensus_summary": args.get("consensus_summary"),
+                "context_paths": args.get("context_paths"),
+                "context_pack": args.get("context_pack"),
+                "profile_id": _optional_str(args, "profile_id"),
+            }
+        else:
+            mode_kwargs = {
+                "mode": effective_mode,
+                "prompt": _require_str(args, "prompt"),
+                "context_pack": args.get("context_pack"),
+                "profile_id": _optional_str(args, "profile_id"),
+            }
+        return client.ask(
+            **mode_kwargs,
             model=args.get("model"),
             reasoning_effort=args.get("reasoning_effort"),
             thread_id=args.get("thread_id"),
@@ -1196,10 +1542,35 @@ def _call_tool(
                 args, "allowed_paths", allow_blank=track == "direct",
             ),
             execution_track=track,
+            context_pack=args.get("context_pack"),
+            profile_id=_optional_str(args, "profile_id"),
+            wave_id=_optional_str(args, "wave_id"),
             forbidden_paths=_optional_str_list(args, "forbidden_paths"),
             task_tier=args.get("task_tier") or "complex",
             allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
             timeout_sec=_optional_timeout(args, 7200 if start else 3600),
+        )
+    if name == "codex_dispatch_wave":
+        raw_mp = args.get("max_parallel", 3)
+        if isinstance(raw_mp, bool) or not isinstance(raw_mp, int):
+            raise ValueError("Parameter 'max_parallel' must be an integer.")
+        return client.dispatch_wave(
+            cwd=_require_str(args, "cwd"),
+            contract_lock=_require_str(args, "contract_lock"),
+            subtasks=args.get("subtasks"),
+            context_pack=args.get("context_pack"),
+            profile_id=_optional_str(args, "profile_id"),
+            session_key=_optional_session_key(args),
+            failure_policy=str(args.get("failure_policy") or "best_effort"),
+            max_parallel=raw_mp,
+            allow_high_cost_model=_optional_bool(args, "allow_high_cost_model"),
+            timeout_sec=_optional_timeout(args, 7200),
+        )
+    if name == "codex_wave_status":
+        return client.wave_status(
+            wave_id=_require_str(args, "wave_id"),
+            wait_sec=args.get("wait_sec", 0),
+            cancel=_optional_bool(args, "cancel"),
         )
     if name == "codex_review":
         raw_round = args.get("review_round", 1)
@@ -1209,6 +1580,13 @@ def _call_tool(
             cwd=_require_str(args, "cwd"),
             acceptance_criteria=_require_str(args, "acceptance_criteria"),
             session_key=_optional_session_key(args),
+            review_mode=str(args.get("review_mode") or "code_diff"),
+            profile_id=_optional_str(args, "profile_id"),
+            reviewer_role=_optional_str(args, "reviewer_role"),
+            evidence=args.get("evidence"),
+            artifact_paths=_optional_str_list(args, "artifact_paths"),
+            artifact_text=args.get("artifact_text"),
+            producer_model=_optional_str(args, "producer_model"),
             paths=_optional_str_list(args, "paths"),
             base_ref=args.get("base_ref"),
             model=args.get("model"),
@@ -1397,6 +1775,20 @@ def _call_tool(
         if "priority" in args and (type(priority) is not int or not 1 <= priority <= 99):
             raise ValueError("priority must be an integer between 1 and 99.")
         return client.update_account_config(acc_id, enabled=enabled, priority=priority)
+    if name == "codex_app_warmup":
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            return {"ok": True, "warmup": client.get_warmup_status()}
+        if action == "configure":
+            cfg = {k: args[k] for k in ("enabled", "times", "account_scope", "account_ids") if k in args}
+            return client.configure_daily_warmup(cfg)
+        if action == "run_now":
+            acc_ids = args.get("account_ids")
+            if acc_ids is not None and not isinstance(acc_ids, list):
+                raise ValueError("account_ids must be an array of strings.")
+            slot = str(args["slot"]).strip() if args.get("slot") is not None else None
+            return client.run_warmup_now(account_ids=acc_ids, slot=slot)
+        raise ValueError(f"Unsupported warmup action: {action}")
     if name == "codex_app_get_prefs":
         return {**client.get_prefs(session_key=_optional_session_key(args)), "routing_policy": get_routing_policy()}
     if name == "codex_app_set_prefs":
@@ -1435,6 +1827,43 @@ def _call_tool(
             resolved_by=resolved_by,
             session_key=_optional_session_key(args),
         )
+    if name == "codex_build_decision_card":
+        return client.build_decision_card(
+            goal=_require_str(args, "goal"),
+            profile_id=str(args.get("profile_id") or "general_auto"),
+            consensus_points=_optional_str_list(args, "consensus_points"),
+            forks=args.get("forks"),
+            ambiguity_questions=args.get("ambiguity_questions"),
+            cross_exam_result=args.get("cross_exam_result"),
+            session_key=_optional_session_key(args),
+        )
+    if name == "codex_app_profiles":
+        action = str(args.get("action") or "list").strip().lower()
+        if action == "list":
+            return client.list_profiles(cwd=_optional_str(args, "cwd"))
+        if action == "save":
+            return client.save_custom_profile(args.get("profile"))
+        if action == "delete":
+            return client.delete_custom_profile(_require_str(args, "profile_id"))
+        raise ValueError(f"Unsupported profiles action: {action}")
+    if name == "codex_app_playbook":
+        action = str(args.get("action") or "overview").strip().lower()
+        if action == "overview":
+            return client.get_playbook_overview(
+                cwd=_optional_str(args, "cwd"),
+                profile_id=_optional_str(args, "profile_id"),
+            )
+        if action == "update":
+            kwargs: dict[str, Any] = {
+                "cwd": _require_str(args, "cwd"),
+                "conventions": args.get("conventions"),
+                "known_pitfalls": args.get("known_pitfalls"),
+                "effort_floor_by_profile": args.get("effort_floor_by_profile"),
+            }
+            if "preferred_profile" in args:
+                kwargs["preferred_profile"] = args["preferred_profile"]
+            return client.update_playbook(**kwargs)
+        raise ValueError(f"Unsupported playbook action: {action}")
     raise LookupError(f"Unknown tool: {public_name_for(name)}")
 
 
@@ -1611,6 +2040,10 @@ def _uses_fast_lane(message: dict[str, Any]) -> bool:
     if name == "codex_task_status":
         wait_sec = args.get("wait_sec", 0)
         return isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not wait_sec > 0
+    if name == "codex_wave_status":
+        wait_sec = args.get("wait_sec", 0)
+        cancel = args.get("cancel", False) is True
+        return not cancel and (isinstance(wait_sec, bool) or not isinstance(wait_sec, (int, float)) or not wait_sec > 0)
     if name in {"codex_manage_threads", "codex_app_threads"}:
         return args.get("action") in ("list", "close")
     if name == "codex_app_health":

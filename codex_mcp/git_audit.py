@@ -603,16 +603,160 @@ def compute_git_delta(
     return payload
 
 
+_GENERATED_OR_LOCK_PATTERNS = (
+    "package-lock.json",
+    "yarn.lock",
+    "pnpm-lock.yaml",
+    "poetry.lock",
+    "cargo.lock",
+    "uv.lock",
+    "composer.lock",
+    "gemfile.lock",
+    "*.min.js",
+    "*.min.css",
+    "*.map",
+    "ui/dist/*",
+    "dist/*",
+    "build/*",
+    "*/dist/*",
+    "*/build/*",
+)
+_TEST_OR_DOC_PATTERNS = (
+    "tests/*",
+    "test/*",
+    "docs/*",
+    "*.md",
+    "*.rst",
+    "*.txt",
+    "*_test.py",
+    "test_*.py",
+    "*.spec.ts",
+    "*.test.ts",
+)
+
+
+def _split_diff_sections(raw_diff: str) -> list[tuple[str, str]]:
+    """Split a unified git diff into (file_path, section_text) tuples."""
+    if not raw_diff:
+        return []
+    sections: list[tuple[str, str]] = []
+    current_path = ""
+    buf: list[str] = []
+    for line in raw_diff.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if buf:
+                sections.append((current_path, "".join(buf)))
+                buf = []
+            parts = line.strip().split()
+            b_part = parts[3] if len(parts) >= 4 else ""
+            current_path = b_part[2:] if b_part.startswith("b/") else b_part
+        buf.append(line)
+    if buf:
+        sections.append((current_path, "".join(buf)))
+    return sections
+
+
+def _diff_priority_tier(rel_path: str, explicit_paths: list[str]) -> int:
+    """Return priority tier: 1=core code/config, 2=tests/docs, 3=lockfile/generated bundle."""
+    norm = _path_for_comparison(rel_path)
+    base = Path(norm).name.lower()
+    if explicit_paths and matches_any_rule(rel_path, explicit_paths):
+        return 1
+    for pat in _GENERATED_OR_LOCK_PATTERNS:
+        if fnmatch.fnmatchcase(norm, pat) or fnmatch.fnmatchcase(base, pat):
+            return 3
+    for pat in _TEST_OR_DOC_PATTERNS:
+        if fnmatch.fnmatchcase(norm, pat) or fnmatch.fnmatchcase(base, pat):
+            return 2
+    return 1
+
+
+def _allocate_smart_diff(
+    raw_diff: str,
+    *,
+    max_diff_chars: int,
+    explicit_paths: list[str],
+) -> tuple[str, bool, dict[str, list[str]]]:
+    """Allocate diff budget by file priority so generated/lock files never crowd out core code."""
+    meta: dict[str, list[str]] = {
+        "included_files": [],
+        "truncated_files": [],
+        "omitted_generated_files": [],
+    }
+    if not raw_diff:
+        return "", False, meta
+
+    sections = _split_diff_sections(raw_diff)
+    if not sections:
+        if len(raw_diff) > max_diff_chars:
+            return raw_diff[:max_diff_chars] + "\n...[diff truncated; inspect specific files in read-only mode]", True, meta
+        return raw_diff, False, meta
+
+    tiered: list[tuple[int, int, str, str]] = []
+    for idx, (path, body) in enumerate(sections):
+        tier = _diff_priority_tier(path, explicit_paths) if path else 1
+        tiered.append((tier, idx, path, body))
+
+    # Fast path: total fits AND no Tier-3 noise needs skipping.
+    has_tier3 = any(t == 3 for t, _, _, _ in tiered)
+    if len(raw_diff) <= max_diff_chars and not has_tier3:
+        meta["included_files"] = [p for _, _, p, _ in tiered if p]
+        return raw_diff, False, meta
+
+    out_parts: list[str] = []
+    remaining = max_diff_chars
+    truncated = False
+
+    prioritized = [item for item in tiered if item[0] < 3]
+    prioritized.sort(key=lambda item: (item[0], item[1]))
+    generated = [item for item in tiered if item[0] == 3]
+
+    total_priority = len(prioritized)
+    for pos, (_tier, _idx, path, body) in enumerate(prioritized):
+        if remaining <= 0:
+            truncated = True
+            if path:
+                meta["truncated_files"].append(path)
+            continue
+        files_left = max(1, total_priority - pos)
+        fair_share = max(1500, remaining // files_left)
+        cap = remaining if len(body) <= remaining and files_left == 1 else min(remaining, max(fair_share, 2400))
+        if len(body) <= cap:
+            out_parts.append(body)
+            remaining -= len(body)
+            if path:
+                meta["included_files"].append(path)
+        else:
+            snippet = body[: max(200, cap - 90)] + f"\n...[truncated {path or 'file'}; inspect read-only]\n"
+            out_parts.append(snippet)
+            remaining = max(0, remaining - len(snippet))
+            truncated = True
+            if path:
+                meta["included_files"].append(path)
+                meta["truncated_files"].append(path)
+
+    for _tier, _idx, path, _body in generated:
+        if path:
+            meta["omitted_generated_files"].append(path)
+            marker = f"# [generated/lockfile diff omitted for budget; see diff_stat]: {path}\n"
+            if remaining >= len(marker):
+                out_parts.append(marker)
+                remaining -= len(marker)
+        truncated = True
+
+    return "".join(out_parts), truncated, meta
+
+
 def collect_review_context(
     cwd: str,
     *,
     base_ref: str | None = None,
     paths: list[str] | None = None,
-    max_diff_chars: int = 24000,
+    max_diff_chars: int = 32000,
     max_untracked_total_chars: int = 8000,
     max_untracked_file_chars: int = 2500,
 ) -> dict[str, Any]:
-    """Collect git status, diff, and untracked file previews for independent read-only review."""
+    """Collect git status, priority-budgeted diff, and untracked file previews for independent read-only review."""
     root = _git_root(cwd)
     if root is None:
         return {
@@ -623,6 +767,7 @@ def collect_review_context(
             "diff_text": "",
             "untracked_files": [],
             "truncated": False,
+            "diff_budget_meta": {"included_files": [], "truncated_files": [], "omitted_generated_files": []},
         }
 
     status_codes = _get_git_status_codes(root) or {}
@@ -660,12 +805,12 @@ def collect_review_context(
         raw_diff = f"# Staged Diff\n{diffs[0]}\n# Unstaged Diff\n{diffs[1]}"
     else:
         raw_diff = "".join(diffs)
-    truncated = False
-    if len(raw_diff) > max_diff_chars:
-        diff_text = raw_diff[:max_diff_chars] + "\n...[diff truncated; inspect specific files in read-only mode]"
-        truncated = True
-    else:
-        diff_text = raw_diff
+
+    diff_text, truncated, diff_budget_meta = _allocate_smart_diff(
+        raw_diff,
+        max_diff_chars=max_diff_chars,
+        explicit_paths=norm_paths,
+    )
 
     untracked_files: list[dict[str, Any]] = []
     remaining_chars = max_untracked_total_chars
@@ -702,5 +847,73 @@ def collect_review_context(
         "diff_stat": diff_stat,
         "diff_text": diff_text,
         "untracked_files": untracked_files,
+        "truncated": truncated,
+        "diff_budget_meta": diff_budget_meta,
+    }
+
+
+def collect_artifact_context(
+    cwd: str,
+    *,
+    artifact_paths: list[str] | None = None,
+    artifact_text: str | None = None,
+    max_total_chars: int = 24000,
+    max_file_chars: int = 6000,
+) -> dict[str, Any]:
+    """Collect bounded text previews of non-code or non-git artifacts safely inside cwd."""
+    base = Path(cwd).resolve()
+    artifacts: list[dict[str, Any]] = []
+    remaining = max_total_chars
+    truncated = False
+
+    for raw in artifact_paths or []:
+        rel = normalize_rel_path(raw)
+        if not rel or ".." in Path(rel).parts or Path(raw).is_absolute():
+            raise ValueError(f"artifact_paths must contain safe cwd-relative paths, got {raw!r}.")
+        full = base / rel
+        entry: dict[str, Any] = {"path": rel, "preview": "", "truncated": False}
+        try:
+            resolved = None if full.is_symlink() else full.resolve()
+            if resolved is None or not resolved.is_relative_to(base):
+                raise ValueError(f"artifact_paths entry escapes cwd: {raw!r}.")
+            if not resolved.is_file():
+                entry["preview"] = "[not found or directory]"
+            elif remaining > 0:
+                raw_bytes = resolved.read_bytes()[: max_file_chars * 2]
+                if b"\x00" in raw_bytes:
+                    entry["preview"] = "[binary file]"
+                else:
+                    text = raw_bytes.decode("utf-8", errors="replace")
+                    cap = min(max_file_chars, remaining)
+                    if len(text) > cap:
+                        entry["preview"] = text[:cap] + "\n...[truncated]"
+                        entry["truncated"] = True
+                        truncated = True
+                    else:
+                        entry["preview"] = text
+                    remaining = max(0, remaining - len(entry["preview"]))
+            else:
+                entry["preview"] = "[budget exhausted]"
+                entry["truncated"] = True
+                truncated = True
+        except ValueError:
+            raise
+        except (OSError, RuntimeError):
+            entry["preview"] = "[unreadable]"
+        artifacts.append(entry)
+
+    inline_text = ""
+    if isinstance(artifact_text, str) and artifact_text.strip():
+        cap = max(2000, remaining)
+        if len(artifact_text) > cap:
+            inline_text = artifact_text[:cap] + "\n...[truncated]"
+            truncated = True
+        else:
+            inline_text = artifact_text
+
+    return {
+        "cwd": str(base),
+        "artifacts": artifacts,
+        "inline_text": inline_text,
         "truncated": truncated,
     }

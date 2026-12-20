@@ -24,21 +24,27 @@ TOOL_SPECS = (
     ToolSpec("codex_open_monitor", "agy-codex-open-monitor"),
     ToolSpec("codex_open_status", "agy-codex-open-status", inject_session=True, fast_lane=True, core_doctor=True),
     ToolSpec("codex_resolve_quota_decision", "agy-codex-resolve-quota-decision", inject_session=True, fast_lane=True),
+    ToolSpec("codex_build_decision_card", "agy-codex-build-decision-card", inject_session=True, fast_lane=True),
     ToolSpec("codex_get_telemetry", "agy-codex-app-get-telemetry", app_only=True, fast_lane=True),
     ToolSpec("codex_clear_telemetry", "agy-codex-app-clear-telemetry", app_only=True, fast_lane=True),
     ToolSpec("codex_app_health", "agy-codex-app-health", app_only=True),
     ToolSpec("codex_app_get_prefs", "agy-codex-app-get-prefs", app_only=True, fast_lane=True),
     ToolSpec("codex_app_set_prefs", "agy-codex-app-set-prefs", app_only=True, fast_lane=True),
+    ToolSpec("codex_app_profiles", "agy-codex-app-profiles", app_only=True, fast_lane=True),
+    ToolSpec("codex_app_playbook", "agy-codex-app-playbook", app_only=True, fast_lane=True),
     ToolSpec("codex_app_check_update", "agy-codex-app-check-update", app_only=True),
     ToolSpec("codex_app_apply_update", "agy-codex-app-apply-update", app_only=True),
     ToolSpec("codex_app_adopt_session", "agy-codex-app-adopt-session", app_only=True, fast_lane=True),
     ToolSpec("codex_app_quota_decisions", "agy-codex-app-quota-decisions", app_only=True, fast_lane=True),
     ToolSpec("codex_app_resolve_quota_decision", "agy-codex-app-resolve-quota-decision", app_only=True, fast_lane=True),
     # Codex
+    ToolSpec("codex_route", "codex-route", inject_session=True, fast_lane=True, core_doctor=True),
     ToolSpec("codex_list_models", "codex-list-models", inject_session=True, core_doctor=True),
     ToolSpec("codex_ask", "codex-ask", inject_session=True, handoff=True, core_doctor=True),
     ToolSpec("codex_run_task", "codex-run-task", inject_session=True, handoff=True, core_doctor=True),
     ToolSpec("codex_start_task", "codex-start-task", inject_session=True, core_doctor=True),
+    ToolSpec("codex_dispatch_wave", "codex-dispatch-wave", inject_session=True, core_doctor=True),
+    ToolSpec("codex_wave_status", "codex-wave-status", core_doctor=True),
     ToolSpec("codex_review", "codex-review", inject_session=True, handoff=True, core_doctor=True),
     ToolSpec("codex_generate_image", "codex-generate-image", inject_session=True, handoff=True),
     ToolSpec("codex_task_status", "codex-task-status", core_doctor=True),
@@ -55,6 +61,7 @@ TOOL_SPECS = (
     ToolSpec("codex_app_accounts_import", "codex-app-accounts-import", app_only=True),
     ToolSpec("codex_app_accounts_switch", "codex-app-accounts-switch", app_only=True),
     ToolSpec("codex_app_accounts_remove", "codex-app-accounts-remove", app_only=True),
+    ToolSpec("codex_app_warmup", "codex-app-warmup", app_only=True),
     # Antigravity Bridge RPC methods are independent of the MCP names.
     ToolSpec("codex_app_agy_overview", "agy-app-overview", app_only=True, agy_method="get_overview"),
     ToolSpec("codex_app_agy_refresh_quota", "agy-app-refresh-quota", app_only=True, agy_method="refresh_quota"),
@@ -66,8 +73,8 @@ TOOL_SPECS = (
 
 
 def _validate_specs() -> None:
-    if len(TOOL_SPECS) != 39:
-        raise ValueError("Expected exactly 39 MCP tools")
+    if len(TOOL_SPECS) != 46:
+        raise ValueError("Expected exactly 46 MCP tools")
     for field in ("internal_id", "public_name"):
         if len({getattr(spec, field) for spec in TOOL_SPECS}) != len(TOOL_SPECS):
             raise ValueError(f"Duplicate MCP tool {field}")
