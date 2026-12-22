@@ -6,6 +6,7 @@ import {
 import { unknown as unknownResult } from "zod/v4-mini";
 import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
+import type { OrbState } from "./particle-orb.js";
 
 export const APP_VERSION = "2.6.0";
 export const DEFAULT_REASONING_EFFORTS = [
@@ -50,6 +51,36 @@ export interface CallStep {
   ts: string;
   kind: string;
   label: string;
+  item_id?: string | null;
+  action?: string;
+  status?: "in_progress" | "completed" | "failed" | "declined" | string;
+  target?: string | null;
+  tool_name?: string | null;
+  detail?: string | null;
+  duration_ms?: number | null;
+  exit_code?: number | null;
+  files_count?: number | null;
+  lines_added?: number | null;
+  lines_removed?: number | null;
+}
+
+export interface PlanStep {
+  step: string;
+  status: "pending" | "in_progress" | "completed";
+}
+
+export interface ActivityStats {
+  total_actions: number;
+  completed_actions: number;
+  failed_actions: number;
+  reads: number;
+  searches: number;
+  commands: number;
+  edits: number;
+  files_touched: number;
+  mcp_tools: number;
+  web_searches: number;
+  reasoning: number;
 }
 
 export interface TelemetryDay {
@@ -77,9 +108,20 @@ export interface CodexCallPayload {
   summary_preview?: string;
   prompt_preview?: string;
   progress_note?: string;
+  progress_revision?: number;
   steps?: CallStep[];
   step_count?: number;
+  plan?: PlanStep[];
+  plan_explanation?: string | null;
+  plan_done?: number;
+  plan_total?: number;
+  plan_truncated?: boolean;
+  current_stage?: string | null;
+  stages_seen?: string[];
+  activity_stats?: ActivityStats | null;
+  token_usage_scope?: "turn" | "last" | "thread" | null;
   changed_files?: ChangedFile[];
+  changed_files_total?: number;
   diff_stat?: string;
   error?: string;
   result?: CodexCallPayload | null;
@@ -102,6 +144,7 @@ export interface TelemetryRecord {
   timestamp: string;
   date: string;
   tool: string;
+  engine?: ExecutionEngine | null;
   status: string;
   model: string;
   reasoning_effort: string;
@@ -115,9 +158,20 @@ export interface TelemetryRecord {
   prompt_preview: string;
   summary_preview: string;
   progress_note?: string;
+  progress_revision?: number;
   steps?: CallStep[];
   step_count?: number;
+  plan?: PlanStep[];
+  plan_explanation?: string | null;
+  plan_done?: number;
+  plan_total?: number;
+  plan_truncated?: boolean;
+  current_stage?: string | null;
+  stages_seen?: string[];
+  activity_stats?: ActivityStats | null;
+  token_usage_scope?: "turn" | "last" | "thread" | null;
   changed_files?: ChangedFile[];
+  changed_files_total?: number;
   diff_stat?: string;
   execution_track?: "direct" | "dual_plan" | "wave" | "escalated" | null;
   track_reasons?: string[];
@@ -188,6 +242,193 @@ export interface WaveSnapshotPayload {
   };
 }
 
+export type GlobalRuleTargetStatus =
+  | "managed_current"
+  | "managed_outdated"
+  | "manual_present"
+  | "missing"
+  | "conflict"
+  | "skipped"
+  | "error";
+
+export type GlobalRulesSummaryStatus =
+  | "applied"
+  | "manual"
+  | "outdated"
+  | "partial"
+  | "missing"
+  | "conflict"
+  | "error";
+
+export interface GlobalRuleTargetPayload {
+  path: string;
+  codex_home: string;
+  is_default_home: boolean;
+  account_ids: string[];
+  account_labels: string[];
+  has_disabled_only?: boolean;
+  exists: boolean;
+  before_status?: GlobalRuleTargetStatus;
+  status: GlobalRuleTargetStatus;
+  changed: boolean;
+  size_bytes: number;
+  over_budget: boolean;
+  managed_version: string | null;
+  manual_equivalent: boolean;
+  override_file_present: boolean;
+  warnings: string[];
+  error: string | null;
+}
+
+export interface PiAgentAuthState {
+  agent_dir: string;
+  auth_path: string;
+  pi_auth_synced: boolean;
+  codex_auth_available: boolean;
+  auth_ready: boolean;
+  auth_source: "codex_bridge" | "missing" | string;
+  provider: string;
+  email: string | null;
+  account_id: string;
+  expires_at_ms?: number | null;
+}
+
+export interface PiAgentStepResult {
+  id: string;
+  status: "ok" | "skipped" | "warning" | "failed" | string;
+  detail: string;
+}
+
+export interface CodexRuntimeStatusPayload {
+  installed: boolean;
+  codex_exe: string | null;
+  version: string | null;
+  auth_ready: boolean;
+  auth_mode: "chatgpt_official" | "api_key" | "missing" | string;
+  email: string | null;
+  plan_type: string | null;
+  account_id: string;
+  codex_home: string;
+  ready: boolean;
+  error: string | null;
+}
+
+export interface PiAgentStatusPayload {
+  ok: boolean;
+  action: "status" | "setup" | "sync_auth" | "remove_managed" | string;
+  package_name: string;
+  pinned_version: string;
+  min_node_version: string;
+  execution_engine: ExecutionEngine;
+  installed: boolean;
+  source: "managed" | "global" | "env" | "none" | string;
+  version: string | null;
+  cli_js: string | null;
+  exe_path: string | null;
+  runtime_dir: string;
+  node_exe: string | null;
+  node_version: string | null;
+  node_ok: boolean;
+  npm_exe: string | null;
+  git_bash: string | null;
+  git_bash_ok: boolean;
+  auth: PiAgentAuthState;
+  ready: boolean;
+  can_setup: boolean;
+  can_remove_managed: boolean;
+  warnings: string[];
+  codex_runtime?: CodexRuntimeStatusPayload;
+}
+
+export interface PiAgentActionPayload {
+  ok: boolean;
+  action: "status" | "setup" | "sync_auth" | "remove_managed" | string;
+  steps?: PiAgentStepResult[];
+  auth_synced?: boolean;
+  switched_to_pi?: boolean;
+  synced?: boolean;
+  removed?: boolean;
+  email?: string | null;
+  error?: string | null;
+  message?: string;
+  status?: PiAgentStatusPayload;
+}
+
+export interface GlobalRulesPayload {
+  ok: boolean;
+  action: "status" | "apply" | "adopt_manual" | "remove";
+  scope: "all" | "active";
+  outcome: "ok" | "unchanged" | "partial" | "failed";
+  rule_id: string;
+  rule_version: string;
+  rule_title_zh: string;
+  rule_title_en: string;
+  rule_points_zh: string[];
+  rule_points_en: string[];
+  rule_markdown: string;
+  budget_bytes: number;
+  summary_status: GlobalRulesSummaryStatus;
+  counts: {
+    total: number;
+    managed_current: number;
+    managed_outdated: number;
+    manual_present: number;
+    missing: number;
+    conflict: number;
+    skipped: number;
+    error: number;
+    changed: number;
+  };
+  can_apply: boolean;
+  can_adopt_manual: boolean;
+  can_remove: boolean;
+  targets: GlobalRuleTargetPayload[];
+  message: string;
+}
+
+export const AGY_RECOMMENDED_MODELS = [
+  "Gemini Neon (High)",
+  "Gemini Neon (Medium)",
+  "Gemini Neon (Low)",
+  "Gemini Flash",
+  "Claude Opus 5.5",
+] as const;
+
+export interface TwoStageWorkflowPayload {
+  design: {
+    title_zh: string;
+    title_en: string;
+    draft_task_zh: string;
+    draft_task_en: string;
+    agy_model: string;
+    audit_task_zh: string;
+    audit_task_en: string;
+    codex_model: string;
+    codex_effort: string;
+  };
+  delivery: {
+    title_zh: string;
+    title_en: string;
+    develop_title_zh?: string;
+    develop_title_en?: string;
+    verify_title_zh?: string;
+    verify_title_en?: string;
+    execute_task_zh: string;
+    execute_task_en: string;
+    execute_owner: "codex" | "antigravity" | "hybrid" | string;
+    codex_model: string;
+    codex_effort: string;
+    review_task_zh: string;
+    review_task_en: string;
+    review_agy_model: string;
+    review_codex_model: string;
+    review_codex_effort: string;
+    non_blocking_pass: boolean;
+  };
+  anti_bloat_directive?: string;
+  review_gate_directive?: string;
+}
+
 export interface DomainProfilePayload {
   id: string;
   name: string;
@@ -203,9 +444,12 @@ export interface DomainProfilePayload {
     reviewer_role: string;
     blocker_rubric?: string[];
   };
+  two_stage_workflow?: TwoStageWorkflowPayload;
 }
 
 export interface TelemetrySnapshot {
+  revision?: string;
+  unchanged?: boolean;
   active_calls: TelemetryRecord[];
   active_waves?: WaveSnapshotPayload[];
   stats: {
@@ -242,6 +486,11 @@ export interface TelemetrySnapshot {
     seq: number;
     session_key: string;
     at: number;
+  } | null;
+  last_view?: {
+    session_key: string;
+    viewed_at_ms: number;
+    mtime_us: number;
   } | null;
   last_invocation?: {
     seq: number;
@@ -456,6 +705,28 @@ export interface WarmupRunEntry {
   error?: string | null;
 }
 
+export interface ExternalScheduleTask {
+  id: string;
+  name: string;
+  source: "antigravity_automation" | "codex_automation" | "windows_task" | string;
+  enabled: boolean | null;
+  running?: boolean;
+  schedule_label: string;
+  covers_daily: boolean;
+  account_id?: string;
+  account_label?: string;
+}
+
+export interface ExternalSchedulesSummary {
+  checked_at?: number | null;
+  source?: string;
+  total_count: number;
+  active_count: number;
+  daily_active_count: number;
+  warmup_redundant: boolean;
+  tasks: ExternalScheduleTask[];
+}
+
 export interface WarmupStatusPayload {
   config: DailyWarmupConfig;
   target_account_ids: string[];
@@ -481,6 +752,7 @@ export interface WarmupStatusPayload {
     failed: number;
     results?: WarmupRunEntry[];
   } | null;
+  external_schedules?: ExternalSchedulesSummary | null;
 }
 
 export interface AccountPoolPayload {
@@ -636,9 +908,22 @@ export interface TiboMonitorPayload {
   error?: string | null;
 }
 
-export type ExecutionBias = "capability_native" | "codex_heavy" | "agy_heavy";
+export type CollaborationIntensity = "light" | "standard" | "strict";
 export type AutonomyLevel = "autopilot" | "checkpoint" | "copilot";
 export type ElasticityMode = "balanced" | "conservative" | "aggressive";
+
+export interface ProfileModelOverrideEntry {
+  design_agy_model?: string;
+  design_codex_model?: string;
+  design_codex_effort?: string;
+  execute_codex_model?: string;
+  execute_codex_effort?: string;
+  review_agy_model?: string;
+  review_codex_model?: string;
+  review_codex_effort?: string;
+}
+
+export type ProfileModelOverridesMap = Record<string, ProfileModelOverrideEntry>;
 
 export interface QuotaElasticityConfig {
   enabled: boolean;
@@ -650,8 +935,9 @@ export interface RoutingPolicyPayload {
   schema_version?: number;
   simple_owner: string;
   collaboration_patterns?: string[];
-  execution_biases?: string[];
+  collaboration_intensities?: string[];
   autonomy_levels?: string[];
+  agy_model_policy?: string;
   builtin_profiles?: string[];
   simple_gate?: {
     mode: string;
@@ -677,10 +963,41 @@ export interface RoutingPolicyPayload {
 export type QuotaExhaustedBehavior = "auto_handback" | "wait_for_reset" | "ask_user";
 export type HandbackWrapupOwner = "antigravity" | "codex";
 
-export function normalizeExecutionBias(raw: unknown): ExecutionBias {
-  if (raw === "codex_heavy") return "codex_heavy";
-  if (raw === "agy_heavy") return "agy_heavy";
-  return "capability_native";
+export function normalizeCollaborationIntensity(raw: unknown): CollaborationIntensity {
+  if (raw === "light" || raw === "agy_heavy") return "light";
+  if (raw === "strict" || raw === "codex_heavy") return "strict";
+  return "standard";
+}
+
+export function normalizeProfileModelOverrides(raw: unknown): ProfileModelOverridesMap {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: ProfileModelOverridesMap = {};
+  for (const [pid, entry] of Object.entries(raw as Record<string, unknown>)) {
+    if (!/^[a-z0-9][a-z0-9_-]{1,47}$/.test(pid) || !entry || typeof entry !== "object" || Array.isArray(entry)) {
+      continue;
+    }
+    const cleaned: ProfileModelOverrideEntry = {};
+    const src = entry as Record<string, unknown>;
+    const keys: (keyof ProfileModelOverrideEntry)[] = [
+      "design_agy_model",
+      "design_codex_model",
+      "design_codex_effort",
+      "execute_codex_model",
+      "execute_codex_effort",
+      "review_agy_model",
+      "review_codex_model",
+      "review_codex_effort",
+    ];
+    for (const k of keys) {
+      if (typeof src[k] === "string" && (src[k] as string).trim()) {
+        cleaned[k] = (src[k] as string).trim();
+      }
+    }
+    if (Object.keys(cleaned).length > 0) {
+      out[pid] = cleaned;
+    }
+  }
+  return out;
 }
 
 export function normalizeAutonomyLevel(raw: unknown): AutonomyLevel {
@@ -705,11 +1022,11 @@ export function normalizeQuotaElasticity(raw: unknown): QuotaElasticityConfig {
     const mode: ElasticityMode =
       obj.mode === "conservative" ? "conservative" : obj.mode === "aggressive" ? "aggressive" : "balanced";
     return {
-      enabled: obj.enabled !== false,
+      enabled: obj.enabled === true,
       mode,
     };
   }
-  return { enabled: true, mode: "balanced" };
+  return { enabled: false, mode: "balanced" };
 }
 
 export function normalizeExhaustedBehavior(raw: unknown): QuotaExhaustedBehavior {
@@ -728,12 +1045,20 @@ export function normalizeWrapupReservePct(raw: unknown): number {
   return Math.max(0, Math.min(20, Math.round(num * 10) / 10));
 }
 
+export type ExecutionEngine = "codex" | "pi";
+
+export function normalizeExecutionEngine(raw: unknown): ExecutionEngine {
+  return raw === "pi" ? "pi" : "codex";
+}
+
 export interface UserPrefsPayload {
   codex_enabled: boolean;
+  execution_engine?: ExecutionEngine;
   default_profile: string;
-  execution_bias: ExecutionBias;
+  collaboration_intensity: CollaborationIntensity;
   default_autonomy: AutonomyLevel;
   quota_elasticity: QuotaElasticityConfig;
+  profile_model_overrides: ProfileModelOverridesMap;
   mode: "auto" | "manual";
   manual_model: string | null;
   manual_reasoning_effort: string | null;
@@ -746,6 +1071,7 @@ export interface UserPrefsPayload {
   };
   block_high_cost_models: boolean;
   auto_check_update?: boolean;
+  slim_codex_runtime?: boolean;
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
   quota_exhausted_behavior?: QuotaExhaustedBehavior;
@@ -766,6 +1092,8 @@ export interface UserPrefsPayload {
   prefs_scope?: "session" | "global";
   session_key?: string | null;
   has_session_override?: boolean;
+  has_policy_override?: boolean;
+  session_override_keys?: string[];
   session_override_count?: number;
 }
 
@@ -948,7 +1276,113 @@ export function formatClockTime(timestamp: string | number): string {
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
 }
 
+let floatingTipInstalled = false;
+
+export function installFloatingTooltips(): void {
+  if (floatingTipInstalled || typeof document === "undefined") return;
+  floatingTipInstalled = true;
+
+  let tipEl: HTMLDivElement | null = null;
+  let activeAnchor: HTMLElement | null = null;
+  let showTimer: number | null = null;
+
+  const ensureEl = (): HTMLDivElement => {
+    if (!tipEl || !tipEl.isConnected) {
+      tipEl = document.getElementById("fg-floating-tip") as HTMLDivElement | null;
+      if (!tipEl) {
+        tipEl = document.createElement("div");
+        tipEl.id = "fg-floating-tip";
+        tipEl.setAttribute("role", "tooltip");
+        document.body.append(tipEl);
+      }
+    }
+    return tipEl;
+  };
+
+  const hide = (): void => {
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeAnchor = null;
+    if (tipEl) tipEl.classList.remove("is-visible");
+  };
+
+  const positionAndShow = (anchor: HTMLElement, text: string): void => {
+    const el = ensureEl();
+    el.textContent = text;
+    el.classList.remove("is-visible");
+    el.style.left = "0px";
+    el.style.top = "0px";
+    const anchorRect = anchor.getBoundingClientRect();
+    const tipRect = el.getBoundingClientRect();
+    const pad = 8;
+    const vw = window.innerWidth || document.documentElement.clientWidth || 420;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
+
+    let left = anchorRect.left + anchorRect.width / 2 - tipRect.width / 2;
+    left = Math.max(pad, Math.min(vw - tipRect.width - pad, left));
+
+    let top = anchorRect.top - tipRect.height - 8;
+    if (top < pad) {
+      top = Math.min(vh - tipRect.height - pad, anchorRect.bottom + 8);
+    }
+
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(Math.max(pad, top))}px`;
+    el.classList.add("is-visible");
+  };
+
+  const triggerFor = (target: EventTarget | null, immediate = false): void => {
+    const el = target instanceof HTMLElement ? target.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
+    if (!el) return;
+    const text = (el.getAttribute("data-tip") || el.getAttribute("data-opt-tip") || "").trim();
+    if (!text) return;
+    if (activeAnchor === el && tipEl?.classList.contains("is-visible")) return;
+    if (showTimer !== null) {
+      window.clearTimeout(showTimer);
+      showTimer = null;
+    }
+    activeAnchor = el;
+    if (immediate) {
+      positionAndShow(el, text);
+    } else {
+      showTimer = window.setTimeout(() => {
+        showTimer = null;
+        if (activeAnchor === el && el.isConnected) {
+          positionAndShow(el, text);
+        }
+      }, 90);
+    }
+  };
+
+  document.addEventListener("pointerover", (e) => {
+    const el = e.target instanceof HTMLElement ? e.target.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
+    if (el) triggerFor(el, el.hasAttribute("data-tip"));
+    else if (activeAnchor) hide();
+  }, true);
+
+  document.addEventListener("pointerout", (e) => {
+    if (!activeAnchor) return;
+    const related = e.relatedTarget instanceof HTMLElement ? e.relatedTarget.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
+    if (related !== activeAnchor) hide();
+  }, true);
+
+  document.addEventListener("focusin", (e) => {
+    const el = e.target instanceof Element ? e.target : null;
+    if (el && typeof el.matches === "function" && el.matches(":focus-visible")) {
+      triggerFor(el, true);
+    }
+  }, true);
+  document.addEventListener("focusout", () => hide(), true);
+  document.addEventListener("pointerdown", () => hide(), true);
+  document.addEventListener("click", () => hide(), true);
+  document.addEventListener("scroll", () => hide(), true);
+  window.addEventListener("blur", () => hide());
+}
+
 export function applyThemeFromContext(ctx: HostContext | undefined): void {
+  installFloatingTooltips();
   if (!ctx) return;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
@@ -1430,11 +1864,8 @@ function formatCompactCountdown(resetsAt?: number | null): string {
   return `${Math.max(1, m)}m`;
 }
 
-function accQuotaBarTone(rem: number | null): "ok" | "warn" | "err" {
-  if (rem === null) return "ok";
-  if (rem <= 15) return "err";
-  if (rem <= 35) return "warn";
-  return "ok";
+function accQuotaBarTone(rem: number | null): "ok" | "info" | "warn" | "err" {
+  return resolveQuotaTone(rem).level;
 }
 
 function renderAccQuotaMiniBox(
@@ -1512,6 +1943,50 @@ export function formatQuotaPct(val: number | null | undefined): string {
   return String(Math.round(raw));
 }
 
+export interface QuotaToneMeta {
+  level: "ok" | "info" | "warn" | "err";
+  cls: "is-ok" | "is-info" | "is-warn" | "is-err";
+  barCls: "q-ok" | "q-info" | "q-warn" | "q-err";
+  chipCls: "is-q-ok" | "is-q-info" | "is-q-warn" | "is-q-err";
+  color: string;
+}
+
+export function resolveQuotaTone(remainingPct: number | null | undefined): QuotaToneMeta {
+  const raw = clampQuotaRaw(remainingPct);
+  if (raw === null || raw >= 80) {
+    return { level: "ok", cls: "is-ok", barCls: "q-ok", chipCls: "is-q-ok", color: "var(--fg-ok)" };
+  }
+  if (raw >= 45) {
+    return { level: "info", cls: "is-info", barCls: "q-info", chipCls: "is-q-info", color: "var(--fg-info)" };
+  }
+  if (raw >= 15) {
+    return { level: "warn", cls: "is-warn", barCls: "q-warn", chipCls: "is-q-warn", color: "var(--fg-warn)" };
+  }
+  return { level: "err", cls: "is-err", barCls: "q-err", chipCls: "is-q-err", color: "var(--fg-err)" };
+}
+
+export function formatWindowLastResetLabel(
+  resetsAt: number | null | undefined,
+  windowMinutes: number | null | undefined,
+  isWeekly: boolean,
+): string {
+  if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) return "";
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (resetsAt <= nowSec) return "";
+  const mins =
+    typeof windowMinutes === "number" && Number.isFinite(windowMinutes) && windowMinutes > 0
+      ? windowMinutes
+      : isWeekly
+        ? 7 * 24 * 60
+        : 5 * 60;
+  const lastTs = resetsAt - mins * 60;
+  if (lastTs <= 0) return "";
+  const d = new Date(lastTs * 1000);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const stamp = `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return t("quotaLastResetAt", { time: stamp });
+}
+
 export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string {
   let chips = "";
   if (!opts.available) {
@@ -1524,12 +1999,12 @@ export function renderAccountSummaryBar(opts: AccountSummaryBarOptions): string 
       if (raw === null) {
         return `<span class="sb-chip sb-chip-quota ${extraCls} mono tabular">${escapeHtml(label)} —</span>`;
       }
-      const toneCls = raw <= 0 ? "is-err" : raw <= 20 ? "is-warn" : "";
+      const toneCls = resolveQuotaTone(raw).chipCls;
       return `<span class="sb-chip sb-chip-quota ${extraCls} mono tabular ${toneCls}">${escapeHtml(label)} ${formatQuotaPct(raw)}%</span>`;
     };
     const autoChip =
       opts.autoBadge && !opts.alertTone
-        ? `<span class="sb-chip sb-chip-auto ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : ""}">${escapeHtml(opts.autoBadge.label)}</span>`
+        ? `<span class="sb-chip sb-chip-auto ${opts.autoBadge.cls === "is-ok" ? "is-on" : opts.autoBadge.cls === "is-warn" ? "is-warn" : "is-off"}">${escapeHtml(opts.autoBadge.label)}</span>`
         : "";
     const extra = opts.extraChipsHtml || "";
     chips = `<span class="sb-chip sb-chip-account is-on" title="${escapeHtml(opts.accountLabel)}"><span class="sb-chip-dot"></span><span class="sb-chip-text">${escapeHtml(opts.accountLabel)}</span></span>${planChip}${fmtPct("5H", opts.pct5h, "sb-chip-5h")}${fmtPct("7D", opts.pct7d, "sb-chip-7d")}${extra}${autoChip}`;
@@ -1619,6 +2094,54 @@ export function saveScopedPendingRedeemKey(key: string | null, accountId: string
 }
 
 const WARMUP_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
+
+export function renderExternalSchedulesBanner(
+  ext: ExternalSchedulesSummary | null | undefined,
+  provider: "agy" | "codex",
+): string {
+  if (!ext) return "";
+  const tasks = Array.isArray(ext.tasks) ? ext.tasks : [];
+  if (ext.warmup_redundant && ext.daily_active_count > 0) {
+    const title = t(provider === "agy" ? "warmupExtRedundantAgyTitle" : "warmupExtRedundantCodexTitle", {
+      n: ext.daily_active_count,
+    });
+    const shown = tasks
+      .filter((item) => item.enabled === true && item.covers_daily)
+      .slice(0, 3)
+      .map((item) => {
+        const sched = item.schedule_label ? ` · ${item.schedule_label}` : "";
+        return `<span class="warmup-ext-chip is-ok">${escapeHtml(`${item.name}${sched}`)}</span>`;
+      })
+      .join("");
+    return `<div class="warmup-ext-banner is-ok" role="status">
+      <div class="warmup-ext-title">✓ ${escapeHtml(title)}</div>
+      ${shown ? `<div class="warmup-ext-list">${shown}</div>` : ""}
+    </div>`;
+  }
+  if (ext.total_count > 0 && tasks.length > 0) {
+    const title = t("warmupExtPartialTitle", { n: ext.total_count });
+    const shown = tasks
+      .slice(0, 3)
+      .map((item) => {
+        const statusTag =
+          item.enabled === true
+            ? t("warmupExtStatusActive")
+            : item.enabled === false
+              ? t("warmupExtStatusPaused")
+              : t("warmupExtStatusOffline");
+        const sched = item.schedule_label ? ` · ${item.schedule_label}` : "";
+        return `<span class="warmup-ext-chip">${escapeHtml(`${item.name}${sched} (${statusTag})`)}</span>`;
+      })
+      .join("");
+    return `<div class="warmup-ext-banner is-info" role="status">
+      <div class="warmup-ext-title">${escapeHtml(title)}</div>
+      <div class="warmup-ext-list">${shown}</div>
+    </div>`;
+  }
+  return `<div class="warmup-ext-banner is-empty">${escapeHtml(
+    t(provider === "agy" ? "warmupExtEmptyAgy" : "warmupExtEmptyCodex"),
+  )}</div>`;
+}
 
 export function normalizeWarmupDraft(raw: Partial<DailyWarmupConfig> | null | undefined): DailyWarmupConfig {
   const times = Array.isArray(raw?.times)
@@ -1813,9 +2336,13 @@ export function renderAccountPoolPanel(
   }
 
   const autoDetailsOpen = Boolean(opts.autoDetailsOpen);
+  const drainMode = bufferPct <= 0;
+  const bufferPillHtml = drainMode
+    ? `<span class="agy-pill is-accent">${escapeHtml(t("autoBufferDrainChip"))}</span>`
+    : `<span class="agy-pill is-info mono tabular">5H ≤${bufferPct}%</span>`;
   const autoBodyHtml = autoDetailsOpen
     ? `<div class="agy-adv-panel">
-        <div class="agy-toggle-desc">${escapeHtml(t("codexAutoEnableDesc"))}</div>
+        <div class="agy-toggle-desc">${escapeHtml(drainMode ? t("codexAutoEnableDescDrain") : t("codexAutoEnableDesc"))}</div>
         <div class="agy-toggle-row">
           <div class="agy-toggle-text">
             <span class="agy-toggle-label">${escapeHtml(t("codexAutoBufferLabel"))}</span>
@@ -1835,7 +2362,7 @@ export function renderAccountPoolPanel(
       <div class="agy-auto-head-left">
         <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
         <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
-        <span class="agy-pill mono tabular">5H ≤${bufferPct}%</span>
+        ${bufferPillHtml}
       </div>
       <div class="agy-auto-head-right">
         <button type="button" class="agy-adv-btn ${autoDetailsOpen ? "is-open" : ""}" data-codex-auto-details="${prefix}" aria-expanded="${autoDetailsOpen}">
@@ -1902,11 +2429,14 @@ export function renderAccountPoolPanel(
           .join("")}</div>`
       : "";
   const warmupDetailsOpen = Boolean(opts.warmupDetailsOpen);
+  const codexExt = warmupStatus?.external_schedules || null;
+  const codexExtRedundant = Boolean(codexExt?.warmup_redundant);
   const warmupSummarySlots = savedWarmup.times.length <= 2
     ? savedWarmup.times.join(" · ")
     : `${savedWarmup.times[0]} +${savedWarmup.times.length - 1}`;
   const warmupBodyHtml = warmupDetailsOpen
     ? `<div class="agy-adv-panel">
+        ${renderExternalSchedulesBanner(codexExt, "codex")}
         <div class="agy-toggle-desc">${escapeHtml(t("codexWarmupDesc"))}</div>
         <div class="warmup-section">
           <div class="warmup-label">${escapeHtml(t("codexWarmupTimesLabel"))}</div>
@@ -1930,12 +2460,17 @@ export function renderAccountPoolPanel(
         ${warmupMetaLines.length ? `<div class="agy-auto-meta">${warmupMetaLines.join("")}</div>` : ""}
       </div>`
     : "";
+  const warmupHeaderPillHtml = savedWarmup.enabled
+    ? `<span class="agy-pill is-violet">${escapeHtml(t("codexWarmupOn"))}</span>
+       <span class="agy-pill is-violet mono tabular" title="${escapeHtml(savedWarmup.times.join(", "))}">${escapeHtml(warmupSummarySlots)}</span>`
+    : codexExtRedundant
+      ? `<span class="agy-pill is-ok">${escapeHtml(t("warmupExtDetectedPill"))}</span>`
+      : `<span class="agy-pill is-warn">${escapeHtml(t("codexWarmupOff"))}</span>`;
   const warmupCardHtml = `<section class="agy-auto-card">
     <div class="agy-auto-head">
       <div class="agy-auto-head-left">
         <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("codexWarmupTitleShort"))}</span></span>
-        <span class="agy-pill ${savedWarmup.enabled ? "is-violet" : ""}">${escapeHtml(savedWarmup.enabled ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
-        ${savedWarmup.enabled ? `<span class="agy-pill is-violet mono tabular" title="${escapeHtml(savedWarmup.times.join(", "))}">${escapeHtml(warmupSummarySlots)}</span>` : ""}
+        ${warmupHeaderPillHtml}
       </div>
       <div class="agy-auto-head-right">
         <button type="button" class="agy-adv-btn ${warmupDetailsOpen ? "is-open" : ""}" data-codex-warmup-details="${prefix}" aria-expanded="${warmupDetailsOpen}">
@@ -2039,7 +2574,7 @@ export function renderAccountPoolPanel(
         estReset: boolean,
       ): string => {
         const raw = clampQuotaRaw(rem);
-        const tone = raw === null ? "" : raw <= 0 ? "is-err" : raw <= 25 ? "is-warn" : "is-ok";
+        const tone = raw === null ? "" : resolveQuotaTone(raw).cls;
         return `<div class="agy-win">
           <div class="agy-win-top">
             <span class="agy-win-name">${escapeHtml(label)}</span>
@@ -2333,6 +2868,71 @@ export function formatCountdownShort(targetTsSec: number | null | undefined): st
   const remHours = hours % 24;
   if (remHours === 0) return lang === "zh" ? `${days}天` : `${days}d`;
   return lang === "zh" ? `${days}天 ${remHours}小时` : `${days}d ${remHours}h`;
+}
+
+export function formatResetCreditExpiry(
+  cards: ResetCreditItem[] | null | undefined,
+): { label: string; shortLabel: string; fullTitle: string; sbTone: string; dashTone: string } | null {
+  const avail = (cards || []).filter(
+    (c) => (c.status === "available" || c.status === "unknown") && typeof c.expires_at === "number" && Number.isFinite(c.expires_at) && c.expires_at > 0,
+  );
+  if (!avail.length) return null;
+  avail.sort((a, b) => Number(a.expires_at) - Number(b.expires_at));
+  const ts = Number(avail[0].expires_at);
+  const at = formatCompactMonthDayTime(ts);
+  const fullTitle = formatShortDateTime(ts);
+  const diffSec = ts - Date.now() / 1000;
+  if (diffSec <= 0) {
+    return {
+      label: t("quotaCreditExpired", { at }),
+      shortLabel: t("quotaCreditExpired", { at }),
+      fullTitle,
+      sbTone: "is-err",
+      dashTone: "pill-err",
+    };
+  }
+  const eta = formatCountdownShort(ts);
+  const sbTone = diffSec <= 48 * 3600 ? "is-err" : diffSec <= 7 * 86400 ? "is-warn" : "is-mode-manual";
+  const dashTone = diffSec <= 48 * 3600 ? "pill-err" : diffSec <= 7 * 86400 ? "pill-run" : "pill-info";
+  return {
+    label: t("quotaCreditExpires", { at, eta }),
+    shortLabel: t("quotaCreditExpiresShort", { at }),
+    fullTitle,
+    sbTone,
+    dashTone,
+  };
+}
+
+export function renderTiboLastResetBadge(tibo: TiboMonitorPayload | null | undefined): string {
+  const officialAt =
+    tibo?.last_official_reset?.reset_at ??
+    tibo?.last_official_reset?.published_at ??
+    (tibo?.last_reset_source === "official_post" ? tibo?.last_reset_at : null);
+  const inferredAt =
+    tibo?.last_inferred_reset?.detected_at ??
+    tibo?.inferred_reset?.detected_at ??
+    (tibo?.last_reset_source === "inferred_quota" ? tibo?.last_reset_at : null);
+  let latestTs: number | null = null;
+  let source: "official" | "silent" | null = null;
+  if (typeof officialAt === "number" && Number.isFinite(officialAt) && officialAt > 0) {
+    latestTs = officialAt;
+    source = "official";
+  }
+  if (typeof inferredAt === "number" && Number.isFinite(inferredAt) && inferredAt > (latestTs ?? 0)) {
+    latestTs = inferredAt;
+    source = "silent";
+  }
+  if (!latestTs && typeof tibo?.last_reset_at === "number" && Number.isFinite(tibo.last_reset_at) && tibo.last_reset_at > 0) {
+    latestTs = tibo.last_reset_at;
+    source = tibo.last_reset_source === "inferred_quota" ? "silent" : "official";
+  }
+  if (!latestTs) {
+    return `<span class="pill mono">${escapeHtml(t("tiboLastResetNoneChip"))}</span>`;
+  }
+  const dt = formatCompactMonthDayTime(latestTs);
+  const age = formatRelativeAge(latestTs) || "0s";
+  const tip = source === "silent" ? t("tiboLastResetSilentTip") : t("tiboLastResetOfficialTip");
+  return `<span class="pill pill-info mono tabular" title="${escapeHtml(tip)}">${escapeHtml(t("tiboLastResetChip", { time: dt, age }))}</span>`;
 }
 
 export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined): string {
@@ -2629,6 +3229,10 @@ export function normalizeTelemetrySnapshot<T extends Partial<TelemetrySnapshot>>
     reasoning_output_tokens: Number(rawStats.reasoning_output_tokens ?? 0),
     cache_hit_rate: Number(rawStats.cache_hit_rate ?? 0),
     by_model: Array.isArray(rawStats.by_model) ? rawStats.by_model : [],
+    ...(Array.isArray(rawStats.by_profile) ? { by_profile: rawStats.by_profile } : {}),
+    ...(rawStats.quality_summary && typeof rawStats.quality_summary === "object"
+      ? { quality_summary: rawStats.quality_summary }
+      : {}),
   };
   const normalizedDefaults: TelemetrySnapshot["defaults"] = {
     default_model: rawDefaults.default_model ?? null,
@@ -2638,6 +3242,7 @@ export function normalizeTelemetrySnapshot<T extends Partial<TelemetrySnapshot>>
   return {
     ...raw,
     active_calls: Array.isArray(raw?.active_calls) ? raw.active_calls : [],
+    ...(Array.isArray(raw?.active_waves) ? { active_waves: raw.active_waves } : {}),
     stats: normalizedStats,
     history: Array.isArray(raw?.history) ? raw.history : [],
     ...(raw?.recent_sessions !== undefined || Array.isArray(raw?.recent_sessions)
@@ -2736,8 +3341,9 @@ function fileStatusTone(status: string): string {
   return "fs-mod";
 }
 
-export function renderFileChips(files?: ChangedFile[]): string {
+export function renderFileChips(files?: ChangedFile[], totalCount?: number): string {
   if (!files?.length) return "";
+  const extra = typeof totalCount === "number" && totalCount > files.length ? totalCount - files.length : 0;
   return `<div class="chips">${files
     .map(({ path, status }) => {
       const { dir, name } = splitFilePath(path);
@@ -2747,7 +3353,7 @@ export function renderFileChips(files?: ChangedFile[]): string {
         <span class="file-path">${dir ? `<span class="file-dir">${escapeHtml(dir)}</span>` : ""}<span class="file-name">${escapeHtml(name)}</span></span>
       </button>`;
     })
-    .join("")}</div>`;
+    .join("")}${extra > 0 ? `<span class="file-chip file-chip-more mono" title="${escapeHtml(`${totalCount} files total`)}">+${extra}</span>` : ""}</div>`;
 }
 
 export function renderStepsStrip(steps?: CallStep[], maxCount = 4): string {
@@ -2884,6 +3490,152 @@ export async function openFileInAuxPane(app: App, cwd: string, relPath: string):
   await copyWithFeedback(file?.path || relPath, "Path");
 }
 
+export function renderMiniRingSvg(remainingPct: number, toneColor: string, size = 28): string {
+  const r = size <= 16 ? 5.2 : 11;
+  const half = size / 2;
+  const stroke = size <= 16 ? 2 : 2.5;
+  const c = 2 * Math.PI * r;
+  const clamped = Math.max(0, Math.min(100, remainingPct));
+  const offset = c * (1 - clamped / 100);
+  const cls = size <= 16 ? "mini-ring" : "quota-ring";
+  return `<svg class="${cls}" viewBox="0 0 ${size} ${size}" aria-hidden="true">
+    <circle cx="${half}" cy="${half}" r="${r}" fill="none" stroke="var(--fg-border-strong)" stroke-width="${stroke}" opacity="0.42"/>
+    <circle cx="${half}" cy="${half}" r="${r}" fill="none" stroke="${toneColor}" stroke-width="${stroke}"
+      stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"
+      transform="rotate(-90 ${half} ${half})" style="transition:stroke-dashoffset 360ms cubic-bezier(.22,1,.36,1);"/>
+  </svg>`;
+}
+
+export function resolvePhaseColor(phase: OrbState): string {
+  switch (phase) {
+    case "coding":
+    case "handed_back":
+      return "var(--fg-info)";
+    case "executing":
+    case "waiting_reset":
+      return "var(--fg-warn)";
+    case "completed":
+      return "var(--fg-ok)";
+    case "failed":
+      return "var(--fg-err)";
+    case "connecting":
+    case "thinking":
+      return "var(--fg-accent)";
+    default:
+      return "var(--fg-muted)";
+  }
+}
+
+export function resolvePhaseBadgeLabel(phase: OrbState): string {
+  switch (phase) {
+    case "connecting":
+      return t("phaseConnecting");
+    case "thinking":
+      return t("phaseThinking");
+    case "coding":
+      return t("phaseCoding");
+    case "executing":
+      return t("phaseExecuting");
+    case "completed":
+      return t("phaseCompleted");
+    case "handed_back":
+      return t("phaseHandedBack");
+    case "waiting_reset":
+      return t("phaseWaitingReset");
+    case "failed":
+      return t("phaseFailed");
+    default:
+      return t("phaseIdle");
+  }
+}
+
+export function resolvePhaseTitle(phase: OrbState, elapsed: string): string {
+  switch (phase) {
+    case "connecting":
+      return t("orbWaiting", { time: elapsed });
+    case "thinking":
+      return t("orbThinking", { time: elapsed });
+    case "coding":
+      return t("orbCoding", { time: elapsed });
+    case "executing":
+      return t("orbExecuting", { time: elapsed });
+    case "completed":
+      return t("orbCompleted");
+    case "handed_back":
+      return t("orbHandedBack");
+    case "waiting_reset":
+      return t("orbWaitingReset");
+    case "failed":
+      return t("orbFailed");
+    default:
+      return t("orbIdle");
+  }
+}
+
+export function normalizeSharedUserPrefs(
+  raw: Partial<UserPrefsPayload> | null | undefined,
+  defaults: UserPrefsPayload,
+  fallbackRoutingPolicy?: RoutingPolicyPayload,
+): UserPrefsPayload {
+  const src = raw || {};
+  const stg = src.auto_effort_by_stage;
+  return {
+    codex_enabled: Boolean(src.codex_enabled),
+    execution_engine: normalizeExecutionEngine(src.execution_engine),
+    default_profile: normalizeDefaultProfile(src.default_profile),
+    collaboration_intensity: normalizeCollaborationIntensity(
+      (src as Record<string, unknown>).collaboration_intensity ?? (src as Record<string, unknown>).execution_bias,
+    ),
+    default_autonomy: normalizeAutonomyLevel(src.default_autonomy),
+    quota_elasticity: normalizeQuotaElasticity(src.quota_elasticity),
+    profile_model_overrides: normalizeProfileModelOverrides(src.profile_model_overrides),
+    mode: src.mode === "manual" ? "manual" : "auto",
+    manual_model: src.manual_model ?? defaults.manual_model,
+    manual_reasoning_effort: src.manual_reasoning_effort ?? defaults.manual_reasoning_effort,
+    auto_primary_model: src.auto_primary_model || defaults.auto_primary_model,
+    auto_review_model: src.auto_review_model ?? "",
+    auto_effort_by_stage: {
+      plan: stg?.plan || defaults.auto_effort_by_stage.plan,
+      execute: stg?.execute || defaults.auto_effort_by_stage.execute,
+      review: stg?.review || defaults.auto_effort_by_stage.review,
+    },
+    block_high_cost_models: src.block_high_cost_models ?? false,
+    auto_check_update: Boolean(src.auto_check_update),
+    slim_codex_runtime: src.slim_codex_runtime !== false,
+    sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
+    quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
+    quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
+    handback_wrapup_owner: normalizeWrapupOwner(src.handback_wrapup_owner),
+    codex_wrapup_reserve_percent: normalizeWrapupReservePct(src.codex_wrapup_reserve_percent),
+    global_codex_enabled: src.global_codex_enabled !== undefined ? Boolean(src.global_codex_enabled) : undefined,
+    global_quota_exhausted_behavior:
+      src.global_quota_exhausted_behavior !== undefined
+        ? normalizeExhaustedBehavior(src.global_quota_exhausted_behavior)
+        : undefined,
+    tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
+    account_rotation_enabled: src.account_rotation_enabled !== false,
+    account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
+    codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
+    daily_warmup: src.daily_warmup,
+    orchestration_note: src.orchestration_note ?? "",
+    reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
+    routing_policy: src.routing_policy ?? fallbackRoutingPolicy,
+    prefs_scope: src.prefs_scope === "session" ? "session" : "global",
+    session_key: typeof src.session_key === "string" && src.session_key.trim() ? src.session_key.trim() : null,
+    has_session_override: Boolean(src.has_session_override),
+    has_policy_override:
+      src.has_policy_override !== undefined
+        ? Boolean(src.has_policy_override)
+        : Array.isArray(src.session_override_keys)
+          ? src.session_override_keys.some((k) => k !== "codex_enabled")
+          : Boolean(src.has_session_override),
+    session_override_keys: Array.isArray(src.session_override_keys)
+      ? src.session_override_keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)
+      : undefined,
+    session_override_count: Number(src.session_override_count ?? 0),
+  };
+}
+
 export const FROSTED_BASE_CSS = `
 :root {
   --fg-bg: #f3f4f0;
@@ -2904,8 +3656,10 @@ export const FROSTED_BASE_CSS = `
   --fg-violet: #6d4ec7;
   --fg-bar-1: #2f66c4;
   --fg-bar-2: #1d8a5e;
-  --fg-shadow: 0 1px 2px rgba(31, 41, 51, 0.035), 0 6px 18px rgba(31, 41, 51, 0.035);
-  --fg-radius: 14px;
+  --fg-shadow: 0 1px 0 rgba(255, 255, 255, 0.78) inset, 0 1px 2px rgba(31, 41, 51, 0.04), 0 8px 24px rgba(31, 41, 51, 0.045);
+  --fg-shadow-lift: 0 1px 0 rgba(255, 255, 255, 0.85) inset, 0 4px 12px rgba(31, 41, 51, 0.06), 0 14px 32px rgba(31, 41, 51, 0.06);
+  --fg-glass: linear-gradient(180deg, rgba(255, 255, 255, 0.94), rgba(251, 251, 250, 0.96));
+  --fg-radius: 15px;
   --fg-radius-sm: 10px;
   --fg-mono: var(--font-mono, "Cascadia Code", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Microsoft YaHei UI", monospace);
   --fg-sans: var(--font-sans, "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
@@ -2943,7 +3697,9 @@ export const FROSTED_BASE_CSS = `
   --fg-violet: #b392f0;
   --fg-bar-1: #6ea8f7;
   --fg-bar-2: #4cc99b;
-  --fg-shadow: 0 1px 0 rgba(255, 255, 255, 0.05) inset, 0 10px 28px rgba(0, 0, 0, 0.32);
+  --fg-shadow: 0 1px 0 rgba(255, 255, 255, 0.06) inset, 0 10px 28px rgba(0, 0, 0, 0.34);
+  --fg-shadow-lift: 0 1px 0 rgba(255, 255, 255, 0.09) inset, 0 14px 36px rgba(0, 0, 0, 0.44);
+  --fg-glass: linear-gradient(180deg, rgba(28, 33, 42, 0.94), rgba(24, 28, 35, 0.97));
   --fg-scroll-thumb: rgba(220, 227, 236, 0.18);
   --fg-scroll-thumb-hover: rgba(220, 227, 236, 0.32);
 }
@@ -2981,20 +3737,119 @@ html, body {
 .inline-icon { display: inline-flex; align-items: center; }
 
 .fg-shell {
-  background: var(--fg-surface);
+  background: var(--fg-glass, var(--fg-surface));
   border: 1px solid var(--fg-border);
   border-radius: var(--fg-radius);
   box-shadow: var(--fg-shadow);
   min-width: 0;
-  transition: transform 180ms cubic-bezier(.22,1,.36,1), border-color 180ms ease, box-shadow 180ms ease;
+  transition: transform 200ms cubic-bezier(.22,1,.36,1), border-color 180ms ease, box-shadow 200ms ease;
 }
 .fg-lift:hover {
-  transform: translateY(-1.5px);
+  transform: translateY(-2px);
   border-color: var(--fg-border-strong);
+  box-shadow: var(--fg-shadow-lift, var(--fg-shadow));
 }
 .fg-live-glow {
-  border-color: color-mix(in srgb, var(--fg-accent) 30%, var(--fg-border));
-  box-shadow: var(--fg-shadow), 0 0 0 1px color-mix(in srgb, var(--fg-accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--fg-accent) 34%, var(--fg-border));
+  box-shadow: var(--fg-shadow), 0 0 0 1px color-mix(in srgb, var(--fg-accent) 14%, transparent);
+}
+.fg-help-tip {
+  position: relative;
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 15px; height: 15px; border-radius: 999px; flex: none;
+  border: 1px solid var(--fg-border-strong);
+  background: var(--fg-surface-2); color: var(--fg-subtle);
+  font-size: 10px; font-weight: var(--fg-w-semibold); line-height: 1;
+  cursor: help; user-select: none;
+  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+.fg-help-tip:hover, .fg-help-tip:focus-visible {
+  border-color: color-mix(in srgb, var(--fg-accent) 50%, var(--fg-border));
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface));
+  outline: none;
+}
+#fg-floating-tip {
+  position: fixed; left: 0; top: 0; z-index: 9999;
+  max-width: min(268px, calc(100vw - 16px));
+  padding: 7px 10px; border-radius: 9px;
+  background: color-mix(in srgb, var(--fg-text) 95%, #000);
+  color: var(--fg-bg);
+  font-family: var(--fg-sans); font-size: 11.5px; font-weight: var(--fg-w-regular);
+  line-height: 1.5; white-space: normal; text-align: left;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  pointer-events: none; opacity: 0; transform: translateY(3px);
+  transition: opacity 130ms ease, transform 130ms cubic-bezier(.22,1,.36,1);
+}
+#fg-floating-tip.is-visible {
+  opacity: 1; transform: translateY(0);
+}
+.fg-accordion {
+  display: grid; gap: 0;
+  border-radius: 11px;
+  border: 1px solid var(--fg-border);
+  background: color-mix(in srgb, var(--fg-surface-2) 55%, var(--fg-surface));
+  transition: border-color 160ms ease, background 160ms ease;
+  overflow: visible;
+}
+.fg-accordion.is-open {
+  border-color: var(--fg-border-strong);
+  background: color-mix(in srgb, var(--fg-surface) 92%, var(--fg-surface-2));
+}
+.fg-accordion.is-dirty {
+  border-color: color-mix(in srgb, var(--fg-warn) 50%, var(--fg-border));
+}
+.fg-acc-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 9px 11px; min-height: 38px;
+}
+.fg-acc-head-left {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; flex: 1;
+}
+.fg-acc-title {
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text);
+  display: inline-flex; align-items: center; gap: 6px;
+}
+.fg-acc-head-right {
+  display: inline-flex; align-items: center; gap: 6px; flex: none;
+}
+.fg-acc-body {
+  display: grid; gap: 9px;
+  padding: 9px 11px 11px;
+  border-top: 1px solid var(--fg-border);
+}
+.fg-sticky-bar {
+  position: sticky; bottom: 8px; z-index: 25;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 10px;
+  padding: 9px 13px; border-radius: 12px;
+  background: color-mix(in srgb, var(--fg-surface) 88%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border: 1px solid color-mix(in srgb, var(--fg-warn) 42%, var(--fg-border-strong));
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.14);
+  animation: fg-popin 200ms cubic-bezier(.22,1,.36,1);
+}
+.fg-sticky-label {
+  display: inline-flex; align-items: center; gap: 6px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-medium); color: var(--fg-warn);
+}
+.fg-sticky-actions {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: auto;
+}
+.fg-select-styled {
+  appearance: none; -webkit-appearance: none;
+  background-color: var(--fg-surface);
+  background-image: linear-gradient(45deg, transparent 50%, var(--fg-subtle) 50%), linear-gradient(135deg, var(--fg-subtle) 50%, transparent 50%) !important;
+  background-position: calc(100% - 15px) 50%, calc(100% - 10px) 50% !important;
+  background-size: 5px 5px, 5px 5px !important;
+  background-repeat: no-repeat !important;
+  padding-right: 30px !important;
+  cursor: pointer;
+}
+.fg-select-styled:focus, .orch-input:focus, .sb-input:focus {
+  outline: none;
+  border-color: var(--fg-accent);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--fg-accent) 20%, transparent);
 }
 
 .shimmer-bar { position: relative; overflow: hidden; }
@@ -3138,6 +3993,8 @@ html, body {
   transition: border-color 140ms ease, background 140ms ease;
 }
 .file-chip:hover { border-color: var(--fg-border-strong); background: var(--fg-surface); }
+.file-chip-more { cursor: default; color: var(--fg-muted); padding: 3px 8px; }
+.file-chip-more:hover { border-color: var(--fg-border); background: var(--fg-surface-2); }
 .file-badge {
   display: inline-flex; align-items: center; justify-content: center;
   width: 18px; height: 18px; border-radius: 5px;
@@ -3184,6 +4041,42 @@ html, body {
   padding: 1px 5px; border-radius: 5px;
   background: var(--fg-surface); border: 1px solid var(--fg-border);
 }
+.md-file-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1px 7px; margin: 0 1px; border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--fg-accent) 30%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface));
+  color: var(--fg-accent);
+  font-family: var(--fg-mono); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  line-height: 1.45; cursor: pointer; vertical-align: baseline;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.md-file-pill:hover {
+  background: color-mix(in srgb, var(--fg-accent) 16%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 48%, var(--fg-border));
+}
+.md-link {
+  color: var(--fg-accent); text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.md-link:hover { opacity: 0.85; }
+.md-table-wrap {
+  width: 100%; overflow-x: auto; border-radius: 8px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+}
+.md-table {
+  width: 100%; border-collapse: collapse; font-size: var(--fg-fs-xs);
+  line-height: 1.45;
+}
+.md-table th, .md-table td {
+  padding: 6px 9px; text-align: left;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg-border) 75%, transparent);
+}
+.md-table th {
+  font-weight: var(--fg-w-semibold); color: var(--fg-text);
+  background: var(--fg-surface-2);
+}
+.md-table tr:last-child td { border-bottom: none; }
 
 .tokens { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: var(--fg-fs-sm); color: var(--fg-muted); }
 .tokens b { color: var(--fg-text); font-weight: var(--fg-w-semibold); }
@@ -3316,16 +4209,19 @@ html, body {
 .acc-q-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; font-size: var(--fg-fs-xs); }
 .acc-q-title { display: inline-flex; align-items: center; gap: 5px; font-weight: var(--fg-w-semibold); color: var(--fg-text); min-width: 0; white-space: nowrap; }
 .acc-q-dot { width: 6px; height: 6px; border-radius: 50%; flex: none; background: var(--fg-ok); }
+.acc-q-dot.is-info { background: var(--fg-info); }
 .acc-q-dot.is-warn { background: var(--fg-warn); }
 .acc-q-dot.is-err { background: var(--fg-err); }
 .acc-q-meta { display: inline-flex; align-items: center; gap: 5px; flex: none; font-size: var(--fg-fs-xs); }
 .acc-q-cd { color: var(--fg-subtle); }
 .acc-q-pct { font-weight: var(--fg-w-semibold); color: var(--fg-ok); }
+.acc-q-pct.is-info { color: var(--fg-info); }
 .acc-q-pct.is-warn { color: var(--fg-warn); }
 .acc-q-pct.is-err { color: var(--fg-err); }
 .acc-q-reset-tag { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-ok); white-space: nowrap; }
 .acc-q-bar { height: 4px; border-radius: 999px; background: color-mix(in srgb, var(--fg-muted) 16%, transparent); overflow: hidden; }
 .acc-q-fill { height: 100%; border-radius: inherit; background: var(--fg-ok); transition: width 240ms ease; }
+.acc-q-fill.is-info { background: var(--fg-info); }
 .acc-q-fill.is-warn { background: var(--fg-warn); }
 .acc-q-fill.is-err { background: var(--fg-err); }
 .acc-q-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }

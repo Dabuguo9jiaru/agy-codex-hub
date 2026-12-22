@@ -28,6 +28,8 @@
         "codex-use-reset-credit": { "approval_mode": "approve" },
         "agy-codex-resolve-quota-decision": { "approval_mode": "approve" },
         "agy-codex-build-decision-card": { "approval_mode": "approve" },
+        "agy-codex-profiles": { "approval_mode": "approve" },
+        "agy-codex-app-launch-skill": { "approval_mode": "approve" },
         "agy-codex-app-get-telemetry": { "approval_mode": "approve" },
         "agy-codex-app-clear-telemetry": { "approval_mode": "approve" },
         "agy-codex-app-health": { "approval_mode": "approve" },
@@ -38,7 +40,6 @@
         "codex-app-threads": { "approval_mode": "approve" },
         "agy-codex-app-get-prefs": { "approval_mode": "approve" },
         "agy-codex-app-set-prefs": { "approval_mode": "approve" },
-        "agy-codex-app-profiles": { "approval_mode": "approve" },
         "agy-codex-app-playbook": { "approval_mode": "approve" },
         "codex-app-consume-reset-credit": { "approval_mode": "approve" },
         "codex-app-tibo-status": { "approval_mode": "approve" },
@@ -48,6 +49,8 @@
         "codex-app-accounts-import": { "approval_mode": "approve" },
         "codex-app-accounts-switch": { "approval_mode": "approve" },
         "codex-app-accounts-remove": { "approval_mode": "approve" },
+        "codex-app-global-rules": { "approval_mode": "approve" },
+        "codex-app-pi-agent": { "approval_mode": "approve" },
         "codex-app-warmup": { "approval_mode": "approve" },
         "agy-codex-app-check-update": { "approval_mode": "approve" },
         "agy-codex-app-apply-update": { "approval_mode": "approve" },
@@ -56,7 +59,8 @@
         "agy-app-switch-account": { "approval_mode": "approve" },
         "agy-app-set-auto-switch": { "approval_mode": "approve" },
         "agy-app-remove-account": { "approval_mode": "approve" },
-        "agy-app-oauth-login": { "approval_mode": "approve" }
+        "agy-app-oauth-login": { "approval_mode": "approve" },
+        "agy-app-warmup": { "approval_mode": "approve" }
       }
     }
   }

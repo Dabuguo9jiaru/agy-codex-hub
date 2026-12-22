@@ -3,6 +3,13 @@ import { App } from "@modelcontextprotocol/ext-apps";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { renderLightMarkdown } from "./markdown.js";
 import {
+  PROGRESS_UI_CSS,
+  formatTokenScopeLabel,
+  renderCallProgressBlock,
+  renderCallStepsBlock,
+  renderTaskRoleChip,
+} from "./progress-ui.js";
+import {
   APP_VERSION,
   applyThemeFromContext,
   bindThemeLifecycle,
@@ -20,7 +27,6 @@ import {
   renderFileChips,
   renderLangButton,
   renderModelBadge,
-  renderStepsStrip,
   renderTokenBreakdown,
   renderTokenVial,
   shortCwd,
@@ -29,18 +35,26 @@ import {
 
 const CARD_CSS = `
 ${FROSTED_BASE_CSS}
-body { background: transparent; padding: 2px; }
-.card-shell { overflow: hidden; }
+${PROGRESS_UI_CSS}
+body { background: transparent; padding: 3px; }
+.card-shell {
+  overflow: hidden;
+  border-color: var(--fg-border-strong);
+}
 .card-body { display: grid; gap: 10px; padding: 12px 14px; }
-.card-top { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px; }
+.card-top {
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px 12px;
+  padding-bottom: 8px; border-bottom: 1px solid var(--fg-border);
+}
 .brand-mark { display: inline-flex; align-items: center; gap: 6px; font-weight: var(--fg-w-semibold); letter-spacing: .03em; font-size: var(--fg-fs-base); }
-.card-right { font-size: var(--fg-fs-sm); color: var(--fg-muted); }
+.card-right { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
 .prompt-line { color: var(--fg-muted); font-size: var(--fg-fs-base); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .vial-row { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
 .vial-row .vial-track { flex: 1 1 90px; }
 .vial-total { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); }
 .card-details { border-top: 1px solid var(--fg-border); padding-top: 8px; }
-.card-details > summary { cursor: pointer; font-weight: var(--fg-w-medium); font-size: var(--fg-fs-sm); color: var(--fg-muted); user-select: none; }
+.card-details > summary { cursor: pointer; font-weight: var(--fg-w-medium); font-size: var(--fg-fs-sm); color: var(--fg-muted); user-select: none; transition: color 140ms ease; }
+.card-details > summary:hover { color: var(--fg-text); }
 .detail-head { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
 .card-meta { margin: 0 0 8px; display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 12px; font-size: var(--fg-fs-sm); }
 .card-meta dt { color: var(--fg-subtle); }
@@ -80,24 +94,36 @@ let resultThreadId = "";
 let lastOutputText = "";
 let activeTabIndex = 0;
 let detailsOpen = false;
+let planExpanded = false;
 let activeTimer: number | undefined;
 let elapsedOrigin = 0;
 
-function statusLabel(status: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED"): string {
+type CardStatus = "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED" | "HANDED_BACK" | "WAITING_RESET";
+
+function statusLabel(status: CardStatus): string {
   if (status === "RUNNING") return t("cardRunning");
   if (status === "COMPLETED") return t("cardCompleted");
+  if (status === "HANDED_BACK") return t("cardHandedBack");
+  if (status === "WAITING_RESET") return t("cardWaitingReset");
   if (status === "FAILED") return t("cardFailed");
   return t("cardCancelled");
 }
 
 function renderCard(
   data: CodexCallPayload,
-  status: "RUNNING" | "COMPLETED" | "FAILED" | "CANCELLED",
+  status: CardStatus,
   body: string,
   elapsedHtml: string,
 ): void {
   const isRunning = status === "RUNNING";
-  const statusClass = isRunning ? "pill-run" : status === "COMPLETED" ? "pill-ok" : "pill-err";
+  const statusClass =
+    isRunning
+      ? "pill-run"
+      : status === "COMPLETED"
+        ? "pill-ok"
+        : status === "HANDED_BACK" || status === "WAITING_RESET"
+          ? "pill"
+          : "pill-err";
   const cwd = data.cwd || lastInputArgs.cwd || "";
   root.innerHTML = `
     <div class="fg-shell card-shell">
@@ -106,6 +132,7 @@ function renderCard(
           <div class="controls">
             <span class="brand-mark">${CODEX_MARK_SVG} CODEX</span>
             <span class="pill ${statusClass}"><span class="dot ${isRunning ? "dot-pulse" : ""}"></span>${escapeHtml(statusLabel(status))}</span>
+            ${renderTaskRoleChip({ tool: data.tool || "" })}
             ${renderModelBadge(data.model || lastInputArgs.model)}
             ${renderEffortPips(data.reasoning_effort || lastInputArgs.reasoning_effort)}
             ${data.sandbox ? `<span class="pill pill-mono">${escapeHtml(data.sandbox)}</span>` : ""}
@@ -190,14 +217,18 @@ function renderResult(result: Parameters<NonNullable<App["ontoolresult"]>>[0]): 
   window.clearInterval(activeTimer);
   const payload = extractStructuredPayload<CodexCallPayload>(result);
   const data = { ...payload, ...payload?.result };
-  const status =
+  const status: CardStatus =
     data.status === "cancelled"
       ? "CANCELLED"
-      : result.isError || data.status === "failed"
-        ? "FAILED"
-        : data.status === "running"
-          ? "RUNNING"
-          : "COMPLETED";
+      : data.status === "handed_back" || data.status === "withdrawn_to_antigravity"
+        ? "HANDED_BACK"
+        : data.status === "waiting_reset"
+          ? "WAITING_RESET"
+          : result.isError || data.status === "failed"
+            ? "FAILED"
+            : data.status === "running"
+              ? "RUNNING"
+              : "COMPLETED";
   const firstText = result.content?.find(
     (block: { type?: string; text?: string }) => block.type === "text",
   );
@@ -207,13 +238,51 @@ function renderResult(result: Parameters<NonNullable<App["ontoolresult"]>>[0]): 
   lastOutputText = output;
   const elapsed = formatDuration(data.duration_ms ?? data.elapsed_ms);
   const usage = data.token_usage;
-  const stepsHtml = status === "RUNNING"
-    ? (data.steps?.length
-        ? renderStepsStrip(data.steps, 3)
-        : data.progress_note
-          ? `<div class="prompt-line">${escapeHtml(data.progress_note)}</div>`
-          : "")
+  const cardProgressRec = {
+    call_id: data.job_id || "card",
+    tool: data.tool || "",
+    status: data.status || (status === "RUNNING" ? "running" : "completed"),
+    sandbox: data.sandbox || lastInputArgs.sandbox || "",
+    cwd: resultCwd,
+    prompt_preview: data.prompt_preview || lastInputArgs.prompt || "",
+    progress_note: data.progress_note,
+    steps: data.steps,
+    step_count: data.step_count,
+    progress_revision: data.progress_revision,
+    plan: data.plan,
+    plan_explanation: data.plan_explanation,
+    plan_done: data.plan_done,
+    plan_total: data.plan_total,
+    plan_truncated: data.plan_truncated,
+    current_stage: data.current_stage,
+    stages_seen: data.stages_seen,
+    activity_stats: data.activity_stats,
+    token_usage: data.token_usage,
+    token_usage_scope: data.token_usage_scope,
+    duration_ms: data.duration_ms || 0,
+    elapsed_ms: data.elapsed_ms,
+  };
+  const hasRichProgress = Boolean(
+    status === "RUNNING" || (data.plan_total && data.plan_total > 0) || (data.plan && data.plan.length > 0),
+  );
+  const stepsHtml = hasRichProgress
+    ? `${renderCallProgressBlock(cardProgressRec, {
+        isRunning: status === "RUNNING",
+        tone: "var(--fg-accent)",
+        planExpanded,
+        compact: status !== "RUNNING",
+      })}${
+        status === "RUNNING" && data.steps?.length
+          ? renderCallStepsBlock(cardProgressRec, {
+              isRunning: true,
+              tone: "var(--fg-accent)",
+              defaultVisible: 4,
+              allowToggle: false,
+            })
+          : ""
+      }`
     : "";
+  const tokenScopeBadge = formatTokenScopeLabel(data.token_usage_scope);
   const body = `
     ${stepsHtml}
     ${
@@ -221,11 +290,12 @@ function renderResult(result: Parameters<NonNullable<App["ontoolresult"]>>[0]): 
         ? `<div class="vial-row">
       ${renderTokenVial(usage)}
       <span class="mono tabular vial-total">${formatTokens(usage.total_tokens)}</span>
+      ${tokenScopeBadge ? `<span class="pill">${escapeHtml(tokenScopeBadge)}</span>` : ""}
       <span class="pill">${escapeHtml(t("cacheHitShort", { rate: cacheHitRate(usage).toFixed(0) }))}</span>
     </div>`
         : ""
     }
-    ${renderFileChips(data.changed_files)}
+    ${renderFileChips(data.changed_files, data.changed_files_total)}
     ${data.error ? `<div class="err-box">${escapeHtml(data.error)}</div>` : ""}
     ${renderDetails(data, output)}`;
   renderCard(data, status, body, status === "RUNNING" ? `<span id="live-elapsed">${elapsed}</span>` : elapsed);
@@ -256,6 +326,11 @@ root.addEventListener("click", (event) => {
   if (!button) return;
   if (button.hasAttribute("data-toggle-lang")) {
     toggleLang();
+    return;
+  }
+  if (button.dataset.togglePlanExpand) {
+    planExpanded = !planExpanded;
+    rerenderState();
     return;
   }
   if (button.dataset.file) void openFileInAuxPane(app, resultCwd, button.dataset.file);

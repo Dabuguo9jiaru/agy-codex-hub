@@ -90,13 +90,39 @@ class TestJobManager(unittest.TestCase):
     def test_steps_are_bounded_and_terminal_state_is_stable(self):
         manager = JobManager()
         job = manager.create_job("codex_review")
-        for index in range(20):
+        for index in range(28):
             manager.append_step(job.job_id, "reasoning", str(index))
         manager.complete(job.job_id, {"text": "done"})
         manager.fail(job.job_id, "late failure", handback=True)
         snap = manager.snapshot(job.job_id)
         self.assertEqual(snap["status"], "completed")
-        self.assertEqual([step["label"] for step in snap["steps"]], [str(i) for i in range(8, 20)])
+        self.assertEqual([step["label"] for step in snap["steps"]], [str(i) for i in range(8, 28)])
+        self.assertEqual(snap["progress_revision"], 28)
+
+    def test_structured_progress_is_detached_and_frozen_after_completion(self):
+        manager = JobManager()
+        job = manager.create_job("codex_ask", prompt="private", session_key="private")
+        progress = {"steps": [{"label": "read"}], "plan": [{"step": "inspect"}],
+                    "stages_seen": ["exploring"], "activity_stats": {"reads": 1},
+                    "token_usage": {"total_tokens": 9}, "progress_revision": 3, "status": "failed"}
+        manager.apply_progress_snapshot(job.job_id, progress)
+        progress["steps"].clear()
+        snap = manager.snapshot(job)
+        self.assertEqual(snap["status"], "running")
+        self.assertFalse({"prompt", "session_key", "done_event", "started_at"} & snap.keys())
+        snap["plan"][0].clear()
+        snap["activity_stats"].clear()
+        snap["stages_seen"].clear()
+        snap["token_usage"].clear()
+        manager.complete(job, {"text": "done"})
+        manager.apply_progress_snapshot(job, {"steps": [], "progress_revision": 4})
+        terminal = manager.snapshot(job)
+        self.assertEqual(terminal["steps"], [{"label": "read"}])
+        self.assertEqual(terminal["plan"], [{"step": "inspect"}])
+        self.assertEqual(terminal["progress_revision"], 3)
+        self.assertEqual(terminal["activity_stats"]["reads"], 1)
+        self.assertEqual(terminal["stages_seen"], ["exploring"])
+        self.assertEqual(terminal["token_usage"]["total_tokens"], 9)
 
 
 class TestClientHandoff(unittest.TestCase):
@@ -299,6 +325,10 @@ class TestClientHandoff(unittest.TestCase):
         )
         self.assertEqual(response["status"], "running")
         self.assertTrue(response["handed_off"])
+        self.assertEqual(response["plan"], [])
+        self.assertEqual(response["step_count"], 0)
+        self.assertEqual(response["current_stage"], "preparing")
+        self.assertIn("token_usage_scope", response)
         job_id = response["job_id"]
         self.assertIn(f"Call codex-task-status(job_id={job_id!r}", response["next_action"])
         self.assertTrue(started.wait(2))

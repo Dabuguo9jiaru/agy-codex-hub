@@ -40,7 +40,7 @@ async function buildSingleHtml(entryFile, title, outFile) {
     target: ["es2022"],
   });
 
-  const jsCode = res.outputFiles[0].text.replaceAll("</script>", "<\\/script>").trim();
+  const jsCode = res.outputFiles[0].text.replaceAll("\r\n", "\n").replaceAll("</script>", "<\\/script>").trim();
   const buildHash = crypto.createHash("sha256").update(jsCode, "utf8").digest("hex").slice(0, 12);
   const html = `<!doctype html>
 <html lang="en">
@@ -57,7 +57,7 @@ ${jsCode}
 </script>
 </body>
 </html>
-`;
+`.replaceAll("\r\n", "\n");
   const target = path.join(distDir, outFile);
   fs.writeFileSync(target, html, "utf-8");
   console.log(`Built ${outFile} (${Buffer.byteLength(html, "utf-8")} bytes)`);

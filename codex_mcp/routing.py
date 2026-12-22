@@ -13,9 +13,9 @@ from codex_mcp.context_pack import (
 from codex_mcp.git_audit import _git_root, _has_glob, _path_for_comparison, normalize_rel_path
 from codex_mcp.prefs import (
     AUTONOMY_LEVELS,
+    COLLABORATION_INTENSITIES,
     DEFAULT_PREFS,
     ELASTICITY_MODES,
-    EXECUTION_BIASES,
     PREFS_UPDATE_SCHEMA,
 )
 from codex_mcp.profiles import (
@@ -24,6 +24,8 @@ from codex_mcp.profiles import (
     PROFILE_ID_PATTERN,
     RISK_LEVELS,
     ProfileStore,
+    parse_agy_recommendation,
+    resolve_profile_two_stage,
 )
 
 
@@ -40,11 +42,12 @@ _ROUTING_POLICY: dict[str, Any] = {
     "schema_version": 4,
     "simple_owner": "antigravity",
     "collaboration_patterns": list(COLLABORATION_PATTERNS),
-    "execution_biases": list(EXECUTION_BIASES),
+    "collaboration_intensities": list(COLLABORATION_INTENSITIES),
     "autonomy_levels": list(AUTONOMY_LEVELS),
+    "agy_model_policy": "hybrid_hint_and_subagent",
     "builtin_profiles": [p["id"] for p in BUILTIN_PROFILES],
     "quota_elasticity": {
-        "default_enabled": True,
+        "default_enabled": False,
         "default_mode": "balanced",
         "supported_modes": list(ELASTICITY_MODES),
         "zones": {
@@ -158,28 +161,21 @@ def compute_elastic_effort(
             "workload_shift_hint": None,
         }
 
-    elastic_cfg = quota_elasticity if isinstance(quota_elasticity, dict) else {"enabled": True, "mode": "balanced"}
-    elastic_enabled = bool(elastic_cfg.get("enabled", True))
+    elastic_cfg = quota_elasticity if isinstance(quota_elasticity, dict) else {"enabled": False, "mode": "balanced"}
+    elastic_enabled = bool(elastic_cfg.get("enabled", False))
     elastic_mode = str(elastic_cfg.get("mode") or "balanced")
     if elastic_mode not in ELASTICITY_MODES:
         elastic_mode = "balanced"
 
-    curve = profile_effort_curve.get(risk_level) or profile_effort_curve.get("medium") or {
-        "plan": "medium", "execute": "high", "review": "medium",
-    }
-
     reasons: list[str] = []
-    efforts: dict[str, str] = {}
-    for stage in ("plan", "execute", "review"):
-        user_base = base_efforts.get(stage) or "medium"
-        prof_target = curve.get(stage) or user_base
-        if risk_level == "low":
-            chosen = _effort_min(user_base, prof_target)
-        elif risk_level == "high":
-            chosen = _effort_max(user_base, prof_target) if elastic_enabled else user_base
-        else:
-            chosen = user_base
-        efforts[stage] = chosen
+    efforts = {stage: base_efforts.get(stage) or "medium" for stage in ("plan", "execute", "review")}
+    if elastic_enabled and risk_level in ("low", "high"):
+        curve = profile_effort_curve.get(risk_level) or profile_effort_curve.get("medium") or {
+            "plan": "medium", "execute": "high", "review": "medium",
+        }
+        choose = _effort_min if risk_level == "low" else _effort_max
+        for stage, user_base in efforts.items():
+            efforts[stage] = choose(user_base, curve.get(stage) or user_base)
 
     if isinstance(playbook_hints, dict) and playbook_hints.get("elevate_review_effort"):
         efforts["review"] = _step_effort(efforts["review"], +1)
@@ -271,12 +267,13 @@ def decide_route(
     codex_enabled: bool = True,
     profile_hint: str | None = None,
     default_profile: str = "auto",
-    execution_bias: str = "capability_native",
+    collaboration_intensity: str = "standard",
     autonomy_level: str = "checkpoint",
     mode: str = "auto",
     manual_effort: str | None = None,
     auto_effort_by_stage: dict[str, str] | None = None,
     quota_elasticity: dict[str, Any] | None = None,
+    profile_model_overrides: dict[str, dict[str, str]] | None = None,
     target_paths: list[str] | None = None,
     estimated_files: int = 0,
     estimated_lines: int = 0,
@@ -295,11 +292,11 @@ def decide_route(
     has_git_repo: bool | None = None,
     profile_store: ProfileStore | None = None,
 ) -> dict[str, Any]:
-    """Deterministic v3 router: resolves Domain Profile, Collaboration Pattern, Risk, Elasticity, and Checkpoints."""
+    """Deterministic v3 router: resolves Domain Profile, two-stage workflow, intensity, elasticity, and checkpoints."""
     if not isinstance(codex_enabled, bool):
         raise ValueError("codex_enabled must be a boolean")
-    if execution_bias not in EXECUTION_BIASES:
-        raise ValueError(f"Invalid execution_bias: {execution_bias!r}")
+    if collaboration_intensity not in COLLABORATION_INTENSITIES:
+        raise ValueError(f"Invalid collaboration_intensity: {collaboration_intensity!r}")
     if autonomy_level not in AUTONOMY_LEVELS:
         raise ValueError(f"Invalid autonomy_level: {autonomy_level!r}")
     if risk_level not in RISK_LEVELS:
@@ -369,7 +366,15 @@ def decide_route(
     if estimated_files > simple_max_files or estimated_lines > simple_max_lines:
         triggers.append("exceeds_simple_budget")
 
-    base_efforts = auto_effort_by_stage or deepcopy(DEFAULT_PREFS["auto_effort_by_stage"])
+    profile_ov = (profile_model_overrides or {}).get(profile["id"]) if isinstance(profile_model_overrides, dict) else None
+    two_stage = resolve_profile_two_stage(profile, profile_ov)
+    profile_stage_efforts = {
+        "plan": two_stage["design"].get("codex_effort"),
+        "execute": two_stage["delivery"].get("codex_effort"),
+        "review": two_stage["delivery"].get("review_codex_effort"),
+    }
+    base_efforts = dict(auto_effort_by_stage or {})
+    base_efforts.update({stage: effort for stage, effort in profile_stage_efforts.items() if effort})
     effort_budget = compute_elastic_effort(
         base_efforts=base_efforts,
         profile_effort_curve=profile.get("effort_curve") or {},
@@ -383,6 +388,7 @@ def decide_route(
         playbook_hints=playbook_hints,
     )
 
+    efforts = effort_budget["efforts"]
     verification = profile.get("verification") or {}
     base_ver_mode = verification.get("mode", "code_diff")
     ver_mode = "artifact_rubric" if (base_ver_mode == "code_diff" and has_git_repo is False) else base_ver_mode
@@ -436,7 +442,7 @@ def decide_route(
                 track = "local"
                 require_codex = False
                 reason = "simple_low_risk_local"
-        elif subtask_count >= 2 and execution_bias != "agy_heavy":
+        elif subtask_count >= 2:
             pattern = "wave_dag"
             owner = "collaborative"
             track = "wave"
@@ -452,34 +458,24 @@ def decide_route(
             track = "dual_plan"
             require_codex = True
             reason = "high_risk_or_tradeoff_codesign"
-        elif execution_bias == "agy_heavy":
-            pattern = "producer_critic"
-            owner = "collaborative"
-            track = "dual_plan"
-            require_codex = True
-            reason = "agy_heavy_producer_critic"
-        elif execution_bias == "codex_heavy":
-            pattern = "adversarial_codesign" if estimated_files >= 4 else "spec_split_parallel"
-            owner = "collaborative"
-            track = "dual_plan"
-            require_codex = True
-            reason = "codex_heavy_collaborative"
+        elif agy_caps and not codex_caps and effective_risk == "low" and not triggers and estimated_files <= 3 and collaboration_intensity != "strict":
+            pattern = "solo_fast"
+            owner = "antigravity"
+            track = "local"
+            require_codex = False
+            reason = "agy_native_only_local"
         else:
-            # capability_native: follow the domain profile's signature collaboration pattern
-            # (or solo_fast if purely AGY-only multimodal/UI with zero risk/contract triggers and small scope)
-            if agy_caps and not codex_caps and effective_risk == "low" and not triggers and estimated_files <= 3:
-                pattern = "solo_fast"
-                owner = "antigravity"
-                track = "local"
-                require_codex = False
-                reason = "agy_native_only_local"
-            else:
-                pattern = profile.get("default_pattern", "spec_split_parallel")
-                owner = "collaborative"
-                track = "wave" if pattern == "wave_dag" else "dual_plan"
-                require_codex = True
-                reason = f"profile_default:{profile['id']}:{pattern}"
+            pattern = profile.get("default_pattern", "spec_split_parallel")
+            owner = "collaborative"
+            track = "wave" if pattern == "wave_dag" else "dual_plan"
+            require_codex = True
+            reason = f"profile_default:{profile['id']}:{pattern}"
 
+    design_audit_required = require_codex and pattern != "solo_fast" and (
+        collaboration_intensity == "strict"
+        or (collaboration_intensity == "standard" and (effective_risk in {"medium", "high"} or estimated_files >= 3 or "contract_or_arch_change" in triggers or "multi_option_tradeoff" in signals))
+        or (collaboration_intensity == "light" and effective_risk == "high")
+    )
     require_blind_plan = require_codex and (
         pattern == "adversarial_codesign"
         or (pattern == "wave_dag" and (effective_risk == "high" or "multi_option_tradeoff" in signals))
@@ -491,7 +487,19 @@ def decide_route(
     require_verifier_tests = bool((playbook_hints or {}).get("require_verifier_tests")) or (
         base_ver_mode in {"code_diff", "repro_test", "threat_model"} and effective_risk in {"medium", "high"}
     )
-    review_required = require_codex and pattern != "solo_fast"
+    if not require_codex or pattern == "solo_fast":
+        review_required = False
+        dual_track_review = False
+    elif collaboration_intensity == "light":
+        # Light intensity: AGY verifies locally, skipping second-track Codex xhigh review (except high-risk security floor)
+        review_required = effective_risk == "high" and profile["id"] == "security_audit"
+        dual_track_review = review_required
+    elif collaboration_intensity == "strict":
+        review_required = True
+        dual_track_review = True
+    else:  # standard
+        review_required = True
+        dual_track_review = True
     human_checkpoints = _human_checkpoints_for(
         autonomy_level, needs_ambiguity_gate=needs_ambiguity_gate, pattern=pattern,
     )
@@ -502,31 +510,38 @@ def decide_route(
     if not require_codex:
         next_steps.append("Execute directly and locally on Antigravity; verify and report locally before push.")
     else:
-        next_steps.append("Build neutral Objective Context Pack (topology/signatures/logs/sources) via agy-fast.")
-        if require_blind_plan:
+        d_cfg = two_stage["design"]
+        dl_cfg = two_stage["delivery"]
+        next_steps.append(
+            f"Stage 1 (Design): AGY [{d_cfg['agy_model']}] drafts focused spec ({d_cfg['draft_task_en']})."
+        )
+        if design_audit_required:
             next_steps.append(
-                f"Run Plan A (AGY) in parallel with codex-ask(mode='blind_plan', profile_id='{profile['id']}', context_pack=...)."
+                f"Stage 1 (Audit): Run read-only codex-ask(profile_id='{profile['id']}', model='{d_cfg['codex_model']}', reasoning_effort='{efforts['plan']}') to catch detail gaps, then AGY locks final spec."
             )
-            if enable_cross_exam:
-                next_steps.append(
-                    "If Plan A and Plan B diverge on key forks, run 1-round codex-ask(mode='cross_exam') and emit agy-codex-build-decision-card."
-                )
-        if require_contract_lock:
-            next_steps.append("Lock interfaces/acceptance assertions (and adversarial verifier tests when applicable).")
         if pattern == "wave_dag":
             next_steps.append(
-                "Fan out disjoint subtasks via codex-dispatch-wave while running AGY-owned capabilities in parallel."
+                f"Stage 2 (Develop): Fan out disjoint subtasks via codex-dispatch-wave(profile_id='{profile['id']}') with reasoning_effort='{efforts['execute']}' per subtask under the locked spec."
             )
-        elif pattern == "producer_critic":
-            next_steps.append("Produce draft/implementation on primary owner, then run heterogeneous cross-model critique.")
+        elif dl_cfg.get("execute_owner") == "antigravity":
+            next_steps.append(
+                f"Stage 2 (Develop): AGY [{d_cfg['agy_model']}] leads primary output; use Codex [{dl_cfg['codex_model']}/{efforts['execute']}] for formal/math/code verification as needed."
+            )
         else:
-            next_steps.append("Split execution cleanly along capability_split with disjoint allowed_paths.")
+            next_steps.append(
+                f"Stage 2 (Develop): Delegate core implementation to Codex [{dl_cfg['codex_model']}/{efforts['execute']}] constrained by locked spec while AGY handles UI/integration."
+            )
         if review_required:
             next_steps.append(
-                f"Run evidence-backed codex-review(review_mode='{ver_mode}', profile_id='{profile['id']}', evidence=...) before local delivery."
+                f"Stage 3 (Verify): Run dual-track verification — AGY [{dl_cfg['review_agy_model']}] ∥ codex-review(review_mode='{ver_mode}', profile_id='{profile['id']}', model='{dl_cfg['review_codex_model']}', reasoning_effort='{efforts['review']}')."
+            )
+        else:
+            next_steps.append(
+                f"Stage 3 (Verify): Light intensity — AGY [{dl_cfg['review_agy_model']}] completes local verification and reports before push."
             )
 
-    return {
+    agy_rec = parse_agy_recommendation(two_stage["design"].get("agy_model"))
+    result: dict[str, Any] = {
         "policy_version": ROUTING_POLICY_VERSION,
         "codex_enabled": codex_enabled,
         "profile": {
@@ -538,6 +553,7 @@ def decide_route(
             "verification_mode": ver_mode,
             "reviewer_role": verification.get("reviewer_role", "skeptic"),
             "blocker_rubric": list(verification.get("blocker_rubric") or []),
+            "two_stage_workflow": two_stage,
         },
         "profile_match": match_meta,
         "collaboration_pattern": pattern,
@@ -547,7 +563,54 @@ def decide_route(
         "risk_level": effective_risk,
         "triggers": triggers,
         "autonomy_level": autonomy_level,
-        "execution_bias": execution_bias,
+        "collaboration_intensity": collaboration_intensity,
+        "agy_model_policy": "hybrid_hint_and_subagent",
+        "agy_recommendation": {
+            **agy_rec,
+            "role_zh": two_stage["design"]["draft_task_zh"],
+            "role_en": two_stage["design"]["draft_task_en"],
+        },
+        "three_stage_plan": {
+            "design_audit_required": design_audit_required,
+            "dual_track_review": dual_track_review,
+            "design": {
+                "title_zh": two_stage["design"]["title_zh"],
+                "title_en": two_stage["design"]["title_en"],
+                "task_zh": two_stage["design"]["audit_task_zh"],
+                "task_en": two_stage["design"]["audit_task_en"],
+                "codex_model": two_stage["design"]["codex_model"],
+                "codex_effort": efforts["plan"],
+            },
+            "develop": {
+                "title_zh": two_stage["delivery"].get("develop_title_zh") or "核心开发",
+                "title_en": two_stage["delivery"].get("develop_title_en") or "Core Development",
+                "task_zh": two_stage["delivery"]["execute_task_zh"],
+                "task_en": two_stage["delivery"]["execute_task_en"],
+                "owner": two_stage["delivery"]["execute_owner"],
+                "codex_model": two_stage["delivery"]["codex_model"],
+                "codex_effort": efforts["execute"],
+            },
+            "verify": {
+                "title_zh": two_stage["delivery"].get("verify_title_zh") or "验收与审查",
+                "title_en": two_stage["delivery"].get("verify_title_en") or "Verification & Review",
+                "task_zh": two_stage["delivery"]["review_task_zh"],
+                "task_en": two_stage["delivery"]["review_task_en"],
+                "codex_model": two_stage["delivery"]["review_codex_model"],
+                "codex_effort": efforts["review"],
+                "dual_track": dual_track_review,
+                "non_blocking_pass": bool(two_stage["delivery"].get("non_blocking_pass", True)),
+            },
+            "anti_bloat_directive": two_stage["anti_bloat_directive"],
+            "review_gate_directive": two_stage["review_gate_directive"],
+        },
+        "two_stage_plan": {
+            "design_audit_required": design_audit_required,
+            "dual_track_review": dual_track_review,
+            "design": two_stage["design"],
+            "delivery": two_stage["delivery"],
+            "anti_bloat_directive": two_stage["anti_bloat_directive"],
+            "review_gate_directive": two_stage["review_gate_directive"],
+        },
         "needs_ambiguity_gate": needs_ambiguity_gate,
         "require_blind_plan": require_blind_plan,
         "enable_cross_exam": enable_cross_exam,
@@ -555,10 +618,12 @@ def decide_route(
         "require_verifier_tests": require_verifier_tests,
         "review_strategy": {
             "required": review_required,
+            "dual_track": dual_track_review,
             "mode": ver_mode,
             "reviewer_role": verification.get("reviewer_role", "skeptic"),
             "cross_model_preferred": bool(verification.get("cross_model_preferred", True)),
             "required_evidence": list(verification.get("required_evidence") or []),
+            "non_blocking_pass": bool(two_stage["delivery"].get("non_blocking_pass", True)),
             "max_rounds": 2,
         },
         "human_checkpoints": human_checkpoints,
@@ -567,6 +632,7 @@ def decide_route(
         "next_steps": next_steps,
         "reason": reason,
     }
+    return result
 
 
 def validate_direct_scope(cwd: str, allowed_paths: list[str] | None) -> None:
@@ -633,9 +699,9 @@ def audit_track_compliance(declared_track: str, git_delta: dict[str, Any]) -> di
 
 __all__ = [
     "AUTONOMY_LEVELS",
+    "COLLABORATION_INTENSITIES",
     "COLLABORATION_PATTERNS",
     "EFFORT_LADDER",
-    "EXECUTION_BIASES",
     "EXECUTION_TRACKS",
     "MAX_WAVE_SUBTASKS",
     "QUOTA_GUARD_5H_PAUSE_PERCENT",

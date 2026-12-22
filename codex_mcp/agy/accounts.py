@@ -27,6 +27,7 @@ from .credentials import (
     extract_credential_from_snapshot,
     generate_unified_writer_id,
     infer_oauth_slot,
+    inspect_cred_email,
     normalize_auth_method,
     normalize_email,
     normalize_unified_writer_id,
@@ -35,12 +36,13 @@ from .credentials import (
     read_state_db_items,
 )
 from .host_api import LocalHostClient, connect_local_host, fetch_host_quota_snapshot, fetch_host_user_status
-from .launcher import resolve_desktop_host_pid
+from .launcher import capture_supervised_language_servers, read_reload_status, resolve_desktop_host_pid
 
 BACKUP_DIRECT_REFRESH_COOLDOWN_MS = 10 * 60 * 1000  # 10 min rate-limit protection when direct query is enabled
 CLOUDCODE_FORBIDDEN_BACKOFF_MS = 30 * 60 * 1000  # 30 min backoff on direct CloudCode 401/403 (never marks authInvalid)
 SWITCH_VERIFY_TIMEOUT_MS = 120_000
 WRONG_ACCOUNT_GRACE_MS = 25_000
+SEAMLESS_RELOAD_COOLDOWN_MS = 60_000
 
 
 def build_account_scope_key(email: str) -> str:
@@ -87,6 +89,7 @@ def _empty_store() -> dict[str, Any]:
         "accounts": {},
         "settings": {
             "directBackupQueryEnabled": False,  # Safe zero-direct-API default
+            "seamlessReloadEnabled": True,
         },
         "switchStatus": {
             "lastResult": None,
@@ -709,17 +712,61 @@ class NativeAccountsManager:
 
     def get_settings(self) -> dict[str, Any]:
         store = self._load_store()
-        return {"directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True}
+        return {
+            "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
+            "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
+        }
+
+    def get_seamless_reload_enabled(self) -> bool:
+        return self.get_settings()["seamlessReloadEnabled"]
+
+    def set_seamless_reload_enabled(self, enabled: bool) -> dict[str, Any]:
+        return self.save_settings({"seamlessReloadEnabled": bool(enabled)})
+
+    def is_seamless_reload_in_cooldown(self, now_ms: int | None = None) -> bool:
+        now = int(now_ms if now_ms is not None else self._now_ms())
+        store = self._load_store()
+        last_at = (store.get("switchStatus") or {}).get("lastSeamlessReloadAtMs")
+        return isinstance(last_at, (int, float)) and (now - int(last_at)) < SEAMLESS_RELOAD_COOLDOWN_MS
+
+    def record_seamless_reload_attempt(self, at_ms: int | None = None) -> None:
+        now = int(at_ms if at_ms is not None else self._now_ms())
+        with self._lock:
+            store = self._load_store()
+            if store.get("_readFailed") is True:
+                return
+            store.setdefault("switchStatus", {})["lastSeamlessReloadAtMs"] = now
+            self._save_store(store)
+
+    def update_pending_switch_mode(self, switch_mode: str, fallback_reason: str | None = None) -> None:
+        with self._lock:
+            store = self._load_store()
+            last = (store.get("switchStatus") or {}).get("lastResult")
+            if isinstance(last, dict) and last.get("restartPending") is True:
+                last["switchMode"] = switch_mode
+                last["fallbackReason"] = fallback_reason
+                self._save_store(store)
 
     def save_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
             store = self._load_store()
             if store.get("_readFailed") is True:
-                return {"ok": False, "reason": "store_read_failed", "directBackupQueryEnabled": False}
+                return {
+                    "ok": False,
+                    "reason": "store_read_failed",
+                    "directBackupQueryEnabled": False,
+                    "seamlessReloadEnabled": True,
+                }
             if isinstance(patch.get("directBackupQueryEnabled"), bool):
                 store["settings"]["directBackupQueryEnabled"] = patch["directBackupQueryEnabled"]
+            if isinstance(patch.get("seamlessReloadEnabled"), bool):
+                store["settings"]["seamlessReloadEnabled"] = patch["seamlessReloadEnabled"]
             saved = self._save_store(store)
-            return {"ok": saved, "directBackupQueryEnabled": store["settings"]["directBackupQueryEnabled"]}
+            return {
+                "ok": saved,
+                "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
+                "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
+            }
 
     def dismiss_switch_notice(self) -> dict[str, Any]:
         with self._lock:
@@ -752,6 +799,9 @@ class NativeAccountsManager:
             return {"ok": False, "reason": "oauth_userinfo_failed"}
         if not clean_refresh:
             return {"ok": False, "reason": "missing_target_refresh_token"}
+        id_state, _ = inspect_cred_email({"id_token": id_token, "id_token_email": norm_email})
+        if id_state == "invalid":
+            return {"ok": False, "reason": "auth_invalid"}
 
         now = self._now_ms()
         slot = infer_oauth_slot(
@@ -849,8 +899,8 @@ class NativeAccountsManager:
         if isinstance(os_cred, dict):
             token = os_cred.get("token") if isinstance(os_cred.get("token"), dict) else os_cred
             refresh = str(token.get("refresh_token") or "").strip()
-            cred_email = normalize_email(os_cred.get("id_token_email") or decode_jwt_email(os_cred.get("id_token")))
-            if refresh and (not cred_email or cred_email == email):
+            cred_state, cred_email = inspect_cred_email(os_cred)
+            if refresh and cred_state != "invalid" and (not cred_email or cred_email == email):
                 slot = "unified" if os_cred.get("unified") is True or os_cred.get("_oauthSlot") == "unified" else "classic"
                 writer_id = normalize_unified_writer_id(os_cred.get("writer_id"))
                 auth_method = normalize_auth_method(os_cred.get("auth_method"), "")
@@ -888,6 +938,14 @@ class NativeAccountsManager:
                 "sources": {"hostEmail": None, "osEmail": None, "dbEmail": None, "cliEmail": None},
             }
 
+        def _switch_epoch(st: dict[str, Any]) -> tuple[Any, ...]:
+            last = (st.get("switchStatus") or {}).get("lastResult")
+            if not isinstance(last, dict):
+                return (None, None, None, None, None)
+            return (last.get("txId"), last.get("atMs"), last.get("restartPending"), last.get("ok"), last.get("rolledBack"))
+
+        pre_probe_epoch = _switch_epoch(self._load_store())
+
         host_email = ""
         host_user_status: dict[str, Any] | None = None
         try:
@@ -903,7 +961,8 @@ class NativeAccountsManager:
         if not host_email:
             os_cred = self._read_os_cred_cached()
             if isinstance(os_cred, dict):
-                os_email = normalize_email(os_cred.get("id_token_email") or decode_jwt_email(os_cred.get("id_token")))
+                os_state, parsed_os_email = inspect_cred_email(os_cred)
+                os_email = parsed_os_email if os_state == "valid" else ""
 
         paths = self.cred_store.get_paths()
         db_email = ""
@@ -914,7 +973,11 @@ class NativeAccountsManager:
             )
             user_info = parse_unified_user_status_topic_base64(items.get("antigravityUnifiedStateSync.userStatus"))
             tok_info = parse_unified_oauth_token_topic_base64(items.get("antigravityUnifiedStateSync.oauthToken"))
-            db_email = decode_jwt_email(tok_info.get("idToken") if tok_info else "") or (user_info.get("email") if user_info else "")
+            db_state, parsed_db_email = inspect_cred_email({
+                "id_token": tok_info.get("idToken") if tok_info else "",
+                "id_token_email": user_info.get("email") if user_info else "",
+            })
+            db_email = parsed_db_email if db_state == "valid" else ""
 
         cli_email = ""
         try:
@@ -943,11 +1006,50 @@ class NativeAccountsManager:
                     and pending_host_pid != current_host_pid
                 )
                 is_new_process = pending.get("pid") != os.getpid()
-                host_restart_observed = is_new_process or host_pid_changed
                 elapsed_ms = now - int(pending.get("atMs") or 0)
+                effective_mode = str(pending.get("switchMode") or "full_restart")
+                tx_id = pending.get("txId")
+                reload_status = read_reload_status(self.data_dir, str(tx_id)) if tx_id else None
+                if isinstance(reload_status, dict) and reload_status.get("outcome") == "fallback_full_restart":
+                    effective_mode = "full_restart"
+                    pending = {**pending, "switchMode": "full_restart"}
 
-                verified = bool(target_email) and host_email == target_email and (host_restart_observed or from_email != target_email)
-                wrong_account = host_restart_observed and bool(host_email) and host_email != target_email and elapsed_ms >= WRONG_ACCOUNT_GRACE_MS
+                if effective_mode == "service_reload":
+                    old_pids = {int(p) for p in (pending.get("servicePids") or ()) if isinstance(p, int) and p > 0}
+                    worker_new_pids = (
+                        [int(p) for p in (reload_status.get("newServicePids") or ()) if isinstance(p, int) and p > 0 and p not in old_pids]
+                        if isinstance(reload_status, dict) and reload_status.get("outcome") == "reloaded"
+                        else []
+                    )
+                    live_new_pids: list[int] = []
+                    if not worker_new_pids:
+                        live_snap = capture_supervised_language_servers(
+                            host_pid=pending_host_pid if isinstance(pending_host_pid, int) and pending_host_pid > 0 else None
+                        )
+                        if isinstance(live_snap, dict):
+                            live_new_pids = [
+                                int(s["pid"]) for s in (live_snap.get("services") or ())
+                                if isinstance(s, dict) and isinstance(s.get("pid"), int) and int(s["pid"]) not in old_pids
+                            ]
+                    service_replaced = bool(worker_new_pids or live_new_pids)
+                    if worker_new_pids and isinstance(reload_status, dict) and reload_status.get("replacedAtMs"):
+                        replaced_at_ms = int(reload_status["replacedAtMs"])
+                    elif live_new_pids:
+                        if not pending.get("serviceReplacedAtMs"):
+                            pending = {**pending, "serviceReplacedAtMs": now}
+                            store["switchStatus"]["lastResult"] = pending
+                            self._save_store(store)
+                        replaced_at_ms = int(pending["serviceReplacedAtMs"])
+                    else:
+                        replaced_at_ms = 0
+                    grace_elapsed = (now - replaced_at_ms) if replaced_at_ms > 0 else 0
+                    verified = bool(target_email) and host_email == target_email and service_replaced
+                    wrong_account = service_replaced and bool(host_email) and host_email != target_email and grace_elapsed >= WRONG_ACCOUNT_GRACE_MS
+                else:
+                    fallback_observed = isinstance(reload_status, dict) and reload_status.get("outcome") == "fallback_full_restart"
+                    host_restart_observed = is_new_process or host_pid_changed or fallback_observed
+                    verified = bool(target_email) and host_email == target_email and (host_restart_observed or from_email != target_email)
+                    wrong_account = host_restart_observed and bool(host_email) and host_email != target_email and elapsed_ms >= WRONG_ACCOUNT_GRACE_MS
                 timed_out = elapsed_ms >= SWITCH_VERIFY_TIMEOUT_MS
 
                 if not verified and not wrong_account and not timed_out:
@@ -965,6 +1067,7 @@ class NativeAccountsManager:
                     store["activeAccountEmail"] = target_email
                     store["switchStatus"]["lastResult"] = {
                         **pending,
+                        "switchMode": effective_mode,
                         "restartPending": False,
                         "ok": True,
                         "verifiedEffective": True,
@@ -994,9 +1097,15 @@ class NativeAccountsManager:
                             )
                             self._invalidate_os_cache()
                             rolled_back = bool(rb.get("ok"))
+                    else:
+                        self._invalidate_os_cache()
                     reason = "switch_verify_timeout" if timed_out and not wrong_account else "switch_wrong_account"
+                    restored_active = from_email or normalize_email(store.get("activeAccountEmail")) or None
+                    if restored_active:
+                        store["activeAccountEmail"] = restored_active
                     store["switchStatus"]["lastResult"] = {
                         **pending,
+                        "switchMode": effective_mode,
                         "restartPending": False,
                         "ok": False,
                         "verifiedEffective": False,
@@ -1007,7 +1116,22 @@ class NativeAccountsManager:
                     }
                     store["switchStatus"]["lastError"] = reason
                     self._save_store(store)
+                    return {
+                        "email": restored_active,
+                        "accountScopeKey": build_account_scope_key(restored_active) if restored_active else None,
+                        "switchInProgress": False,
+                        "sources": {"hostEmail": host_email or None, "osEmail": None, "dbEmail": db_email or None, "cliEmail": cli_email or None},
+                    }
 
+            if not (isinstance(pending, dict) and pending.get("restartPending") is True):
+                if _switch_epoch(store) != pre_probe_epoch:
+                    cur_active = normalize_email(store.get("activeAccountEmail")) or None
+                    return {
+                        "email": cur_active,
+                        "accountScopeKey": build_account_scope_key(cur_active) if cur_active else None,
+                        "switchInProgress": False,
+                        "sources": {"hostEmail": None, "osEmail": None, "dbEmail": None, "cliEmail": None},
+                    }
             if resolved:
                 store["activeAccountEmail"] = resolved
                 # If we haven't checked OS keyring yet and this account lacks a refresh token, hydrate it once.
@@ -1066,6 +1190,7 @@ class NativeAccountsManager:
             "pendingRestartTargetEmail": pending_target,
             "switchStatus": store["switchStatus"],
             "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
+            "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
         }
 
     def refresh_account_quota(
@@ -1339,6 +1464,10 @@ class NativeAccountsManager:
         pre_commit_check: Callable[[str], dict[str, Any] | None] | None = None,
         restart_client: Callable[[], dict[str, Any]] | None = None,
         host_pid: int | None = None,
+        switch_mode: str = "full_restart",
+        fallback_reason: str | None = None,
+        service_pids: list[int] | None = None,
+        tx_id: str | None = None,
     ) -> dict[str, Any]:
         now = self._now_ms()
         with self._lock:
@@ -1375,12 +1504,26 @@ class NativeAccountsManager:
                 return {"ok": False, "reason": "missing_target_refresh_token"}
             if target_rec.get("authInvalid"):
                 return {"ok": False, "reason": "target_auth_invalid"}
+            target_id_state, _ = inspect_cred_email({
+                "id_token": target_cred.get("idToken"),
+                "id_token_email": clean_target,
+            })
+            if target_id_state == "invalid":
+                return {"ok": False, "reason": "target_auth_invalid"}
 
             if not self._acquire_switch_lock():
                 return {"ok": False, "busy": True, "reason": "switch_lock_busy"}
 
             pre_snap: dict[str, Any] | None = None
             try:
+                effective_mode = switch_mode
+                effective_fallback = fallback_reason
+                effective_service_pids = list(service_pids) if service_pids else None
+                if effective_mode == "service_reload" and self.is_seamless_reload_in_cooldown(now):
+                    effective_mode = "full_restart"
+                    effective_fallback = "cooldown"
+                    effective_service_pids = None
+
                 if pre_commit_check is not None:
                     check = pre_commit_check("before_credential_write")
                     if isinstance(check, dict) and check.get("ok") is False:
@@ -1467,6 +1610,10 @@ class NativeAccountsManager:
                         "atMs": now,
                         "pid": os.getpid(),
                         **({"hostPid": resolved_host_pid} if resolved_host_pid else {}),
+                        "switchMode": effective_mode,
+                        "fallbackReason": effective_fallback,
+                        **({"servicePids": effective_service_pids} if effective_service_pids else {}),
+                        **({"txId": tx_id} if tx_id else {}),
                         "executionMode": "native-python",
                         "trigger": trigger,
                     }
@@ -1482,7 +1629,15 @@ class NativeAccountsManager:
                         self._record_switch_failure(current_active, clean_target, now, trigger, reason, rolled_back)
                         return {"ok": False, "reason": reason, "rolledBack": rolled_back}
 
-                return {"ok": True, "restartPending": True, "targetEmail": clean_target, "fromEmail": current_active or None, "preSnapshot": pre_snap}
+                return {
+                    "ok": True,
+                    "restartPending": True,
+                    "targetEmail": clean_target,
+                    "fromEmail": current_active or None,
+                    "preSnapshot": pre_snap,
+                    "switchMode": effective_mode,
+                    "fallbackReason": effective_fallback,
+                }
             except Exception:
                 rolled_back = False
                 if pre_snap is not None:

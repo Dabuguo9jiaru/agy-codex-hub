@@ -19,6 +19,7 @@ _UUID = re.compile(r"[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12
 _QUOTED = r'"(?:[^"\\]|\\.)*"'
 _ANNOTATION_FIELDS = re.compile(
     rf'\btitle\s*:\s*(?P<title>{_QUOTED})|\barchived\s*:\s*(?P<archived>true)\b'
+    rf'|\blast_user_view_time\s*:\s*\{{\s*seconds\s*:\s*(?P<view_sec>\d+)(?:\s+nanos\s*:\s*(?P<view_nanos>\d+))?'
     rf'|{_QUOTED}|"(?:[^"\\]|\\.)*\\?\Z|\#[^\n]*',
 )
 _C_ESCAPE = re.compile(rb"\\(?:[abfnrtv?'\"\\]|[0-7]{1,3}|x[0-9a-fA-F]{1,2})")
@@ -28,6 +29,8 @@ _cache_lock = Lock()
 _cache_key: tuple | None = None
 _summary_cache: dict[str, tuple[str | None, str | None] | None] = {}
 _archive_cache: dict[str, bool] = {}
+_view_cache_lock = Lock()
+_view_file_cache: dict[str, tuple[int, int, int, int, bool]] = {}
 
 
 def is_conversation_id(value: object) -> bool:
@@ -231,3 +234,146 @@ def resolve_session_titles(session_keys: Iterable[str]) -> dict[str, str]:
 def inspect_conversation_states(session_keys: Iterable[str]) -> dict[str, dict[str, Any]]:
     """Return a title and lifecycle state for each requested session key."""
     return _conversation_metadata(session_keys, inspect=True)
+
+
+def _read_annotation_view_time(path: Path) -> tuple[int, int, bool] | None:
+    """Return ``(seconds, nanos, archived)`` from an annotation pbtxt, ignoring quoted text and comments."""
+    try:
+        with path.open("rb", buffering=0) as fh:
+            raw = fh.read(_ANNOTATION_LIMIT + 1)
+    except OSError:
+        return None
+    truncated = len(raw) > _ANNOTATION_LIMIT
+    text = raw[:_ANNOTATION_LIMIT].decode("utf-8", errors="replace")
+    sec = 0
+    nanos = 0
+    archived = False
+    for field in _ANNOTATION_FIELDS.finditer(text):
+        if field["archived"] and (not truncated or field.end() < len(text)):
+            archived = True
+        if field["view_sec"]:
+            sec = int(field["view_sec"])
+            nanos = int(field["view_nanos"] or 0)
+    return (sec, nanos, archived)
+
+
+def has_user_view_time(conversation_id: str) -> bool:
+    """Return True if Antigravity recorded a foreground ``last_user_view_time`` for this conversation."""
+    if not is_conversation_id(conversation_id):
+        return False
+    try:
+        root = _app_data_dir()
+    except (OSError, RuntimeError):
+        return False
+    cid = conversation_id.lower()
+    spellings = (cid,) if cid == conversation_id else (cid, conversation_id)
+    for spelling in spellings:
+        parsed = _read_annotation_view_time(root / "annotations" / f"{spelling}.pbtxt")
+        if parsed is not None:
+            return parsed[0] > 0
+    return False
+
+
+def is_scheduled_automation_conversation(conversation_id: str) -> bool:
+    """Return True when a conversation is a background scheduled automation with no foreground view."""
+    if not is_conversation_id(conversation_id):
+        return False
+    if has_user_view_time(conversation_id):
+        return False
+    try:
+        root = _app_data_dir()
+        db_path = root / "conversation_summaries.db"
+        if _stat(db_path) is None:
+            return False
+        db_abs = db_path.absolute()
+        uri = (
+            f"{db_abs.as_uri()}?mode=ro&immutable=1"
+            if _uses_immutable_ro(db_abs, _stat(db_abs.with_name(db_abs.name + "-wal")))
+            else f"{db_abs.as_uri()}?mode=ro"
+        )
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            row = db.execute(
+                "SELECT raw_summary FROM conversation_summaries WHERE conversation_id = ? COLLATE NOCASE LIMIT 1",
+                (conversation_id.lower(),),
+            ).fetchone()
+    except (sqlite3.Error, OSError, RuntimeError):
+        return False
+    if not row or not isinstance(row[0], (bytes, bytearray)):
+        return False
+    blob = bytes(row[0])
+    if b"CRON_TZ=" in blob:
+        return True
+    if b"new-conversation" in blob and (b"agentapi" in blob or b"schedule" in blob):
+        return True
+    return False
+
+
+def detect_latest_viewed_conversation() -> dict[str, Any] | None:
+    """Identify the most recently viewed non-archived Antigravity conversation from all local annotations.
+
+    Uses a per-file ``(mtime_ns, size)`` cache so unchanged annotation files are never re-read,
+    while ranking across *every* non-archived annotation (never truncated by mtime count).
+    """
+    try:
+        ann_dir = (_app_data_dir() / "annotations").absolute()
+    except (OSError, RuntimeError):
+        return None
+
+    scanned: list[tuple[str, str, int, int, Path]] = []
+    try:
+        with os.scandir(ann_dir) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".pbtxt"):
+                    continue
+                stem = name[:-6]
+                if not is_conversation_id(stem):
+                    continue
+                try:
+                    st = entry.stat()
+                except OSError:
+                    continue
+                scanned.append((entry.path, stem, st.st_mtime_ns, st.st_size, Path(entry.path)))
+    except OSError:
+        return None
+
+    dir_prefix = str(ann_dir) + os.sep
+    if not scanned:
+        with _view_cache_lock:
+            stale = [k for k in _view_file_cache if k.startswith(dir_prefix)]
+            for k in stale:
+                _view_file_cache.pop(k, None)
+        return None
+
+    best_rank: tuple[int, int, int] | None = None
+    best_payload: dict[str, Any] | None = None
+    live_keys: set[str] = set()
+
+    with _view_cache_lock:
+        for path_str, stem, mtime_ns, size, path_obj in scanned:
+            live_keys.add(path_str)
+            cached = _view_file_cache.get(path_str)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                sec, nanos, archived = cached[2], cached[3], cached[4]
+            else:
+                parsed = _read_annotation_view_time(path_obj)
+                if parsed is None:
+                    continue
+                sec, nanos, archived = parsed
+                _view_file_cache[path_str] = (mtime_ns, size, sec, nanos, archived)
+            if archived or sec <= 0:
+                continue
+            rank = (sec, nanos, mtime_ns)
+            if best_rank is None or rank > best_rank:
+                best_rank = rank
+                best_payload = {
+                    "session_key": stem,
+                    "viewed_at_ms": sec * 1000 + nanos // 1_000_000,
+                    "mtime_us": mtime_ns // 1000,
+                }
+        # Prune deleted entries for this annotations directory so cache stays bounded.
+        stale = [k for k in _view_file_cache if k.startswith(dir_prefix) and k not in live_keys]
+        for k in stale:
+            _view_file_cache.pop(k, None)
+
+    return best_payload

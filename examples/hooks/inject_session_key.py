@@ -19,6 +19,7 @@ SESSION_KEY_TOOLS = frozenset({
     "agy-codex-open-status",
     "agy-codex-resolve-quota-decision",
     "agy-codex-build-decision-card",
+    "agy-codex-profiles",
 })
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 

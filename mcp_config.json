@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "hub": {
+      "command": "python",
+      "args": [
+        "${PLUGIN_ROOT}/run_server.py"
+      ],
+      "env": {
+        "CODEX_PRIMARY_MODEL": "gpt-6.3-astra",
+        "CODEX_QUOTA_WARN_PERCENT": "80",
+        "CODEX_TELEMETRY_FILE": "${PLUGIN_ROOT}/codex-mcp-dev-telemetry.jsonl"
+      }
+    }
+  }
+}

@@ -34,6 +34,140 @@ REVIEWER_ROLES = (
 )
 EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 RISK_LEVELS = ("low", "medium", "high")
+EXECUTE_OWNERS = ("codex", "antigravity", "hybrid")
+AGY_RECOMMENDED_MODELS = (
+    "Gemini Neon (High)",
+    "Gemini Neon (Medium)",
+    "Gemini Neon (Low)",
+    "Gemini Flash",
+    "Claude Opus 5.5",
+)
+DEFAULT_AGY_MODEL = "Gemini Neon (High)"
+DEFAULT_CODEX_STAGE_MODEL = "gpt-6.3-astra"
+DEFAULT_ANTI_BLOAT_DIRECTIVE = (
+    "严格遵守已锁定定稿边界，拒绝画蛇添足的防御性样板代码、冗余兜底分支与未请求的抽象封装，保持改动极简聚焦。"
+)
+DEFAULT_REVIEW_GATE_DIRECTIVE = (
+    "无阻塞 Bug 即放行——仅对阻塞级 Bug、契约破坏、数据/安全风险判 Fail，禁止因无关紧要的边界条件或风格偏好阻断放行。"
+)
+PROFILE_MODEL_OVERRIDE_KEYS = (
+    "design_agy_model",
+    "design_codex_model",
+    "design_codex_effort",
+    "execute_codex_model",
+    "execute_codex_effort",
+    "review_agy_model",
+    "review_codex_model",
+    "review_codex_effort",
+)
+
+
+def parse_agy_recommendation(agy_model: str | None) -> dict[str, str]:
+    """Split a recommended AGY model string like 'Gemini Neon (High)' into model + thinking effort."""
+    raw = (agy_model or DEFAULT_AGY_MODEL).strip() or DEFAULT_AGY_MODEL
+    match = re.match(r"^(.*?)\s*\((High|Medium|Low|XHigh|Max|Minimal)\)\s*$", raw, re.IGNORECASE)
+    if match:
+        effort_norm = match.group(2).capitalize()
+        if effort_norm.lower() == "xhigh":
+            effort_norm = "XHigh"
+        return {"raw": raw, "model": match.group(1).strip(), "effort": effort_norm}
+    return {"raw": raw, "model": raw, "effort": "High"}
+
+
+def _make_two_stage_workflow(
+    *,
+    design_title_zh: str,
+    design_title_en: str,
+    draft_task_zh: str,
+    draft_task_en: str,
+    design_agy_model: str = DEFAULT_AGY_MODEL,
+    audit_task_zh: str,
+    audit_task_en: str,
+    design_codex_model: str = DEFAULT_CODEX_STAGE_MODEL,
+    design_codex_effort: str = "high",
+    delivery_title_zh: str,
+    delivery_title_en: str,
+    develop_title_zh: str = "核心开发",
+    develop_title_en: str = "Core Development",
+    verify_title_zh: str = "验收与审查",
+    verify_title_en: str = "Verification & Review",
+    execute_task_zh: str,
+    execute_task_en: str,
+    execute_owner: str = "codex",
+    execute_codex_model: str = DEFAULT_CODEX_STAGE_MODEL,
+    execute_codex_effort: str = "high",
+    review_task_zh: str,
+    review_task_en: str,
+    review_agy_model: str = DEFAULT_AGY_MODEL,
+    review_codex_model: str = DEFAULT_CODEX_STAGE_MODEL,
+    review_codex_effort: str = "xhigh",
+    non_blocking_pass: bool = True,
+    anti_bloat_directive: str = DEFAULT_ANTI_BLOAT_DIRECTIVE,
+    review_gate_directive: str = DEFAULT_REVIEW_GATE_DIRECTIVE,
+) -> dict[str, Any]:
+    return {
+        "design": {
+            "title_zh": design_title_zh,
+            "title_en": design_title_en,
+            "draft_task_zh": draft_task_zh,
+            "draft_task_en": draft_task_en,
+            "agy_model": design_agy_model,
+            "audit_task_zh": audit_task_zh,
+            "audit_task_en": audit_task_en,
+            "codex_model": design_codex_model,
+            "codex_effort": design_codex_effort,
+        },
+        "delivery": {
+            "title_zh": delivery_title_zh,
+            "title_en": delivery_title_en,
+            "develop_title_zh": develop_title_zh,
+            "develop_title_en": develop_title_en,
+            "verify_title_zh": verify_title_zh,
+            "verify_title_en": verify_title_en,
+            "execute_task_zh": execute_task_zh,
+            "execute_task_en": execute_task_en,
+            "execute_owner": execute_owner,
+            "codex_model": execute_codex_model,
+            "codex_effort": execute_codex_effort,
+            "review_task_zh": review_task_zh,
+            "review_task_en": review_task_en,
+            "review_agy_model": review_agy_model,
+            "review_codex_model": review_codex_model,
+            "review_codex_effort": review_codex_effort,
+            "non_blocking_pass": non_blocking_pass,
+        },
+        "anti_bloat_directive": anti_bloat_directive,
+        "review_gate_directive": review_gate_directive,
+    }
+
+
+DEFAULT_TWO_STAGE_WORKFLOW: dict[str, Any] = _make_two_stage_workflow(
+    design_title_zh="设计与架构",
+    design_title_en="Design & Architecture",
+    draft_task_zh="架构初稿定稿与全局整合",
+    draft_task_en="Architecture Draft, Spec Lock & Integration",
+    design_agy_model=DEFAULT_AGY_MODEL,
+    audit_task_zh="只读审核设计漏洞",
+    audit_task_en="Read-Only Design Audit",
+    design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+    design_codex_effort="high",
+    delivery_title_zh="核心开发与验收",
+    delivery_title_en="Development & Verification",
+    develop_title_zh="核心开发",
+    develop_title_en="Core Development",
+    verify_title_zh="验收与审查",
+    verify_title_en="Verification & Review",
+    execute_task_zh="受定稿约束核心编码",
+    execute_task_en="Spec-Constrained Core Implementation",
+    execute_owner="codex",
+    execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+    execute_codex_effort="high",
+    review_task_zh="双路并行全局验收",
+    review_task_en="Dual-Track Global Verification",
+    review_agy_model=DEFAULT_AGY_MODEL,
+    review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+    review_codex_effort="xhigh",
+)
 
 _DEFAULT_EFFORT_CURVE: dict[str, dict[str, str]] = {
     "low": {"plan": "low", "execute": "medium", "review": "low"},
@@ -104,6 +238,7 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Fails explicit acceptance criteria or lacks tests for critical error paths",
             ],
         },
+        "two_stage_workflow": deepcopy(DEFAULT_TWO_STAGE_WORKFLOW),
     },
     {
         "id": "deep_debugging",
@@ -165,6 +300,33 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Introduces new edge-case regressions or breaks invariants under concurrency",
             ],
         },
+        "two_stage_workflow": _make_two_stage_workflow(
+            design_title_zh="复现与根因定位",
+            design_title_en="Repro & Root Cause",
+            draft_task_zh="现场复现取证与修复定稿",
+            draft_task_en="Live Repro, Triage & Fix Spec",
+            design_agy_model=DEFAULT_AGY_MODEL,
+            audit_task_zh="独立根因建模与边界推演",
+            audit_task_en="Independent RCA & Edge-Case Audit",
+            design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            design_codex_effort="high",
+            delivery_title_zh="根因修复与回归验收",
+            delivery_title_en="Root Fix & Regression Verify",
+            develop_title_zh="根因修复开发",
+            develop_title_en="Root Fix & Regression Test",
+            verify_title_zh="并发与回归验收",
+            verify_title_en="Concurrency & Regression Review",
+            execute_task_zh="编写回归测试与最小根因修复",
+            execute_task_en="Regression Test & Minimal Root Fix",
+            execute_owner="codex",
+            execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            execute_codex_effort="high",
+            review_task_zh="双路根因与并发回归验收",
+            review_task_en="Dual-Track RCA & Concurrency Audit",
+            review_agy_model=DEFAULT_AGY_MODEL,
+            review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            review_codex_effort="xhigh",
+        ),
     },
     {
         "id": "research_writing",
@@ -226,6 +388,34 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Overclaiming beyond experimental evidence or missing critical baselines/ablations",
             ],
         },
+        "two_stage_workflow": _make_two_stage_workflow(
+            design_title_zh="立意脉络与审校",
+            design_title_en="Framing & Critique",
+            draft_task_zh="文献梳理、主笔撰写与论证整合",
+            draft_task_en="Literature Framing, Prose & Synthesis",
+            design_agy_model=DEFAULT_AGY_MODEL,
+            audit_task_zh="Reviewer #2 逻辑与实验缺口审校",
+            audit_task_en="Reviewer #2 Logic & Ablation Audit",
+            design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            design_codex_effort="high",
+            delivery_title_zh="主笔精修与双路审稿",
+            delivery_title_en="Refinement & Dual Review",
+            develop_title_zh="主笔撰写与精修",
+            develop_title_en="Manuscript Drafting & Polish",
+            verify_title_zh="双路终审",
+            verify_title_en="Dual-Track Peer Review",
+            execute_task_zh="AGY 主笔精修 · Codex 核验公式/实验",
+            execute_task_en="AGY Prose Polish · Codex Math/Exp Check",
+            execute_owner="antigravity",
+            execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            execute_codex_effort="high",
+            review_task_zh="双路终审事实、引用与一致性",
+            review_task_en="Dual-Track Claim & Citation Verification",
+            review_agy_model=DEFAULT_AGY_MODEL,
+            review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            review_codex_effort="xhigh",
+            anti_bloat_directive="聚焦论证主线与实证证据，禁止空泛套话、重复堆砌与过度防御性限定词，保持行文凝练准确。",
+        ),
     },
     {
         "id": "data_ai_automation",
@@ -283,6 +473,33 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Unbounded API/compute cost loops or unsafe destructive file/data overwrites",
             ],
         },
+        "two_stage_workflow": _make_two_stage_workflow(
+            design_title_zh="管线与口径设计",
+            design_title_en="Pipeline & Metric Design",
+            draft_task_zh="实验统筹、指标口径定稿与多模态质检",
+            draft_task_en="Workflow Orchestration & Visual QA",
+            design_agy_model=DEFAULT_AGY_MODEL,
+            audit_task_zh="数据泄露、口径漏洞与成本审核",
+            audit_task_en="Leakage, Metric & Cost Audit",
+            design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            design_codex_effort="high",
+            delivery_title_zh="确定性实现与结果质检",
+            delivery_title_en="Deterministic Code & QA",
+            develop_title_zh="确定性脚本开发",
+            develop_title_en="Deterministic Pipeline Code",
+            verify_title_zh="数值与结果质检",
+            verify_title_en="Numerical & Output QA",
+            execute_task_zh="确定性数据处理与评测脚本实现",
+            execute_task_en="Deterministic Pipeline & Eval Code",
+            execute_owner="codex",
+            execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            execute_codex_effort="high",
+            review_task_zh="数值精度、随机种子与多模态质检",
+            review_task_en="Numerical, Seed & Visual QA Audit",
+            review_agy_model=DEFAULT_AGY_MODEL,
+            review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            review_codex_effort="high",
+        ),
     },
     {
         "id": "security_audit",
@@ -346,6 +563,33 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Missing negative/adversarial tests proving attack vectors are blocked",
             ],
         },
+        "two_stage_workflow": _make_two_stage_workflow(
+            design_title_zh="攻击面与红队推演",
+            design_title_en="Threat Model & Red-Team",
+            draft_task_zh="攻击面梳理、加固定稿与风险签核",
+            draft_task_en="Attack Surface Mapping & Risk Signoff",
+            design_agy_model=DEFAULT_AGY_MODEL,
+            audit_task_zh="红队绕过与不变量漏洞深挖",
+            audit_task_en="Red-Team Bypass & Invariant Audit",
+            design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            design_codex_effort="xhigh",
+            delivery_title_zh="精准加固与红蓝终审",
+            delivery_title_en="Hardening & Red/Blue Signoff",
+            develop_title_zh="安全加固开发",
+            develop_title_en="Hardening & Adversarial Tests",
+            verify_title_zh="红蓝对抗终审",
+            verify_title_en="Red/Blue Final Audit",
+            execute_task_zh="精准加固补丁与反向对抗测试",
+            execute_task_en="Hardening Patch & Adversarial Tests",
+            execute_owner="codex",
+            execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            execute_codex_effort="high",
+            review_task_zh="双路红蓝对抗安全终审",
+            review_task_en="Dual-Track Red/Blue Final Audit",
+            review_agy_model=DEFAULT_AGY_MODEL,
+            review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            review_codex_effort="xhigh",
+        ),
     },
     {
         "id": "general_auto",
@@ -396,6 +640,33 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "Contains internal contradictions, unexamined fatal failure modes, or ungrounded numbers",
             ],
         },
+        "two_stage_workflow": _make_two_stage_workflow(
+            design_title_zh="问题拆解与方案定稿",
+            design_title_en="Framing & Proposal Lock",
+            draft_task_zh="结构化方案拆解与综合研判",
+            draft_task_en="Structured Framing & Synthesis",
+            design_agy_model="Gemini Neon (Medium)",
+            audit_task_zh="假设压力测试与反例审校",
+            audit_task_en="Assumption Stress-Test & Critique",
+            design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            design_codex_effort="medium",
+            delivery_title_zh="产物整合与自洽复核",
+            delivery_title_en="Delivery & Consistency Check",
+            develop_title_zh="方案产物整理",
+            develop_title_en="Artifact Synthesis",
+            verify_title_zh="逻辑与约束复核",
+            verify_title_en="Constraint & Logic Review",
+            execute_task_zh="AGY 产物整理 · 按需 Codex 量化校验",
+            execute_task_en="AGY Synthesis · Optional Codex Check",
+            execute_owner="antigravity",
+            execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            execute_codex_effort="high",
+            review_task_zh="双路复核约束完整性与逻辑自洽",
+            review_task_en="Dual-Track Constraint & Logic Review",
+            review_agy_model="Gemini Neon (Medium)",
+            review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
+            review_codex_effort="high",
+        ),
     },
 )
 
@@ -414,6 +685,115 @@ def _require_str_list(raw: Any, field: str, *, max_items: int = 32, max_len: int
             raise ValueError(f"{field} items must be non-empty strings (<= {max_len} chars).")
         out.append(item.strip())
     return out
+
+
+def _clean_short_str(raw: Any, field: str, default: str, *, max_len: int = 120) -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"{field} must be a string.")
+    cleaned = raw.strip()
+    if not cleaned:
+        return default
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field} must be at most {max_len} characters.")
+    return cleaned
+
+
+def validate_two_stage_workflow(raw: Any) -> dict[str, Any]:
+    """Validate and normalize a profile's Neon + Astra two-stage workflow specification."""
+    base = deepcopy(DEFAULT_TWO_STAGE_WORKFLOW)
+    if raw is None:
+        return base
+    if not isinstance(raw, dict):
+        raise ValueError("profile.two_stage_workflow must be an object.")
+    design_raw = raw.get("design")
+    if design_raw is not None:
+        if not isinstance(design_raw, dict):
+            raise ValueError("profile.two_stage_workflow.design must be an object.")
+        d = base["design"]
+        d["title_zh"] = _clean_short_str(design_raw.get("title_zh"), "two_stage_workflow.design.title_zh", d["title_zh"], max_len=64)
+        d["title_en"] = _clean_short_str(design_raw.get("title_en"), "two_stage_workflow.design.title_en", d["title_en"], max_len=64)
+        d["draft_task_zh"] = _clean_short_str(design_raw.get("draft_task_zh"), "two_stage_workflow.design.draft_task_zh", d["draft_task_zh"], max_len=80)
+        d["draft_task_en"] = _clean_short_str(design_raw.get("draft_task_en"), "two_stage_workflow.design.draft_task_en", d["draft_task_en"], max_len=80)
+        d["agy_model"] = _clean_short_str(design_raw.get("agy_model"), "two_stage_workflow.design.agy_model", d["agy_model"], max_len=64)
+        d["audit_task_zh"] = _clean_short_str(design_raw.get("audit_task_zh"), "two_stage_workflow.design.audit_task_zh", d["audit_task_zh"], max_len=80)
+        d["audit_task_en"] = _clean_short_str(design_raw.get("audit_task_en"), "two_stage_workflow.design.audit_task_en", d["audit_task_en"], max_len=80)
+        d["codex_model"] = _clean_short_str(design_raw.get("codex_model"), "two_stage_workflow.design.codex_model", d["codex_model"], max_len=80)
+        eff = _clean_short_str(design_raw.get("codex_effort"), "two_stage_workflow.design.codex_effort", d["codex_effort"], max_len=24)
+        if eff not in EFFORT_LEVELS:
+            raise ValueError(f"two_stage_workflow.design.codex_effort must be one of {', '.join(EFFORT_LEVELS)}.")
+        d["codex_effort"] = eff
+
+    delivery_raw = raw.get("delivery")
+    if delivery_raw is not None:
+        if not isinstance(delivery_raw, dict):
+            raise ValueError("profile.two_stage_workflow.delivery must be an object.")
+        dl = base["delivery"]
+        dl["title_zh"] = _clean_short_str(delivery_raw.get("title_zh"), "two_stage_workflow.delivery.title_zh", dl["title_zh"], max_len=64)
+        dl["title_en"] = _clean_short_str(delivery_raw.get("title_en"), "two_stage_workflow.delivery.title_en", dl["title_en"], max_len=64)
+        dl["develop_title_zh"] = _clean_short_str(delivery_raw.get("develop_title_zh"), "two_stage_workflow.delivery.develop_title_zh", dl["develop_title_zh"], max_len=64)
+        dl["develop_title_en"] = _clean_short_str(delivery_raw.get("develop_title_en"), "two_stage_workflow.delivery.develop_title_en", dl["develop_title_en"], max_len=64)
+        dl["verify_title_zh"] = _clean_short_str(delivery_raw.get("verify_title_zh"), "two_stage_workflow.delivery.verify_title_zh", dl["verify_title_zh"], max_len=64)
+        dl["verify_title_en"] = _clean_short_str(delivery_raw.get("verify_title_en"), "two_stage_workflow.delivery.verify_title_en", dl["verify_title_en"], max_len=64)
+        dl["execute_task_zh"] = _clean_short_str(delivery_raw.get("execute_task_zh"), "two_stage_workflow.delivery.execute_task_zh", dl["execute_task_zh"], max_len=80)
+        dl["execute_task_en"] = _clean_short_str(delivery_raw.get("execute_task_en"), "two_stage_workflow.delivery.execute_task_en", dl["execute_task_en"], max_len=80)
+        owner = _clean_short_str(delivery_raw.get("execute_owner"), "two_stage_workflow.delivery.execute_owner", dl["execute_owner"], max_len=24)
+        if owner not in EXECUTE_OWNERS:
+            raise ValueError(f"two_stage_workflow.delivery.execute_owner must be one of {', '.join(EXECUTE_OWNERS)}.")
+        dl["execute_owner"] = owner
+        dl["codex_model"] = _clean_short_str(delivery_raw.get("codex_model"), "two_stage_workflow.delivery.codex_model", dl["codex_model"], max_len=80)
+        exec_eff = _clean_short_str(delivery_raw.get("codex_effort"), "two_stage_workflow.delivery.codex_effort", dl["codex_effort"], max_len=24)
+        if exec_eff not in EFFORT_LEVELS:
+            raise ValueError(f"two_stage_workflow.delivery.codex_effort must be one of {', '.join(EFFORT_LEVELS)}.")
+        dl["codex_effort"] = exec_eff
+        dl["review_task_zh"] = _clean_short_str(delivery_raw.get("review_task_zh"), "two_stage_workflow.delivery.review_task_zh", dl["review_task_zh"], max_len=80)
+        dl["review_task_en"] = _clean_short_str(delivery_raw.get("review_task_en"), "two_stage_workflow.delivery.review_task_en", dl["review_task_en"], max_len=80)
+        dl["review_agy_model"] = _clean_short_str(delivery_raw.get("review_agy_model"), "two_stage_workflow.delivery.review_agy_model", dl["review_agy_model"], max_len=64)
+        dl["review_codex_model"] = _clean_short_str(delivery_raw.get("review_codex_model"), "two_stage_workflow.delivery.review_codex_model", dl["review_codex_model"], max_len=80)
+        rev_eff = _clean_short_str(delivery_raw.get("review_codex_effort"), "two_stage_workflow.delivery.review_codex_effort", dl["review_codex_effort"], max_len=24)
+        if rev_eff not in EFFORT_LEVELS:
+            raise ValueError(f"two_stage_workflow.delivery.review_codex_effort must be one of {', '.join(EFFORT_LEVELS)}.")
+        dl["review_codex_effort"] = rev_eff
+        nbp = delivery_raw.get("non_blocking_pass", dl["non_blocking_pass"])
+        if not isinstance(nbp, bool):
+            raise ValueError("two_stage_workflow.delivery.non_blocking_pass must be a boolean.")
+        dl["non_blocking_pass"] = nbp
+
+    base["anti_bloat_directive"] = _clean_short_str(
+        raw.get("anti_bloat_directive"), "two_stage_workflow.anti_bloat_directive", base["anti_bloat_directive"], max_len=320
+    )
+    base["review_gate_directive"] = _clean_short_str(
+        raw.get("review_gate_directive"), "two_stage_workflow.review_gate_directive", base["review_gate_directive"], max_len=320
+    )
+    return base
+
+
+def resolve_profile_two_stage(
+    profile: dict[str, Any] | None,
+    overrides: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return effective two-stage workflow for a profile merged with optional user overrides."""
+    wf = deepcopy((profile or {}).get("two_stage_workflow") or DEFAULT_TWO_STAGE_WORKFLOW)
+    if not isinstance(overrides, dict):
+        return wf
+    d = wf["design"]
+    dl = wf["delivery"]
+    mapping = (
+        ("design_agy_model", d, "agy_model"),
+        ("design_codex_model", d, "codex_model"),
+        ("design_codex_effort", d, "codex_effort"),
+        ("execute_codex_model", dl, "codex_model"),
+        ("execute_codex_effort", dl, "codex_effort"),
+        ("review_agy_model", dl, "review_agy_model"),
+        ("review_codex_model", dl, "review_codex_model"),
+        ("review_codex_effort", dl, "review_codex_effort"),
+    )
+    for ov_key, section, target_key in mapping:
+        val = overrides.get(ov_key)
+        if isinstance(val, str) and val.strip():
+            section[target_key] = val.strip()
+    return wf
 
 
 def validate_profile(
@@ -565,6 +945,8 @@ def validate_profile(
         ),
     }
 
+    two_stage_workflow = validate_two_stage_workflow(raw.get("two_stage_workflow"))
+
     return {
         "id": pid,
         "name": name,
@@ -581,6 +963,7 @@ def validate_profile(
         "risk_rules": risk_rules,
         "effort_curve": effort_curve,
         "verification": verification,
+        "two_stage_workflow": two_stage_workflow,
     }
 
 

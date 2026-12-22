@@ -35,6 +35,7 @@ const code = built.outputFiles[0].text;
 const mod = await import(`data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`);
 
 const {
+  arbitrateSidebarForegroundEvents,
   captureConfigSyncSnapshot,
   needsConfigSyncNotice,
   updatePendingConfigSync,
@@ -42,9 +43,11 @@ const {
   decideSidebarActivationSync,
   decideSidebarInvocationSync,
   decideSidebarStatusSync,
+  decideSidebarViewSync,
   normalizeSidebarActivation,
   normalizeSidebarInvocation,
   normalizeSidebarSync,
+  normalizeSidebarView,
 } = mod;
 
 const baseInput = {
@@ -54,7 +57,7 @@ const baseInput = {
     has_session_override: false,
     codex_enabled: false,
     default_profile: "auto",
-    execution_bias: "capability_native",
+    collaboration_intensity: "standard",
     default_autonomy: "checkpoint",
     quota_elasticity: { enabled: true, mode: "balanced" },
     orchestration_note: "",
@@ -118,8 +121,8 @@ assert.deepEqual(
   { kind: "empty" },
 );
 
-// 6. Changing execution_bias / profile / autonomy / elasticity or orchestration_note while Codex ON -> pending_config; reverting clears it.
-const stratChangedPrefs = { ...nextEnabledPrefs, execution_bias: "codex_heavy" };
+// 6. Changing collaboration_intensity / profile / autonomy / elasticity or orchestration_note while Codex ON -> pending_config; reverting clears it.
+const stratChangedPrefs = { ...nextEnabledPrefs, collaboration_intensity: "strict" };
 const afterStratChange = updatePendingConfigSync(
   null,
   baseInput.hostBoundSessionKey,
@@ -523,6 +526,143 @@ assert.deepEqual(
   { kind: "refresh", nextSeenSeq: 5, sessionKey: "chat-a" },
 );
 
+// 15. Foreground active-tab view sync (`last_view`): follows tab switches without requiring a new message.
+assert.equal(normalizeSidebarView({ session_key: "conv-temp", viewed_at_ms: 1000, mtime_us: 1000 }), null);
+assert.deepEqual(
+  normalizeSidebarView({ session_key: " chat-a ", viewed_at_ms: 1797904450218.9, mtime_us: 1797904450227000 }),
+  { session_key: "chat-a", viewed_at_ms: 1797904450218, mtime_us: 1797904450227000 },
+);
+
+// Cold boot when unbound -> binds immediately to currently viewed conversation
+assert.deepEqual(
+  decideSidebarViewSync({
+    view: { session_key: "chat-a", viewed_at_ms: 1797904450218, mtime_us: 1797904450227000 },
+    lastSeenKey: null,
+    lastSeenMtimeUs: 0,
+    initialized: false,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: null,
+    lastInvocationStartedAtMs: 0,
+  }),
+  { kind: "bind", nextSeenKey: "chat-a", nextSeenMtimeUs: 1797904450227000, sessionKey: "chat-a" },
+);
+
+// Live tab switch (chat-a -> chat-b) without sending a message -> follows immediately!
+assert.deepEqual(
+  decideSidebarViewSync({
+    view: { session_key: "chat-b", viewed_at_ms: 1797904500500, mtime_us: 1797904500505000 },
+    lastSeenKey: "chat-a",
+    lastSeenMtimeUs: 1797904450227000,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-a",
+    lastInvocationStartedAtMs: 1797904451000,
+  }),
+  { kind: "bind", nextSeenKey: "chat-b", nextSeenMtimeUs: 1797904500505000, sessionKey: "chat-b" },
+);
+
+// Newer foreground PreInvocation (even 500ms newer!) in brand-new chat-c must NOT be pulled back to chat-b
+assert.deepEqual(
+  decideSidebarViewSync({
+    view: { session_key: "chat-b", viewed_at_ms: 1797904500500, mtime_us: 1797904500505000 },
+    lastSeenKey: "chat-a",
+    lastSeenMtimeUs: 1797904450227000,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "chat-c",
+    lastInvocationStartedAtMs: 1797904501000,
+  }),
+  { kind: "ignore", nextSeenKey: "chat-b", nextSeenMtimeUs: 1797904500505000 },
+);
+
+// Pending conv-* temporary override must NOT be clobbered by view sync
+assert.deepEqual(
+  decideSidebarViewSync({
+    view: { session_key: "chat-b", viewed_at_ms: 1797904500500, mtime_us: 1797904500505000 },
+    lastSeenKey: "chat-a",
+    lastSeenMtimeUs: 1797904450227000,
+    initialized: true,
+    hostContextSessionKey: null,
+    hostBoundSessionKey: "conv-temp123456",
+    lastInvocationStartedAtMs: 0,
+  }),
+  { kind: "ignore", nextSeenKey: "chat-b", nextSeenMtimeUs: 1797904500505000 },
+);
+
+// Conflicting hostContextSessionKey always wins
+assert.deepEqual(
+  decideSidebarViewSync({
+    view: { session_key: "chat-b", viewed_at_ms: 1797904500500, mtime_us: 1797904500505000 },
+    lastSeenKey: "chat-a",
+    lastSeenMtimeUs: 1797904450227000,
+    initialized: true,
+    hostContextSessionKey: "chat-a",
+    hostBoundSessionKey: "chat-a",
+    lastInvocationStartedAtMs: 0,
+  }),
+  { kind: "ignore", nextSeenKey: "chat-b", nextSeenMtimeUs: 1797904500505000 },
+);
+
+// 16. Unified foreground arbitration (`arbitrateSidebarForegroundEvents`):
+// (a) Already bound to A; user sent message in B then switched back to A in the same poll window ->
+//     newer view A wins (stays on A, consumes older invocation B so B cannot hijack!)
+const stayOnA = arbitrateSidebarForegroundEvents({
+  invocation: { seq: 12, session_key: "chat-b", started_at_ms: bootMs + 50000 },
+  view: { session_key: "chat-a", viewed_at_ms: bootMs + 51000, mtime_us: (bootMs + 51005) * 1000 },
+  lastSeenInvocationSeq: 11,
+  invocationInitialized: true,
+  lastSeenViewKey: "chat-a",
+  lastSeenViewMtimeUs: (bootMs + 1000) * 1000,
+  viewInitialized: true,
+  lastInvocationStartedAtMs: bootMs + 1000,
+  hostContextSessionKey: null,
+  hostBoundSessionKey: "chat-a",
+  pageBootMs: bootMs,
+});
+assert.deepEqual(stayOnA.action, { kind: "none" });
+assert.equal(stayOnA.nextSeenInvocationSeq, 12);
+assert.equal(stayOnA.nextSeenViewKey, "chat-a");
+
+// (b) Queued during save: older invocation B + newer view C arrive together -> newer view C wins!
+const queuedSwitchToC = arbitrateSidebarForegroundEvents({
+  invocation: { seq: 13, session_key: "chat-b", started_at_ms: bootMs + 52000 },
+  view: { session_key: "chat-c", viewed_at_ms: bootMs + 53000, mtime_us: (bootMs + 53005) * 1000 },
+  lastSeenInvocationSeq: 12,
+  invocationInitialized: true,
+  lastSeenViewKey: "chat-a",
+  lastSeenViewMtimeUs: (bootMs + 51005) * 1000,
+  viewInitialized: true,
+  lastInvocationStartedAtMs: bootMs + 1000,
+  hostContextSessionKey: null,
+  hostBoundSessionKey: "chat-a",
+  pageBootMs: bootMs,
+});
+assert.deepEqual(queuedSwitchToC.action, { kind: "view_bind", sessionKey: "chat-c" });
+assert.equal(queuedSwitchToC.nextSeenInvocationSeq, 13);
+assert.equal(queuedSwitchToC.nextSeenViewKey, "chat-c");
+
+// (c) Newer invocation C (brand-new chat without annotation yet) + older view B -> C wins and consumes B!
+const invWinsOverOlderView = arbitrateSidebarForegroundEvents({
+  invocation: { seq: 14, session_key: "chat-c", started_at_ms: bootMs + 55000 },
+  view: { session_key: "chat-b", viewed_at_ms: bootMs + 54500, mtime_us: (bootMs + 54505) * 1000 },
+  lastSeenInvocationSeq: 13,
+  invocationInitialized: true,
+  lastSeenViewKey: "chat-a",
+  lastSeenViewMtimeUs: (bootMs + 51005) * 1000,
+  viewInitialized: true,
+  lastInvocationStartedAtMs: bootMs + 1000,
+  hostContextSessionKey: null,
+  hostBoundSessionKey: "chat-a",
+  pageBootMs: bootMs,
+});
+assert.deepEqual(invWinsOverOlderView.action, {
+  kind: "invocation_bind",
+  sessionKey: "chat-c",
+  startedAtMs: bootMs + 55000,
+});
+assert.equal(invWinsOverOlderView.nextSeenViewKey, "chat-b");
+assert.equal(invWinsOverOlderView.nextSeenViewMtimeUs, (bootMs + 54505) * 1000);
+
 // Live sync from another conversation must NOT hijack a bound sidebar or a `conv-*` temp override.
 assert.deepEqual(
   decideSidebarStatusSync({
@@ -761,7 +901,7 @@ const built = await esbuild.build({
   target: ["es2022"],
 });
 const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
-const { inspectHotReloadFirstChunk, assembleVerifiedHotReloadBundle, normalizeTelemetrySnapshot } = mod;
+const { inspectHotReloadFirstChunk, assembleVerifiedHotReloadBundle, normalizeTelemetrySnapshot, normalizeSharedUserPrefs } = mod;
 
 // 0. TelemetrySnapshot normalization handles truncated/partial tool results (missing history/active_calls/stats.by_model)
 const normalizedSnap = normalizeTelemetrySnapshot({ structured_content_truncated: true });
@@ -770,6 +910,92 @@ assert.deepEqual(normalizedSnap.active_calls, []);
 assert.deepEqual(normalizedSnap.stats.by_model, []);
 assert.equal(normalizedSnap.stats.total_calls, 0);
 assert.equal(normalizedSnap.defaults.default_model, null);
+
+// 0b. TelemetrySnapshot normalization preserves v3 quality_summary, by_profile, and active_waves
+const fullSnap = normalizeTelemetrySnapshot({
+  active_waves: [{ wave_id: "w-1", aggregated: { completed_count: 1, total_count: 2 } }],
+  stats: {
+    total_calls: 4,
+    quality_summary: { total_reviews: 2, first_pass_rate: 75, wave_calls: 1, top_blocker_categories: [] },
+    by_profile: [{ profile_id: "software_engineering", calls: 4, completed: 4 }],
+  },
+});
+assert.equal(fullSnap.stats.quality_summary?.first_pass_rate, 75);
+assert.equal(fullSnap.stats.by_profile?.length, 1);
+assert.equal(fullSnap.active_waves?.length, 1);
+
+// 0c. normalizeSharedUserPrefs preserves has_policy_override and session_override_keys
+const basePrefs = normalizeSharedUserPrefs({}, {
+  codex_enabled: false,
+  default_profile: "auto",
+  collaboration_intensity: "standard",
+  default_autonomy: "checkpoint",
+  quota_elasticity: { enabled: false, mode: "balanced" },
+  profile_model_overrides: {},
+  mode: "auto",
+  manual_model: "gpt-6.3-astra",
+  manual_reasoning_effort: "medium",
+  auto_primary_model: "gpt-6.3-astra",
+  auto_review_model: "",
+  auto_effort_by_stage: { plan: "high", execute: "high", review: "xhigh" },
+  block_high_cost_models: false,
+  orchestration_note: "",
+  reset_credit_policy: { allow_model_auto_use: false, min_5h_remaining_percent: 10, min_weekly_remaining_percent: 20, max_hours_to_weekly_reset: 24, min_reset_credits_reserve: 0, scenarios: [] },
+});
+const toggleOnlyPrefs = normalizeSharedUserPrefs(
+  { codex_enabled: true, has_session_override: true, has_policy_override: false, session_override_keys: ["codex_enabled"] },
+  basePrefs,
+);
+assert.equal(toggleOnlyPrefs.has_session_override, true);
+assert.equal(toggleOnlyPrefs.has_policy_override, false);
+assert.deepEqual(toggleOnlyPrefs.session_override_keys, ["codex_enabled"]);
+
+// 0d. resolveEffectiveStageSummary mirrors manual mode and red-zone quota elasticity trimming
+const builtOrch = await esbuild.build({
+  entryPoints: [path.join(uiDir, "src", "orchestration-ui.ts")],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const orchMod = await import(`data:text/javascript;base64,${Buffer.from(builtOrch.outputFiles[0].text, "utf8").toString("base64")}`);
+const { resolveEffectiveStageSummary, FALLBACK_TWO_STAGE } = orchMod;
+const manualSum = resolveEffectiveStageSummary(
+  { ...basePrefs, mode: "manual", manual_model: "gpt-6.3-astra", manual_reasoning_effort: "max" },
+  FALLBACK_TWO_STAGE,
+  null,
+);
+assert.equal(manualSum.isManual, true);
+assert.equal(manualSum.design, "max");
+assert.equal(manualSum.develop, "max");
+assert.equal(manualSum.verify, "max");
+const redTrimSum = resolveEffectiveStageSummary(
+  { ...basePrefs, mode: "auto", quota_elasticity: { enabled: true, mode: "conservative" } },
+  FALLBACK_TWO_STAGE,
+  { available: true, primary: { remaining_percent: 10 }, secondary: { remaining_percent: 50 } },
+);
+assert.equal(redTrimSum.isElasticTrimmed, true);
+assert.equal(redTrimSum.design, "low");
+assert.equal(redTrimSum.develop, "low");
+assert.equal(redTrimSum.verify, "medium");
+
+// 0e. persistent negative step matches backend routing.py (_step_effort -> xhigh in both amber and red)
+const persistentWf = {
+  ...FALLBACK_TWO_STAGE,
+  delivery: { ...FALLBACK_TWO_STAGE.delivery, review_codex_effort: "persistent" },
+};
+const amberPers = resolveEffectiveStageSummary(
+  { ...basePrefs, mode: "auto", quota_elasticity: { enabled: true, mode: "balanced" } },
+  persistentWf,
+  { available: true, primary: { remaining_percent: 40 }, secondary: { remaining_percent: 60 } },
+);
+assert.equal(amberPers.verify, "xhigh");
+const redPers = resolveEffectiveStageSummary(
+  { ...basePrefs, mode: "auto", quota_elasticity: { enabled: true, mode: "conservative" } },
+  persistentWf,
+  { available: true, primary: { remaining_percent: 10 }, secondary: { remaining_percent: 60 } },
+);
+assert.equal(redPers.verify, "xhigh");
 
 const validBody = "export const ok = true;\n" + "//".repeat(600);
 

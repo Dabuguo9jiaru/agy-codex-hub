@@ -135,7 +135,8 @@ class TestRoutingPolicy(unittest.TestCase):
             policy["collaboration_patterns"],
             ["solo_fast", "spec_split_parallel", "adversarial_codesign", "producer_critic", "wave_dag"],
         )
-        self.assertEqual(policy["execution_biases"], ["capability_native", "codex_heavy", "agy_heavy"])
+        self.assertEqual(policy["collaboration_intensities"], ["light", "standard", "strict"])
+        self.assertEqual(policy["agy_model_policy"], "hybrid_hint_and_subagent")
         self.assertEqual(policy["autonomy_levels"], ["autopilot", "checkpoint", "copilot"])
         self.assertEqual(policy["simple_gate"]["max_files"], 2)
         self.assertEqual(policy["simple_gate"]["max_changed_lines"], 80)
@@ -224,6 +225,33 @@ class TestRoutingPolicy(unittest.TestCase):
 
 
 class TestDecideRoute(unittest.TestCase):
+    def test_low_risk_keeps_profile_efforts_without_elasticity(self):
+        result = decide_route(
+            task_summary="Implement backend helper", profile_hint="software_engineering",
+            risk_level="low", collaboration_intensity="strict", estimated_files=4,
+            quota_elasticity={"enabled": False}, codex_5h_remaining=10,
+            auto_effort_by_stage={"plan": "low", "execute": "medium", "review": "low"},
+        )
+        self.assertEqual(result["risk_level"], "low")
+        budget = result["effort_budget"]
+        self.assertEqual(budget["quota_zone"], "red")
+        self.assertEqual(budget["efforts"], {"plan": "high", "execute": "high", "review": "xhigh"})
+        plan = result["three_stage_plan"]
+        self.assertEqual([plan[s]["codex_effort"] for s in ("design", "develop", "verify")],
+                         ["high", "high", "xhigh"])
+
+    def test_manual_effort_drives_plan_and_next_steps(self):
+        result = decide_route(
+            task_summary="Implement backend helper", profile_hint="software_engineering",
+            collaboration_intensity="strict", estimated_files=4, mode="manual", manual_effort="max",
+        )
+        plan = result["three_stage_plan"]
+        for stage in ("design", "develop", "verify"):
+            self.assertEqual(plan[stage]["codex_effort"], "max")
+        steps = "\n".join(result["next_steps"])
+        self.assertEqual(steps.count("reasoning_effort='max'"), 2)
+        self.assertIn(f"[{plan['develop']['codex_model']}/max]", steps)
+
     def test_codex_disabled_always_routes_local_solo_fast(self):
         res = decide_route(
             task_summary="Refactor auth and billing",
@@ -261,6 +289,8 @@ class TestDecideRoute(unittest.TestCase):
         self.assertEqual(wave["collaboration_pattern"], "wave_dag")
         self.assertEqual(wave["execution_track"], "wave")
         self.assertTrue(wave["require_contract_lock"])
+        develop = next(step for step in wave["next_steps"] if step.startswith("Stage 2"))
+        self.assertIn(f"reasoning_effort='{wave['effort_budget']['efforts']['execute']}'", develop)
 
         codesign = decide_route(
             task_summary="Migrate persistence schema",
@@ -273,26 +303,31 @@ class TestDecideRoute(unittest.TestCase):
         self.assertTrue(codesign["require_blind_plan"])
         self.assertTrue(codesign["enable_cross_exam"])
 
-        agy_heavy = decide_route(
+        light_route = decide_route(
             task_summary="Implement feature",
-            execution_bias="agy_heavy",
+            collaboration_intensity="light",
             estimated_files=4,
             estimated_lines=180,
         )
-        self.assertEqual(agy_heavy["collaboration_pattern"], "producer_critic")
+        self.assertEqual(light_route["collaboration_intensity"], "light")
+        self.assertFalse(light_route["review_strategy"]["required"])
+        self.assertFalse(light_route["two_stage_plan"]["dual_track_review"])
 
-        codex_heavy = decide_route(
+        strict_route = decide_route(
             task_summary="Implement feature",
-            execution_bias="codex_heavy",
+            collaboration_intensity="strict",
             estimated_files=3,
             estimated_lines=120,
         )
-        self.assertEqual(codex_heavy["collaboration_pattern"], "spec_split_parallel")
+        self.assertEqual(strict_route["collaboration_intensity"], "strict")
+        self.assertTrue(strict_route["two_stage_plan"]["design_audit_required"])
+        self.assertTrue(strict_route["review_strategy"]["required"])
+        self.assertTrue(strict_route["two_stage_plan"]["dual_track_review"])
 
     def test_invalid_inputs_rejected(self):
         for name, values in (
             ("codex_enabled", ("true", 1, None)),
-            ("execution_bias", ("balanced", "codex_first", "other", None)),
+            ("collaboration_intensity", ("balanced", "codex_first", "capability_native", "other", None)),
             ("autonomy_level", ("manual", None)),
             ("risk_level", ("critical", None)),
             ("explicit_pattern", ("dual_plan", "invalid")),

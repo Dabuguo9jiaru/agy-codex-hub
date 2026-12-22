@@ -2,9 +2,33 @@ import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
-import { ICONS, stepKindIcon } from "./icons.js";
+import { ICONS } from "./icons.js";
 import { renderLightMarkdown } from "./markdown.js";
+import {
+  ORCH_UI_CSS,
+  profileShortLabel,
+  formatGlobalRulesActionToast,
+  renderElasticityControl,
+  renderExhaustedAccordion,
+  renderLiveIntelStrip,
+  renderOrchestrationCockpit,
+  renderOverviewIntelligenceCard,
+  renderPiEngineBadge,
+  resolveEffectiveTwoStage,
+  type ProfileCreatorTemplateStyle,
+} from "./orchestration-ui.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import {
+  PROGRESS_UI_CSS,
+  computeProgressSignature,
+  formatDisplayPrompt,
+  formatTokensWithScope,
+  renderCallProgressBlock,
+  renderCallStepsBlock,
+  renderCompactPlanBadge,
+  renderTaskRoleChip,
+  resolveHonestActionCount,
+} from "./progress-ui.js";
 import { formatPublicToolName, isCodexAskTool, MCP_TOOLS } from "./tool-names.js";
 import {
   APP_VERSION,
@@ -21,11 +45,14 @@ import {
   extractToolError,
   flashCopyButton,
   formatClockTime,
+  formatCompactMonthDayTime,
   formatDuration,
   formatQuotaPct,
   formatQuotaWindowTitle,
   formatRelativeAge,
+  formatResetCreditExpiry,
   formatTokens,
+  formatWindowLastResetLabel,
   FROSTED_BASE_CSS,
   installInFlightToolQueue,
   isQuotaFailureRecovered,
@@ -35,14 +62,15 @@ import {
   normalizeWarmupDraft,
   shouldAutoRefreshQuota,
   normalizeAutonomyLevel,
+  normalizeCollaborationIntensity,
   normalizeDefaultProfile,
-  normalizeExecutionBias,
+  normalizeExecutionEngine,
   normalizeExhaustedBehavior,
+  normalizeProfileModelOverrides,
   normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
+  normalizeSharedUserPrefs,
   normalizeTelemetrySnapshot,
-  normalizeWrapupOwner,
-  normalizeWrapupReservePct,
   openExternalLink,
   openFileInAuxPane,
   pulseReloaded,
@@ -52,14 +80,19 @@ import {
   renderFileChips,
   renderGithubButton,
   renderLangButton,
+  renderMiniRingSvg,
   renderModelBadge,
   renderResetScenarioBuilder,
-  renderStepsStrip,
   renderTiboInsightsCard,
+  renderTiboLastResetBadge,
   renderTiboSaysBadge,
   renderTokenBreakdown,
   renderTokenVial,
   renderTrackBadge,
+  resolvePhaseBadgeLabel,
+  resolvePhaseColor,
+  resolvePhaseTitle,
+  resolveQuotaTone,
   saveScopedPendingRedeemKey,
   SHIELD_SVG,
   shortCwd,
@@ -72,8 +105,12 @@ import {
   type ConsumeResetCreditPayload,
   type DailyWarmupConfig,
   type DomainProfilePayload,
+  type GlobalRulesPayload,
+  type PiAgentActionPayload,
+  type PiAgentStatusPayload,
   type HealthPayload,
   type ModelListPayload,
+  type ProfileModelOverrideEntry,
   type QuotaPayload,
   type QuotaWindow,
   type ResetCreditMetric,
@@ -89,9 +126,11 @@ import {
 const DASHBOARD_CSS = `
 ${FROSTED_BASE_CSS}
 ${AGY_ACCOUNTS_CSS}
-body { padding: clamp(10px, 2vw, 20px); }
-.dash-wrap { container-type: inline-size; max-width: 1080px; margin: 0 auto; }
-.dash { display: grid; gap: 12px; }
+${ORCH_UI_CSS}
+${PROGRESS_UI_CSS}
+body { padding: clamp(12px, 2vw, 22px); }
+.dash-wrap { container-type: inline-size; max-width: 1096px; margin: 0 auto; }
+.dash { display: grid; gap: 13px; }
 .dash h1, .dash h2, .dash h3, .dash p { margin: 0; }
 .topbar-inner { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 12px 15px; }
 .brand h1 { font-size: var(--fg-fs-lg); font-weight: var(--fg-w-semibold); letter-spacing: -0.01em; }
@@ -130,9 +169,14 @@ body { padding: clamp(10px, 2vw, 20px); }
 .kpi-card .vial-track { margin: 4px 0 2px; }
 
 .bento { display: grid; gap: 12px; grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); align-items: stretch; }
-.bento-col { display: grid; gap: 12px; min-width: 0; }
-#overview-chart { height: 100%; }
-#overview-chart > .section { height: 100%; display: flex; flex-direction: column; }
+.bento > * { min-width: 0; display: flex; flex-direction: column; }
+.bento > * > .section { flex: 1 1 auto; display: flex; flex-direction: column; }
+#overview-models .section { gap: 10px; }
+#overview-intel .profile-dist-list { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: flex-start; }
+#overview-health .health-list { flex: 1 1 auto; display: flex; flex-direction: column; justify-content: space-between; gap: 0; }
+#overview-health .health-row { padding: 7px 0; border-bottom: 1px solid color-mix(in srgb, var(--fg-border) 65%, transparent); }
+#overview-health .health-row:first-child { padding-top: 2px; }
+#overview-health .health-row:last-child { padding-bottom: 2px; border-bottom: none; }
 
 .call, .local-model, .thread, .hist-row {
   min-width: 0; padding: 10px 12px;
@@ -264,6 +308,7 @@ body { padding: clamp(10px, 2vw, 20px); }
 .health-val { color: var(--fg-text); text-align: right; overflow-wrap: anywhere; }
 
 .quota-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.quota-grid.single { grid-template-columns: 1fr; }
 .quota-item {
   display: flex; align-items: center; gap: 13px; padding: 12px 14px;
   border-radius: var(--fg-radius-sm);
@@ -277,12 +322,16 @@ body { padding: clamp(10px, 2vw, 20px); }
 .quota-bar { height: 6px; border-radius: 999px; overflow: hidden; background: color-mix(in srgb, var(--fg-muted) 18%, transparent); }
 .quota-fill { height: 100%; border-radius: inherit; transition: width 320ms cubic-bezier(.22,1,.36,1); }
 .quota-fill.q-ok { background: var(--fg-ok); }
+.quota-fill.q-info { background: var(--fg-info); }
 .quota-fill.q-warn { background: var(--fg-warn); }
 .quota-fill.q-err { background: var(--fg-err); }
 .quota-rem.is-ok { color: var(--fg-ok); }
+.quota-rem.is-info { color: var(--fg-info); }
 .quota-rem.is-warn { color: var(--fg-warn); }
 .quota-rem.is-err { color: var(--fg-err); }
-.quota-foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.quota-foot { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); line-height: 1.35; }
+.quota-foot span { white-space: nowrap; }
+.quota-foot .quota-last-reset { opacity: 0.78; font-size: 11px; }
 .quota-meta { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 
 .filters { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -356,64 +405,12 @@ body.is-timeline-view #history-pager { margin-top: auto; }
   .topbar-inner { padding: 10px 12px; }
   .section { padding: 12px; }
 }
-.orch-grid { display: grid; gap: 12px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
-.orch-grid > .section { display: flex; flex-direction: column; height: 100%; }
-.orch-grid .orch-foot { margin-top: auto; padding-top: 8px; }
-.orch-toggle-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; align-items: stretch; }
-.orch-toggle-cell {
-  display: flex; flex-direction: column; gap: 7px; min-width: 0;
-  padding: 10px 11px; border-radius: 10px;
-  border: 1px solid var(--fg-border);
-  background: color-mix(in srgb, var(--fg-surface-2) 52%, transparent);
-  transition: border-color 140ms ease, background 140ms ease;
-}
-.orch-toggle-cell.is-dirty {
-  border-color: color-mix(in srgb, var(--fg-warn) 56%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-warn) 6%, var(--fg-surface-2));
-}
-.orch-toggle-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; }
-.orch-toggle-cell .orch-subhead { margin-top: 0; }
-.orch-pending-tag {
-  display: inline-flex; align-items: center; gap: 4px; flex: none;
-  padding: 1px 6px; border-radius: 999px;
-  font-size: 11px; font-weight: var(--fg-w-semibold); line-height: 1.4; white-space: nowrap;
-  color: var(--fg-warn);
-  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
-  border: 1px solid color-mix(in srgb, var(--fg-warn) 40%, transparent);
-}
-.orch-toggle-cell.is-dirty .orch-seg-btn.is-active,
-.orch-setting-block.is-dirty .orch-seg-btn.is-active {
-  background: color-mix(in srgb, var(--fg-warn) 14%, var(--fg-surface));
-  border-color: color-mix(in srgb, var(--fg-warn) 52%, transparent);
-  color: var(--fg-warn);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--fg-warn) 16%, transparent);
-}
-.orch-setting-block {
-  display: flex; flex-direction: column; gap: 8px; min-width: 0;
-  padding: 10px 11px; border-radius: 10px;
-  border: 1px solid var(--fg-border);
-  background: color-mix(in srgb, var(--fg-surface-2) 45%, transparent);
-  transition: border-color 140ms ease, background 140ms ease;
-}
-.orch-setting-block.is-dirty {
-  border-color: color-mix(in srgb, var(--fg-warn) 56%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-warn) 6%, var(--fg-surface-2));
-}
-.orch-setting-block .orch-subhead { margin-top: 0; }
-.orch-unsaved-hint {
-  margin-right: auto; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
-  color: var(--fg-warn); display: inline-flex; align-items: center; gap: 5px;
-}
-.orch-toggle-cell.is-full { grid-column: 1 / -1; }
-.orch-toggle-cell .orch-seg { width: 100%; grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.orch-toggle-cell .orch-seg.is-3col { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.orch-toggle-cell .orch-seg-btn { padding: 5px 8px; gap: 4px; font-size: var(--fg-fs-xs); white-space: nowrap; min-width: 0; }
-.orch-toggle-cell .orch-seg.is-3col .orch-seg-btn { padding: 6px 6px; white-space: normal; line-height: 1.3; text-align: center; }
-.orch-toggle-cell .orch-desc { font-size: var(--fg-fs-xs); line-height: 1.5; }
-@container (max-width: 760px) { .orch-grid { grid-template-columns: 1fr; } .orch-grid > .section { height: auto; } }
-@container (max-width: 560px) { .orch-toggle-grid { grid-template-columns: 1fr; } }
+.orch-grid { display: grid; gap: 13px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
+.orch-grid > .section { display: flex; flex-direction: column; gap: 11px; }
+.orch-stack { display: grid; gap: 12px; }
+@container (max-width: 780px) { .orch-grid { grid-template-columns: 1fr; } }
 .acc-sub-tabs {
-  display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 3px;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px;
   border-radius: 10px; background: var(--fg-surface-2); border: 1px solid var(--fg-border);
 }
 .acc-sub-btn {
@@ -540,9 +537,10 @@ const REDEEM_KEY_STORAGE = "codex_mcp_pending_redeem_key";
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
   default_profile: "auto",
-  execution_bias: "capability_native",
+  collaboration_intensity: "standard",
   default_autonomy: "checkpoint",
-  quota_elasticity: { enabled: true, mode: "balanced" },
+  quota_elasticity: { enabled: false, mode: "balanced" },
+  profile_model_overrides: {},
   mode: "auto",
   manual_model: "gpt-6.2-sol",
   manual_reasoning_effort: "medium",
@@ -553,8 +551,9 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     execute: "high",
     review: "medium",
   },
-  block_high_cost_models: true,
+  block_high_cost_models: false,
   auto_check_update: false,
+  slim_codex_runtime: true,
   sidebar_default_view: "all",
   quota_guard_5h_min_remaining_percent: 5,
   quota_exhausted_behavior: "auto_handback",
@@ -593,42 +592,11 @@ function savePendingRedeemKey(key: string | null, accountId?: string | null): vo
 }
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
-  const src = raw || {};
-  const stg = src.auto_effort_by_stage;
   return {
-    codex_enabled: Boolean(src.codex_enabled),
-    default_profile: normalizeDefaultProfile(src.default_profile),
-    execution_bias: normalizeExecutionBias(src.execution_bias),
-    default_autonomy: normalizeAutonomyLevel(src.default_autonomy),
-    quota_elasticity: normalizeQuotaElasticity(src.quota_elasticity),
-    mode: src.mode === "manual" ? "manual" : "auto",
-    manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
-    manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
-    auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
-    auto_review_model: src.auto_review_model ?? "",
-    auto_effort_by_stage: {
-      plan: stg?.plan || DEFAULT_PREFS.auto_effort_by_stage.plan,
-      execute: stg?.execute || DEFAULT_PREFS.auto_effort_by_stage.execute,
-      review: stg?.review || DEFAULT_PREFS.auto_effort_by_stage.review,
-    },
-    block_high_cost_models: src.block_high_cost_models ?? true,
-    auto_check_update: Boolean(src.auto_check_update),
-    sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
-    quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
-    quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
-    handback_wrapup_owner: normalizeWrapupOwner(src.handback_wrapup_owner),
-    codex_wrapup_reserve_percent: normalizeWrapupReservePct(src.codex_wrapup_reserve_percent),
-    tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
-    account_rotation_enabled: src.account_rotation_enabled !== false,
-    account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
-    codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
-    orchestration_note: src.orchestration_note ?? "",
-    reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
-    routing_policy: src.routing_policy ?? prefsData?.routing_policy,
+    ...normalizeSharedUserPrefs(raw, DEFAULT_PREFS, prefsData?.routing_policy),
     prefs_scope: "global",
     session_key: null,
     has_session_override: false,
-    session_override_count: Number(src.session_override_count ?? 0),
   };
 }
 
@@ -652,7 +620,12 @@ let resetInFlight = false;
 const cancellingJobIds = new Set<string>();
 let dashTelemetryPollTimer: number | null = null;
 let dashTornDown = false;
+let lastTelemetryRevision: string | null = null;
+let dashWindowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
 let overviewSessionFilter = "";
+let stickyOverviewPrimaryCallId: string | null = null;
+const expandedPlanCallIds = new Set<string>();
+const expandedStepsCallIds = new Set<string>();
 let snapshot: TelemetrySnapshot | null = null;
 let healthData: HealthPayload | null = null;
 let quotaData: QuotaPayload | null = null;
@@ -661,29 +634,13 @@ let threadsData: ThreadListPayload | null = null;
 let systemLoaded = false;
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let domainProfiles: DomainProfilePayload[] = [];
-let customProfileEditorOpen = false;
-let customProfileJsonDraft = JSON.stringify(
-  {
-    id: "custom_domain",
-    name: "Custom Domain",
-    name_zh: "自定义专业画像",
-    description: "Tailored dual-model collaboration profile.",
-    default_pattern: "spec_split_parallel",
-    risk_floor: "low",
-    match_signals: { keywords: ["custom"], file_patterns: [] },
-    capability_split: {
-      antigravity_owns: ["discovery_and_synthesis", "human_decision_gates"],
-      codex_owns: ["deep_logic", "adversarial_verification"],
-    },
-    verification: {
-      mode: "artifact_rubric",
-      reviewer_role: "skeptic",
-      blocker_rubric: ["Fails explicit acceptance criteria"],
-    },
-  },
-  null,
-  2,
-);
+let inspectedProfileId = "software_engineering";
+let profileCreatorOpen = false;
+let profileCreatorTemplate: ProfileCreatorTemplateStyle = "template_edit";
+let profileCreatorBaseId = "software_engineering";
+let profileCreatorNameDraft = "";
+let profileCreatorSourceDraft = "";
+let profileCreatorLaunching = false;
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let confirmResetOpen = false;
 let confirmRedeemAccountId: string | null = null;
@@ -710,6 +667,17 @@ let codexAutoDetailsOpen = false;
 let codexWarmupDetailsOpen = false;
 let dAutoCreditDetailsOpen = false;
 let dTiboDetailsOpen = false;
+let dAccOpen = { model: false, exhausted: false, profiles: false, rules: false, pi: false };
+let globalRulesData: GlobalRulesPayload | null = null;
+let globalRulesLoading = false;
+let globalRulesBusy = false;
+let globalRulesError: string | null = null;
+let globalRulesReqSeq = 0;
+let piAgentData: PiAgentStatusPayload | null = null;
+let piAgentLoading = false;
+let piAgentBusy = false;
+let piAgentError: string | null = null;
+let piAgentReqSeq = 0;
 let updateStatus: UpdateStatusPayload | null = null;
 let checkingUpdate = false;
 let applyingUpdate = false;
@@ -749,71 +717,9 @@ function setHtmlIfChanged(id: string, sig: string, html: string): void {
   domSig.set(id, sig);
 }
 
-function phaseColor(phase: OrbState): string {
-  switch (phase) {
-    case "coding":
-    case "handed_back":
-      return "var(--fg-info)";
-    case "executing":
-    case "waiting_reset":
-      return "var(--fg-warn)";
-    case "completed":
-      return "var(--fg-ok)";
-    case "failed":
-      return "var(--fg-err)";
-    case "connecting":
-    case "thinking":
-      return "var(--fg-accent)";
-    default:
-      return "var(--fg-muted)";
-  }
-}
-
-function phaseBadgeLabel(phase: OrbState): string {
-  switch (phase) {
-    case "connecting":
-      return t("phaseConnecting");
-    case "thinking":
-      return t("phaseThinking");
-    case "coding":
-      return t("phaseCoding");
-    case "executing":
-      return t("phaseExecuting");
-    case "completed":
-      return t("phaseCompleted");
-    case "handed_back":
-      return t("phaseHandedBack");
-    case "waiting_reset":
-      return t("phaseWaitingReset");
-    case "failed":
-      return t("phaseFailed");
-    default:
-      return t("phaseIdle");
-  }
-}
-
-function phaseTitle(phase: OrbState, elapsed: string): string {
-  switch (phase) {
-    case "connecting":
-      return t("orbWaiting", { time: elapsed });
-    case "thinking":
-      return t("orbThinking", { time: elapsed });
-    case "coding":
-      return t("orbCoding", { time: elapsed });
-    case "executing":
-      return t("orbExecuting", { time: elapsed });
-    case "completed":
-      return t("orbCompleted");
-    case "handed_back":
-      return t("orbHandedBack");
-    case "waiting_reset":
-      return t("orbWaitingReset");
-    case "failed":
-      return t("orbFailed");
-    default:
-      return t("orbIdle");
-  }
-}
+const phaseColor = resolvePhaseColor;
+const phaseBadgeLabel = resolvePhaseBadgeLabel;
+const phaseTitle = resolvePhaseTitle;
 
 function mountOrb(): void {
   orbInstance?.destroy();
@@ -949,13 +855,10 @@ function renderShell(): void {
           <div id="overview-quota">${quotaData ? renderQuotaCard() : renderQuotaSkeleton()}</div>
           <div id="overview-kpis">${renderSkeletonKpis()}</div>
           <div class="bento">
-            <div class="bento-col">
-              <div id="overview-chart"></div>
-            </div>
-            <div class="bento-col">
-              <div id="overview-models"></div>
-              <div id="overview-health"></div>
-            </div>
+            <div id="overview-chart"></div>
+            <div id="overview-models"></div>
+            <div id="overview-intel"></div>
+            <div id="overview-health"></div>
           </div>
         </div>
 
@@ -1159,16 +1062,7 @@ function renderDashboardAgyAlert(): void {
 }
 
 function miniRingSvg(remainingPct: number, toneColor: string): string {
-  const r = 11;
-  const c = 2 * Math.PI * r;
-  const clamped = Math.max(0, Math.min(100, remainingPct));
-  const offset = c * (1 - clamped / 100);
-  return `<svg class="quota-ring" viewBox="0 0 28 28" aria-hidden="true">
-    <circle cx="14" cy="14" r="${r}" fill="none" stroke="var(--fg-border-strong)" stroke-width="2.5" opacity="0.45"/>
-    <circle cx="14" cy="14" r="${r}" fill="none" stroke="${toneColor}" stroke-width="2.5"
-      stroke-linecap="round" stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${offset.toFixed(1)}"
-      transform="rotate(-90 14 14)" style="transition:stroke-dashoffset 360ms cubic-bezier(.22,1,.36,1);"/>
-  </svg>`;
+  return renderMiniRingSvg(remainingPct, toneColor, 28);
 }
 
 function formatResetLabel(resetsAt?: number | null, isWeekly = false): string {
@@ -1197,23 +1091,42 @@ function quotaCardRenderKey(): string {
 function renderQuotaWindow(label: string, win: QuotaWindow | null | undefined, isWeekly: boolean): string {
   if (!win) return "";
   const raw = clampQuotaRaw(win.remaining_percent) ?? 0;
-  const remTone = raw <= 0 ? "is-err" : raw <= 15 ? "is-warn" : "is-ok";
-  const ringColor = raw <= 0 ? "var(--fg-err)" : "var(--fg-ok)";
+  const tone = resolveQuotaTone(raw);
   const resetText = formatResetLabel(win.resets_at, isWeekly);
+  const lastResetText = formatWindowLastResetLabel(win.resets_at, win.window_minutes, isWeekly);
   return `
     <div class="quota-item">
-      ${miniRingSvg(raw, ringColor)}
+      ${miniRingSvg(raw, tone.color)}
       <div class="quota-body">
         <div class="quota-top">
           <span class="quota-name">${escapeHtml(label)}</span>
-          <span class="quota-rem ${remTone} mono tabular">${escapeHtml(t("quotaRemaining", { pct: formatQuotaPct(raw) }))}</span>
+          <span class="quota-rem ${tone.cls} mono tabular">${escapeHtml(t("quotaRemaining", { pct: formatQuotaPct(raw) }))}</span>
         </div>
-        <div class="quota-bar"><div class="quota-fill q-ok" style="width:${raw}%"></div></div>
+        <div class="quota-bar"><div class="quota-fill ${tone.barCls}" style="width:${raw}%"></div></div>
         <div class="quota-foot mono tabular">
           <span>${escapeHtml(resetText)}</span>
+          ${lastResetText ? `<span class="quota-last-reset">${escapeHtml(lastResetText)}</span>` : ""}
         </div>
       </div>
     </div>`;
+}
+
+function renderQuotaWindowsGrid(q: QuotaPayload): string {
+  const entries: { win: QuotaWindow; fallback: string; isWeekly: boolean }[] = [];
+  if (q.primary) {
+    const isWeekly = typeof q.primary.window_minutes === "number" ? q.primary.window_minutes >= 1440 : false;
+    entries.push({ win: q.primary, fallback: isWeekly ? t("quotaWeekly") : t("quota5h"), isWeekly });
+  }
+  if (q.secondary) {
+    const isWeekly = typeof q.secondary.window_minutes === "number" ? q.secondary.window_minutes >= 1440 : true;
+    entries.push({ win: q.secondary, fallback: isWeekly ? t("quotaWeekly") : t("quota5h"), isWeekly });
+  }
+  if (!entries.length) return "";
+  return `<div class="quota-grid${entries.length === 1 ? " single" : ""}">${entries
+    .map(({ win, fallback, isWeekly }) =>
+      renderQuotaWindow(formatQuotaWindowTitle(win.window_minutes, fallback), win, isWeekly),
+    )
+    .join("")}</div>`;
 }
 
 function renderQuotaCard(): string {
@@ -1236,6 +1149,7 @@ function renderQuotaCard(): string {
   }
   const plan = (q.plan_type || "ChatGPT").toUpperCase();
   const credits = q.reset_credits_available ? t("quotaCredits", { n: q.reset_credits_available }) : "";
+  const creditExp = q.reset_credits_available ? formatResetCreditExpiry(q.reset_credits) : null;
   return `
     <section class="fg-shell section">
       <div class="section-head">
@@ -1245,11 +1159,8 @@ function renderQuotaCard(): string {
           <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
         </div>
       </div>
-      <div class="quota-grid">
-        ${renderQuotaWindow(formatQuotaWindowTitle(q.primary?.window_minutes, t("quota5h")), q.primary, false)}
-        ${renderQuotaWindow(formatQuotaWindowTitle(q.secondary?.window_minutes, t("quotaWeekly")), q.secondary, true)}
-      </div>
-      ${credits ? `<div class="quota-meta"><span>${escapeHtml(credits)}</span><button type="button" class="btn btn-subtle" data-tab="orchestration">${escapeHtml(t("tabOrchestration"))} →</button></div>` : ""}
+      ${renderQuotaWindowsGrid(q)}
+      ${credits ? `<div class="quota-meta"><span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;"><span>${escapeHtml(credits)}</span>${creditExp ? `<span class="pill ${creditExp.dashTone} mono tabular" title="${escapeHtml(creditExp.fullTitle)}">${escapeHtml(creditExp.label)}</span>` : ""}</span><button type="button" class="btn btn-subtle" data-tab="orchestration">${escapeHtml(t("tabOrchestration"))} →</button></div>` : ""}
     </section>`;
 }
 
@@ -1258,14 +1169,12 @@ function getOrchModelOptions(): { id: string; label: string }[] {
   const opts: { id: string; label: string }[] = [];
   for (const m of modelsData?.models || []) {
     seen.add(m.id);
-    const tag = m.id.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
-    opts.push({ id: m.id, label: `${m.id}${tag}` });
+    opts.push({ id: m.id, label: m.id });
   }
   for (const fb of [prefsData.auto_primary_model, prefsData.auto_review_model, prefsData.manual_model, "gpt-6.2-sol", "gpt-6.2-astra"]) {
     if (fb && !seen.has(fb)) {
       seen.add(fb);
-      const tag = fb.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
-      opts.push({ id: fb, label: `${fb}${tag}` });
+      opts.push({ id: fb, label: fb });
     }
   }
   return opts;
@@ -1283,33 +1192,6 @@ function syncOrchDraftFromDom(): void {
   if (profSel) draftPrefs.default_profile = normalizeDefaultProfile(profSel.value);
   const elChk = document.getElementById("d-elastic-enabled") as HTMLInputElement | null;
   if (elChk) draftPrefs.quota_elasticity = { ...normalizeQuotaElasticity(draftPrefs.quota_elasticity), enabled: elChk.checked };
-  const profJsonEl = document.getElementById("d-custom-profile-json") as HTMLTextAreaElement | null;
-  if (profJsonEl) customProfileJsonDraft = profJsonEl.value;
-  if (draftPrefs.mode === "manual") {
-    const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value;
-    const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value;
-    if (m) draftPrefs.manual_model = m;
-    if (e) draftPrefs.manual_reasoning_effort = e;
-  } else {
-    const p = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value;
-    const r = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value;
-    const pl = (document.getElementById("d-stage-plan") as HTMLSelectElement | null)?.value;
-    const ex = (document.getElementById("d-stage-execute") as HTMLSelectElement | null)?.value;
-    const rv = (document.getElementById("d-stage-review") as HTMLSelectElement | null)?.value;
-    const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked;
-    const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value;
-    if (p) draftPrefs.auto_primary_model = p;
-    if (r !== undefined) draftPrefs.auto_review_model = r;
-    if (pl) draftPrefs.auto_effort_by_stage.plan = pl;
-    if (ex) draftPrefs.auto_effort_by_stage.execute = ex;
-    if (rv) draftPrefs.auto_effort_by_stage.review = rv;
-    if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
-    if (nt !== undefined) draftPrefs.orchestration_note = nt;
-  }
-  const wr = (document.getElementById("d-wrapup-reserve") as HTMLInputElement | null)?.value;
-  if (wr !== undefined && wr !== "" && Number.isFinite(Number(wr))) {
-    draftPrefs.codex_wrapup_reserve_percent = normalizeWrapupReservePct(wr);
-  }
   const chk = document.getElementById("d-auto-credit-chk") as HTMLInputElement | null;
   if (chk) draftPrefs.reset_credit_policy.allow_model_auto_use = chk.checked;
   const vr = (document.getElementById("d-cond-reserve") as HTMLInputElement | null)?.value;
@@ -1324,10 +1206,11 @@ function syncOrchDraftFromDom(): void {
 function renderDashboardCodexAccounts(): void {
   const host = document.getElementById("dash-codex-accounts-host");
   if (!host) return;
+  const codexBufferPct = Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
   host.innerHTML = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
     activeQuota: quotaData,
-    proactiveEarliestReset: prefsData.account_rotation_enabled !== false,
-    bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
+    proactiveEarliestReset: prefsData.account_rotation_enabled !== false && codexBufferPct > 0,
+    bufferPct: codexBufferPct,
     autoDetailsOpen: codexAutoDetailsOpen,
     warmupDetailsOpen: codexWarmupDetailsOpen,
     warmupDraft: warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup),
@@ -1339,611 +1222,280 @@ function renderDashboardCodexAccounts(): void {
 }
 
 function isOrchLeftDirty(): boolean {
-  if (!prefsLoaded) return false;
-  if ((draftPrefs.codex_enabled !== false) !== (prefsData.codex_enabled !== false)) return true;
-  if ((draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session")) return true;
-  if (normalizeDefaultProfile(draftPrefs.default_profile) !== normalizeDefaultProfile(prefsData.default_profile)) return true;
-  if (normalizeExecutionBias(draftPrefs.execution_bias) !== normalizeExecutionBias(prefsData.execution_bias)) return true;
-  if (normalizeAutonomyLevel(draftPrefs.default_autonomy) !== normalizeAutonomyLevel(prefsData.default_autonomy)) return true;
-  const draftEl = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-  const savedEl = normalizeQuotaElasticity(prefsData.quota_elasticity);
-  if (draftEl.enabled !== savedEl.enabled || draftEl.mode !== savedEl.mode) return true;
-  if ((draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback")) return true;
-  const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
-  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
-  if (draftWrapupOwner !== savedWrapupOwner) return true;
-  if (
-    draftWrapupOwner === "codex" &&
-    normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent) !==
-      normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent)
-  ) {
-    return true;
-  }
-  if (draftPrefs.mode !== prefsData.mode) return true;
-  if (draftPrefs.mode === "manual") {
-    return (
-      (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
-      (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
-    );
-  }
-  return (
-    draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
-    (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
-    draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
-    draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
-    draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
-    Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
-    (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()
-  );
+  return false;
 }
 
 function isOrchRightDirty(): boolean {
   if (!prefsLoaded) return false;
-  return (
-    (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false) ||
-    JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy)
-  );
+  return JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy);
 }
 
 function renderOrchestration(): void {
   const host = document.getElementById("tab-orchestration");
   if (!host) return;
   const opts = getOrchModelOptions();
-  const renderModelOpts = (selected: string, allowFollow = false): string => {
-    const out: string[] = [];
-    if (allowFollow) out.push(`<option value="" ${!selected ? "selected" : ""}>${escapeHtml(t("sbFollowPrimary"))}</option>`);
-    for (const o of opts) out.push(`<option value="${escapeHtml(o.id)}" ${o.id === selected ? "selected" : ""}>${escapeHtml(o.label)}</option>`);
-    return out.join("");
-  };
-  const renderEffortOpts = (efforts: string[], selected: string): string =>
-    efforts.map((e) => `<option value="${escapeHtml(e)}" ${e === selected ? "selected" : ""}>${escapeHtml(e)}</option>`).join("");
-
-  const isManual = draftPrefs.mode === "manual";
-  const manualEfforts = getOrchSupportedEfforts(draftPrefs.manual_model);
-  const autoEfforts = getOrchSupportedEfforts(draftPrefs.auto_primary_model);
-  const reviewEfforts = getOrchSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
   const credits = quotaData?.reset_credits_available ?? 0;
   const pol = draftPrefs.reset_credit_policy;
-
-  const modelFields = isManual
-    ? `
-      <p class="orch-desc">${escapeHtml(t("sbModeManualDesc"))}</p>
-      <div class="orch-form-2">
-        <div class="orch-field">
-          <label for="d-manual-model">${escapeHtml(t("sbFieldManualModel"))}</label>
-          <select id="d-manual-model" class="orch-select mono">${renderModelOpts(draftPrefs.manual_model || "gpt-6.2-sol")}</select>
-        </div>
-        <div class="orch-field">
-          <label for="d-manual-effort">${escapeHtml(t("sbFieldManualEffort"))}</label>
-          <select id="d-manual-effort" class="orch-select mono">${renderEffortOpts(manualEfforts, draftPrefs.manual_reasoning_effort || "medium")}</select>
-        </div>
-      </div>`
-    : `
-      <p class="orch-desc">${escapeHtml(t("sbModeAutoDesc"))}</p>
-      <div class="orch-form-2">
-        <div class="orch-field">
-          <label for="d-auto-primary">${escapeHtml(t("sbFieldAutoPrimary"))}</label>
-          <select id="d-auto-primary" class="orch-select mono">${renderModelOpts(draftPrefs.auto_primary_model)}</select>
-        </div>
-        <div class="orch-field">
-          <label for="d-auto-review">${escapeHtml(t("sbFieldAutoReview"))}</label>
-          <select id="d-auto-review" class="orch-select mono">${renderModelOpts(draftPrefs.auto_review_model, true)}</select>
-        </div>
-      </div>
-      <div class="orch-subhead">${escapeHtml(t("sbSectionStageEfforts"))}</div>
-      <div class="orch-form-3">
-        <div class="orch-field">
-          <label for="d-stage-plan">${escapeHtml(t("sbFieldStagePlan"))}</label>
-          <select id="d-stage-plan" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_stage.plan)}</select>
-        </div>
-        <div class="orch-field">
-          <label for="d-stage-execute">${escapeHtml(t("sbFieldStageExecute"))}</label>
-          <select id="d-stage-execute" class="orch-select mono">${renderEffortOpts(autoEfforts, draftPrefs.auto_effort_by_stage.execute)}</select>
-        </div>
-        <div class="orch-field">
-          <label for="d-stage-review">${escapeHtml(t("sbFieldStageReview"))}</label>
-          <select id="d-stage-review" class="orch-select mono">${renderEffortOpts(reviewEfforts, draftPrefs.auto_effort_by_stage.review)}</select>
-        </div>
-      </div>
-      <label class="orch-check">
-        <input type="checkbox" id="d-block-high-cost" ${draftPrefs.block_high_cost_models ? "checked" : ""} />
-        <span>${escapeHtml(t("sbFieldBlockHighCost"))}</span>
-      </label>
-      <div class="orch-field">
-        <label for="d-orch-note">${escapeHtml(t("sbFieldOrchNote"))}</label>
-        <input id="d-orch-note" class="orch-input" type="text" maxlength="200" placeholder="${escapeHtml(t("sbFieldOrchNotePh"))}" value="${escapeHtml(draftPrefs.orchestration_note)}" />
-      </div>`;
-
-  const biasVal = normalizeExecutionBias(draftPrefs.execution_bias);
-  const savedBiasVal = normalizeExecutionBias(prefsData.execution_bias);
-  const autonomyVal = normalizeAutonomyLevel(draftPrefs.default_autonomy);
-  const savedAutonomyVal = normalizeAutonomyLevel(prefsData.default_autonomy);
-  const profileVal = normalizeDefaultProfile(draftPrefs.default_profile);
-  const savedProfileVal = normalizeDefaultProfile(prefsData.default_profile);
-  const elasticVal = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-  const savedElasticVal = normalizeQuotaElasticity(prefsData.quota_elasticity);
-  const isEnabled = draftPrefs.codex_enabled !== false;
-  const savedEnabled = prefsData.codex_enabled !== false;
-  const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
-  const biasLabelFor = (b: string): string =>
-    b === "codex_heavy" ? t("sbBiasCodexHeavy") : b === "agy_heavy" ? t("sbBiasAgyHeavy") : t("sbBiasNative");
-  const savedStratLabel = `${savedProfileVal} · ${biasLabelFor(savedBiasVal)}`;
-  const savedReasoningLabel =
-    prefsData.mode === "manual"
-      ? t("sbStatusReasoningManual", {
-          model: (prefsData.manual_model || "gpt-6.2-sol").replace(/^gpt-/i, ""),
-          effort: prefsData.manual_reasoning_effort || "medium",
-        })
-      : t("sbStatusReasoningAuto", {
-          model: (prefsData.auto_primary_model || "gpt-6.2-sol").replace(/^gpt-/i, ""),
-          efforts: `${prefsData.auto_effort_by_stage.plan}/${prefsData.auto_effort_by_stage.execute}/${prefsData.auto_effort_by_stage.review}`,
-        });
-  const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
-  const maxFiles = draftPrefs.routing_policy?.simple_gate?.max_files ?? 2;
-  const maxLines = draftPrefs.routing_policy?.simple_gate?.max_changed_lines ?? 80;
-  const policyVer = draftPrefs.routing_policy?.policy_version || "v3";
-  const trackGateText =
-    biasVal === "codex_heavy" ? t("trackPolicyCodexFirstGate") : t("trackPolicyBalancedGate");
-  const enabledDirty = prefsLoaded && isEnabled !== savedEnabled;
-  const viewDirty =
-    prefsLoaded && (draftPrefs.sidebar_default_view === "session") !== (prefsData.sidebar_default_view === "session");
-  const stratDirty =
-    prefsLoaded &&
-    (profileVal !== savedProfileVal ||
-      biasVal !== savedBiasVal ||
-      autonomyVal !== savedAutonomyVal ||
-      elasticVal.enabled !== savedElasticVal.enabled ||
-      elasticVal.mode !== savedElasticVal.mode);
-  const biasDesc =
-    biasVal === "codex_heavy"
-      ? t("sbBiasCodexHeavyDesc")
-      : biasVal === "agy_heavy"
-        ? t("sbBiasAgyHeavyDesc")
-        : t("sbBiasNativeDesc");
-  const autonomyDesc =
-    autonomyVal === "autopilot"
-      ? t("sbAutonomyAutopilotDesc")
-      : autonomyVal === "copilot"
-        ? t("sbAutonomyCopilotDesc")
-        : t("sbAutonomyCheckpointDesc");
-  const profileChoices: { id: string; label: string }[] = [
-    { id: "auto", label: t("sbProfileAuto") },
-    ...(domainProfiles.length
-      ? domainProfiles.map((p) => ({ id: p.id, label: `${p.name_zh || p.name} (${p.id})${p.builtin ? "" : " ★"}` }))
-      : (draftPrefs.routing_policy?.builtin_profiles || [
-          "software_engineering",
-          "deep_debugging",
-          "research_writing",
-          "data_ai_automation",
-          "security_audit",
-          "general_auto",
-        ]).map((id) => ({ id, label: id }))),
-  ];
-  if (!profileChoices.some((c) => c.id === profileVal)) {
-    profileChoices.push({ id: profileVal, label: profileVal });
-  }
-  const profileOptsHtml = profileChoices
-    .map((c) => `<option value="${escapeHtml(c.id)}" ${c.id === profileVal ? "selected" : ""}>${escapeHtml(c.label)}</option>`)
-    .join("");
-  const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
-  const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
-  const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
-  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
-  const savedWrapupReservePct = normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent);
-  const exhaustedDirty =
-    prefsLoaded &&
-    (exhaustedVal !== savedExhaustedVal ||
-      wrapupOwner !== savedWrapupOwner ||
-      (wrapupOwner === "codex" && wrapupReservePct !== savedWrapupReservePct));
-  const exhaustedDesc =
-    exhaustedVal === "ask_user"
-      ? t("sbExhaustedAskUserDesc")
-      : exhaustedVal === "wait_for_reset"
-        ? t("sbExhaustedWaitResetDesc")
-        : t("sbExhaustedAutoHandbackDesc");
-  const leftDirty = isOrchLeftDirty();
-  const rightDirty = isOrchRightDirty();
-  const pendingTagHtml = `<span class="orch-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
-
-  const toggleGridHtml = `<div class="orch-toggle-grid">
-    <div class="orch-toggle-cell ${enabledDirty ? "is-dirty" : ""}">
-      <div class="orch-toggle-head">
-        <div class="orch-subhead">${escapeHtml(t("sbCodexSwitchTitle"))}</div>
-        ${enabledDirty ? pendingTagHtml : ""}
-      </div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${isEnabled ? "is-active" : ""}" data-orch-enabled="true">${activeMark(isEnabled)}<span>${escapeHtml(t("sbCodexEnableBtn"))}</span></button>
-        <button type="button" class="orch-seg-btn ${!isEnabled ? "is-active is-warn-tone" : ""}" data-orch-enabled="false">${activeMark(!isEnabled)}<span>${escapeHtml(t("sbCodexDisableBtn"))}</span></button>
-      </div>
-      <p class="orch-desc" ${!isEnabled ? 'style="color:var(--fg-warn);"' : ""}>${escapeHtml(isEnabled ? t("sbCodexEnabledHint") : t("sbCodexDisabledDesc"))}</p>
-    </div>
-    <div class="orch-toggle-cell ${viewDirty ? "is-dirty" : ""}">
-      <div class="orch-toggle-head">
-        <div class="orch-subhead">${escapeHtml(t("sbDefaultViewTitle"))}</div>
-        ${viewDirty ? pendingTagHtml : ""}
-      </div>
-      <div class="orch-seg">
-        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view !== "session" ? "is-active" : ""}" data-orch-sidebar-view="all">${activeMark(draftPrefs.sidebar_default_view !== "session")}<span>${escapeHtml(t("sbDefaultViewAll"))}</span></button>
-        <button type="button" class="orch-seg-btn ${draftPrefs.sidebar_default_view === "session" ? "is-active" : ""}" data-orch-sidebar-view="session">${activeMark(draftPrefs.sidebar_default_view === "session")}<span>${escapeHtml(t("sbDefaultViewSession"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbDefaultViewHint"))}</p>
-    </div>
-    <div class="orch-toggle-cell is-full ${stratDirty ? "is-dirty" : ""}">
-      <div class="orch-toggle-head">
-        <div class="orch-subhead">${escapeHtml(t("sbProfileTitle"))}</div>
-        ${stratDirty ? pendingTagHtml : ""}
-      </div>
-      <div class="orch-field" style="margin-bottom:6px;">
-        <select id="d-default-profile" class="orch-select mono">${profileOptsHtml}</select>
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbProfileDesc"))}</p>
-      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbBiasTitle"))}</div>
-      <div class="orch-seg is-3col">
-        <button type="button" class="orch-seg-btn ${biasVal === "capability_native" ? "is-active" : ""}" data-orch-bias="capability_native">${activeMark(biasVal === "capability_native")}<span>${escapeHtml(t("sbBiasNative"))}</span></button>
-        <button type="button" class="orch-seg-btn ${biasVal === "codex_heavy" ? "is-active" : ""}" data-orch-bias="codex_heavy">${activeMark(biasVal === "codex_heavy")}<span>${escapeHtml(t("sbBiasCodexHeavy"))}</span></button>
-        <button type="button" class="orch-seg-btn ${biasVal === "agy_heavy" ? "is-active" : ""}" data-orch-bias="agy_heavy">${activeMark(biasVal === "agy_heavy")}<span>${escapeHtml(t("sbBiasAgyHeavy"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(biasDesc)}</p>
-      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbAutonomyTitle"))}</div>
-      <div class="orch-seg is-3col">
-        <button type="button" class="orch-seg-btn ${autonomyVal === "autopilot" ? "is-active" : ""}" data-orch-autonomy="autopilot">${activeMark(autonomyVal === "autopilot")}<span>${escapeHtml(t("sbAutonomyAutopilot"))}</span></button>
-        <button type="button" class="orch-seg-btn ${autonomyVal === "checkpoint" ? "is-active" : ""}" data-orch-autonomy="checkpoint">${activeMark(autonomyVal === "checkpoint")}<span>${escapeHtml(t("sbAutonomyCheckpoint"))}</span></button>
-        <button type="button" class="orch-seg-btn ${autonomyVal === "copilot" ? "is-active" : ""}" data-orch-autonomy="copilot">${activeMark(autonomyVal === "copilot")}<span>${escapeHtml(t("sbAutonomyCopilot"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(autonomyDesc)}</p>
-      <div class="orch-subhead" style="margin-top:8px;">${escapeHtml(t("sbElasticityTitle"))}</div>
-      <label class="orch-check" style="margin-bottom:4px;">
-        <input type="checkbox" id="d-elastic-enabled" ${elasticVal.enabled ? "checked" : ""} />
-        <span>${escapeHtml(t("sbElasticityEnable"))}</span>
-      </label>
-      <div class="orch-seg is-3col">
-        <button type="button" class="orch-seg-btn ${elasticVal.mode === "balanced" ? "is-active" : ""}" data-orch-elastic="balanced">${activeMark(elasticVal.mode === "balanced")}<span>${escapeHtml(t("sbElasticityBalanced"))}</span></button>
-        <button type="button" class="orch-seg-btn ${elasticVal.mode === "conservative" ? "is-active" : ""}" data-orch-elastic="conservative">${activeMark(elasticVal.mode === "conservative")}<span>${escapeHtml(t("sbElasticityConservative"))}</span></button>
-        <button type="button" class="orch-seg-btn ${elasticVal.mode === "aggressive" ? "is-active" : ""}" data-orch-elastic="aggressive">${activeMark(elasticVal.mode === "aggressive")}<span>${escapeHtml(t("sbElasticityAggressive"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbElasticityDesc"))}</p>
-    </div>
-    <div class="orch-toggle-cell is-full ${exhaustedDirty ? "is-dirty" : ""}">
-      <div class="orch-toggle-head">
-        <div class="orch-subhead">${escapeHtml(t("sbExhaustedBehaviorTitle"))}</div>
-        ${exhaustedDirty ? pendingTagHtml : ""}
-      </div>
-      <div class="orch-seg is-3col" role="group" aria-label="${escapeHtml(t("sbExhaustedBehaviorTitle"))}">
-        <button type="button" class="orch-seg-btn ${exhaustedVal === "auto_handback" ? "is-active" : ""}" data-orch-exhausted="auto_handback">${activeMark(exhaustedVal === "auto_handback")}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span></button>
-        <button type="button" class="orch-seg-btn ${exhaustedVal === "wait_for_reset" ? "is-active" : ""}" data-orch-exhausted="wait_for_reset">${activeMark(exhaustedVal === "wait_for_reset")}<span>${escapeHtml(t("sbExhaustedWaitReset"))}</span></button>
-        <button type="button" class="orch-seg-btn ${exhaustedVal === "ask_user" ? "is-active" : ""}" data-orch-exhausted="ask_user">${activeMark(exhaustedVal === "ask_user")}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span></button>
-      </div>
-      <p class="orch-desc">${escapeHtml(exhaustedDesc)}</p>
-      <div class="orch-subhead" style="margin-top:6px;">${escapeHtml(t("sbWrapupSectionTitle"))}</div>
-      <div class="orch-seg" role="group" aria-label="${escapeHtml(t("sbWrapupSectionTitle"))}">
-        <button type="button" class="orch-seg-btn ${wrapupOwner === "antigravity" ? "is-active" : ""}" data-orch-wrapup="antigravity">${activeMark(wrapupOwner === "antigravity")}<span>${escapeHtml(t("sbWrapupOwnerAgy"))}</span></button>
-        <button type="button" class="orch-seg-btn ${wrapupOwner === "codex" ? "is-active" : ""}" data-orch-wrapup="codex">${activeMark(wrapupOwner === "codex")}<span>${escapeHtml(t("sbWrapupOwnerCodex"))}</span></button>
-      </div>
-      ${
-        wrapupOwner === "codex"
-          ? `<div style="display:flex;align-items:center;gap:8px;margin-top:4px;flex-wrap:wrap;">
-              <label for="d-wrapup-reserve" style="font-size:var(--fg-fs-xs);color:var(--fg-muted);">${escapeHtml(t("sbWrapupReserveLabel"))}</label>
-              <input id="d-wrapup-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${escapeHtml(String(wrapupReservePct))}" style="width:84px;height:28px;" />
-            </div>`
-          : ""
-      }
-      <p class="orch-desc">${escapeHtml(wrapupOwner === "codex" ? t("sbWrapupOwnerCodexDesc", { pct: wrapupReservePct }) : t("sbWrapupOwnerAgyDesc"))}</p>
-    </div>
-  </div>`;
-
-  const modelBlockDirty =
-    prefsLoaded &&
-    (draftPrefs.mode !== prefsData.mode ||
-      (draftPrefs.mode === "manual"
-        ? (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
-          (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
-        : draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
-          (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
-          draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
-          draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
-          draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
-          Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
-          (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()));
   const guardPct = Math.max(0, Math.min(50, Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5)));
-  const creditDirty =
-    prefsLoaded && JSON.stringify(pol) !== JSON.stringify(prefsData.reset_credit_policy);
-  const tiboDirty =
-    prefsLoaded && (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false);
+  const rightDirty = isOrchRightDirty();
+  const pendingCount = rightDirty ? 1 : 0;
 
-  const qs = snapshot?.stats?.quality_summary;
-  const firstPassLabel = qs?.first_pass_rate !== null && qs?.first_pass_rate !== undefined ? `${qs.first_pass_rate}%` : "—";
-  const topBlockersLabel = qs?.top_blocker_categories?.length
-    ? qs.top_blocker_categories.slice(0, 3).map((b) => `${b.category}(${b.count})`).join(", ")
-    : "—";
-  const profilesListHtml = domainProfiles.length
-    ? domainProfiles
-        .map(
-          (p) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid var(--fg-border-soft);font-size:var(--fg-fs-xs);">
-            <div><span class="mono" style="font-weight:600;">${escapeHtml(p.id)}</span> <span style="color:var(--fg-muted);">${escapeHtml(p.name_zh || p.name)} · ${escapeHtml(p.default_pattern)}</span></div>
-            ${
-              p.builtin
-                ? `<span class="pill" style="font-size:10px;">built-in</span>`
-                : `<button type="button" class="btn btn-subtle" style="height:22px;padding:0 8px;font-size:11px;" data-delete-profile="${escapeHtml(p.id)}">${escapeHtml(t("v3DeleteProfileBtn"))}</button>`
-            }
-          </div>`,
-        )
-        .join("")
-    : "";
-  const profilesAndQualityHtml = `
-      <div class="orch-setting-block" style="margin-top:8px;">
-        <div class="orch-toggle-head">
-          <div class="orch-subhead">${escapeHtml(t("v3ProfilesTitle"))}</div>
-          <button type="button" class="btn btn-subtle" id="d-toggle-custom-profile" style="height:24px;padding:0 8px;font-size:11px;">${escapeHtml(t("v3AddProfileBtn"))}</button>
+  const intelStripHtml = renderLiveIntelStrip({
+    prefs: draftPrefs,
+    quota: quotaData,
+    snapshot,
+    domainProfiles,
+  });
+
+  const cockpitHtml = renderOrchestrationCockpit({
+    scope: "dashboard",
+    prefs: draftPrefs,
+    savedPrefs: prefsData,
+    quota: quotaData,
+    modelOptions: opts,
+    getSupportedEfforts: getOrchSupportedEfforts,
+    domainProfiles,
+    inspectedProfileId,
+    profileCreatorOpen,
+    profileCreatorTemplate,
+    profileCreatorBaseId,
+    profileCreatorNameDraft,
+    profileCreatorSourceDraft,
+    profileCreatorLaunching,
+    snapshot,
+    accordions: dAccOpen,
+    includeQuotaPolicies: false,
+    globalRules: globalRulesData,
+    globalRulesLoading,
+    globalRulesBusy,
+    globalRulesError,
+    piAgent: piAgentData,
+    piAgentLoading,
+    piAgentBusy,
+    piAgentError,
+  });
+
+  const rightElasticityHtml = renderElasticityControl("dashboard", draftPrefs);
+  const rightExhaustedAccordionHtml = renderExhaustedAccordion({
+    scope: "dashboard",
+    prefs: draftPrefs,
+    open: dAccOpen.exhausted,
+  });
+
+  pendingRedeemKey = loadPendingRedeemKey();
+  const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || accountPoolData?.accounts?.[0] || null;
+  const accLabel = (activeAcc?.id === "default" && activeAcc?.email) || activeAcc?.email || activeAcc?.label || accountPoolData?.active_account_label || "";
+
+  const stickySaveHtml =
+    pendingCount > 0
+      ? `<div class="fg-sticky-bar" role="region" aria-label="${escapeHtml(t("orchUnsavedBadge"))}">
+          <span class="fg-sticky-label"><span class="dot dot-pulse"></span>${escapeHtml(t("intelStickyUnsaved", { n: pendingCount }))}</span>
+          <div class="fg-sticky-actions">
+            <button type="button" class="btn btn-subtle" id="d-discard-all-details">${escapeHtml(t("orchDiscardBtn"))}</button>
+            <button type="button" class="btn btn-primary" id="d-save-all-details" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveGlobalPolicy"))}</button>
+          </div>
+        </div>`
+      : "";
+
+  host.innerHTML = `<div class="orch-stack">
+    ${intelStripHtml}
+    <div class="orch-grid">
+      <section class="fg-shell section">
+        <div class="section-head">
+          <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
+          <span class="pill pill-ok">${escapeHtml(t("dashGlobalDefaultBadge"))}</span>
         </div>
-        <p class="orch-desc">${escapeHtml(t("v3ProfilesHint"))}</p>
-        <div style="display:flex;flex-wrap:wrap;gap:10px;margin:6px 0;font-size:var(--fg-fs-xs);color:var(--fg-muted);">
-          <span>${escapeHtml(t("v3QualityFirstPass"))}: <strong class="mono" style="color:var(--fg-text);">${escapeHtml(firstPassLabel)}</strong></span>
-          <span>${escapeHtml(t("v3QualityReviews"))}: <strong class="mono" style="color:var(--fg-text);">${qs?.total_reviews ?? 0}</strong></span>
-          <span>${escapeHtml(t("v3QualityWaveCalls"))}: <strong class="mono" style="color:var(--fg-text);">${qs?.wave_calls ?? 0}</strong></span>
-          <span>${escapeHtml(t("v3QualityTopBlockers"))}: <strong class="mono" style="color:var(--fg-text);">${escapeHtml(topBlockersLabel)}</strong></span>
+        ${cockpitHtml}
+      </section>
+
+      <section class="fg-shell section">
+        <div class="section-head">
+          <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("orchRightQuotaTitle"))}</h2></span>
+          <div class="controls">
+            ${accLabel ? `<span class="pill pill-official">${escapeHtml(accLabel)}</span>` : ""}
+            <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
+          </div>
         </div>
-        ${profilesListHtml}
         ${
-          customProfileEditorOpen
-            ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px;">
-                <textarea id="d-custom-profile-json" class="orch-input mono" rows="10" style="width:100%;height:auto;padding:8px;font-size:11px;">${escapeHtml(customProfileJsonDraft)}</textarea>
-                <div style="display:flex;gap:8px;justify-content:flex-end;">
-                  <button type="button" class="btn btn-primary" id="d-save-custom-profile">${escapeHtml(t("v3SaveProfileBtn"))}</button>
+          quotaData?.available
+            ? renderQuotaWindowsGrid(quotaData)
+            : `<p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>`
+        }
+        ${
+          quotaData?.quota_guard?.paused
+            ? (() => {
+                const g = quotaData.quota_guard;
+                const disp = g.disposition;
+                const waitingRotation = Boolean(g.can_rotate || disp?.action_required === "wait_rotation");
+                const askUser = disp?.action_required === "ask_user_choice";
+                const bannerText = waitingRotation
+                  ? t("sbQuotaGuardRotateReady", { pct: g.threshold_percent ?? 5, next: g.next_available_account || "standby" })
+                  : askUser
+                    ? t("sbQuotaGuardAskUserBanner", {
+                        rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
+                        pct: g.threshold_percent ?? 5,
+                        reset: g.resets_at_iso || String(g.resets_at || "—"),
+                      })
+                    : t("sbQuotaGuardPausedBanner", {
+                        rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
+                        pct: g.threshold_percent ?? 5,
+                        reset: g.resets_at_iso || String(g.resets_at || "—"),
+                      });
+                return `<div class="guard-banner is-paused" role="status">${escapeHtml(bannerText)}</div>`;
+              })()
+            : ""
+        }
+        <div class="orch-credit-row">
+          <div class="controls">
+            <span class="pill ${credits > 0 ? "pill-run" : "pill-info"} mono tabular">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+            ${(() => {
+              const exp = formatResetCreditExpiry(quotaData?.reset_credits);
+              return exp
+                ? `<span class="pill ${exp.dashTone} mono tabular" title="${escapeHtml(exp.fullTitle)}">${escapeHtml(exp.label)}</span>`
+                : "";
+            })()}
+            <span class="pill pill-info mono tabular">≤ ${guardPct}%</span>
+          </div>
+          <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
+            <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
+          </button>
+        </div>
+        ${
+          (quotaData?.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown").length >= 2
+            ? `<div class="orch-field">
+                <label for="d-credit-select">${escapeHtml(t("sbCreditSelectCard"))}</label>
+                <select id="d-credit-select" class="orch-select fg-select-styled">
+                  <option value="" ${!selectedCreditId ? "selected" : ""}>${escapeHtml(t("sbCreditAutoSelect"))}</option>
+                  ${(quotaData?.reset_credits || [])
+                    .filter((c) => c.status === "available" || c.status === "unknown")
+                    .map((c, idx) => {
+                      const base = c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`;
+                      const exp =
+                        typeof c.expires_at === "number" && Number.isFinite(c.expires_at) && c.expires_at > 0
+                          ? ` · ${t("quotaCreditExpiresShort", { at: formatCompactMonthDayTime(c.expires_at) })}`
+                          : "";
+                      return `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(base + exp)}</option>`;
+                    })
+                    .join("")}
+                </select>
+              </div>`
+            : ""
+        }
+        ${
+          quotaData?.reset_eligible_hint === false
+            ? `<div class="credit-hint-box">${escapeHtml(t("sbCreditNotExhaustedHint"))}</div>`
+            : ""
+        }
+        ${
+          pendingRedeemKey && !redeemingCredit
+            ? `<div class="credit-hint-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                <span>${escapeHtml(t("sbCreditRetryPendingHint"))}</span>
+                <button type="button" class="btn btn-subtle" id="d-clear-pending-redeem">${escapeHtml(t("sbCreditClearPending"))}</button>
+              </div>`
+            : ""
+        }
+        ${lastRedeemError ? `<div class="credit-error-box">${escapeHtml(lastRedeemError)}</div>` : ""}
+        ${
+          confirmResetOpen
+            ? `<div class="orch-confirm">
+                <span>${escapeHtml(t("sbUseResetConfirm"))}</span>
+                <div class="controls">
+                  <button type="button" class="btn btn-danger" id="d-confirm-redeem" ${redeemingCredit ? "disabled" : ""}>${escapeHtml(t("sbConfirmYes"))}</button>
+                  <button type="button" class="btn btn-subtle" id="d-cancel-redeem">${escapeHtml(t("sbConfirmNo"))}</button>
                 </div>
               </div>`
             : ""
         }
-      </div>`;
-
-  const strategyAndModelHtml = `
-      <div class="orch-confirm" style="flex-direction:column;align-items:flex-start;gap:4px;margin:2px 0 6px;">
-        <div style="display:flex;align-items:center;gap:6px;font-weight:var(--fg-w-semibold);font-size:var(--fg-fs-sm);color:var(--fg-text);">
-          <span>${escapeHtml(t("trackPolicyTitle"))}</span>
-          <span class="pill mono" style="font-size:var(--fg-fs-xs);padding:0 6px;">${escapeHtml(policyVer)}</span>
-        </div>
-        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-text);">${escapeHtml(trackGateText)}</div>
-        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackSimpleRule", { files: maxFiles, lines: maxLines }))}</div>
-        <div style="font-size:var(--fg-fs-sm);line-height:var(--fg-lh-base);color:var(--fg-muted);">${escapeHtml(t("trackComplexRule", { nextFiles: maxFiles + 1, lines: maxLines }))}</div>
-      </div>
-      <div class="orch-setting-block ${modelBlockDirty ? "is-dirty" : ""}">
-        <div class="orch-toggle-head">
-          <div class="orch-subhead">${escapeHtml(t("sbModelControlTitle"))}</div>
-          ${modelBlockDirty ? pendingTagHtml : ""}
-        </div>
-        <div class="orch-seg">
-          <button type="button" class="orch-seg-btn ${!isManual ? "is-active" : ""}" data-orch-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span></button>
-          <button type="button" class="orch-seg-btn ${isManual ? "is-active" : ""}" data-orch-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span></button>
-        </div>
-        ${modelFields}
-      </div>
-      ${profilesAndQualityHtml}`;
-
-  const globalStatusHtml = `<div class="orch-status-bar">
-    <span style="font-weight:600;color:var(--fg-subtle);">${escapeHtml(t("sbStatusGlobalPrefix"))}</span>
-    <span class="orch-chip ${savedEnabled ? "is-on" : "is-off"}"><span class="orch-chip-dot"></span>${escapeHtml(savedEnabled ? t("sbStatusSwitchOn") : t("sbStatusSwitchOff"))}</span>
-    ${
-      savedEnabled
-        ? `<span class="orch-chip">${escapeHtml(t("sbStatusStrategy", { strategy: savedStratLabel }))}</span>
-           <span class="orch-chip">${escapeHtml(savedReasoningLabel)}</span>
-           ${
-             savedExhaustedVal === "ask_user"
-               ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
-               : savedExhaustedVal === "wait_for_reset"
-                 ? `<span class="orch-chip">${escapeHtml(t("sbExhaustedWaitChip"))}</span>`
-                 : ""
-           }`
-        : ""
-    }
-  </div>`;
-
-  host.innerHTML = `<div class="orch-grid">
-    <section class="fg-shell section">
-      <div class="section-head" style="flex-wrap:wrap;gap:8px;">
-        <span class="section-title">${ICONS.layers}<h2>${escapeHtml(t("sbMonitorGlobalTitle"))}</h2></span>
-        ${leftDirty ? `<span class="orch-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbMonitorGlobalHint"))}</p>
-      ${globalStatusHtml}
-      ${toggleGridHtml}
-      ${strategyAndModelHtml}
-      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;align-items:center;">
-        ${leftDirty ? `<span class="orch-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</span>` : ""}
-        ${leftDirty ? `<button type="button" class="btn btn-subtle" id="d-reset-model-prefs">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
-        <button type="button" class="btn btn-primary" id="d-save-model-prefs" ${prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSaveGlobalPolicy"))}</button>
-      </div>
-    </section>
-
-    <section class="fg-shell section">
-      <div class="section-head">
-        <span class="section-title">${ICONS.gauge}<h2>${escapeHtml(t("sbQuotaDrawerTitle"))}</h2></span>
-        <div class="controls">
-          ${(() => {
-            pendingRedeemKey = loadPendingRedeemKey();
-            const activeAcc = accountPoolData?.accounts?.find((a) => a.is_active) || accountPoolData?.accounts?.[0] || null;
-            const accLabel = (activeAcc?.id === "default" && activeAcc?.email) || activeAcc?.email || activeAcc?.label || accountPoolData?.active_account_label || "";
-            return accLabel ? `<span class="pill pill-official">${escapeHtml(t("sbQuotaActiveAccount", { label: accLabel }))}</span>` : "";
-          })()}
-          ${rightDirty ? `<span class="orch-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
-          <button type="button" class="btn btn-subtle" id="refresh-quota">${ICONS.refresh}<span>${escapeHtml(t("quotaRefresh"))}</span></button>
-        </div>
-      </div>
-      ${
-        quotaData?.available
-          ? `<div class="quota-grid">${renderQuotaWindow(formatQuotaWindowTitle(quotaData.primary?.window_minutes, t("quota5h")), quotaData.primary, false)}${renderQuotaWindow(formatQuotaWindowTitle(quotaData.secondary?.window_minutes, t("quotaWeekly")), quotaData.secondary, true)}</div>`
-          : `<p class="notice">${escapeHtml(t("quotaUnavailable"))}</p>`
-      }
-      ${
-        quotaData?.quota_guard?.paused
-          ? (() => {
-              const g = quotaData.quota_guard;
-              const disp = g.disposition;
-              const waitingRotation = Boolean(g.can_rotate || disp?.action_required === "wait_rotation");
-              const askUser = disp?.action_required === "ask_user_choice";
-              const bannerText = waitingRotation
-                ? t("sbQuotaGuardRotateReady", { pct: g.threshold_percent ?? 5, next: g.next_available_account || "standby" })
-                : askUser
-                  ? t("sbQuotaGuardAskUserBanner", {
-                      rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
-                      pct: g.threshold_percent ?? 5,
-                      reset: g.resets_at_iso || String(g.resets_at || "—"),
-                    })
-                  : t("sbQuotaGuardPausedBanner", {
-                      rem: formatQuotaPct(g.primary_remaining_percent ?? 0),
-                      pct: g.threshold_percent ?? 5,
-                      reset: g.resets_at_iso || String(g.resets_at || "—"),
-                    });
-              return `<div class="guard-banner is-paused" role="status">${escapeHtml(bannerText)}</div>`;
-            })()
-          : ""
-      }
-      <div class="orch-credit-row">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <span class="pill ${credits > 0 ? "pill-run" : ""} mono tabular" style="font-weight:var(--fg-w-semibold);">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
-        </div>
-        <button type="button" class="btn btn-subtle" id="d-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
-          <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
-        </button>
-      </div>
-      <p class="orch-desc">${escapeHtml(t("sbCreditScopeHint"))}</p>
-      ${
-        (quotaData?.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown").length >= 2
-          ? `<div class="orch-field">
-              <label for="d-credit-select">${escapeHtml(t("sbCreditSelectCard"))}</label>
-              <select id="d-credit-select" class="orch-select">
-                <option value="" ${!selectedCreditId ? "selected" : ""}>${escapeHtml(t("sbCreditAutoSelect"))}</option>
-                ${(quotaData?.reset_credits || [])
-                  .filter((c) => c.status === "available" || c.status === "unknown")
-                  .map((c, idx) => `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`)}</option>`)
-                  .join("")}
-              </select>
-            </div>`
-          : ""
-      }
-      ${
-        quotaData?.reset_eligible_hint === false
-          ? `<div class="credit-hint-box">${escapeHtml(t("sbCreditNotExhaustedHint"))}</div>`
-          : ""
-      }
-      ${
-        pendingRedeemKey && !redeemingCredit
-          ? `<div class="credit-hint-box" style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
-              <span>${escapeHtml(t("sbCreditRetryPendingHint"))}</span>
-              <button type="button" class="btn btn-subtle" id="d-clear-pending-redeem" style="height:24px;padding:0 8px;font-size:var(--fg-fs-xs);flex:none;">${escapeHtml(t("sbCreditClearPending"))}</button>
-            </div>`
-          : ""
-      }
-      ${lastRedeemError ? `<div class="credit-error-box">${escapeHtml(lastRedeemError)}</div>` : ""}
-      ${
-        confirmResetOpen
-          ? `<div class="orch-confirm">
-              <span>${escapeHtml(t("sbUseResetConfirm"))}</span>
-              <div class="controls">
-                <button type="button" class="btn btn-danger" id="d-confirm-redeem" ${redeemingCredit ? "disabled" : ""}>${escapeHtml(t("sbConfirmYes"))}</button>
-                <button type="button" class="btn btn-subtle" id="d-cancel-redeem">${escapeHtml(t("sbConfirmNo"))}</button>
-              </div>
-            </div>`
-          : ""
-      }
-      <div class="orch-setting-block">
-        <div class="orch-toggle-head">
-          <div class="orch-subhead">${escapeHtml(t("sbQuotaGuardTitle"))}</div>
-          <span class="pill mono tabular">≤ ${guardPct}%</span>
-        </div>
-        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardDesc", { pct: guardPct }))}</p>
-        <p class="orch-desc">${escapeHtml(t("sbQuotaGuardThresholdLabel"))}</p>
-      </div>
-      <section class="agy-auto-card ${creditDirty ? "is-dirty" : ""}">
-        <div class="agy-auto-head">
-          <div class="agy-auto-head-left">
-            <span class="agy-auto-title">${escapeHtml(t("sbAutoCreditTitle"))}</span>
-            <span class="agy-pill ${pol.allow_model_auto_use ? "is-ok" : ""}">${escapeHtml(pol.allow_model_auto_use ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
-            ${creditDirty ? pendingTagHtml : ""}
+        ${rightElasticityHtml}
+        <div class="cockpit-accordions">
+          ${rightExhaustedAccordionHtml}
+          <section class="fg-accordion ${dAutoCreditDetailsOpen ? "is-open" : ""} ${rightDirty ? "is-dirty" : ""}">
+          <div class="fg-acc-head">
+            <div class="fg-acc-head-left">
+              <span class="fg-acc-title">${escapeHtml(t("sbAutoCreditTitle"))}</span>
+              <span class="pill ${pol.allow_model_auto_use ? "pill-ok" : ""}">${escapeHtml(pol.allow_model_auto_use ? t("codexWarmupOn") : t("codexWarmupOff"))}</span>
+            </div>
+            <div class="fg-acc-head-right">
+              <button type="button" class="agy-adv-btn ${dAutoCreditDetailsOpen ? "is-open" : ""}" data-d-auto-credit-details aria-expanded="${dAutoCreditDetailsOpen}">
+                <span>${escapeHtml(dAutoCreditDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+                <span aria-hidden="true">${dAutoCreditDetailsOpen ? "▴" : "▾"}</span>
+              </button>
+              <button type="button" class="agy-switch" role="switch" aria-checked="${pol.allow_model_auto_use}" aria-label="${escapeHtml(t("sbAutoCreditEnable"))}" data-d-auto-credit-toggle>
+                <span class="agy-switch-thumb"></span>
+              </button>
+            </div>
           </div>
-          <div class="agy-auto-head-right">
-            <button type="button" class="agy-adv-btn ${dAutoCreditDetailsOpen ? "is-open" : ""}" data-d-auto-credit-details aria-expanded="${dAutoCreditDetailsOpen}">
-              <span>${escapeHtml(dAutoCreditDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
-              <span aria-hidden="true">${dAutoCreditDetailsOpen ? "▴" : "▾"}</span>
-            </button>
-            <button type="button" class="agy-switch" role="switch" aria-checked="${pol.allow_model_auto_use}" aria-label="${escapeHtml(t("sbAutoCreditEnable"))}" data-d-auto-credit-toggle>
-              <span class="agy-switch-thumb"></span>
-            </button>
+          ${
+            dAutoCreditDetailsOpen
+              ? `<div class="fg-acc-body">
+                  <p class="cockpit-micro-desc">${escapeHtml(t("sbAutoCreditEnable"))}</p>
+                  ${
+                    pol.allow_model_auto_use
+                      ? `<div class="cockpit-inline-num">
+                          <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
+                          <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
+                        </div>
+                        <p class="cockpit-micro-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
+                        ${renderResetScenarioBuilder(pol.scenarios, "d")}`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+        </section>
+        <section class="fg-accordion ${dTiboDetailsOpen ? "is-open" : ""}">
+          <div class="fg-acc-head">
+            <div class="fg-acc-head-left">
+              <span class="fg-acc-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></span>
+              ${draftPrefs.tibo_monitor_enabled !== false ? `${renderTiboSaysBadge(tiboData)}${renderTiboLastResetBadge(tiboData)}` : `<span class="pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
+            </div>
+            <div class="fg-acc-head-right">
+              <button type="button" class="agy-adv-btn ${dTiboDetailsOpen ? "is-open" : ""}" data-d-tibo-details aria-expanded="${dTiboDetailsOpen}">
+                <span>${escapeHtml(dTiboDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+                <span aria-hidden="true">${dTiboDetailsOpen ? "▴" : "▾"}</span>
+              </button>
+              <button type="button" class="agy-switch" role="switch" aria-checked="${draftPrefs.tibo_monitor_enabled !== false}" aria-label="${escapeHtml(t("tiboMonitorEnable"))}" data-d-tibo-toggle>
+                <span class="agy-switch-thumb"></span>
+              </button>
+            </div>
           </div>
+          ${
+            dTiboDetailsOpen
+              ? `<div class="fg-acc-body">
+                  ${
+                    draftPrefs.tibo_monitor_enabled !== false
+                      ? `${renderTiboInsightsCard(tiboData)}
+                        ${
+                          tiboData?.checked_at
+                            ? `<p class="cockpit-micro-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
+                                tiboData.active_plan && !tiboData.active_plan.dismissed
+                                  ? t("tiboAlertTag")
+                                  : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
+                                    ? t("tiboInferredAlertTag")
+                                    : tiboData.unconfirmed_plan
+                                      ? t("tiboUnconfirmedNotice")
+                                      : tiboData.ok
+                                        ? tiboData.scanned_recent_count
+                                          ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
+                                          : t("tiboNoAlert")
+                                        : t("tiboFetchFailed")
+                              )}</p>`
+                            : ""
+                        }
+                        <div class="controls">
+                          <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
+                          <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
+                        </div>`
+                      : `<p class="cockpit-micro-desc">${escapeHtml(t("tiboMonitorEnable"))}</p>`
+                  }
+                </div>`
+              : ""
+          }
+        </section>
         </div>
-        ${
-          dAutoCreditDetailsOpen
-            ? `<div class="agy-adv-panel">
-                <div class="agy-toggle-desc">${escapeHtml(t("sbAutoCreditEnable"))}</div>
-                ${
-                  pol.allow_model_auto_use
-                    ? `<div class="orch-field orch-field-inline">
-                        <label for="d-cond-reserve">${escapeHtml(t("sbCondReserve"))}</label>
-                        <input id="d-cond-reserve" class="orch-input mono tabular" type="number" min="0" max="20" step="1" value="${pol.min_reset_credits_reserve}" />
-                      </div>
-                      <p class="orch-desc">${escapeHtml(t("sbAutoCreditOrHint"))}</p>
-                      ${renderResetScenarioBuilder(pol.scenarios, "d")}`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
       </section>
-      <section class="agy-auto-card ${tiboDirty ? "is-dirty" : ""}">
-        <div class="agy-auto-head">
-          <div class="agy-auto-head-left">
-            <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></span>
-            ${draftPrefs.tibo_monitor_enabled !== false ? renderTiboSaysBadge(tiboData) : `<span class="agy-pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
-            ${tiboDirty ? pendingTagHtml : ""}
-          </div>
-          <div class="agy-auto-head-right">
-            <button type="button" class="agy-adv-btn ${dTiboDetailsOpen ? "is-open" : ""}" data-d-tibo-details aria-expanded="${dTiboDetailsOpen}">
-              <span>${escapeHtml(dTiboDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
-              <span aria-hidden="true">${dTiboDetailsOpen ? "▴" : "▾"}</span>
-            </button>
-            <button type="button" class="agy-switch" role="switch" aria-checked="${draftPrefs.tibo_monitor_enabled !== false}" aria-label="${escapeHtml(t("tiboMonitorEnable"))}" data-d-tibo-toggle>
-              <span class="agy-switch-thumb"></span>
-            </button>
-          </div>
-        </div>
-        ${
-          dTiboDetailsOpen
-            ? `<div class="agy-adv-panel">
-                <div class="agy-toggle-desc">${escapeHtml(t("tiboMonitorEnable"))}</div>
-                ${
-                  draftPrefs.tibo_monitor_enabled !== false
-                    ? `${renderTiboInsightsCard(tiboData)}
-                      ${
-                        tiboData?.checked_at
-                          ? `<p class="orch-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
-                              tiboData.active_plan && !tiboData.active_plan.dismissed
-                                ? t("tiboAlertTag")
-                                : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
-                                  ? t("tiboInferredAlertTag")
-                                  : tiboData.unconfirmed_plan
-                                    ? t("tiboUnconfirmedNotice")
-                                    : tiboData.ok
-                                      ? tiboData.scanned_recent_count
-                                        ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
-                                        : t("tiboNoAlert")
-                                      : t("tiboFetchFailed")
-                            )}</p>`
-                          : ""
-                      }
-                      <div class="controls" style="justify-content:flex-start;">
-                        <button type="button" class="btn btn-subtle" id="d-tibo-check-now" ${tiboChecking ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("tiboCheckNow"))}</span></button>
-                        <button type="button" class="btn btn-subtle" data-open-url="https://x.com/thsottiaux">${ICONS.externalLink}<span>${escapeHtml(t("tiboVisitProfile"))}</span></button>
-                      </div>`
-                    : ""
-                }
-              </div>`
-            : ""
-        }
-      </section>
-      <div class="orch-foot" style="gap:8px;flex-wrap:wrap;align-items:center;">
-        ${rightDirty ? `<span class="orch-unsaved-hint">${escapeHtml(t("orchUnsavedSaveHint"))}</span>` : ""}
-        ${rightDirty ? `<button type="button" class="btn btn-subtle" id="d-reset-credit-policy">${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
-        <button type="button" class="btn btn-primary" id="d-save-credit-policy" ${!prefsLoaded || prefsLoading || prefsLoadFailed ? "disabled" : ""}>${escapeHtml(t("sbSavePolicy"))}</button>
-      </div>
-    </section>
+    </div>
+    ${stickySaveHtml}
   </div>`;
 }
 
@@ -1966,6 +1518,15 @@ function renderHealthCard(compact: boolean): string {
     [t("healthProxy"), t("healthProxyNone"), false],
     [t("healthTelemetry"), t("healthTelemetryLocal"), false],
   ];
+  if (compact && h) {
+    if (h.configured_default_model) {
+      const modelMeta = h.model_count
+        ? `${h.configured_default_model} · ${t("healthModelsUnit", { n: h.model_count })}`
+        : h.configured_default_model;
+      rows.push([t("healthDefaultModel"), modelMeta, true]);
+    }
+    rows.push([t("healthPython"), `Python ${h.python_version || "—"} · v${h.server_version || "2.2.0"}`, true]);
+  }
   if (!compact && h) {
     rows.push(
       [t("healthBinary"), h.codex_exe || "—", true],
@@ -2001,6 +1562,14 @@ function renderHealthCard(compact: boolean): string {
           : ""
       }
       ${h?.errors?.length ? `<div class="error" style="margin-top:8px;">${escapeHtml(h.errors.join(" | "))}</div>` : ""}
+      ${
+        !compact
+          ? `<label class="orch-check" style="margin-top:10px;">
+              <input type="checkbox" id="d-slim-codex-runtime" ${prefsData.slim_codex_runtime !== false ? "checked" : ""}/>
+              <span>${escapeHtml(t("healthSlimRuntimeLabel"))}</span>
+            </label>`
+          : ""
+      }
     </div>`;
 }
 
@@ -2009,13 +1578,18 @@ function renderLive(calls: TelemetryRecord[]): string {
   return `<section class="fg-shell section">
     <h2>${escapeHtml(t("liveTitle"))}</h2>
     <div class="live-list">${calls
-      .map(
-        (call) => `
+      .map((call) => {
+        const callPhase = resolveOrbPhase(true, call.status, call.steps, call.current_stage);
+        const callTone = phaseColor(callPhase);
+        const promptDisp = formatDisplayPrompt(call);
+        return `
       <article class="call">
         <div class="call-head">
           <div class="controls">
             <span class="pill pill-run"><span class="dot dot-pulse"></span>${escapeHtml(formatPublicToolName(call.tool))}</span>
+            ${renderTaskRoleChip(call)}
             ${renderModelBadge(call.model)}${renderEffortPips(call.reasoning_effort)}
+            ${renderCompactPlanBadge(call)}
           </div>
           <div class="controls mono tabular call-meta">
             <span>${escapeHtml(shortCwd(call.cwd))}</span>
@@ -2027,10 +1601,11 @@ function renderLive(calls: TelemetryRecord[]): string {
             }
           </div>
         </div>
-        ${call.prompt_preview ? `<p>${escapeHtml(call.prompt_preview)}</p>` : ""}
-        ${call.steps?.length ? renderStepsStrip(call.steps, 5) : call.progress_note ? `<p class="muted">${escapeHtml(call.progress_note)}</p>` : ""}
-      </article>`,
-      )
+        ${promptDisp.text ? `<p title="${escapeHtml(promptDisp.tooltip)}">${escapeHtml(promptDisp.text)}</p>` : ""}
+        ${renderCallProgressBlock(call, { isRunning: true, tone: callTone, planExpanded: false, compact: true, showTokensInline: true })}
+        ${call.steps?.length ? renderCallStepsBlock(call, { isRunning: true, tone: callTone, defaultVisible: 4, allowToggle: false }) : ""}
+      </article>`;
+      })
       .join("")}</div>
   </section>`;
 }
@@ -2154,7 +1729,11 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const scopedHistory = overviewSessionFilter
     ? historyEntries.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
     : historyEntries;
-  const primary = scopedActive[0];
+  const primary =
+    (stickyOverviewPrimaryCallId
+      ? scopedActive.find((c) => c.call_id === stickyOverviewPrimaryCallId)
+      : undefined) || scopedActive[0];
+  stickyOverviewPrimaryCallId = primary?.call_id || null;
   const rawLastHistory = scopedHistory[0];
   const lastHistory =
     rawLastHistory &&
@@ -2165,6 +1744,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     Boolean(primary),
     primary ? primary.status : lastHistory?.status,
     primary ? primary.steps : lastHistory?.steps,
+    primary ? primary.current_stage : lastHistory?.current_stage,
   );
   const tone = phaseColor(phase);
   activeOrbPhase = phase;
@@ -2206,7 +1786,7 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const todayStr = stats.daily_7d?.[stats.daily_7d.length - 1]?.date || localToday;
   const scopedToday = [...scopedActive, ...scopedHistory].filter((r) => r.date === todayStr).length;
   const scopedTokens = [...scopedActive, ...scopedHistory].reduce(
-    (sum, r) => sum + (r.token_usage?.total_tokens || 0),
+    (sum, r) => sum + (r.token_usage_scope === "thread" ? 0 : (r.token_usage?.total_tokens || 0)),
     0,
   );
   const scopedCompleted = scopedHistory.filter((r) => r.status === "completed").length;
@@ -2214,14 +1794,17 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
 
   const primaryJobId = primary?.job_id || "";
   const primaryCancelling = Boolean(primaryJobId && cancellingJobIds.has(primaryJobId));
+  const primaryPlanExpanded = primary ? expandedPlanCallIds.has(primary.call_id) : false;
+  const primaryStepsExpanded = primary ? expandedStepsCallIds.has(primary.call_id) : false;
   const heroSig = JSON.stringify([
     overviewSessionFilter,
     phase,
     primary?.call_id || lastHistory?.call_id || "none",
     primaryJobId,
     primaryCancelling,
-    primary?.steps?.length || 0,
-    primary?.steps?.[primary.steps.length - 1]?.label || "",
+    computeProgressSignature(primary || lastHistory),
+    primaryPlanExpanded,
+    primaryStepsExpanded,
     overviewSessionFilter ? scopedTotal : stats.total_calls,
     overviewSessionFilter ? scopedToday : stats.today_calls,
     overviewSessionFilter ? scopedTokens : stats.avg_duration_ms,
@@ -2262,46 +1845,54 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
       : 100;
   const hasAnyCalls = overviewSessionFilter ? scopedHistory.length > 0 : stats.total_calls > 0;
   if (primary) {
-    const stepCount = primary.steps?.length || 0;
     const elapsed = formatDuration(primary.elapsed_ms);
     if (titleEl) {
       titleEl.innerHTML = `<span data-orb-clock="${escapeHtml(primary.call_id)}">${escapeHtml(phaseTitle(phase, elapsed))}</span>`;
     }
-    const pct = Math.min(92, 16 + stepCount * 14);
-    if (pctEl) pctEl.textContent = `${primary.model || "codex"} · ${pct}%`;
-    if (subEl) subEl.textContent = primary.prompt_preview || primary.progress_note || shortCwd(primary.cwd);
+    const planTotal = typeof primary.plan_total === "number" ? primary.plan_total : (primary.plan?.length || 0);
+    const planDone = typeof primary.plan_done === "number" ? primary.plan_done : 0;
+    const actionCount = resolveHonestActionCount(primary);
+    if (pctEl) {
+      const rightSummary =
+        planTotal > 0
+          ? `${planDone}/${planTotal} · ${Math.round((100 * Math.min(planTotal, planDone)) / planTotal)}%`
+          : actionCount > 0
+            ? t("sbStepsCount", { n: actionCount })
+            : "";
+      pctEl.textContent = [primary.model || "codex", rightSummary].filter(Boolean).join(" · ");
+    }
+    if (subEl) {
+      const promptDisp = formatDisplayPrompt(primary);
+      subEl.textContent = promptDisp.text || shortCwd(primary.cwd);
+      subEl.title = promptDisp.tooltip || primary.cwd || "";
+    }
 
     if (progEl) {
-      const tickCount = 14;
-      const doneTicks = Math.max(1, Math.round((pct / 100) * tickCount));
-      progEl.innerHTML = `<div class="dot-progress">
-        <div class="dot-pill shimmer-bar" style="width:${Math.max(18, Math.round(pct * 0.48))}%;background:${tone};opacity:0.94;"></div>
-        <div class="dot-ticks">${Array.from(
-          { length: tickCount },
-          (_, i) => `<span class="dot-tick" style="${i < doneTicks ? `background:${tone};opacity:0.7;` : ""}"></span>`,
-        ).join("")}</div>
-      </div>`;
+      progEl.innerHTML = renderCallProgressBlock(primary, {
+        isRunning: true,
+        tone,
+        planExpanded: primaryPlanExpanded,
+        showTokensInline: true,
+      });
     }
 
     if (stepsEl) {
-      const shown = (primary.steps || []).slice(-5);
-      stepsEl.innerHTML = shown.length
-        ? `<div class="orb-step-list">${shown
-            .map((step, i) => {
-              const active = i === shown.length - 1;
-              return `<div class="orb-step-item ${active ? "is-active" : ""}">
-                <span class="orb-step-icon ${active ? "is-pulse" : ""}" style="color:${active ? tone : "var(--fg-ok)"};">${active ? stepKindIcon(step.kind) : ICONS.check}</span>
-                <span class="orb-step-label" title="${escapeHtml(step.label)}">${escapeHtml(step.label)}</span>
-                <span class="mono subtle" style="font-size:var(--fg-fs-xs);">${escapeHtml(formatClockTime(step.ts))}</span>
-              </div>`;
-            })
-            .join("")}</div>`
-        : "";
+      stepsEl.innerHTML = renderCallStepsBlock(primary, {
+        isRunning: true,
+        tone,
+        defaultVisible: 5,
+        expanded: primaryStepsExpanded,
+        allowToggle: true,
+      });
     }
   } else {
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
     if (pctEl) pctEl.textContent = hasAnyCalls ? `${successRate}%` : "";
-    if (subEl) subEl.textContent = lastHistory?.prompt_preview || t("orbIdleSub");
+    if (subEl) {
+      const histDisp = lastHistory ? formatDisplayPrompt(lastHistory) : { text: "", tooltip: "" };
+      subEl.textContent = histDisp.text || t("orbIdleSub");
+      subEl.title = histDisp.tooltip || "";
+    }
     if (progEl) {
       const tickCount = 14;
       progEl.innerHTML = `<div class="dot-progress">
@@ -2354,10 +1945,15 @@ function renderOverview(): void {
 
   updateOrbHero(snapshot);
 
-  const extraCalls = active_calls.length > 1 ? active_calls.slice(1) : [];
+  const scopedForLive = overviewSessionFilter
+    ? active_calls.filter((c) => (c.session_key || "").trim() === overviewSessionFilter)
+    : active_calls;
+  const extraCalls = stickyOverviewPrimaryCallId
+    ? scopedForLive.filter((c) => c.call_id !== stickyOverviewPrimaryCallId)
+    : scopedForLive.slice(1);
   setHtmlIfChanged(
     "live-overview",
-    JSON.stringify(extraCalls.map((c) => [c.call_id, c.steps?.length || 0, cancellingJobIds.has(c.job_id || "")])),
+    JSON.stringify(extraCalls.map((c) => [c.call_id, computeProgressSignature(c), cancellingJobIds.has(c.job_id || "")])),
     renderLive(extraCalls),
   );
 
@@ -2410,6 +2006,12 @@ function renderOverview(): void {
     "overview-chart",
     JSON.stringify([chartMetric, stats.daily_7d]),
     renderChart(stats.daily_7d || []),
+  );
+
+  setHtmlIfChanged(
+    "overview-intel",
+    JSON.stringify([stats.quality_summary, stats.by_profile, snapshot.active_waves]),
+    renderOverviewIntelligenceCard(snapshot),
   );
 
   const maxCalls = Math.max(1, ...models.map((m) => m.calls));
@@ -2587,7 +2189,7 @@ function renderTimeline(): void {
     typeFilter,
     historyPage,
     historyPageSize,
-    pageItems.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id)]),
+    pageItems.map((r) => [r.call_id, r.status, expandedCallIds.has(r.call_id), expandedPlanCallIds.has(r.call_id)]),
   ]);
   setHtmlIfChanged(
     "history-list",
@@ -2613,13 +2215,18 @@ function renderTimeline(): void {
             : rec.error
               ? `<div class="error">${escapeHtml(rec.error)}</div>`
               : "";
+        const histPromptDisp = formatDisplayPrompt(rec);
+        const histTone = phaseColor(resolveOrbPhase(false, rec.status, rec.steps, rec.current_stage));
+        const histHasProgress = Boolean((rec.plan_total && rec.plan_total > 0) || rec.plan?.length || rec.activity_stats?.total_actions);
         return `
         <details class="hist-row" data-call-id="${escapeHtml(rec.call_id)}" ${open ? "open" : ""}>
           <summary>
             <div class="call-head">
               <div class="controls">
                 <span class="pill ${pillCls}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
+                ${renderPiEngineBadge(rec.engine)}
                 ${stateTag}
+                ${renderCompactPlanBadge(rec)}
                 ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
                 ${renderModelBadge(rec.model)}
                 ${renderEffortPips(rec.reasoning_effort)}
@@ -2627,13 +2234,15 @@ function renderTimeline(): void {
               <div class="controls mono tabular call-meta">
                 <span>${escapeHtml(formatClockTime(rec.timestamp))}</span>
                 <span>${formatDuration(rec.duration_ms)}</span>
-                ${rec.token_usage ? `<span>${formatTokens(rec.token_usage.total_tokens)}</span>` : ""}
+                ${rec.token_usage ? `<span>${escapeHtml(formatTokensWithScope(rec.token_usage, rec.token_usage_scope) || formatTokens(rec.token_usage.total_tokens))}</span>` : ""}
               </div>
             </div>
-            ${rec.prompt_preview ? `<p class="muted hist-preview">${escapeHtml(rec.prompt_preview)}</p>` : ""}
+            ${histPromptDisp.text ? `<p class="muted hist-preview" title="${escapeHtml(histPromptDisp.tooltip)}">${escapeHtml(histPromptDisp.text)}</p>` : ""}
           </summary>
           <div class="hist-body">
-            ${rec.changed_files?.length ? renderFileChips(rec.changed_files) : ""}
+            ${histHasProgress ? renderCallProgressBlock(rec, { isRunning: false, tone: histTone, planExpanded: expandedPlanCallIds.has(rec.call_id) }) : ""}
+            ${rec.steps?.length ? renderCallStepsBlock(rec, { isRunning: false, tone: histTone, defaultVisible: 10, expanded: true, allowToggle: false }) : ""}
+            ${rec.changed_files?.length ? renderFileChips(rec.changed_files, rec.changed_files_total) : ""}
             ${rec.summary_preview ? renderLightMarkdown(rec.summary_preview) : ""}
             ${rec.diff_stat ? renderColorizedDiff(rec.diff_stat) : ""}
             ${statusDetailHtml}
@@ -2752,7 +2361,7 @@ function renderSystem(): void {
     checkBtn.disabled = checkingUpdate || applyingUpdate;
     checkBtn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(checkingUpdate ? t("updChecking") : t("updCheckBtn"))}</span>`;
   }
-  setHtmlIfChanged("system-health", JSON.stringify(healthData), renderHealthCard(false));
+  setHtmlIfChanged("system-health", JSON.stringify({ h: healthData, slim: prefsData.slim_codex_runtime !== false }), renderHealthCard(false));
 
   setHtmlIfChanged(
     "local-models",
@@ -2841,7 +2450,9 @@ function renderSystem(): void {
 
 function renderAllData(): void {
   renderOverview();
-  if (activeTab === "accounts") renderDashboardCodexAccounts();
+  if (activeTab === "accounts") {
+    renderDashboardCodexAccounts();
+  }
   if (activeTab === "orchestration") renderOrchestration();
   renderTimeline();
   renderSystem();
@@ -2852,13 +2463,25 @@ function setError(message: string): void {
   if (el) el.textContent = message;
 }
 
-async function fetchTelemetry(): Promise<void> {
+async function fetchTelemetry(force = false): Promise<void> {
   try {
     const prevActiveCount = snapshot?.active_calls?.length ?? 0;
-    const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: { limit: 120 } });
+    const args: Record<string, unknown> = { limit: 120 };
+    if (!force && lastTelemetryRevision && snapshot) {
+      args.revision = lastTelemetryRevision;
+    }
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: args });
     const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
     if (rawData) {
+      if (rawData.unchanged === true) {
+        if (typeof rawData.revision === "string" && rawData.revision) {
+          lastTelemetryRevision = rawData.revision;
+        }
+        setError("");
+        return;
+      }
       const data = normalizeTelemetrySnapshot(rawData);
+      lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
       snapshot = data;
       setError("");
       renderOverview();
@@ -2880,7 +2503,7 @@ async function fetchHealth(): Promise<void> {
     if (data) {
       healthData = data;
       setHtmlIfChanged("overview-health", JSON.stringify(healthData), renderHealthCard(true));
-      setHtmlIfChanged("system-health", JSON.stringify(healthData), renderHealthCard(false));
+      setHtmlIfChanged("system-health", JSON.stringify({ h: healthData, slim: prefsData.slim_codex_runtime !== false }), renderHealthCard(false));
     }
   } catch {
     // Health endpoint is best-effort.
@@ -3085,8 +2708,18 @@ root.addEventListener("click", async (event) => {
   }
   if (button.hasAttribute("data-d-auto-credit-toggle")) {
     syncOrchDraftFromDom();
-    draftPrefs.reset_credit_policy.allow_model_auto_use = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    const nextAllow = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    draftPrefs.reset_credit_policy.allow_model_auto_use = nextAllow;
     renderOrchestration();
+    void saveDashboardPrefs(
+      {
+        reset_credit_policy: {
+          ...draftPrefs.reset_credit_policy,
+          allow_model_auto_use: nextAllow,
+        },
+      },
+      { accountOnly: true, toastOnSuccess: t("intelInstantSaved") },
+    );
     return;
   }
   if (button.hasAttribute("data-d-tibo-details")) {
@@ -3097,8 +2730,158 @@ root.addEventListener("click", async (event) => {
   }
   if (button.hasAttribute("data-d-tibo-toggle")) {
     syncOrchDraftFromDom();
-    draftPrefs.tibo_monitor_enabled = !(draftPrefs.tibo_monitor_enabled !== false);
+    const nextTibo = !(draftPrefs.tibo_monitor_enabled !== false);
+    draftPrefs.tibo_monitor_enabled = nextTibo;
     renderOrchestration();
+    void saveDashboardPrefs(
+      { tibo_monitor_enabled: nextTibo },
+      { accountOnly: true, toastOnSuccess: t("intelInstantSaved") },
+    );
+    return;
+  }
+  if (button.dataset.accToggle) {
+    const k = button.dataset.accToggle as "model" | "exhausted" | "profiles" | "rules" | "pi";
+    syncOrchDraftFromDom();
+    if (k === "model" || k === "exhausted" || k === "profiles" || k === "rules" || k === "pi") {
+      dAccOpen[k] = !dAccOpen[k];
+      renderOrchestration();
+      if (k === "pi" && dAccOpen.pi && !piAgentData && !piAgentLoading) {
+        void fetchDashboardPiAgentStatus();
+      }
+      if (k === "rules" && dAccOpen.rules && !globalRulesData && !globalRulesLoading) {
+        void fetchDashboardGlobalRules();
+      }
+    }
+    return;
+  }
+  if (button.dataset.codexRuntimeAction === "open_accounts") {
+    activeTab = "accounts";
+    accountsSubTab = "codex";
+    renderShell();
+    renderDashboardCodexAccounts();
+    void fetchDashboardAccountPool();
+    return;
+  }
+  if (button.dataset.piAction) {
+    const act = button.dataset.piAction as "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed" | "refresh";
+    if (act === "refresh") {
+      void fetchDashboardPiAgentStatus();
+      void fetchDashboardGlobalRules();
+    } else {
+      void runDashboardPiAgentAction(act);
+    }
+    return;
+  }
+  if (button.dataset.globalRulesAction) {
+    const act = button.dataset.globalRulesAction as "apply" | "adopt_manual" | "remove" | "refresh";
+    if (act === "refresh") {
+      void fetchDashboardGlobalRules();
+    } else if (act === "apply" || act === "adopt_manual" || act === "remove") {
+      void runDashboardGlobalRulesAction(act);
+    }
+    return;
+  }
+  if (button.dataset.profOvReset) {
+    const pid = button.dataset.profOvReset.trim();
+    if (pid) {
+      const nextMap = { ...normalizeProfileModelOverrides(draftPrefs.profile_model_overrides) };
+      delete nextMap[pid];
+      draftPrefs.profile_model_overrides = nextMap;
+      const profObj = domainProfiles.find((p) => p.id === pid);
+      renderOrchestration();
+      void saveDashboardPrefs(
+        { profile_model_overrides: { [pid]: null } },
+        { toastOnSuccess: t("twoStageResetToast", { name: profileShortLabel(pid, profObj) }) },
+      );
+    }
+    return;
+  }
+  if (button.dataset.profTpl) {
+    const nextTpl = button.dataset.profTpl as ProfileCreatorTemplateStyle;
+    const nameEl = document.getElementById("d-prof-name") as HTMLInputElement | null;
+    const srcEl = document.getElementById("d-prof-source") as HTMLTextAreaElement | null;
+    const baseEl = document.getElementById("d-prof-base") as HTMLSelectElement | null;
+    if (nameEl) profileCreatorNameDraft = nameEl.value;
+    if (srcEl) profileCreatorSourceDraft = srcEl.value;
+    if (baseEl) profileCreatorBaseId = baseEl.value;
+    profileCreatorTemplate = nextTpl;
+    renderOrchestration();
+    return;
+  }
+  if (button.dataset.profOpenCreator === "dashboard") {
+    syncOrchDraftFromDom();
+    const nameEl = document.getElementById("d-prof-name") as HTMLInputElement | null;
+    const srcEl = document.getElementById("d-prof-source") as HTMLTextAreaElement | null;
+    const baseEl = document.getElementById("d-prof-base") as HTMLSelectElement | null;
+    if (nameEl) profileCreatorNameDraft = nameEl.value;
+    if (srcEl) profileCreatorSourceDraft = srcEl.value;
+    if (baseEl) profileCreatorBaseId = baseEl.value;
+    profileCreatorOpen = !profileCreatorOpen;
+    if (profileCreatorOpen && !profileCreatorBaseId) {
+      profileCreatorBaseId = domainProfiles[0]?.id || "software_engineering";
+    }
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-prof-close") {
+    profileCreatorOpen = false;
+    renderOrchestration();
+    return;
+  }
+  if (button.id === "d-prof-copy") {
+    const nameVal = ((document.getElementById("d-prof-name") as HTMLInputElement | null)?.value || "").trim();
+    const srcVal = ((document.getElementById("d-prof-source") as HTMLTextAreaElement | null)?.value || "").trim();
+    const baseEl = document.getElementById("d-prof-base") as HTMLSelectElement | null;
+    if (baseEl) profileCreatorBaseId = baseEl.value;
+    const effBase = profileCreatorTemplate === "template_edit" ? (profileCreatorBaseId || "software_engineering") : "";
+    profileCreatorNameDraft = nameVal;
+    profileCreatorSourceDraft = srcVal;
+    const promptText = buildProfileCreatorPrompt(nameVal, srcVal, profileCreatorTemplate, effBase);
+    await copyWithFeedback(promptText, "/codex-profile");
+    showToast(t("profCopiedToast"));
+    return;
+  }
+  if (button.id === "d-prof-launch") {
+    if (profileCreatorLaunching) return;
+    const nameVal = ((document.getElementById("d-prof-name") as HTMLInputElement | null)?.value || "").trim();
+    const srcVal = ((document.getElementById("d-prof-source") as HTMLTextAreaElement | null)?.value || "").trim();
+    const baseEl = document.getElementById("d-prof-base") as HTMLSelectElement | null;
+    if (baseEl) profileCreatorBaseId = baseEl.value;
+    const effBase = profileCreatorTemplate === "template_edit" ? (profileCreatorBaseId || "software_engineering") : "";
+    profileCreatorNameDraft = nameVal;
+    profileCreatorSourceDraft = srcVal;
+    profileCreatorLaunching = true;
+    renderOrchestration();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.APP_LAUNCH_SKILL,
+        arguments: {
+          name: nameVal || undefined,
+          source_text: srcVal || undefined,
+          template_mode: profileCreatorTemplate,
+          base_profile_id: effBase || undefined,
+          skill_command: "/codex-profile",
+        },
+      });
+      const data = extractStructuredPayload<{ launched?: boolean; prompt?: string; conversation_id?: string | null }>(res);
+      if (!res?.isError && data?.launched) {
+        profileCreatorOpen = false;
+        profileCreatorNameDraft = "";
+        profileCreatorSourceDraft = "";
+        showToast(t("profLaunchedToast"));
+      } else {
+        const fallbackPrompt = data?.prompt || buildProfileCreatorPrompt(nameVal, srcVal, profileCreatorTemplate, effBase);
+        await copyWithFeedback(fallbackPrompt, "/codex-profile");
+        showToast(t("profFallbackCopyToast"));
+      }
+    } catch {
+      const fallbackPrompt = buildProfileCreatorPrompt(nameVal, srcVal, profileCreatorTemplate, effBase);
+      await copyWithFeedback(fallbackPrompt, "/codex-profile");
+      showToast(t("profFallbackCopyToast"));
+    } finally {
+      profileCreatorLaunching = false;
+      renderOrchestration();
+    }
     return;
   }
   if (button.dataset.codexAutoDetails === "d") {
@@ -3624,6 +3407,7 @@ root.addEventListener("click", async (event) => {
     accountsSubTab = "codex";
     renderShell();
     renderDashboardCodexAccounts();
+    void fetchDashboardGlobalRules();
     if (shouldAutoRefreshQuota(quotaData)) {
       void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
     } else {
@@ -3690,95 +3474,122 @@ root.addEventListener("click", async (event) => {
       if (!modelsData) void fetchSystem().then(() => renderOrchestration());
       void fetchPrefs();
       void fetchDomainProfiles();
+      void fetchDashboardPiAgentStatus();
       if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
     }
     return;
   }
-  if (button.id === "d-reset-model-prefs") {
-    draftPrefs.codex_enabled = prefsData.codex_enabled;
-    draftPrefs.sidebar_default_view = prefsData.sidebar_default_view;
-    draftPrefs.default_profile = prefsData.default_profile;
-    draftPrefs.execution_bias = prefsData.execution_bias;
-    draftPrefs.default_autonomy = prefsData.default_autonomy;
-    draftPrefs.quota_elasticity = structuredClone(prefsData.quota_elasticity);
-    draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
-    draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
-    draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
-    draftPrefs.mode = prefsData.mode;
-    draftPrefs.manual_model = prefsData.manual_model;
-    draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
-    draftPrefs.auto_primary_model = prefsData.auto_primary_model;
-    draftPrefs.auto_review_model = prefsData.auto_review_model;
-    draftPrefs.auto_effort_by_stage = structuredClone(prefsData.auto_effort_by_stage);
-    draftPrefs.block_high_cost_models = prefsData.block_high_cost_models;
-    draftPrefs.orchestration_note = prefsData.orchestration_note;
+  if (button.id === "d-discard-all-details" || button.id === "d-reset-model-prefs" || button.id === "d-reset-credit-policy") {
+    draftPrefs = structuredClone(prefsData);
     renderOrchestration();
     return;
   }
-  if (button.id === "d-reset-credit-policy") {
-    draftPrefs.quota_guard_5h_min_remaining_percent = prefsData.quota_guard_5h_min_remaining_percent;
-    draftPrefs.tibo_monitor_enabled = prefsData.tibo_monitor_enabled;
-    draftPrefs.reset_credit_policy = structuredClone(prefsData.reset_credit_policy);
-    renderOrchestration();
+  if (button.id === "d-save-all-details") {
+    if (!prefsLoaded || prefsLoading || prefsLoadFailed) return;
+    syncOrchDraftFromDom();
+    if (isOrchRightDirty()) {
+      const pol = draftPrefs.reset_credit_policy;
+      const reserve = Number(pol.min_reset_credits_reserve);
+      const scenarios = pol.scenarios.map((sc, idx) => ({
+        id: sc.id || `sc-${idx + 1}`,
+        name: (sc.name || "").trim(),
+        enabled: sc.enabled !== false,
+        priority: Math.max(1, Math.min(99, Math.round(Number(sc.priority ?? 1)) || 1)),
+        conditions: sc.conditions.map((c) => ({
+          metric: c.metric,
+          op: c.op,
+          value: Number(c.value),
+          priority: Math.max(1, Math.min(99, Math.round(Number(c.priority ?? 1)) || 1)),
+        })),
+      }));
+      const validScenarios =
+        scenarios.length > 0 &&
+        scenarios.every(
+          (sc) =>
+            sc.conditions.length > 0 &&
+            sc.conditions.every((c) => Number.isFinite(c.value) && c.value >= 0 && c.value <= 1000),
+        );
+      if (!validScenarios || !Number.isFinite(reserve) || reserve < 0 || reserve > 20) {
+        showToast(t("sbScenarioEmptyErr"), true);
+        return;
+      }
+      await saveDashboardPrefs(
+        {
+          reset_credit_policy: {
+            allow_model_auto_use: Boolean(pol.allow_model_auto_use),
+            min_reset_credits_reserve: Math.round(reserve),
+            scenarios,
+          },
+        },
+        { accountOnly: true },
+      );
+    }
     return;
   }
   if (button.dataset.orchEnabled !== undefined) {
     syncOrchDraftFromDom();
-    draftPrefs.codex_enabled = button.dataset.orchEnabled !== "false";
+    const nextEnabled = button.dataset.orchEnabled !== "false";
+    draftPrefs.codex_enabled = nextEnabled;
     renderOrchestration();
+    void saveDashboardPrefs(
+      { codex_enabled: nextEnabled },
+      { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
+    );
     return;
   }
-  if (button.dataset.orchBias) {
+  if (button.dataset.orchIntensity) {
     syncOrchDraftFromDom();
-    draftPrefs.execution_bias = normalizeExecutionBias(button.dataset.orchBias);
+    const nextInt = normalizeCollaborationIntensity(button.dataset.orchIntensity);
+    draftPrefs.collaboration_intensity = nextInt;
     renderOrchestration();
+    void saveDashboardPrefs({ collaboration_intensity: nextInt }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (button.dataset.orchEngine) {
+    syncOrchDraftFromDom();
+    const nextEngine = normalizeExecutionEngine(button.dataset.orchEngine);
+    if (nextEngine === "pi" && !piAgentData?.ready) {
+      dAccOpen.pi = true;
+      renderOrchestration();
+      if (!piAgentData && !piAgentLoading) void fetchDashboardPiAgentStatus();
+      showToast(t("piToastNotReady"));
+      return;
+    }
+    draftPrefs.execution_engine = nextEngine;
+    renderOrchestration();
+    void saveDashboardPrefs({ execution_engine: nextEngine }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.orchAutonomy) {
     syncOrchDraftFromDom();
-    draftPrefs.default_autonomy = normalizeAutonomyLevel(button.dataset.orchAutonomy);
+    const nextAutonomy = normalizeAutonomyLevel(button.dataset.orchAutonomy);
+    draftPrefs.default_autonomy = nextAutonomy;
     renderOrchestration();
+    void saveDashboardPrefs({ default_autonomy: nextAutonomy }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (button.hasAttribute("data-orch-elastic-toggle")) {
+    syncOrchDraftFromDom();
+    const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+    const nextEl = normalizeQuotaElasticity({ enabled: !cur.enabled, mode: cur.mode });
+    draftPrefs.quota_elasticity = nextEl;
+    renderOrchestration();
+    void saveDashboardPrefs({ quota_elasticity: nextEl }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.orchElastic) {
     syncOrchDraftFromDom();
     const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-    draftPrefs.quota_elasticity = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.orchElastic });
+    const nextEl = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.orchElastic });
+    draftPrefs.quota_elasticity = nextEl;
     renderOrchestration();
-    return;
-  }
-  if (button.id === "d-toggle-custom-profile") {
-    syncOrchDraftFromDom();
-    customProfileEditorOpen = !customProfileEditorOpen;
-    renderOrchestration();
-    return;
-  }
-  if (button.id === "d-save-custom-profile") {
-    syncOrchDraftFromDom();
-    try {
-      const parsed = JSON.parse(customProfileJsonDraft);
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.APP_PROFILES,
-        arguments: { action: "save", profile: parsed },
-      });
-      if (res?.isError) {
-        showToast(extractToolError(res) || t("sbSaveFailed"), true);
-      } else {
-        const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
-        if (Array.isArray(data?.profiles)) domainProfiles = data.profiles;
-        customProfileEditorOpen = false;
-        renderOrchestration();
-        showToast(t("sbSavedToast"));
-      }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : t("sbSaveFailed"), true);
-    }
+    void saveDashboardPrefs({ quota_elasticity: nextEl }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.deleteProfile) {
     const pid = button.dataset.deleteProfile;
     const res = await app.callServerTool({
-      name: MCP_TOOLS.APP_PROFILES,
+      name: MCP_TOOLS.PROFILES,
       arguments: { action: "delete", profile_id: pid },
     });
     if (res?.isError) {
@@ -3786,6 +3597,8 @@ root.addEventListener("click", async (event) => {
     } else {
       const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
       if (Array.isArray(data?.profiles)) domainProfiles = data.profiles;
+      if (draftPrefs.default_profile === pid) draftPrefs.default_profile = "auto";
+      if (inspectedProfileId === pid) inspectedProfileId = "software_engineering";
       renderOrchestration();
       showToast(t("updated"));
     }
@@ -3793,31 +3606,44 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.orchExhausted) {
     syncOrchDraftFromDom();
-    draftPrefs.quota_exhausted_behavior = normalizeExhaustedBehavior(button.dataset.orchExhausted);
+    const nextEx = normalizeExhaustedBehavior(button.dataset.orchExhausted);
+    draftPrefs.quota_exhausted_behavior = nextEx;
     renderOrchestration();
+    void saveDashboardPrefs({ quota_exhausted_behavior: nextEx }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
-  if (button.dataset.orchWrapup) {
-    syncOrchDraftFromDom();
-    draftPrefs.handback_wrapup_owner = normalizeWrapupOwner(button.dataset.orchWrapup);
-    renderOrchestration();
+  if (button.dataset.togglePlanExpand) {
+    const cid = button.dataset.togglePlanExpand;
+    if (expandedPlanCallIds.has(cid)) expandedPlanCallIds.delete(cid);
+    else expandedPlanCallIds.add(cid);
+    if (snapshot) {
+      updateOrbHero(snapshot);
+      if (activeTab === "timeline") renderTimeline();
+    }
+    return;
+  }
+  if (button.dataset.toggleStepsExpand) {
+    const cid = button.dataset.toggleStepsExpand;
+    if (expandedStepsCallIds.has(cid)) expandedStepsCallIds.delete(cid);
+    else expandedStepsCallIds.add(cid);
+    if (snapshot) {
+      updateOrbHero(snapshot);
+      if (activeTab === "timeline") renderTimeline();
+    }
     return;
   }
   if (button.dataset.orbSession !== undefined) {
     overviewSessionFilter = button.dataset.orbSession;
-    if (snapshot) updateOrbHero(snapshot);
+    stickyOverviewPrimaryCallId = null;
+    if (snapshot) renderOverview();
     return;
   }
   if (button.dataset.orchSidebarView) {
     syncOrchDraftFromDom();
-    draftPrefs.sidebar_default_view = button.dataset.orchSidebarView === "session" ? "session" : "all";
+    const nextView = button.dataset.orchSidebarView === "session" ? "session" : "all";
+    draftPrefs.sidebar_default_view = nextView;
     renderOrchestration();
-    return;
-  }
-  if (button.dataset.orchMode) {
-    syncOrchDraftFromDom();
-    draftPrefs.mode = button.dataset.orchMode === "manual" ? "manual" : "auto";
-    renderOrchestration();
+    void saveDashboardPrefs({ sidebar_default_view: nextView }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.id === "d-open-redeem") {
@@ -3843,108 +3669,6 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "d-confirm-redeem") {
     await redeemDashboardResetCredit();
-    return;
-  }
-  if (button.id === "d-save-credit-policy") {
-    if (!prefsLoaded || prefsLoading || prefsLoadFailed) return;
-    syncOrchDraftFromDom();
-    const pol = draftPrefs.reset_credit_policy;
-    const reserve = Number(pol.min_reset_credits_reserve);
-    const scenarios = pol.scenarios.map((sc, idx) => ({
-      id: sc.id || `sc-${idx + 1}`,
-      name: (sc.name || "").trim(),
-      enabled: sc.enabled !== false,
-      priority: Math.max(1, Math.min(99, Math.round(Number(sc.priority ?? 1)) || 1)),
-      conditions: sc.conditions.map((c) => ({
-        metric: c.metric,
-        op: c.op,
-        value: Number(c.value),
-        priority: Math.max(1, Math.min(99, Math.round(Number(c.priority ?? 1)) || 1)),
-      })),
-    }));
-    const validScenarios =
-      scenarios.length > 0 &&
-      scenarios.every(
-        (sc) =>
-          sc.conditions.length > 0 &&
-          sc.conditions.every((c) => Number.isFinite(c.value) && c.value >= 0 && c.value <= 1000),
-      );
-    if (!validScenarios || !Number.isFinite(reserve) || reserve < 0 || reserve > 20) {
-      showToast(t("sbScenarioEmptyErr"));
-      return;
-    }
-    await saveDashboardPrefs(
-      {
-        tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled !== false,
-        reset_credit_policy: {
-          allow_model_auto_use: Boolean(pol.allow_model_auto_use),
-          min_reset_credits_reserve: Math.round(reserve),
-          scenarios,
-        },
-      },
-      { accountOnly: true },
-    );
-    return;
-  }
-  if (button.id === "d-save-model-prefs") {
-    if (prefsLoading || prefsLoadFailed) return;
-    syncOrchDraftFromDom();
-    const sidebarView = draftPrefs.sidebar_default_view === "session" ? "session" : "all";
-    const enabledVal = draftPrefs.codex_enabled === true;
-    const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
-    const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
-    const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
-    const defaultProfile = normalizeDefaultProfile(draftPrefs.default_profile);
-    const executionBias = normalizeExecutionBias(draftPrefs.execution_bias);
-    const defaultAutonomy = normalizeAutonomyLevel(draftPrefs.default_autonomy);
-    const quotaElasticity = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-    if (draftPrefs.mode === "manual") {
-      const m = (document.getElementById("d-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
-      const e = (document.getElementById("d-manual-effort") as HTMLSelectElement | null)?.value || "medium";
-      await saveDashboardPrefs({
-        codex_enabled: enabledVal,
-        sidebar_default_view: sidebarView,
-        default_profile: defaultProfile,
-        execution_bias: executionBias,
-        default_autonomy: defaultAutonomy,
-        quota_elasticity: quotaElasticity,
-        quota_exhausted_behavior: exhaustedBehavior,
-        handback_wrapup_owner: wrapupOwner,
-        codex_wrapup_reserve_percent: wrapupReserve,
-        mode: "manual",
-        manual_model: m,
-        manual_reasoning_effort: e,
-      });
-    } else {
-      const primary = (document.getElementById("d-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
-      const review = (document.getElementById("d-auto-review") as HTMLSelectElement | null)?.value ?? "";
-      const plan = (document.getElementById("d-stage-plan") as HTMLSelectElement | null)?.value || "medium";
-      const execute = (document.getElementById("d-stage-execute") as HTMLSelectElement | null)?.value || "high";
-      const reviewEffort = (document.getElementById("d-stage-review") as HTMLSelectElement | null)?.value || "medium";
-      const bh = (document.getElementById("d-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
-      const nt = (document.getElementById("d-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
-      await saveDashboardPrefs({
-        codex_enabled: enabledVal,
-        sidebar_default_view: sidebarView,
-        default_profile: defaultProfile,
-        execution_bias: executionBias,
-        default_autonomy: defaultAutonomy,
-        quota_elasticity: quotaElasticity,
-        quota_exhausted_behavior: exhaustedBehavior,
-        handback_wrapup_owner: wrapupOwner,
-        codex_wrapup_reserve_percent: wrapupReserve,
-        mode: "auto",
-        auto_primary_model: primary,
-        auto_review_model: review,
-        auto_effort_by_stage: {
-          plan,
-          execute,
-          review: reviewEffort,
-        },
-        block_high_cost_models: bh,
-        orchestration_note: nt,
-      });
-    }
     return;
   }
   if (button.dataset.metric) {
@@ -4172,8 +3896,8 @@ root.addEventListener("click", async (event) => {
 
 onLangChange(() => renderShell());
 
-window.setInterval(() => {
-  if (document.hidden) return;
+const dashClockTimer = window.setInterval(() => {
+  if (document.hidden || !activeClocks.size) return;
   const now = performance.now();
   document.querySelectorAll<HTMLElement>("[data-clock]").forEach((clock) => {
     const start = activeClocks.get(clock.dataset.clock!);
@@ -4194,7 +3918,7 @@ function scheduleDashTelemetryPoll(): void {
   }
   if (dashTornDown || !autoRefresh || document.hidden) return;
   const hasActive = Boolean(snapshot?.active_calls?.length);
-  const delayMs = hasActive ? 1000 : 3500;
+  const delayMs = hasActive ? 1000 : dashWindowFocused ? 10000 : 20000;
   dashTelemetryPollTimer = window.setTimeout(() => {
     dashTelemetryPollTimer = null;
     if (!dashTornDown && autoRefresh && !document.hidden) {
@@ -4224,6 +3948,7 @@ const dashTiboPollTimer = window.setInterval(() => {
 app.onteardown = async () => {
   dashTornDown = true;
   agyCtrl.dispose();
+  window.clearInterval(dashClockTimer);
   window.clearInterval(dashQuotaPollTimer);
   window.clearInterval(dashTiboPollTimer);
   if (dashTelemetryPollTimer !== null) {
@@ -4234,6 +3959,18 @@ app.onteardown = async () => {
 };
 
 scheduleDashTelemetryPoll();
+
+window.addEventListener("blur", () => {
+  dashWindowFocused = false;
+  scheduleDashTelemetryPoll();
+});
+
+window.addEventListener("focus", () => {
+  dashWindowFocused = true;
+  if (!dashTornDown && !document.hidden && autoRefresh) {
+    void fetchTelemetry().finally(() => scheduleDashTelemetryPoll());
+  }
+});
 
 document.addEventListener("visibilitychange", () => {
   if (!dashTornDown && !document.hidden && autoRefresh) {
@@ -4260,6 +3997,7 @@ app.ontoolresult = (result) => {
   const rawData = extractStructuredPayload<TelemetrySnapshot & { account_pool?: AccountPoolPayload | null }>(result);
   if (rawData) {
     const data = normalizeTelemetrySnapshot(rawData);
+    lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
     snapshot = data;
     if (data.account_pool) {
       const prevPoolAcc = accountPoolData?.active_account_id || null;
@@ -4300,6 +4038,9 @@ void fetchTelemetry();
 void fetchHealth();
 void fetchQuota(false);
 void fetchPrefs();
+void fetchDomainProfiles();
+void fetchDashboardGlobalRules();
+void fetchDashboardPiAgentStatus();
 void fetchDashboardAccountPool();
 void agyCtrl.fetchOverview(true);
 
@@ -4357,10 +4098,31 @@ async function applyPluginUpdate(): Promise<void> {
   }
 }
 
+function buildProfileCreatorPrompt(
+  name: string,
+  source: string,
+  templateStyle: ProfileCreatorTemplateStyle = "template_edit",
+  baseProfileId = "",
+): string {
+  const tplLabels: Record<ProfileCreatorTemplateStyle, string> = {
+    template_edit: "方式 1 · 基于标准两阶段领域画像模板微调（Neon 初稿定稿 + Astra 审核/实施/验收）",
+    distill_custom: "方式 2 · 从参考方法论 / 场景描述自动提炼并对齐两阶段领域画像契约",
+  };
+  const parts = ["/codex-profile", "请帮我创建一个新的自定义领域协同画像：", `生成方式：${tplLabels[templateStyle]}`];
+  if (templateStyle === "template_edit" && baseProfileId) {
+    const refProf = domainProfiles.find((p) => p.id === baseProfileId);
+    const label = refProf ? `${refProf.name_zh || refProf.name} (${refProf.id})` : baseProfileId;
+    parts.push(`参考基准画像：${label}`);
+  }
+  if (name) parts.push(`期望画像名称：${name}`);
+  if (source) parts.push(`\n参考场景 / 方法论 / 定制要求：\n${source}`);
+  return parts.join("\n");
+}
+
 async function fetchDomainProfiles(): Promise<void> {
   try {
     const res = await app.callServerTool({
-      name: MCP_TOOLS.APP_PROFILES,
+      name: MCP_TOOLS.PROFILES,
       arguments: { action: "list" },
     });
     const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
@@ -4373,7 +4135,7 @@ async function fetchDomainProfiles(): Promise<void> {
   }
 }
 
-async function fetchPrefs(): Promise<void> {
+async function fetchPrefs(forceResetDraft = false): Promise<void> {
   const seq = ++prefsReqSeq;
   prefsLoading = true;
   prefsLoadFailed = false;
@@ -4386,7 +4148,8 @@ async function fetchPrefs(): Promise<void> {
     if (seq !== prefsReqSeq) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
-      const hadUnsaved = prefsLoaded && activeTab === "orchestration" && (isOrchLeftDirty() || isOrchRightDirty());
+      const hadUnsaved =
+        !forceResetDraft && prefsLoaded && activeTab === "orchestration" && (isOrchLeftDirty() || isOrchRightDirty());
       prefsLoaded = true;
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
@@ -4414,76 +4177,87 @@ async function fetchPrefs(): Promise<void> {
   }
 }
 
-async function saveDashboardPrefs(
+let dashboardSaveQueue: Promise<void> = Promise.resolve();
+
+function saveDashboardPrefs(
   payload: Record<string, unknown>,
   options: { accountOnly?: boolean; strategyOnly?: boolean; exhaustedOnly?: boolean; toastOnSuccess?: string } = {},
 ): Promise<boolean> {
-  const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
-  try {
-    const res = await app.callServerTool({ name: MCP_TOOLS.APP_SET_PREFS, arguments: payload });
-    if (!options.accountOnly && seq !== prefsReqSeq) return false;
-    const data = extractStructuredPayload<UserPrefsPayload>(res);
-    if (data && !res?.isError) {
-      const normalized = normalizePrefs(data);
-      if (options.accountOnly) {
-        prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
-        prefsData.auto_check_update = normalized.auto_check_update;
-        prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
-        prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
-        prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
-        prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
-        draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
-        draftPrefs.auto_check_update = normalized.auto_check_update;
-        draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
-        draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
-        draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
-        draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
-        void fetchQuota(false);
-        void fetchDashboardTiboStatus(false);
-        void fetchDashboardAccountPool();
-      } else if (options.strategyOnly) {
-        prefsLoadFailed = false;
-        prefsData.execution_bias = normalized.execution_bias;
-        draftPrefs.execution_bias = normalized.execution_bias;
-      } else if (options.exhaustedOnly) {
-        prefsLoadFailed = false;
-        prefsData.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
-        draftPrefs.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
-      } else {
-        const keepRightDraft = activeTab === "orchestration" && isOrchRightDirty();
-        const savedRightDraft = keepRightDraft
-          ? {
-              quota_guard_5h_min_remaining_percent: draftPrefs.quota_guard_5h_min_remaining_percent,
-              tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled,
-              reset_credit_policy: structuredClone(draftPrefs.reset_credit_policy),
-            }
-          : null;
-        prefsLoadFailed = false;
-        prefsData = normalized;
-        draftPrefs = structuredClone(prefsData);
-        if (savedRightDraft) {
-          draftPrefs.quota_guard_5h_min_remaining_percent = savedRightDraft.quota_guard_5h_min_remaining_percent;
-          draftPrefs.tibo_monitor_enabled = savedRightDraft.tibo_monitor_enabled;
-          draftPrefs.reset_credit_policy = savedRightDraft.reset_credit_policy;
+  const run = async (): Promise<boolean> => {
+    const seq = ++prefsReqSeq;
+    try {
+      const res = await app.callServerTool({ name: MCP_TOOLS.APP_SET_PREFS, arguments: payload });
+      if (!options.accountOnly && seq !== prefsReqSeq) return false;
+      const data = extractStructuredPayload<UserPrefsPayload>(res);
+      if (data && !res?.isError) {
+        const normalized = normalizePrefs(data);
+        prefsLoaded = true;
+        prefsLoading = false;
+        if (options.accountOnly) {
+          prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+          prefsData.auto_check_update = normalized.auto_check_update;
+          prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+          prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+          prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
+          prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
+          draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+          draftPrefs.auto_check_update = normalized.auto_check_update;
+          draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
+          draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
+          draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
+          draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
+          void fetchQuota(false);
+          void fetchDashboardTiboStatus(false);
+          void fetchDashboardAccountPool();
+        } else if (options.strategyOnly) {
+          prefsLoadFailed = false;
+          prefsData.collaboration_intensity = normalized.collaboration_intensity;
+          draftPrefs.collaboration_intensity = normalized.collaboration_intensity;
+        } else if (options.exhaustedOnly) {
+          prefsLoadFailed = false;
+          prefsData.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
+          draftPrefs.quota_exhausted_behavior = normalized.quota_exhausted_behavior;
+        } else {
+          const keepRightDraft = activeTab === "orchestration" && isOrchRightDirty();
+          const savedRightDraft = keepRightDraft
+            ? {
+                quota_guard_5h_min_remaining_percent: draftPrefs.quota_guard_5h_min_remaining_percent,
+                tibo_monitor_enabled: draftPrefs.tibo_monitor_enabled,
+                reset_credit_policy: structuredClone(draftPrefs.reset_credit_policy),
+              }
+            : null;
+          prefsLoadFailed = false;
+          prefsData = normalized;
+          draftPrefs = structuredClone(prefsData);
+          if (savedRightDraft) {
+            draftPrefs.quota_guard_5h_min_remaining_percent = savedRightDraft.quota_guard_5h_min_remaining_percent;
+            draftPrefs.tibo_monitor_enabled = savedRightDraft.tibo_monitor_enabled;
+            draftPrefs.reset_credit_policy = savedRightDraft.reset_credit_policy;
+          }
         }
+        if (activeTab === "accounts") renderDashboardCodexAccounts();
+        if (activeTab === "orchestration") renderOrchestration();
+        renderDashboardAgyAlert();
+        renderSystem();
+        showToast(options.toastOnSuccess || t("sbSavedToast"));
+        return true;
+      } else {
+        const errText = Array.isArray(res?.content) ? String((res.content[0] as { text?: string } | undefined)?.text || "") : "";
+        showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+        await fetchPrefs(true);
+        return false;
       }
-      if (activeTab === "accounts") renderDashboardCodexAccounts();
-      if (activeTab === "orchestration") renderOrchestration();
-      renderDashboardAgyAlert();
-      renderSystem();
-      showToast(options.toastOnSuccess || t("sbSavedToast"));
-      return true;
-    } else {
-      const errText = Array.isArray(res?.content) ? String((res.content[0] as { text?: string } | undefined)?.text || "") : "";
-      showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+    } catch (err) {
+      if (!options.accountOnly && seq !== prefsReqSeq) return false;
+      const msg = err instanceof Error ? err.message : String(err || "");
+      showToast(msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed"));
+      await fetchPrefs(true);
       return false;
     }
-  } catch (err) {
-    if (!options.accountOnly && seq !== prefsReqSeq) return false;
-    const msg = err instanceof Error ? err.message : String(err || "");
-    showToast(msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed"));
-    return false;
-  }
+  };
+  const next = dashboardSaveQueue.then(run, run);
+  dashboardSaveQueue = next.then(() => undefined, () => undefined);
+  return next;
 }
 
 function syncDashboardLoginPolling(pool: AccountPoolPayload | null): void {
@@ -4533,8 +4307,18 @@ async function fetchDashboardAccountPool(): Promise<boolean> {
           Boolean(data.active_account_id) &&
           ((Boolean(prevPoolAcc) && prevPoolAcc !== data.active_account_id) ||
             (Boolean(quotaData?.account_id) && quotaData?.account_id !== data.active_account_id));
+        const prevPoolSig = (accountPoolData?.accounts || [])
+          .map((a) => `${a.id}:${a.codex_home || ""}:${a.enabled ? 1 : 0}`)
+          .join("|");
+        const nextPoolSig = (data.accounts || [])
+          .map((a) => `${a.id}:${a.codex_home || ""}:${a.enabled ? 1 : 0}`)
+          .join("|");
         accountPoolData = data;
         accountPoolError = null;
+        if (activeChanged || (prevPoolSig && prevPoolSig !== nextPoolSig)) {
+          void fetchDashboardGlobalRules();
+          void fetchDashboardPiAgentStatus();
+        }
         if (activeChanged) {
           quotaReqSeq += 1;
           quotaData = null;
@@ -4555,6 +4339,174 @@ async function fetchDashboardAccountPool(): Promise<boolean> {
     }
   }
   return triggeredQuotaRefresh;
+}
+
+async function fetchDashboardGlobalRules(): Promise<void> {
+  if (globalRulesBusy) return;
+  const reqSeq = ++globalRulesReqSeq;
+  globalRulesLoading = true;
+  if (activeTab === "orchestration") renderOrchestration();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_GLOBAL_RULES,
+      arguments: { action: "status", scope: "all" },
+    });
+    if (reqSeq !== globalRulesReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      globalRulesError = toolErr;
+    } else {
+      const data = extractStructuredPayload<GlobalRulesPayload>(res);
+      if (data) {
+        globalRulesData = data;
+        globalRulesError = null;
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== globalRulesReqSeq) return;
+    globalRulesError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    if (reqSeq === globalRulesReqSeq) {
+      globalRulesLoading = false;
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  }
+}
+
+async function runDashboardGlobalRulesAction(action: "apply" | "adopt_manual" | "remove"): Promise<void> {
+  if (globalRulesBusy) return;
+  const reqSeq = ++globalRulesReqSeq;
+  globalRulesBusy = true;
+  globalRulesError = null;
+  if (activeTab === "orchestration") renderOrchestration();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_GLOBAL_RULES,
+      arguments: { action, scope: "all" },
+    });
+    if (reqSeq !== globalRulesReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      globalRulesError = toolErr;
+      showToast(t("antiDefToastFailed", { msg: toolErr }), true);
+    } else {
+      const data = extractStructuredPayload<GlobalRulesPayload>(res);
+      if (data) {
+        globalRulesData = data;
+        globalRulesError = null;
+        const toast = formatGlobalRulesActionToast(action, data);
+        showToast(toast.text, toast.isError);
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== globalRulesReqSeq) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    globalRulesError = msg;
+    showToast(t("antiDefToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === globalRulesReqSeq) {
+      globalRulesBusy = false;
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  }
+}
+
+async function fetchDashboardPiAgentStatus(): Promise<void> {
+  if (piAgentBusy) return;
+  const reqSeq = ++piAgentReqSeq;
+  piAgentLoading = true;
+  if (activeTab === "orchestration") renderOrchestration();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: { action: "status" },
+    });
+    if (reqSeq !== piAgentReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      piAgentError = toolErr;
+    } else {
+      const data = extractStructuredPayload<PiAgentStatusPayload>(res);
+      if (data) {
+        piAgentData = data;
+        piAgentError = null;
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== piAgentReqSeq) return;
+    piAgentError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    if (reqSeq === piAgentReqSeq) {
+      piAgentLoading = false;
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  }
+}
+
+async function runDashboardPiAgentAction(
+  kind: "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed",
+): Promise<void> {
+  if (piAgentBusy) return;
+  const reqSeq = ++piAgentReqSeq;
+  piAgentBusy = true;
+  piAgentError = null;
+  dAccOpen.pi = true;
+  if (activeTab === "orchestration") renderOrchestration();
+  const toolArgs =
+    kind === "setup_and_use"
+      ? { action: "setup", switch_to_pi: true }
+      : kind === "reinstall"
+        ? { action: "setup", force_reinstall: true }
+        : { action: kind };
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: toolArgs,
+    });
+    if (reqSeq !== piAgentReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      piAgentError = toolErr;
+      showToast(t("piToastFailed", { msg: toolErr }), true);
+    } else {
+      const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+      if (payload?.status) {
+        piAgentData = payload.status;
+      }
+      if (payload && !payload.ok) {
+        const msg = payload.error || payload.message || "error";
+        piAgentError = msg;
+        showToast(t("piToastFailed", { msg }), true);
+      } else if (payload) {
+        piAgentError = null;
+        if (payload.switched_to_pi) {
+          prefsData.execution_engine = "pi";
+          draftPrefs.execution_engine = "pi";
+          showToast(t("piToastSetupAndSwitched"));
+        } else if (kind === "remove_managed") {
+          if (payload.status?.execution_engine === "codex") {
+            prefsData.execution_engine = "codex";
+            draftPrefs.execution_engine = "codex";
+          }
+          showToast(t("piToastRemoved"));
+        } else if (kind === "sync_auth") {
+          showToast(t("piToastSyncOk"));
+        } else {
+          showToast(t("piToastSetupOk"));
+        }
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== piAgentReqSeq) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    piAgentError = msg;
+    showToast(t("piToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === piAgentReqSeq) {
+      piAgentBusy = false;
+      if (activeTab === "orchestration") renderOrchestration();
+    }
+  }
 }
 
 async function fetchDashboardTiboStatus(force = false): Promise<void> {
@@ -4670,6 +4622,10 @@ root.addEventListener("change", (event) => {
     void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;
   }
+  if (target.id === "d-slim-codex-runtime") {
+    void saveDashboardPrefs({ slim_codex_runtime: (target as HTMLInputElement).checked }, { accountOnly: true });
+    return;
+  }
   if (target.id === "d-acc-rotation-chk") {
     void saveDashboardPrefs({ account_rotation_enabled: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;
@@ -4736,20 +4692,100 @@ root.addEventListener("change", (event) => {
     }
     return;
   }
-  if (target.id === "d-manual-model") {
-    const sup = getOrchSupportedEfforts(target.value);
-    if (draftPrefs.manual_reasoning_effort && !sup.includes(draftPrefs.manual_reasoning_effort)) {
-      draftPrefs.manual_reasoning_effort = sup[0] || "medium";
+  if (target.id === "d-prof-base") {
+    profileCreatorBaseId = target.value;
+    return;
+  }
+  if (target.id === "d-default-profile") {
+    const nextProf = normalizeDefaultProfile(target.value);
+    draftPrefs.default_profile = nextProf;
+    if (nextProf !== "auto") inspectedProfileId = nextProf;
+    renderOrchestration();
+    void saveDashboardPrefs({ default_profile: nextProf }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.dataset.profOvPid && target.dataset.profOvKey) {
+    const pid = target.dataset.profOvPid.trim();
+    const key = target.dataset.profOvKey.trim() as keyof ProfileModelOverrideEntry;
+    const val = target.value.trim();
+    const profObj = domainProfiles.find((p) => p.id === pid);
+    const baseWf = resolveEffectiveTwoStage(profObj, null);
+    const nextMap = { ...normalizeProfileModelOverrides(draftPrefs.profile_model_overrides) };
+    const entry: ProfileModelOverrideEntry = { ...(nextMap[pid] || {}) };
+    const defaultValMap: Record<keyof ProfileModelOverrideEntry, string> = {
+      design_agy_model: baseWf.design.agy_model,
+      design_codex_model: baseWf.design.codex_model,
+      design_codex_effort: baseWf.design.codex_effort,
+      execute_codex_model: baseWf.delivery.codex_model,
+      execute_codex_effort: baseWf.delivery.codex_effort,
+      review_agy_model: baseWf.delivery.review_agy_model,
+      review_codex_model: baseWf.delivery.review_codex_model,
+      review_codex_effort: baseWf.delivery.review_codex_effort,
+    };
+    const patchEntry: Record<string, string> = {};
+    if (val === defaultValMap[key]) {
+      delete entry[key];
+      patchEntry[key] = "";
+    } else {
+      entry[key] = val;
+      patchEntry[key] = val;
     }
+    const effortPairMap: Partial<Record<keyof ProfileModelOverrideEntry, keyof ProfileModelOverrideEntry>> = {
+      design_codex_model: "design_codex_effort",
+      execute_codex_model: "execute_codex_effort",
+      review_codex_model: "review_codex_effort",
+    };
+    const pairedEffKey = effortPairMap[key];
+    if (pairedEffKey) {
+      const sup = getOrchSupportedEfforts(val);
+      const curEff = entry[pairedEffKey] || defaultValMap[pairedEffKey];
+      if (!sup.includes(curEff)) {
+        const nextEff = sup[0] || "high";
+        if (nextEff === defaultValMap[pairedEffKey]) {
+          delete entry[pairedEffKey];
+          patchEntry[pairedEffKey] = "";
+        } else {
+          entry[pairedEffKey] = nextEff;
+          patchEntry[pairedEffKey] = nextEff;
+        }
+      }
+    }
+    if (Object.keys(entry).length > 0) nextMap[pid] = entry;
+    else delete nextMap[pid];
+    draftPrefs.profile_model_overrides = nextMap;
     renderOrchestration();
-  } else if (target.id === "d-auto-primary" || target.id === "d-auto-review") {
-    const pEff = getOrchSupportedEfforts(draftPrefs.auto_primary_model);
-    const rEff = getOrchSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
-    if (!pEff.includes(draftPrefs.auto_effort_by_stage.plan)) draftPrefs.auto_effort_by_stage.plan = pEff[0] || "medium";
-    if (!pEff.includes(draftPrefs.auto_effort_by_stage.execute)) draftPrefs.auto_effort_by_stage.execute = pEff[0] || "high";
-    if (!rEff.includes(draftPrefs.auto_effort_by_stage.review)) draftPrefs.auto_effort_by_stage.review = rEff[0] || "medium";
-    renderOrchestration();
-  } else {
-    renderOrchestration();
+    void saveDashboardPrefs(
+      { profile_model_overrides: { [pid]: Object.keys(entry).length > 0 ? patchEntry : null } },
+      { toastOnSuccess: t("twoStageSavedToast", { name: profileShortLabel(pid, profObj) }) },
+    );
+    return;
+  }
+  renderOrchestration();
+});
+
+root.addEventListener("input", (event) => {
+  const target = event.target as HTMLElement | null;
+  if (!target || activeTab !== "orchestration") return;
+  if (
+    target.id === "d-cond-reserve" ||
+    target.closest(".rc-builder")
+  ) {
+    syncOrchDraftFromDom();
+    const hadBar = Boolean(document.querySelector(".fg-sticky-bar"));
+    const needsBar = isOrchLeftDirty() || isOrchRightDirty();
+    if (hadBar !== needsBar) {
+      const selStart = (target as HTMLInputElement).selectionStart;
+      const selId = target.id;
+      renderOrchestration();
+      if (selId) {
+        const restored = document.getElementById(selId) as HTMLInputElement | null;
+        if (restored) {
+          restored.focus();
+          if (selStart !== null && restored.type === "text") {
+            restored.setSelectionRange(selStart, selStart);
+          }
+        }
+      }
+    }
   }
 });

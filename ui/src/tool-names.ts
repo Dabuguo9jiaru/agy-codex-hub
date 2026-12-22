@@ -1,17 +1,18 @@
 /** Canonical public MCP tool names (single source of truth for UI bundles). */
 
 export const MCP_TOOLS = {
-  // Global / Hub tools (agy-codex-*, 16)
+  // Global / Hub tools (agy-codex-*, 17)
   OPEN_MONITOR: "agy-codex-open-monitor",
   OPEN_STATUS: "agy-codex-open-status",
   RESOLVE_QUOTA_DECISION: "agy-codex-resolve-quota-decision",
   BUILD_DECISION_CARD: "agy-codex-build-decision-card",
+  PROFILES: "agy-codex-profiles",
+  APP_LAUNCH_SKILL: "agy-codex-app-launch-skill",
   APP_GET_TELEMETRY: "agy-codex-app-get-telemetry",
   APP_CLEAR_TELEMETRY: "agy-codex-app-clear-telemetry",
   APP_HEALTH: "agy-codex-app-health",
   APP_GET_PREFS: "agy-codex-app-get-prefs",
   APP_SET_PREFS: "agy-codex-app-set-prefs",
-  APP_PROFILES: "agy-codex-app-profiles",
   APP_PLAYBOOK: "agy-codex-app-playbook",
   APP_CHECK_UPDATE: "agy-codex-app-check-update",
   APP_APPLY_UPDATE: "agy-codex-app-apply-update",
@@ -19,7 +20,7 @@ export const MCP_TOOLS = {
   APP_QUOTA_DECISIONS: "agy-codex-app-quota-decisions",
   APP_RESOLVE_QUOTA_DECISION: "agy-codex-app-resolve-quota-decision",
 
-  // Codex-specific tools (codex-*, 24)
+  // Codex-specific tools (codex-*, 26)
   CODEX_ROUTE: "codex-route",
   CODEX_LIST_MODELS: "codex-list-models",
   CODEX_ASK: "codex-ask",
@@ -44,14 +45,17 @@ export const MCP_TOOLS = {
   CODEX_APP_ACCOUNTS_SWITCH: "codex-app-accounts-switch",
   CODEX_APP_ACCOUNTS_REMOVE: "codex-app-accounts-remove",
   CODEX_APP_WARMUP: "codex-app-warmup",
+  CODEX_APP_GLOBAL_RULES: "codex-app-global-rules",
+  CODEX_APP_PI_AGENT: "codex-app-pi-agent",
 
-  // Antigravity-specific tools (agy-*, 6)
+  // Antigravity-specific tools (agy-*, 7)
   AGY_APP_OVERVIEW: "agy-app-overview",
   AGY_APP_REFRESH_QUOTA: "agy-app-refresh-quota",
   AGY_APP_SWITCH_ACCOUNT: "agy-app-switch-account",
   AGY_APP_SET_AUTO_SWITCH: "agy-app-set-auto-switch",
   AGY_APP_REMOVE_ACCOUNT: "agy-app-remove-account",
   AGY_APP_OAUTH_LOGIN: "agy-app-oauth-login",
+  AGY_APP_WARMUP: "agy-app-warmup",
 } as const;
 
 export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
@@ -59,12 +63,13 @@ export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
   codex_open_status: MCP_TOOLS.OPEN_STATUS,
   codex_resolve_quota_decision: MCP_TOOLS.RESOLVE_QUOTA_DECISION,
   codex_build_decision_card: MCP_TOOLS.BUILD_DECISION_CARD,
+  codex_profiles: MCP_TOOLS.PROFILES,
+  codex_app_launch_skill: MCP_TOOLS.APP_LAUNCH_SKILL,
   codex_get_telemetry: MCP_TOOLS.APP_GET_TELEMETRY,
   codex_clear_telemetry: MCP_TOOLS.APP_CLEAR_TELEMETRY,
   codex_app_health: MCP_TOOLS.APP_HEALTH,
   codex_app_get_prefs: MCP_TOOLS.APP_GET_PREFS,
   codex_app_set_prefs: MCP_TOOLS.APP_SET_PREFS,
-  codex_app_profiles: MCP_TOOLS.APP_PROFILES,
   codex_app_playbook: MCP_TOOLS.APP_PLAYBOOK,
   codex_app_check_update: MCP_TOOLS.APP_CHECK_UPDATE,
   codex_app_apply_update: MCP_TOOLS.APP_APPLY_UPDATE,
@@ -95,12 +100,15 @@ export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
   codex_app_accounts_switch: MCP_TOOLS.CODEX_APP_ACCOUNTS_SWITCH,
   codex_app_accounts_remove: MCP_TOOLS.CODEX_APP_ACCOUNTS_REMOVE,
   codex_app_warmup: MCP_TOOLS.CODEX_APP_WARMUP,
+  codex_app_global_rules: MCP_TOOLS.CODEX_APP_GLOBAL_RULES,
+  codex_app_pi_agent: MCP_TOOLS.CODEX_APP_PI_AGENT,
   codex_app_agy_overview: MCP_TOOLS.AGY_APP_OVERVIEW,
   codex_app_agy_refresh_quota: MCP_TOOLS.AGY_APP_REFRESH_QUOTA,
   codex_app_agy_switch_account: MCP_TOOLS.AGY_APP_SWITCH_ACCOUNT,
   codex_app_agy_set_auto_switch: MCP_TOOLS.AGY_APP_SET_AUTO_SWITCH,
   codex_app_agy_remove_account: MCP_TOOLS.AGY_APP_REMOVE_ACCOUNT,
   codex_app_agy_oauth_login: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
+  codex_app_agy_warmup: MCP_TOOLS.AGY_APP_WARMUP,
 };
 
 export function formatPublicToolName(tool: string | null | undefined): string {

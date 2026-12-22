@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="ach-bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#7C3AED" stop-opacity="0.18"/>
+    </linearGradient>
+    <linearGradient id="ach-border" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#7C3AED"/>
+    </linearGradient>
+    <linearGradient id="ach-spark" x1="32" y1="45" x2="64" y2="83" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#2563EB"/>
+    </linearGradient>
+    <linearGradient id="ach-code" x1="72" y1="46" x2="94" y2="82" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B5CF6"/>
+      <stop offset="100%" stop-color="#6D28D9"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="26" fill="url(#ach-bg)" stroke="url(#ach-border)" stroke-width="5"/>
+  <path d="M48 44C50.2 55.2 54.4 59.8 64.5 64C54.4 68.2 50.2 72.8 48 84C45.8 72.8 41.6 68.2 31.5 64C41.6 59.8 45.8 55.2 48 44Z" fill="url(#ach-spark)"/>
+  <path d="M73 47L91 64L73 81" stroke="url(#ach-code)" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="96" cy="34" r="9" fill="#10B981" stroke="#FFFFFF" stroke-width="3"/>
+</svg>

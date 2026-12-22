@@ -1315,6 +1315,7 @@ class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
             accounts_manager=mgr,
             resolve_executable_fn=lambda: str(fake_exe),
             get_host_pid_fn=lambda _exe: 1234,
+            capture_services_fn=lambda **_kwargs: None,
             relaunch_fn=lambda **_k: {"ok": False, "reason": "switch_failed"},
             now_ms_fn=lambda: clock[0],
         )
@@ -1331,3 +1332,55 @@ class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
         self.assertEqual(svc.auto_switch.current_manual_pin(), "b@example.test")
         svc.finish_restart(release_id, go=False)
         self.assertEqual(svc.auto_switch.current_manual_pin(), "a@example.test")
+
+    def test_zero_threshold_drains_quota_to_zero_without_buffer_or_proactive_switch(self) -> None:
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        active_state = {"h_pct": 60.0, "w_pct": 80.0}
+        commits: list[dict] = []
+
+        def view_fn():
+            return {
+                "active": {"email": "a@example.test", "source": "host_live"},
+                "accounts": [
+                    self._acc("a", "a@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=160.0, now=clock[0], base_now=base_now),
+                    self._acc("b", "b@example.test", active=False, h_pct=90.0, w_pct=85.0, w_reset_offset_h=48.0, now=clock[0], base_now=base_now),
+                ],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_fn(req):
+            err = req["check"](view_fn, "before_credential_write")
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=commit_fn)
+        ctrl.configure({"enabled": True, "proactiveEarliestReset": True, "lowQuotaThresholdPct": 0})
+
+        # Even with proactiveEarliestReset=True and B resetting much earlier, 0% buffer must NOT preempt early.
+        for _ in range(5):
+            ctrl.evaluate_once()
+            clock[0] += 10_000
+        self.assertEqual(commits, [])
+
+        # Dropping to 1% 5H and 3% weekly still must NOT trigger buffer switch while > 0%.
+        active_state["h_pct"] = 1.0
+        active_state["w_pct"] = 3.0
+        ctrl.evaluate_once()
+        clock[0] += 10_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+
+        # Once truly drained to 0%, confirmed exhaustion switches cleanly to B.
+        active_state["h_pct"] = 0.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # 1st exhaustion sample
+        self.assertEqual(commits, [])
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # 2nd confirmed sample -> commits
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "b@example.test")

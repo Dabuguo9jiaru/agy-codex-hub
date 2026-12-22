@@ -15,7 +15,7 @@ from typing import Any, Callable
 
 from codex_mcp import CodexAppServerClient, __version__
 from codex_mcp.agy_bridge import AgyBridge, RestartRelease
-from codex_mcp.agy_sessions import resolve_session_titles
+from codex_mcp.agy_sessions import detect_latest_viewed_conversation, resolve_session_titles
 from codex_mcp.agy_tools import TOOLS as AGY_TOOLS, call_tool as call_agy_tool
 from codex_mcp.client import DEFAULT_IMAGE_VARIANTS
 from codex_mcp.prefs import PREFS_UPDATE_SCHEMA, REASONING_EFFORTS, validate_session_key
@@ -556,6 +556,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "session_only": {"type": "boolean", "default": False},
                 "auto_resolve_session": {"type": "boolean", "default": False},
                 "select_session": {"type": "boolean", "default": False},
+                "revision": {"type": "string"},
             },
             "additionalProperties": False,
         },
@@ -654,6 +655,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "reset_session_override": {"type": "boolean"},
             },
         },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
     },
     "codex_app_check_update": {
         "description": "Check whether the agy-codex-hub git repository has newer commits upstream.",
@@ -754,6 +756,32 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": False, "destructiveHint": True},
+    },
+    "codex_app_global_rules": {
+        "description": "App-only tool to inspect, apply, adopt a manual section, or remove global Anti-Defensive Coding rules in AGENTS.md.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "apply", "adopt_manual", "remove"], "default": "status"},
+                "scope": {"type": "string", "enum": ["all", "active"], "default": "all"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": True},
+    },
+    "codex_app_pi_agent": {
+        "description": "App-only tool to inspect, one-click install/configure, sync Codex OAuth auth, or uninstall managed Pi Agent runtime.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["status", "setup", "sync_auth", "remove_managed"], "default": "status"},
+                "force_reinstall": {"type": "boolean", "default": False},
+                "switch_to_pi": {"type": "boolean", "default": False},
+                "session_key": {"type": ["string", "null"]},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": True},
     },
     "codex_app_warmup": {
         "description": "App-only tool: inspect, configure (multi-slot times, accounts, enable/disable + OS task sync), or manually trigger minimal-token daily Codex warmup.",
@@ -874,15 +902,52 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
     },
-    "codex_app_profiles": {
-        "description": "App-only tool: list built-in and custom Domain Profiles, or save/delete a custom JSON Domain Profile.",
+    "codex_profiles": {
+        "description": (
+            "Manage built-in and custom Domain Profiles (two-stage Neon + Astra workflows, model presets, "
+            "capability splits, and blocker rubrics). Supports list, get, save, delete, and activate "
+            "(for global or per-session scope). Used by both the /codex-profile skill and the AGY-Codex UI."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["list", "save", "delete"], "default": "list"},
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "save", "delete", "activate"],
+                    "default": "list",
+                },
                 "cwd": {"type": "string"},
-                "profile": {"type": "object"},
-                "profile_id": {"type": "string"},
+                "profile": {"type": "object", "description": "Full Domain Profile object for action='save'."},
+                "profile_id": {"type": "string", "description": "Profile ID slug (or 'auto' for activate)."},
+                "query": {"type": "string", "description": "Fuzzy ID or display name lookup for get/activate/delete."},
+                "scope": {"type": "string", "enum": ["session", "global"], "description": "Override scope for activate."},
+                "enable_codex": {"type": "boolean", "default": False, "description": "When activating for a session, also enable Codex for that session."},
+                "session_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
+    "codex_app_launch_skill": {
+        "description": (
+            "App-only tool: launch a new Antigravity conversation pre-filled with the /codex-profile skill command "
+            "(and optional name/template/reference text) via local ConversationService, returning fallback prompt text if offline."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "source_text": {"type": "string"},
+                "template_mode": {
+                    "type": "string",
+                    "enum": ["template_edit", "distill_custom"],
+                    "description": "Optional creation style: template_edit (adapt a built-in two-stage profile) or distill_custom (extract from methodology/notes).",
+                },
+                "base_profile_id": {
+                    "type": "string",
+                    "description": "Optional reference profile ID when template_mode is 'template_edit'.",
+                },
+                "skill_command": {"type": "string", "default": "/codex-profile"},
             },
             "additionalProperties": False,
         },
@@ -962,7 +1027,12 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     def size(value: Any) -> int:
         return len(json.dumps(value, ensure_ascii=False).encode("utf-8"))
 
+    progress_caps = {"steps": 40, "plan": 24}
     if size(data) <= MAX_STRUCTURED_BYTES:
+        for key, cap in progress_caps.items():
+            items = data.get(key)
+            if isinstance(items, list) and len(items) > cap:
+                data = {**data, key: items[-cap:] if key == "steps" else items[:cap]}
         return data
 
     controls = {
@@ -971,14 +1041,16 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
     }
     marker = "structured_content_truncated"
     suffix = "\n...[truncated for UI]"
-    nested_list_caps = {"changed_files": 40, "steps": 40}
+    nested_list_caps = {"changed_files": 40, **progress_caps}
 
     def trim(value: Any, limit: int, key: str = "") -> Any:
         if isinstance(value, dict):
             return {k: trim(v, limit, k) for k, v in value.items()}
         if isinstance(value, list):
             cap_items = nested_list_caps.get(key)
-            sliced = value[:cap_items] if cap_items is not None and len(value) > cap_items else value
+            sliced = value
+            if cap_items is not None and len(value) > cap_items:
+                sliced = value[-cap_items:] if key == "steps" else value[:cap_items]
             return [trim(item, limit) for item in sliced]
         if isinstance(value, str):
             if not limit and key in controls:
@@ -996,31 +1068,34 @@ def _bound_structured_content(data: dict[str, Any]) -> dict[str, Any]:
 
     # A list always outweighs its descendants. If it cannot absorb the
     # excess, none of its items will remain for the next pass.
-    lists: list[tuple[int, list[Any]]] = []
+    lists: list[tuple[int, list[Any], bool]] = []
 
-    def collect_lists(value: Any) -> None:
+    def collect_lists(value: Any, key: str = "") -> None:
         if isinstance(value, list) and value:
-            lists.append((size(value), value))
+            lists.append((size(value), value, key == "steps"))
         elif isinstance(value, dict):
-            for child in value.values():
-                collect_lists(child)
+            for name, child in value.items():
+                collect_lists(child, name)
 
     collect_lists(bounded)
-    for cost, items in sorted(lists, key=lambda pair: pair[0], reverse=True):
+    for cost, items, keep_tail in sorted(lists, key=lambda pair: pair[0], reverse=True):
         budget = cost - excess
         if budget < 2:  # Even [] needs two bytes.
             items.clear()
             excess -= cost - 2
             continue
-        # Keep the longest prefix that fits, in particular the newest history.
+        # History is newest first, steps are newest last.
         lo, hi = 0, len(items)
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if size(items[:mid]) <= budget:
+            if size(items[-mid:] if keep_tail else items[:mid]) <= budget:
                 lo = mid
             else:
                 hi = mid - 1
-        del items[lo:]
+        if keep_tail:
+            del items[:len(items) - lo]
+        else:
+            del items[lo:]
         return bounded
 
     for limit in (512, 0):
@@ -1140,6 +1215,18 @@ def _cached_agy_quota_provider(
     return read
 
 
+def _quota_window_label(window_minutes: Any, fallback: str) -> str:
+    if type(window_minutes) is int and window_minutes > 0:
+        if window_minutes == 10080:
+            return "Weekly"
+        if window_minutes >= 1440 and window_minutes % 1440 == 0:
+            return f"{window_minutes // 1440}d"
+        if window_minutes >= 60 and window_minutes % 60 == 0:
+            return f"{window_minutes // 60}h"
+        return f"{window_minutes}m"
+    return fallback
+
+
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     quota = data.get("quota_disposition")
     agy_quota = data.get("agy_quota_disposition")
@@ -1201,6 +1288,8 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
             f"Tokens: {stats.get('total_tokens', 0)}]"
         )
     elif tool_name == "codex_get_telemetry":
+        if data.get("unchanged"):
+            return f"[AGY-Codex Hub | Unchanged | rev={data.get('revision') or ''}]"
         stats = data.get("stats") or {}
         active = data.get("active_calls") or []
         header = (
@@ -1220,9 +1309,16 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         status = "OK" if data.get("ok") else "DEGRADED"
         header = f"[Codex Health: {status} | Protocol: {data.get('protocol') or 'official'} | Auth: {data.get('auth_mode') or 'unknown'}]"
     elif tool_name == "codex_app_quota":
-        p = (data.get("primary") or {}).get("remaining_percent")
-        s = (data.get("secondary") or {}).get("remaining_percent")
-        header = f"[Codex Quota | 5h Remaining: {p}% | Weekly Remaining: {s}%]"
+        parts: list[str] = []
+        primary = data.get("primary")
+        secondary = data.get("secondary")
+        if isinstance(primary, dict) and primary.get("remaining_percent") is not None:
+            p_lbl = _quota_window_label(primary.get("window_minutes"), "5h")
+            parts.append(f"{p_lbl} Remaining: {primary.get('remaining_percent')}%")
+        if isinstance(secondary, dict) and secondary.get("remaining_percent") is not None:
+            s_lbl = _quota_window_label(secondary.get("window_minutes"), "Weekly")
+            parts.append(f"{s_lbl} Remaining: {secondary.get('remaining_percent')}%")
+        header = f"[Codex Quota | {' | '.join(parts)}]" if parts else "[Codex Quota | Unavailable]"
     elif tool_name in {"codex_use_reset_credit", "codex_app_consume_reset_credit"}:
         status = data.get("outcome") or ("eligible" if data.get("eligible") else "ineligible")
         header = f"[Codex Reset Credit: {status}]"
@@ -1232,6 +1328,17 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     elif tool_name in {"codex_app_accounts_status", "codex_app_accounts_import", "codex_app_accounts_switch", "codex_app_accounts_remove"}:
         pool = data.get("pool") if isinstance(data.get("pool"), dict) else data
         header = f"[Codex Accounts | Active: {pool.get('active_account_id') or 'default'} | Healthy: {pool.get('healthy_accounts', 0)}/{pool.get('total_accounts', 1)}]"
+    elif tool_name == "codex_app_global_rules":
+        header = (
+            f"[Codex Global Rules | {data['action']} ({data['scope']}) | Status: {data['summary_status']} | "
+            f"Changed: {data['counts']['changed']}/{data['counts']['total']}]"
+        )
+    elif tool_name == "codex_app_pi_agent":
+        st = data.get("status") if isinstance(data.get("status"), dict) else data
+        header = (
+            f"[Pi Agent | Action: {data.get('action') or 'status'} | Ready: {bool(st.get('ready'))} | "
+            f"Version: {st.get('version') or 'none'} | Engine: {st.get('execution_engine') or 'codex'}]"
+        )
     elif tool_name == "codex_app_warmup":
         wu = data.get("warmup") if isinstance(data.get("warmup"), dict) else data
         cfg = wu.get("config") if isinstance(wu.get("config"), dict) else {}
@@ -1276,11 +1383,21 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
             f"Consensus: {data.get('consensus_count', 0)} | Forks: {data.get('fork_count', 0)} | "
             f"Irreversible: {data.get('irreversible_fork_count', 0)}]"
         )
-    elif tool_name == "codex_app_profiles":
+    elif tool_name == "codex_app_launch_skill":
         header = (
-            f"[Domain Profiles | Builtin: {data.get('builtin_count', 0)} | "
-            f"Custom: {data.get('custom_count', 0)}]"
+            f"[Launch Skill | Launched: {bool(data.get('launched'))} | "
+            f"Conversation: {data.get('conversation_id') or 'clipboard_fallback'}]"
         )
+    elif tool_name == "codex_profiles":
+        act = data.get("action") or "list"
+        prof_obj = data.get("profile") if isinstance(data.get("profile"), dict) else None
+        if prof_obj:
+            header = f"[Domain Profiles:{act} | {prof_obj.get('name_zh') or prof_obj.get('name')} ({prof_obj.get('id')})]"
+        else:
+            header = (
+                f"[Domain Profiles:{act} | Builtin: {data.get('builtin_count', 0)} | "
+                f"Custom: {data.get('custom_count', 0)}]"
+            )
     elif tool_name == "codex_app_playbook":
         qs = data.get("quality_summary") or {}
         header = (
@@ -1322,7 +1439,7 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
 
     if agy_quota and tool_name in AGY_QUOTA_ALERT_TOOLS:
         header = header[:-1] + f" | AGY Quota Alert: {agy_quota['status']} (action={agy_quota['action_required']})]"
-    compact = {k: v for k, v in data.items() if k != "steps"}
+    compact = {k: v for k, v in data.items() if k not in ("steps", "plan") or not isinstance(v, list)}
     if isinstance(compact.get("tool"), str):
         compact["tool"] = INTERNAL_TO_PUBLIC.get(compact["tool"], compact["tool"])
     directives = [
@@ -1431,8 +1548,38 @@ def _sidebar_telemetry(
     session_only: bool,
     binding_mode: str,
     include_last_activation: bool = True,
+    revision: str | None = None,
+    extra_rev: Any = None,
 ) -> dict[str, Any]:
-    snap = client.get_telemetry(limit=limit, session_key=session_key, session_only=session_only)
+    last_activation = client.get_last_sidebar_activation() if include_last_activation else None
+    last_view = detect_latest_viewed_conversation() if include_last_activation else None
+    if include_last_activation or revision is not None or extra_rev is not None:
+        try:
+            pstat = client._prefs_path.stat()
+            prefs_sig: tuple[int, int] | None = (pstat.st_mtime_ns, pstat.st_size)
+        except OSError:
+            prefs_sig = None
+        combined_extra = {
+            "sk": session_key,
+            "bm": binding_mode,
+            "act": last_activation,
+            "lv": last_view,
+            "lb": client._last_bound_session(),
+            "ps": prefs_sig,
+            "ext": extra_rev,
+        }
+        snap = client.get_telemetry(
+            limit=limit,
+            session_key=session_key,
+            session_only=session_only,
+            revision=revision,
+            extra_rev=combined_extra,
+        )
+    else:
+        snap = client.get_telemetry(limit=limit, session_key=session_key, session_only=session_only)
+    if snap.get("unchanged"):
+        return snap
+    recent_sessions = client.list_recent_sidebar_sessions(limit=8, include_key=session_key)
     title = None
     if session_key:
         title = (snap.get("session_titles") or {}).get(session_key) or resolve_session_titles([session_key]).get(session_key)
@@ -1441,10 +1588,11 @@ def _sidebar_telemetry(
         "resolved_session_key": session_key,
         "binding_mode": binding_mode,
         "session_title": title,
-        "recent_sessions": client.list_recent_sidebar_sessions(limit=8, include_key=session_key),
+        "recent_sessions": recent_sessions,
     }
     if include_last_activation:
-        snapshot["last_activation"] = client.get_last_sidebar_activation()
+        snapshot["last_activation"] = last_activation
+        snapshot["last_view"] = last_view
     return snapshot
 
 
@@ -1690,6 +1838,7 @@ def _call_tool(
             session_only = _optional_bool(args, "session_only")
             auto_resolve = _optional_bool(args, "auto_resolve_session")
             select_session = _optional_bool(args, "select_session")
+            revision = _optional_str(args, "revision")
             if select_session:
                 _record_sidebar_binding(client, session_key)
             binding_mode = "explicit" if session_key else "unbound"
@@ -1697,11 +1846,21 @@ def _call_tool(
                 session_key, _ = client.resolve_sidebar_session()
                 if session_key:
                     binding_mode = "auto_restored"
+            last_sync = client.get_last_sidebar_sync()
+            last_invocation = client.get_last_sidebar_invocation()
             snapshot = _sidebar_telemetry(
-                client, limit=limit, session_key=session_key, session_only=session_only, binding_mode=binding_mode,
+                client,
+                limit=limit,
+                session_key=session_key,
+                session_only=session_only,
+                binding_mode=binding_mode,
+                revision=revision,
+                extra_rev={"sync": last_sync, "inv": last_invocation},
             )
-            snapshot["last_sync"] = client.get_last_sidebar_sync()
-            snapshot["last_invocation"] = client.get_last_sidebar_invocation()
+            if snapshot.get("unchanged"):
+                return snapshot
+            snapshot["last_sync"] = last_sync
+            snapshot["last_invocation"] = last_invocation
             return snapshot
         return {**client.get_telemetry(limit=limit), "account_pool": client.get_accounts_status()}
     if name == "codex_clear_telemetry":
@@ -1775,6 +1934,33 @@ def _call_tool(
         if "priority" in args and (type(priority) is not int or not 1 <= priority <= 99):
             raise ValueError("priority must be an integer between 1 and 99.")
         return client.update_account_config(acc_id, enabled=enabled, priority=priority)
+    if name == "codex_app_global_rules":
+        properties = _TOOL_SCHEMAS[name]["inputSchema"]["properties"]
+        unknown = args.keys() - properties.keys()
+        if unknown:
+            raise ValueError(f"Unknown global rules parameter: {', '.join(sorted(unknown))}")
+        for key, value in args.items():
+            if value not in properties[key]["enum"]:
+                raise ValueError(f"Invalid global rules {key}.")
+        return client.manage_global_rules(action=args.get("action", "status"), scope=args.get("scope", "all"))
+    if name == "codex_app_pi_agent":
+        properties = _TOOL_SCHEMAS[name]["inputSchema"]["properties"]
+        unknown = args.keys() - properties.keys()
+        if unknown:
+            raise ValueError(f"Unknown Pi Agent parameter: {', '.join(sorted(unknown))}")
+        action = str(args.get("action") or "status").strip().lower()
+        if action not in properties["action"]["enum"]:
+            raise ValueError(f"Invalid Pi Agent action: {action!r}")
+        raw_sk = args.get("session_key")
+        if raw_sk is not None and not isinstance(raw_sk, str):
+            raise ValueError("session_key must be a string or null.")
+        session_key = raw_sk.strip() or None if isinstance(raw_sk, str) else None
+        return client.manage_pi_agent(
+            action=action,
+            force_reinstall=_optional_bool(args, "force_reinstall", default=False),
+            switch_to_pi=_optional_bool(args, "switch_to_pi", default=False),
+            session_key=session_key,
+        )
     if name == "codex_app_warmup":
         action = str(args.get("action") or "status").strip().lower()
         if action == "status":
@@ -1837,15 +2023,28 @@ def _call_tool(
             cross_exam_result=args.get("cross_exam_result"),
             session_key=_optional_session_key(args),
         )
-    if name == "codex_app_profiles":
-        action = str(args.get("action") or "list").strip().lower()
-        if action == "list":
-            return client.list_profiles(cwd=_optional_str(args, "cwd"))
-        if action == "save":
-            return client.save_custom_profile(args.get("profile"))
-        if action == "delete":
-            return client.delete_custom_profile(_require_str(args, "profile_id"))
-        raise ValueError(f"Unsupported profiles action: {action}")
+    if name == "codex_profiles":
+        raw_enable = args.get("enable_codex", False)
+        if not isinstance(raw_enable, bool):
+            raise ValueError("Parameter 'enable_codex' must be a boolean.")
+        return client.manage_profiles(
+            action=str(args.get("action") or "list"),
+            profile=args.get("profile"),
+            profile_id=_optional_str(args, "profile_id"),
+            query=_optional_str(args, "query"),
+            scope=_optional_str(args, "scope"),
+            enable_codex=raw_enable,
+            session_key=_optional_session_key(args),
+            cwd=_optional_str(args, "cwd"),
+        )
+    if name == "codex_app_launch_skill":
+        return client.launch_profile_skill(
+            name=_optional_str(args, "name"),
+            source_text=_optional_str(args, "source_text"),
+            template_mode=_optional_str(args, "template_mode"),
+            base_profile_id=_optional_str(args, "base_profile_id"),
+            skill_command=str(args.get("skill_command") or "/codex-profile"),
+        )
     if name == "codex_app_playbook":
         action = str(args.get("action") or "overview").strip().lower()
         if action == "overview":

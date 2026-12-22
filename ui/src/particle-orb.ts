@@ -50,6 +50,7 @@ export function resolveOrbPhase(
   isRunning: boolean,
   status?: string,
   steps?: CallStep[],
+  currentStage?: string | null,
 ): OrbState {
   if (!isRunning) {
     if (!status) return "idle";
@@ -58,9 +59,44 @@ export function resolveOrbPhase(
     if (status === "waiting_reset") return "waiting_reset";
     return "failed";
   }
-  const latest = steps?.length ? steps[steps.length - 1] : null;
-  if (!latest) return "connecting";
-  switch (latest.kind) {
+  const activeStep = steps?.length
+    ? [...steps].reverse().find((s) => s.status === "in_progress") || steps[steps.length - 1]
+    : null;
+  if (!activeStep) {
+    if (currentStage === "editing") return "coding";
+    if (currentStage === "verifying") return "executing";
+    if (currentStage === "exploring" || currentStage === "responding") return "thinking";
+    return "connecting";
+  }
+  switch (activeStep.action) {
+    case "edit_file":
+    case "create_file":
+    case "delete_file":
+      return "coding";
+    case "run_tests":
+    case "run_build":
+    case "git_op":
+    case "run_command":
+      return "executing";
+    case "read_file":
+    case "list_files":
+    case "search_code":
+    case "mcp_tool":
+    case "dynamic_tool":
+    case "subagent":
+    case "web_search":
+    case "view_image":
+    case "reasoning":
+    case "plan":
+    case "commentary":
+    case "final_answer":
+    case "review_mode":
+    case "compact":
+      return "thinking";
+    default:
+      break;
+  }
+  switch (activeStep.kind) {
     case "fileChange":
       return "coding";
     case "commandExecution":

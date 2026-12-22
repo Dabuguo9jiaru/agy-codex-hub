@@ -631,6 +631,9 @@ class AccountPoolStore:
     ) -> bool:
         if not active_quota_snapshot or active_quota_snapshot.get("account_id") != active_id or not candidate:
             return False
+        # 5H buffer == 0 means "drain active account to 0% before switching" — never preempt early.
+        if min_remaining_percent <= 0:
+            return False
         if self.manual_pin_until(now_ts=now_ts) is not None or not self.can_auto_rotate(now_ts=now_ts):
             return False
         primary = (active_quota_snapshot.get("primary") or {}).get("remaining_percent")
@@ -807,7 +810,7 @@ class AccountPoolStore:
             "accounts": items,
             "auto_switch": {
                 "enabled": bool(rotation_enabled),
-                "proactive_earliest_reset": bool(rotation_enabled),
+                "proactive_earliest_reset": bool(rotation_enabled and min_remaining_percent > 0),
                 "low_quota_threshold_percent": min_remaining_percent,
                 "status": auto_status,
                 "reason_code": reason,

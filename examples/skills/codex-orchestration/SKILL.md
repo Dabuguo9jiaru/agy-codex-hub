@@ -12,7 +12,7 @@ description: Playbook for Antigravity x local Codex Orchestration v3 (Schema v4)
 ## 1. 会话隔离与入口门控（MUST）
 
 1. **永久主键绑定（`session_key` = `Conversation ID`）**：
-   - 必须向以下 **11 个会话工具**透传 `session_key="<conversation-id>"`：`codex-route`、`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-dispatch-wave`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`、`agy-codex-build-decision-card`。（严禁传给 `codex-task-status`、`codex-wave-status`、`codex-cancel-task`、`codex-manage-threads`。）
+   - 必须向以下 **12 个会话工具**透传 `session_key="<conversation-id>"`：`codex-route`、`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-dispatch-wave`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`、`agy-codex-build-decision-card`、`agy-codex-profiles`。（严禁传给 `codex-task-status`、`codex-wave-status`、`codex-cancel-task`、`codex-manage-threads`。）
    - 若上下文存在临时 `conv-*` 会话键，优先调用一次 `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-...>")` 完成原子迁移。
 2. **开关与 Low 短路**：
    - 默认全局 `codex_enabled=false`；未开启（或反重力处于 Low 档位且用户未显式点名调用）时严禁调用任何 Codex 执行工具。
@@ -45,15 +45,17 @@ description: Playbook for Antigravity x local Codex Orchestration v3 (Schema v4)
 - `data_ai_automation`：数据流水线/AI 评测/自动化脚本（默认 `spec_split_parallel`，指标与边界实证）
 - `security_audit`：安全审计/鉴权/计费/红蓝对抗（风险下限 `high`，`threat_model` 红队审查）
 - `general_auto`：开放式规划/产品与策略分析（默认 `producer_critic`，`artifact_rubric`）
-- **自定义画像**：通过仪表盘或 `<prefs_dir>/profiles/<id>.json` / `<repo>/.agy-codex/profiles/<id>.json` 声明式扩展，与内置画像享有同等路由与审查权重。
+- **自定义领域画像（`/codex-profile`）**：通过 `/codex-profile` Skill 或面板「+ 自定义画像」基于 Neon+Astra 两阶段特性新增/编辑自定义领域画像，与内置 6 套画像享有同等自动匹配、两阶段模型面板微调（`profile_model_overrides`）与审查权重。
+- **验收与协同深度（`collaboration_intensity`）**：正交控制省额与严苛度——`light`（轻量极速，仅 AGY 本地验收，跳过第二路 Codex 终审）、`standard`（标准协同，关键改动开两路验收）、`strict`（严苛双审，强制设计只读审核 + 两路并行终审）；绝不破坏各画像的 Neon 初稿定稿 / Astra 核心编码铁律。
+- **双系统纪律与 AGY 混合模型策略**：`codex-run-task` / `codex-start-task` 自动附带「受定稿边界约束·防过度防御膨胀」纪律，`codex-review` 自动附带「无阻塞 Bug 即放行」纪律；画像配置的 AGY 模型在主对话作为推荐与低档偏离提示，在拉起子代理/新对话时按配置自动选用。
 
 ### 5 种协同范式与配额弹性
 - **`solo_fast`**：简单低风险单目标，反重力本地极速直做（零 Codex 往返）。
 - **`spec_split_parallel`**：先锁接口契约，再按双模型能力互补安全并行（AGY 负责多模态/浏览器/UI/集成，Codex 负责深度逻辑/算法/单测）。
 - **`adversarial_codesign`**：无倾向事实包 + 盲测双案 A∥B + 可选 1 轮红蓝互质 + 决策分歧卡拍板 + 执行 + 交叉终审。
-- **`producer_critic`**：异构“生成-对抗挑刺”闭环（A 产出，B 依据领域 Rubric 挑刺或写反例测试），天然适配论文/RFC/分析与 `agy_heavy` 省额模式。
+- **`producer_critic`**：异构“生成-对抗挑刺”闭环（A 产出，B 依据领域 Rubric 挑刺或写反例测试），天然适配论文/RFC/分析与轻量省额模式。
 - **`wave_dag`**：多子任务（≥2 独立交付物）先锁 `contract_lock`，通过 `codex-dispatch-wave` 一次性扇出并发波次。
-- **配额弹性**：`effort_budget.efforts` 已结合实时 5h/周配额水位（Green/Amber/Red）与历史 Playbook 首轮通过率自动给出各阶段建议 Effort，调用时直接透传即可。
+- **配额弹性**：默认关闭；开启后 `effort_budget.efforts` 结合实时 5h/周配额水位（Green/Amber/Red）与历史 Playbook 首轮通过率自动给出各阶段建议 Effort。
 
 ---
 

@@ -116,7 +116,7 @@ def decode_jwt_payload(token: Any) -> dict[str, Any] | None:
     if not isinstance(token, str) or "." not in token:
         return None
     parts = token.split(".")
-    if len(parts) < 2 or not parts[1]:
+    if len(parts) != 3 or not parts[0] or not parts[1]:
         return None
     segment = parts[1] + "=" * ((4 - len(parts[1]) % 4) % 4)
     try:
@@ -527,10 +527,45 @@ def _has_usable_token(cred_obj: Any) -> bool:
     return bool(cred_obj.get("access_token") or cred_obj.get("refresh_token"))
 
 
-def _extract_cred_email(cred_obj: Any) -> str:
+def inspect_cred_email(cred_obj: Any) -> tuple[str, str]:
+    """Return ('valid'|'absent'|'invalid', email) with strict 3-part JWT verification."""
     if not isinstance(cred_obj, dict):
-        return ""
-    return normalize_email(cred_obj.get("id_token_email") or decode_jwt_email(cred_obj.get("id_token")))
+        return ("absent", "")
+    raw_id_token = cred_obj.get("id_token")
+    raw_meta = cred_obj.get("id_token_email")
+    meta_email = normalize_email(raw_meta)
+    has_meta = isinstance(raw_meta, str) and bool(raw_meta.strip())
+
+    if raw_id_token is not None and raw_id_token != "":
+        if not isinstance(raw_id_token, str):
+            return ("invalid", "")
+        stripped = raw_id_token.strip()
+        if not stripped:
+            return ("valid", meta_email) if meta_email else ("absent", "")
+        payload = decode_jwt_payload(stripped)
+        if not isinstance(payload, dict):
+            return ("invalid", "")
+        if "email_verified" in payload:
+            ev = payload.get("email_verified")
+            if ev is False or (isinstance(ev, str) and ev.strip().lower() == "false") or (
+                not isinstance(ev, bool) and not (isinstance(ev, str) and ev.strip().lower() == "true")
+            ):
+                return ("invalid", "")
+        jwt_email = normalize_email(payload.get("email"))
+        if not jwt_email:
+            return ("invalid", "")
+        if has_meta and meta_email != jwt_email:
+            return ("invalid", "")
+        return ("valid", jwt_email)
+
+    if meta_email:
+        return ("valid", meta_email)
+    return ("absent", "")
+
+
+def _extract_cred_email(cred_obj: Any) -> str:
+    state, email = inspect_cred_email(cred_obj)
+    return email if state == "valid" else ""
 
 
 def _annotate_slot(cred_obj: Any, slot: str) -> Any:
@@ -912,20 +947,22 @@ class SystemCredentialStore:
             return _annotate_slot(cred, slot_name)
 
         primary_cred = read_one(primary_acc, primary_file, primary_slot)
-        primary_usable = _has_usable_token(primary_cred)
-        primary_email = _extract_cred_email(primary_cred)
-        if primary_usable and (not norm_expected or not primary_email or primary_email == norm_expected):
+        primary_state, primary_email = inspect_cred_email(primary_cred)
+        primary_usable = _has_usable_token(primary_cred) and primary_state != "invalid"
+        if primary_usable and (not norm_expected or primary_state == "absent" or primary_email == norm_expected):
             return primary_cred
         secondary_cred = read_one(secondary_acc, secondary_file, secondary_slot)
-        secondary_usable = _has_usable_token(secondary_cred)
-        secondary_email = _extract_cred_email(secondary_cred)
+        secondary_state, secondary_email = inspect_cred_email(secondary_cred)
+        secondary_usable = _has_usable_token(secondary_cred) and secondary_state != "invalid"
         if norm_expected and secondary_usable and secondary_email == norm_expected:
             return secondary_cred
+        if norm_expected:
+            return None
         if primary_usable:
             return primary_cred
         if secondary_usable:
             return secondary_cred
-        return primary_cred or secondary_cred
+        return None
 
     def capture_snapshot(self) -> dict[str, Any]:
         desktop_db, desktop_exists = self._resolve_existing_db(self.desktop_db_candidates)
@@ -1206,7 +1243,9 @@ def extract_credential_from_snapshot(snap: dict[str, Any] | None, expected_email
         refresh = str(token.get("refresh_token") or "").strip()
         if not refresh:
             continue
-        cred_email = _extract_cred_email(cred)
+        cred_state, cred_email = inspect_cred_email(cred)
+        if cred_state == "invalid":
+            continue
         if cred_email and cred_email != target:
             continue
         return {
@@ -1224,8 +1263,11 @@ def extract_credential_from_snapshot(snap: dict[str, Any] | None, expected_email
     if isinstance(rows, dict):
         tok = parse_unified_oauth_token_topic_base64(rows.get("antigravityUnifiedStateSync.oauthToken"))
         user = parse_unified_user_status_topic_base64(rows.get("antigravityUnifiedStateSync.userStatus"))
-        db_email = decode_jwt_email(tok.get("idToken") if tok else "") or (user.get("email") if user else "")
-        if tok and tok.get("refreshToken") and (not db_email or db_email == target):
+        db_state, db_email = inspect_cred_email({
+            "id_token": tok.get("idToken") if tok else "",
+            "id_token_email": user.get("email") if user else "",
+        })
+        if tok and tok.get("refreshToken") and db_state != "invalid" and (not db_email or db_email == target):
             exp_sec = tok.get("expirySeconds")
             iso_exp = (
                 datetime.fromtimestamp(exp_sec, tz=timezone.utc).isoformat().replace("+00:00", "Z")

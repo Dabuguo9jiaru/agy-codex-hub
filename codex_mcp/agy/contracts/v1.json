@@ -212,6 +212,28 @@
         "upcomingReset": { "$ref": "#/definitions/autoSwitchUpcomingReset" },
         "lastEvent": { "$ref": "#/definitions/autoSwitchLastEvent" }
       }
+    },
+    "warmupState": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["config", "running", "today", "next_slot", "os_sync", "last_run", "external_schedules"],
+      "properties": {
+        "config": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "times"],
+          "properties": {
+            "enabled": { "type": "boolean" },
+            "times": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        "running": { "type": "boolean" },
+        "today": { "type": "string" },
+        "next_slot": { "type": ["string", "null"] },
+        "os_sync": { "type": ["object", "null"] },
+        "last_run": { "type": ["object", "null"] },
+        "external_schedules": { "type": ["object", "null"] }
+      }
     }
   },
   "tools": {
@@ -283,6 +305,7 @@
             "pattern": "^(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)\\.(?:0|[1-9]\\d*)(?:-(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[A-Za-z-][0-9A-Za-z-]*))*)?$"
           },
           "directBackupQueryEnabled": { "type": "boolean" },
+          "seamlessReloadEnabled": { "type": "boolean" },
           "active": {
             "type": "object",
             "additionalProperties": false,
@@ -341,10 +364,27 @@
                   "desktop_executable_not_found",
                   "viewer_unavailable"
                 ]
+              },
+              "switchMode": {
+                "type": ["string", "null"],
+                "enum": ["service_reload", "full_restart", null]
+              },
+              "fallbackReason": {
+                "type": ["string", "null"],
+                "enum": [
+                  null,
+                  "disabled",
+                  "cooldown",
+                  "no_supervised_service",
+                  "host_pid_unavailable",
+                  "unsupported_platform",
+                  "breakaway_unavailable"
+                ]
               }
             }
           },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "warmup": { "$ref": "#/definitions/warmupState" },
           "offloadAdvice": {
             "type": "object",
             "additionalProperties": false,
@@ -491,6 +531,22 @@
           "rollback": {
             "type": "string",
             "enum": ["not_needed", "reported_restored", "unconfirmed"]
+          },
+          "switchMode": {
+            "type": ["string", "null"],
+            "enum": ["service_reload", "full_restart", null]
+          },
+          "fallbackReason": {
+            "type": ["string", "null"],
+            "enum": [
+              null,
+              "disabled",
+              "cooldown",
+              "no_supervised_service",
+              "host_pid_unavailable",
+              "unsupported_platform",
+              "breakaway_unavailable"
+            ]
           }
         }
       }
@@ -512,6 +568,7 @@
           "proactiveEarliestReset": { "type": "boolean" },
           "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
           "directBackupQueryEnabled": { "type": "boolean" },
+          "seamlessReloadEnabled": { "type": "boolean" },
           "dismissSwitchNotice": { "type": "boolean" }
         }
       },
@@ -522,7 +579,8 @@
         "properties": {
           "schemaVersion": { "const": 1 },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
-          "directBackupQueryEnabled": { "type": "boolean" }
+          "directBackupQueryEnabled": { "type": "boolean" },
+          "seamlessReloadEnabled": { "type": "boolean" }
         }
       }
     },
@@ -613,6 +671,47 @@
           "email": { "type": ["string", "null"] },
           "existed": { "type": "boolean" },
           "expiresAtMs": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "warmup": {
+      "title": "AGY Primary Account Daily Warmup",
+      "description": "Inspect, configure, or trigger minimal-token daily 5h warmup strictly for the currently active Antigravity primary account via local ConversationService (never switches accounts or restarts Desktop), plus detect existing Antigravity automations.",
+      "meta": {
+        "ui": {
+          "visibility": ["app"]
+        }
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["action"],
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["status", "configure", "run_now"],
+            "minLength": 1,
+            "maxLength": 16
+          },
+          "enabled": { "type": "boolean" },
+          "times": {
+            "type": "array",
+            "maxItems": 6,
+            "items": { "type": "string", "minLength": 5, "maxLength": 5 }
+          },
+          "slot": { "type": "string", "minLength": 5, "maxLength": 5 }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["schemaVersion", "ok", "warmup"],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "ok": { "type": "boolean" },
+          "warmup": { "$ref": "#/definitions/warmupState" },
+          "run": { "type": ["object", "null"] },
+          "reason": { "type": ["string", "null"] }
         }
       }
     }

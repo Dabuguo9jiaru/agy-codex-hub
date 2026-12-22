@@ -122,6 +122,19 @@ def _inspect_transcript_turn_trigger(transcript_path: Path, initial_num_steps: i
     return "stale_or_missing", False
 
 
+def _is_background_automation_turn(conversation_id: str, payload: dict[str, Any]) -> bool:
+    """Return True if a PreInvocation turn belongs to a background scheduled automation."""
+    for key in ("trigger", "source", "origin", "invocationSource"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip().lower() in {"schedule", "scheduled", "cron", "automation", "timer"}:
+            return True
+    try:
+        from codex_mcp.agy_sessions import is_scheduled_automation_conversation
+        return is_scheduled_automation_conversation(conversation_id)
+    except Exception:
+        return False
+
+
 def extract_user_invocation_session_key(
     payload: Any,
     *,
@@ -129,9 +142,9 @@ def extract_user_invocation_session_key(
 ) -> str | None:
     """Return permanent ``conversationId`` only for genuine foreground user-initiated turns.
 
-    Filters out follow-up model calls (``invocationNum != 0``), subagents, and background
-    reactive wakeups (timers, background tasks, subagent replies, checkpoints, error retries)
-    whose transcript turn boundary contains no ``USER_INPUT`` step.
+    Filters out follow-up model calls (``invocationNum != 0``), subagents, background scheduled
+    automations, and background reactive wakeups (timers, background tasks, subagent replies,
+    checkpoints, error retries) whose transcript turn boundary contains no ``USER_INPUT`` step.
     """
     if not isinstance(payload, dict):
         return None
@@ -157,6 +170,8 @@ def extract_user_invocation_session_key(
         # Legacy / minimal payloads without transcriptPath: reject only when lastUserInput is explicitly empty.
         if has_last_user_input and not non_empty_last_input:
             return None
+        if _is_background_automation_turn(conversation_id, payload):
+            return None
         return conversation_id
     if not isinstance(raw_transcript, str):
         return None
@@ -170,12 +185,16 @@ def extract_user_invocation_session_key(
             time.sleep(delay)
         status, saw_model = _inspect_transcript_turn_trigger(transcript_path, initial_num_steps)
         if status == "user":
+            if _is_background_automation_turn(conversation_id, payload):
+                return None
             return conversation_id
         if status == "non_user":
             return None
 
     # Transcript not yet flushed on Turn 0: allow only when there is no prior model turn and non-empty user input.
     if not saw_model and non_empty_last_input and (initial_num_steps is None or initial_num_steps <= 2):
+        if _is_background_automation_turn(conversation_id, payload):
+            return None
         return conversation_id
     # Fail closed on subsequent turns so background reactive wakeups cannot hijack the sidebar.
     return None

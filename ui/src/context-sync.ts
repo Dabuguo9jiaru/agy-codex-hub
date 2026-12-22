@@ -1,11 +1,13 @@
-export type ExecutionBiasLike = "capability_native" | "codex_heavy" | "agy_heavy";
+export type CollaborationIntensityLike = "light" | "standard" | "strict";
 export type AutonomyLevelLike = "autopilot" | "checkpoint" | "copilot";
+export type ExecutionEngineLike = "codex" | "pi";
 export type QuotaElasticityLike = { enabled?: boolean; mode?: "balanced" | "conservative" | "aggressive" };
 
 export type ConfigSyncSnapshot = {
   codex_enabled: boolean;
+  execution_engine: ExecutionEngineLike;
   default_profile: string;
-  execution_bias: ExecutionBiasLike;
+  collaboration_intensity: CollaborationIntensityLike;
   default_autonomy: AutonomyLevelLike;
   quota_elasticity_key: string;
   orchestration_note: string;
@@ -30,9 +32,10 @@ export type ContextSyncPrefsLike = {
   session_key?: string | null;
   has_session_override?: boolean;
   codex_enabled: boolean;
+  execution_engine?: ExecutionEngineLike;
   global_codex_enabled?: boolean;
   default_profile?: string;
-  execution_bias?: ExecutionBiasLike;
+  collaboration_intensity?: CollaborationIntensityLike;
   default_autonomy?: AutonomyLevelLike;
   quota_elasticity?: QuotaElasticityLike;
   orchestration_note?: string;
@@ -169,10 +172,10 @@ export function isCodexQuotaKnownUnavailable(input: CodexQuotaAvailabilityInput)
   return false;
 }
 
-function normBias(raw: unknown): ExecutionBiasLike {
-  if (raw === "codex_heavy") return "codex_heavy";
-  if (raw === "agy_heavy") return "agy_heavy";
-  return "capability_native";
+function normIntensity(raw: unknown): CollaborationIntensityLike {
+  if (raw === "light") return "light";
+  if (raw === "strict") return "strict";
+  return "standard";
 }
 
 function normAutonomy(raw: unknown): AutonomyLevelLike {
@@ -187,16 +190,21 @@ function normProfile(raw: unknown): string {
 }
 
 function normElasticityKey(raw: QuotaElasticityLike | undefined): string {
-  const enabled = raw?.enabled !== false;
+  const enabled = raw?.enabled === true;
   const mode = raw?.mode === "conservative" ? "conservative" : raw?.mode === "aggressive" ? "aggressive" : "balanced";
   return `${enabled ? "on" : "off"}:${mode}`;
+}
+
+function normEngine(raw: unknown): ExecutionEngineLike {
+  return raw === "pi" ? "pi" : "codex";
 }
 
 export function captureConfigSyncSnapshot(prefs: ContextSyncPrefsLike): ConfigSyncSnapshot {
   return {
     codex_enabled: Boolean(prefs.codex_enabled),
+    execution_engine: normEngine(prefs.execution_engine),
     default_profile: normProfile(prefs.default_profile),
-    execution_bias: normBias(prefs.execution_bias),
+    collaboration_intensity: normIntensity(prefs.collaboration_intensity),
     default_autonomy: normAutonomy(prefs.default_autonomy),
     quota_elasticity_key: normElasticityKey(prefs.quota_elasticity),
     orchestration_note: (prefs.orchestration_note || "").trim(),
@@ -209,8 +217,9 @@ export function needsConfigSyncNotice(
 ): boolean {
   if (Boolean(current.codex_enabled) !== baseline.codex_enabled) return true;
   if (!current.codex_enabled) return false;
+  if (normEngine(current.execution_engine) !== baseline.execution_engine) return true;
   if (normProfile(current.default_profile) !== baseline.default_profile) return true;
-  if (normBias(current.execution_bias) !== baseline.execution_bias) return true;
+  if (normIntensity(current.collaboration_intensity) !== baseline.collaboration_intensity) return true;
   if (normAutonomy(current.default_autonomy) !== baseline.default_autonomy) return true;
   if (normElasticityKey(current.quota_elasticity) !== baseline.quota_elasticity_key) return true;
   if ((current.orchestration_note || "").trim() !== baseline.orchestration_note) return true;
@@ -280,6 +289,7 @@ export type SidebarActivationEvent = {
   session_key: string;
   codex_enabled: boolean;
   at: number;
+  at_ms?: number;
 };
 
 export type SidebarActivationSyncInput = {
@@ -321,7 +331,12 @@ export function normalizeSidebarActivation(raw: unknown): SidebarActivationEvent
   ) {
     return null;
   }
-  return { seq, session_key: key, codex_enabled: enabled, at: Math.floor(at) };
+  const rawAtMs = obj.at_ms;
+  const atMs =
+    typeof rawAtMs === "number" && Number.isFinite(rawAtMs) && rawAtMs > 0
+      ? Math.floor(rawAtMs)
+      : Math.round(at * 1000);
+  return { seq, session_key: key, codex_enabled: enabled, at: Math.floor(at), at_ms: atMs };
 }
 
 export function decideSidebarActivationSync(
@@ -341,7 +356,8 @@ export function decideSidebarActivationSync(
 
   const hasBootBoundary =
     typeof input.pageBootMs === "number" && Number.isFinite(input.pageBootMs) && input.pageBootMs > 0;
-  const isPostBoot = hasBootBoundary && act.at * 1000 >= (input.pageBootMs as number);
+  const actMs = typeof act.at_ms === "number" && Number.isFinite(act.at_ms) && act.at_ms > 0 ? act.at_ms : act.at * 1000;
+  const isPostBoot = hasBootBoundary && actMs >= (input.pageBootMs as number);
   const bound = input.hostBoundSessionKey;
   const isUnboundOrTemp = !bound || bound.startsWith("conv-");
 
@@ -550,4 +566,244 @@ export function decideSidebarInvocationSync(
     return { kind: "refresh", nextSeenSeq, sessionKey: inv.session_key };
   }
   return { kind: "bind", nextSeenSeq, sessionKey: inv.session_key };
+}
+
+export type SidebarViewEvent = {
+  session_key: string;
+  viewed_at_ms: number;
+  mtime_us: number;
+};
+
+export type SidebarViewSyncInput = {
+  view: SidebarViewEvent | null | undefined;
+  lastSeenKey: string | null;
+  lastSeenMtimeUs: number;
+  initialized: boolean;
+  hostContextSessionKey: string | null;
+  hostBoundSessionKey: string | null;
+  lastInvocationStartedAtMs?: number;
+};
+
+export type SidebarViewSyncDecision =
+  | { kind: "ignore"; nextSeenKey: string | null; nextSeenMtimeUs: number }
+  | { kind: "bind"; nextSeenKey: string; nextSeenMtimeUs: number; sessionKey: string };
+
+export function normalizeSidebarView(raw: unknown): SidebarViewEvent | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as Record<string, unknown>;
+  const key = typeof obj.session_key === "string" ? obj.session_key.trim() : "";
+  const viewedAtMs = obj.viewed_at_ms;
+  const mtimeUs = obj.mtime_us;
+  if (
+    !key ||
+    key.startsWith("conv-") ||
+    typeof viewedAtMs !== "number" ||
+    !Number.isFinite(viewedAtMs) ||
+    viewedAtMs <= 0 ||
+    typeof mtimeUs !== "number" ||
+    !Number.isFinite(mtimeUs) ||
+    mtimeUs <= 0
+  ) {
+    return null;
+  }
+  return {
+    session_key: key,
+    viewed_at_ms: Math.floor(viewedAtMs),
+    mtime_us: Math.floor(mtimeUs),
+  };
+}
+
+/**
+ * Reconciles Antigravity's foreground active-tab view signal (`annotations/*.pbtxt` `last_user_view_time`).
+ *
+ * Guarantees:
+ * - Follows foreground conversation tab switches immediately without requiring the user to send a message.
+ * - On cold boot (`initialized === false`), binds immediately when unbound so the sidebar reflects the
+ *   conversation currently open in Antigravity instead of staying blank or stuck on an unrelated session.
+ * - Never overrides a conflicting `hostContextSessionKey`.
+ * - Never clobbers an un-adopted `conv-*` temporary override created in the sidebar.
+ * - Never pulls the sidebar back from a newer foreground `PreInvocation` (e.g. brand-new chat before its
+ *   annotation file is written).
+ */
+export function decideSidebarViewSync(
+  input: SidebarViewSyncInput,
+): SidebarViewSyncDecision {
+  const prevKey = input.lastSeenKey;
+  const prevMtime = Number.isFinite(input.lastSeenMtimeUs) && input.lastSeenMtimeUs > 0 ? input.lastSeenMtimeUs : 0;
+  const view = normalizeSidebarView(input.view);
+  if (!view) {
+    return { kind: "ignore", nextSeenKey: prevKey, nextSeenMtimeUs: prevMtime };
+  }
+
+  const nextSeenKey = view.session_key;
+  const nextSeenMtimeUs = Math.max(prevMtime, view.mtime_us);
+  const isNewerView =
+    view.mtime_us > prevMtime || (view.session_key !== prevKey && view.mtime_us >= prevMtime);
+
+  if (input.initialized && !isNewerView) {
+    return { kind: "ignore", nextSeenKey: prevKey, nextSeenMtimeUs: prevMtime };
+  }
+
+  if (input.hostContextSessionKey && input.hostContextSessionKey !== view.session_key) {
+    return { kind: "ignore", nextSeenKey, nextSeenMtimeUs };
+  }
+
+  const bound = input.hostBoundSessionKey;
+  if (bound && bound.startsWith("conv-")) {
+    return { kind: "ignore", nextSeenKey, nextSeenMtimeUs };
+  }
+
+  const invMs =
+    typeof input.lastInvocationStartedAtMs === "number" && Number.isFinite(input.lastInvocationStartedAtMs)
+      ? input.lastInvocationStartedAtMs
+      : 0;
+  if (invMs > 0 && invMs > view.viewed_at_ms && bound && bound !== view.session_key) {
+    return { kind: "ignore", nextSeenKey, nextSeenMtimeUs };
+  }
+
+  if (bound === view.session_key) {
+    return { kind: "ignore", nextSeenKey, nextSeenMtimeUs };
+  }
+
+  if (!input.initialized && bound && !isNewerView) {
+    return { kind: "ignore", nextSeenKey, nextSeenMtimeUs };
+  }
+
+  return { kind: "bind", nextSeenKey, nextSeenMtimeUs, sessionKey: view.session_key };
+}
+
+export type SidebarForegroundArbitrationInput = {
+  invocation: SidebarInvocationEvent | null | undefined;
+  view: SidebarViewEvent | null | undefined;
+  lastSeenInvocationSeq: number;
+  invocationInitialized: boolean;
+  lastSeenViewKey: string | null;
+  lastSeenViewMtimeUs: number;
+  viewInitialized: boolean;
+  lastInvocationStartedAtMs: number;
+  hostContextSessionKey: string | null;
+  hostBoundSessionKey: string | null;
+  pageBootMs?: number;
+};
+
+export type SidebarForegroundArbitrationResult = {
+  action:
+    | { kind: "none" }
+    | { kind: "invocation_bind"; sessionKey: string; startedAtMs: number }
+    | { kind: "invocation_refresh"; sessionKey: string; startedAtMs: number }
+    | { kind: "view_bind"; sessionKey: string };
+  nextSeenInvocationSeq: number;
+  nextInvocationInitialized: boolean;
+  nextSeenViewKey: string | null;
+  nextSeenViewMtimeUs: number;
+  nextViewInitialized: boolean;
+  nextLastInvocationStartedAtMs: number;
+};
+
+/**
+ * Pure single-source arbitrator for co-arriving `last_invocation` and `last_view` events
+ * (used both on live telemetry polls and when flushing queued events after a session save).
+ *
+ * When both an unseen invocation (e.g. chat B) and a newer foreground view (e.g. user switched
+ * back to chat A or into chat C) arrive together, the newer view wins unconditionally — even
+ * if the sidebar is already bound to chat A — and the older invocation is consumed so it cannot
+ * steal focus.
+ */
+export function arbitrateSidebarForegroundEvents(
+  input: SidebarForegroundArbitrationInput,
+): SidebarForegroundArbitrationResult {
+  const normInv = normalizeSidebarInvocation(input.invocation);
+  const normView = normalizeSidebarView(input.view);
+  const prevInvSeq =
+    Number.isInteger(input.lastSeenInvocationSeq) && input.lastSeenInvocationSeq > 0
+      ? input.lastSeenInvocationSeq
+      : 0;
+  const prevViewMtime =
+    Number.isFinite(input.lastSeenViewMtimeUs) && input.lastSeenViewMtimeUs > 0
+      ? input.lastSeenViewMtimeUs
+      : 0;
+  const prevInvMs =
+    Number.isFinite(input.lastInvocationStartedAtMs) && input.lastInvocationStartedAtMs > 0
+      ? input.lastInvocationStartedAtMs
+      : 0;
+
+  const invIsUnseen = Boolean(normInv && normInv.seq > prevInvSeq);
+  const viewBlockedByHostOrTemp = Boolean(
+    normView &&
+      ((input.hostContextSessionKey && input.hostContextSessionKey !== normView.session_key) ||
+        (input.hostBoundSessionKey && input.hostBoundSessionKey.startsWith("conv-"))),
+  );
+  const viewBeatsInv = Boolean(
+    normView &&
+      invIsUnseen &&
+      normInv &&
+      normView.session_key !== normInv.session_key &&
+      normView.viewed_at_ms > normInv.started_at_ms &&
+      !viewBlockedByHostOrTemp,
+  );
+
+  if (viewBeatsInv && normInv && normView) {
+    const viewDec = decideSidebarViewSync({
+      view: normView,
+      lastSeenKey: input.lastSeenViewKey,
+      lastSeenMtimeUs: prevViewMtime,
+      initialized: input.viewInitialized,
+      hostContextSessionKey: input.hostContextSessionKey,
+      hostBoundSessionKey: input.hostBoundSessionKey,
+      lastInvocationStartedAtMs: prevInvMs,
+    });
+    return {
+      action: viewDec.kind === "bind" ? { kind: "view_bind", sessionKey: viewDec.sessionKey } : { kind: "none" },
+      nextSeenInvocationSeq: Math.max(prevInvSeq, normInv.seq),
+      nextInvocationInitialized: true,
+      nextSeenViewKey: viewDec.nextSeenKey,
+      nextSeenViewMtimeUs: viewDec.nextSeenMtimeUs,
+      nextViewInitialized: true,
+      nextLastInvocationStartedAtMs: prevInvMs,
+    };
+  }
+
+  const invDec = decideSidebarInvocationSync({
+    invocation: normInv,
+    lastSeenSeq: prevInvSeq,
+    initialized: input.invocationInitialized,
+    hostContextSessionKey: input.hostContextSessionKey,
+    hostBoundSessionKey: input.hostBoundSessionKey,
+    pageBootMs: input.pageBootMs,
+  });
+  if (invDec.kind === "bind" || invDec.kind === "refresh") {
+    const appliedMs = normInv ? Math.max(prevInvMs, normInv.started_at_ms) : prevInvMs;
+    const consumeOlderView = Boolean(normView && (!normInv || normView.viewed_at_ms <= normInv.started_at_ms));
+    return {
+      action:
+        invDec.kind === "bind"
+          ? { kind: "invocation_bind", sessionKey: invDec.sessionKey, startedAtMs: appliedMs }
+          : { kind: "invocation_refresh", sessionKey: invDec.sessionKey, startedAtMs: appliedMs },
+      nextSeenInvocationSeq: invDec.nextSeenSeq,
+      nextInvocationInitialized: true,
+      nextSeenViewKey: consumeOlderView && normView ? normView.session_key : input.lastSeenViewKey,
+      nextSeenViewMtimeUs: consumeOlderView && normView ? Math.max(prevViewMtime, normView.mtime_us) : prevViewMtime,
+      nextViewInitialized: consumeOlderView ? true : input.viewInitialized,
+      nextLastInvocationStartedAtMs: appliedMs,
+    };
+  }
+
+  const viewDec = decideSidebarViewSync({
+    view: normView,
+    lastSeenKey: input.lastSeenViewKey,
+    lastSeenMtimeUs: prevViewMtime,
+    initialized: input.viewInitialized,
+    hostContextSessionKey: input.hostContextSessionKey,
+    hostBoundSessionKey: input.hostBoundSessionKey,
+    lastInvocationStartedAtMs: prevInvMs,
+  });
+  return {
+    action: viewDec.kind === "bind" ? { kind: "view_bind", sessionKey: viewDec.sessionKey } : { kind: "none" },
+    nextSeenInvocationSeq: invDec.nextSeenSeq,
+    nextInvocationInitialized: true,
+    nextSeenViewKey: viewDec.nextSeenKey,
+    nextSeenViewMtimeUs: viewDec.nextSeenMtimeUs,
+    nextViewInitialized: true,
+    nextLastInvocationStartedAtMs: prevInvMs,
+  };
 }

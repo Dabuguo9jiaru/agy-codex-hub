@@ -751,7 +751,7 @@ class TestAppServerClient(unittest.TestCase):
 
     def test_policy_only_returns_session_policy_without_starting_or_querying_codex(self) -> None:
         key = "chat:policy"
-        prefs = self.client.set_prefs({"codex_enabled": True, "execution_bias": "codex_heavy"}, session_key=key)
+        prefs = self.client.set_prefs({"codex_enabled": True, "collaboration_intensity": "strict"}, session_key=key)
         with (
             mock.patch.object(self.client, "ensure_started") as start,
             mock.patch.object(self.client, "_request") as rpc,
@@ -1563,30 +1563,41 @@ class TestAppServerClient(unittest.TestCase):
             self.assertEqual(method, "turn/start")
             events = self.client._thread_queues["th-1"]
             for kind in ("commandExecution", "fileChange", "reasoning", "mcpToolCall", "plan", "agentMessage"):
-                item = {"type": kind, "phase": "final_answer", "text": "Final answer"}
+                item = {"type": kind, "id": "id-" + kind, "phase": "final_answer", "text": "Final answer",
+                        "summary": ["**Inspecting**"]}
+                if kind == "plan":
+                    events.put({"method": "turn/plan/updated", "params": {"plan": [
+                        {"step": "inspect", "status": "completed"}, {"step": "verify", "status": "inProgress"},
+                    ]}})
                 for state in ("started", "completed"):
                     events.put({"method": f"item/{state}", "params": {"turnId": "turn-1", "item": item}})
             events.put({"method": "turn/completed", "params": {"turn": {"id": "turn-1", "status": "completed"}}})
             return {"turn": {"id": "turn-1"}}
 
         telemetry = self.client.telemetry
-        record_step = telemetry.record_step
+        apply_snapshot = telemetry.apply_progress_snapshot
 
-        def on_step(call_id, kind, label):
-            record_step(call_id, kind, label)
+        def on_step(call_id, snap):
+            apply_snapshot(call_id, snap)
             snapshots.append(telemetry.get_snapshot()["active_calls"][0])
 
         with (
             mock.patch.object(self.client, "ensure_started"),
             mock.patch.object(self.client, "_request", side_effect=request),
-            mock.patch.object(telemetry, "record_step", side_effect=on_step),
+            mock.patch.object(telemetry, "apply_progress_snapshot", side_effect=on_step),
         ):
             result = self.client.ask(prompt="Test", cwd=self.tmp)
 
         self.assertEqual(result["text"], "Final answer")
         self.assertEqual(snapshots[0]["progress_note"], "Started command execution")
         self.assertEqual(len(snapshots[0]["steps"]), 1)
-        self.assertEqual(len(snapshots[-1]["steps"]), 12)
+        self.assertEqual(len(snapshots[-1]["steps"]), 6)
+        self.assertEqual(snapshots[-1]["step_count"], 6)
+        self.assertEqual(snapshots[-1]["steps"][0]["item_id"], "id-commandExecution")
+        self.assertEqual(snapshots[-1]["steps"][0]["status"], "completed")
+        self.assertEqual(snapshots[-1]["plan"][1]["status"], "in_progress")
+        self.assertEqual((snapshots[-1]["plan_done"], snapshots[-1]["plan_total"]), (1, 2))
+        self.assertEqual(telemetry.get_snapshot()["history"][0]["plan_done"], 1)
         self.assertEqual(snapshots[-1]["steps"][-1]["label"], "Final answer")
         self.assertEqual(snapshots[-1]["steps"][-1]["kind"], "agentMessage")
         self.assertIn("ts", snapshots[-1]["steps"][-1])
@@ -1595,11 +1606,12 @@ class TestAppServerClient(unittest.TestCase):
         store = self.client.telemetry
         call_id = store.start_call(tool="codex_ask", model=None, reasoning_effort=None,
                                    sandbox="read-only", cwd=self.tmp, prompt="Test")
-        for i in range(14):
+        for i in range(22):
             store.record_step(call_id, "reasoning", str(i))
         active = store.get_snapshot()["active_calls"][0]
-        self.assertEqual([step["label"] for step in active["steps"]], list(map(str, range(2, 14))))
-        self.assertEqual(active["progress_note"], "13")
+        self.assertEqual([step["label"] for step in active["steps"]], list(map(str, range(2, 22))))
+        self.assertEqual(active["progress_note"], "21")
+        self.assertEqual(active["progress_revision"], 22)
 
     def test_followup_turns_serialize_and_close_and_reset_release_idle_locks(self) -> None:
         entered = threading.Event()
@@ -1955,12 +1967,15 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "codex-app-accounts-import",
                 "codex-app-accounts-switch",
                 "codex-app-accounts-remove",
+                "codex-app-global-rules",
+                "codex-app-pi-agent",
                 "codex-app-warmup",
                 "agy-codex-app-quota-decisions",
                 "agy-codex-app-resolve-quota-decision",
                 "agy-codex-resolve-quota-decision",
                 "agy-codex-build-decision-card",
-                "agy-codex-app-profiles",
+                "agy-codex-profiles",
+                "agy-codex-app-launch-skill",
                 "agy-codex-app-playbook",
                 "codex-app-models",
                 "codex-app-threads",
@@ -1970,6 +1985,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "agy-app-set-auto-switch",
                 "agy-app-remove-account",
                 "agy-app-oauth-login",
+                "agy-app-warmup",
             ],
         )
         self.assertNotIn("_meta", by_name["codex-ask"])
@@ -1994,7 +2010,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "codex-app-consume-reset-credit",
             "agy-codex-app-get-prefs",
             "agy-codex-app-set-prefs",
-            "agy-codex-app-profiles",
+            "agy-codex-app-launch-skill",
             "agy-codex-app-playbook",
             "agy-codex-app-check-update",
             "agy-codex-app-apply-update",
@@ -2013,6 +2029,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
             "agy-app-set-auto-switch",
             "agy-app-remove-account",
             "agy-app-oauth-login",
+            "codex-app-pi-agent",
             "codex-app-warmup",
         ):
             self.assertEqual(by_name[name]["_meta"]["ui"]["visibility"], ["app"])
@@ -2020,11 +2037,12 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(
             set(by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]),
             {
-                "default_profile", "execution_bias", "default_autonomy", "quota_elasticity",
+                "execution_engine", "default_profile", "collaboration_intensity", "default_autonomy", "quota_elasticity",
+                "profile_model_overrides",
                 "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
-                "tibo_monitor_enabled", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
+                "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
                 "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "handback_wrapup_owner", "codex_wrapup_reserve_percent",
@@ -2468,9 +2486,6 @@ class TestGovernanceExtensions(unittest.TestCase):
                 "secondary": {"used_percent": 40, "remaining_percent": 60},
             },
         )
-        with self.assertRaisesRegex(ValueError, "Plus 5h quota guard"):
-            self.client.ask(prompt="Check", model="gpt-6.2-astra", cwd=self.tmp)
-
         captured: dict[str, object] = {}
 
         def fake_turn(**kwargs):
@@ -2487,21 +2502,29 @@ class TestGovernanceExtensions(unittest.TestCase):
             }
 
         with mock.patch.object(self.client, "_execute_turn", side_effect=fake_turn):
+            # Astra is usable by default (no high-cost guard block)
+            res_astra = self.client.ask(prompt="Check", model="gpt-6.3-astra", cwd=self.tmp)
+            self.assertEqual(res_astra["model"], "gpt-6.3-astra")
+
             res = self.client.ask(prompt="Hard check", reasoning_effort="high", cwd=self.tmp)
             self.assertEqual(captured["model"], "gpt-6.2-sol")
             self.assertEqual(captured["reasoning_effort"], "high")
             self.assertEqual(res["quota_warning"]["used_percent"], 85)
 
-            # Explicit override unlocks high-cost model
-            res_override = self.client.ask(
-                prompt="Explicit override",
-                model="gpt-6.2-astra",
-                reasoning_effort="xhigh",
-                allow_high_cost_model=True,
-                cwd=self.tmp,
-            )
-            self.assertEqual(res_override["model"], "gpt-6.2-astra")
-            self.assertEqual(res_override["reasoning_effort"], "xhigh")
+            # Optional env-configured high-cost guard still enforces when explicitly enabled
+            self.client.set_prefs({"block_high_cost_models": True})
+            with mock.patch.dict(os.environ, {"CODEX_HIGH_COST_MODELS": "legacy-expensive"}):
+                with self.assertRaisesRegex(ValueError, "Plus 5h quota guard"):
+                    self.client.ask(prompt="Blocked", model="legacy-expensive", cwd=self.tmp)
+                res_override = self.client.ask(
+                    prompt="Explicit override",
+                    model="legacy-expensive",
+                    reasoning_effort="xhigh",
+                    allow_high_cost_model=True,
+                    cwd=self.tmp,
+                )
+                self.assertEqual(res_override["model"], "legacy-expensive")
+                self.assertEqual(res_override["reasoning_effort"], "xhigh")
 
     def test_disjoint_allowed_paths_parallel_writes_and_overlap_rejection(self) -> None:
         started = threading.Event()
@@ -2795,13 +2818,16 @@ class TestGovernanceExtensions(unittest.TestCase):
                 changed_files=huge_files if idx == 19 else [{"path": "a.py", "status": "M"}],
             )
         raw_snap = self.client.telemetry.get_snapshot(limit=120)
-        raw_bytes = len(json.dumps(raw_snap, ensure_ascii=False).encode("utf-8"))
+        self.assertEqual(len(raw_snap["history"][0]["changed_files"]), 30)
+        self.assertEqual(raw_snap["history"][0]["changed_files_total"], len(huge_files))
+        # Also verify _bound_structured_content directly on an uncompacted >512KB payload.
+        oversized_payload = {
+            **raw_snap,
+            "history": [{**raw_snap["history"][0], "changed_files": huge_files}, *raw_snap["history"][1:]],
+        }
+        raw_bytes = len(json.dumps(oversized_payload, ensure_ascii=False).encode("utf-8"))
         self.assertGreater(raw_bytes, run_server.MAX_STRUCTURED_BYTES)
-        telemetry_res = run_server.handle_message(
-            self.client,
-            {"method": "tools/call", "params": {"name": "agy-codex-app-get-telemetry", "arguments": {"limit": 120}}},
-        )
-        bounded = telemetry_res["structuredContent"]
+        bounded = run_server._bound_structured_content(oversized_payload)
         bounded_bytes = len(json.dumps(bounded, ensure_ascii=False).encode("utf-8"))
         self.assertLessEqual(bounded_bytes, run_server.MAX_STRUCTURED_BYTES)
         self.assertTrue(bounded.get("structured_content_truncated"))

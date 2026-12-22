@@ -9,8 +9,11 @@ import {
   extractStructuredPayload,
   formatClockTime,
   formatCompactMonthDayTime,
+  formatRelativeAge,
   openExternalLink,
+  renderExternalSchedulesBanner,
   showToast,
+  type ExternalSchedulesSummary,
 } from "./shared.js";
 
 export type AgyActiveSource =
@@ -76,11 +79,15 @@ export interface AgyAccountItem {
   directRefreshPolicy?: AgyDirectRefreshPolicy | null;
 }
 
+export type AgySwitchMode = "service_reload" | "full_restart";
+
 export interface AgySwitchState {
   status: "idle" | "restart_pending" | "verified" | "failed";
   targetEmail: string | null;
   rollback: "not_needed" | "reported_restored" | "unconfirmed";
   messageCode: string | null;
+  switchMode?: AgySwitchMode | null;
+  fallbackReason?: string | null;
 }
 
 export type AgyAutoSwitchStatus =
@@ -156,6 +163,36 @@ export interface AgyOffloadAdvice {
   secondaryWeeklyPct?: number | null;
 }
 
+export interface AgyWarmupRunEntry {
+  date?: string;
+  slot: string;
+  status: "ok" | "desktop_offline" | "error" | "in_progress" | string;
+  account_email?: string | null;
+  duration_ms?: number;
+  ran_at?: number | null;
+  manual?: boolean;
+  error?: string | null;
+}
+
+export interface AgyWarmupStatus {
+  config: {
+    enabled: boolean;
+    times: string[];
+  };
+  running: boolean;
+  today?: string;
+  next_slot?: string | null;
+  os_sync?: {
+    ok: boolean;
+    mode: string;
+    synced_at?: number | null;
+    tasks?: string[];
+    error?: string | null;
+  } | null;
+  last_run?: AgyWarmupRunEntry | null;
+  external_schedules?: ExternalSchedulesSummary | null;
+}
+
 export interface AgyOverviewPayload {
   schemaVersion: 1;
   engineMode?: "native";
@@ -165,6 +202,7 @@ export interface AgyOverviewPayload {
   viewerError: string | null;
   viewerVersion?: string | null;
   directBackupQueryEnabled: boolean;
+  seamlessReloadEnabled?: boolean;
   codexBusy?: boolean;
   active: {
     email: string | null;
@@ -173,6 +211,7 @@ export interface AgyOverviewPayload {
   accounts: AgyAccountItem[];
   switchState: AgySwitchState;
   autoSwitch?: AgyAutoSwitchState;
+  warmup?: AgyWarmupStatus | null;
   offloadAdvice?: AgyOffloadAdvice | null;
 }
 
@@ -193,6 +232,8 @@ export interface AgySwitchPayload {
   handoffUrl: string | null;
   confirmationId: string | null;
   rollback: "not_needed" | "reported_restored" | "unconfirmed";
+  switchMode?: AgySwitchMode | null;
+  fallbackReason?: string | null;
 }
 
 export interface AgyRemovePayload {
@@ -206,6 +247,7 @@ export interface AgySetAutoSwitchPayload {
   schemaVersion: 1;
   autoSwitch: AgyAutoSwitchState;
   directBackupQueryEnabled?: boolean;
+  seamlessReloadEnabled?: boolean;
 }
 
 export interface AgyOAuthLoginPayload {
@@ -396,6 +438,7 @@ export const AGY_ACCOUNTS_CSS = `
   border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-muted);
 }
 .agy-pill.is-ok { color: var(--fg-ok); border-color: color-mix(in srgb, var(--fg-ok) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface)); }
+.agy-pill.is-info { color: var(--fg-info); border-color: color-mix(in srgb, var(--fg-info) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface)); }
 .agy-pill.is-warn { color: var(--fg-warn); border-color: color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface)); }
 .agy-pill.is-err { color: var(--fg-err); border-color: color-mix(in srgb, var(--fg-err) 45%, var(--fg-border)); background: color-mix(in srgb, var(--fg-err) 11%, var(--fg-surface)); }
 .agy-pill.is-accent { color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); }
@@ -434,6 +477,34 @@ export const AGY_ACCOUNTS_CSS = `
 }
 .warmup-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
 .warmup-actions-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.warmup-ext-banner {
+  display: grid; gap: 5px; padding: 7px 9px; border-radius: var(--fg-radius-sm);
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
+  font-size: 11.5px; line-height: 1.45; color: var(--fg-muted);
+}
+.warmup-ext-banner.is-ok {
+  border-color: color-mix(in srgb, var(--fg-ok) 40%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 9%, var(--fg-surface));
+  color: var(--fg-text);
+}
+.warmup-ext-banner.is-info {
+  border-color: color-mix(in srgb, var(--fg-info) 36%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-info) 7%, var(--fg-surface));
+}
+.warmup-ext-banner.is-empty {
+  padding: 5px 8px; font-size: 11px; color: var(--fg-subtle);
+}
+.warmup-ext-title { font-weight: var(--fg-w-medium); }
+.warmup-ext-banner.is-ok .warmup-ext-title { color: var(--fg-ok); font-weight: var(--fg-w-semibold); }
+.warmup-ext-list { display: flex; flex-wrap: wrap; gap: 4px; }
+.warmup-ext-chip {
+  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
+  font-size: 10.5px; border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-muted);
+}
+.warmup-ext-chip.is-ok {
+  border-color: color-mix(in srgb, var(--fg-ok) 38%, var(--fg-border));
+  color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface));
+}
 .agy-quota-box {
   display: grid; gap: 6px; padding: 8px 9px; border-radius: var(--fg-radius-sm);
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
@@ -450,10 +521,12 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-win-name { color: var(--fg-muted); }
 .agy-win-pct { font-family: var(--fg-mono); font-weight: var(--fg-w-semibold); }
 .agy-win-pct.is-ok { color: var(--fg-ok); }
+.agy-win-pct.is-info { color: var(--fg-info); }
 .agy-win-pct.is-warn { color: var(--fg-warn); }
 .agy-win-pct.is-err { color: var(--fg-err); }
 .agy-bar { height: 5px; border-radius: 999px; background: color-mix(in srgb, var(--fg-muted) 20%, transparent); overflow: hidden; }
 .agy-bar-fill { height: 100%; border-radius: 999px; background: var(--fg-ok); transition: width 200ms ease; }
+.agy-bar-fill.is-info { background: var(--fg-info); }
 .agy-bar-fill.is-warn { background: var(--fg-warn); }
 .agy-bar-fill.is-err { background: var(--fg-err); }
 .agy-win-reset { font-size: 11px; color: var(--fg-subtle); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -516,8 +589,9 @@ function formatThresholdPct(val: number | null | undefined, fallback = 10): stri
 
 function pctToneClass(pct: number | null): string {
   if (pct === null) return "";
-  if (pct <= 0) return "is-err";
-  if (pct <= 25) return "is-warn";
+  if (pct < 15) return "is-err";
+  if (pct < 45) return "is-warn";
+  if (pct < 80) return "is-info";
   return "is-ok";
 }
 
@@ -929,10 +1003,14 @@ export class AgyAccountsController {
   private autoSwitchSaving = false;
   private showAddGuide = false;
   private showAdvanced = false;
+  private showWarmupDetails = false;
+  private warmupDraft: { enabled: boolean; times: string[] } | null = null;
+  private warmupSaving = false;
+  private warmupRunning = false;
   private oauthLogin: AgyOAuthLoginPayload | null = null;
   private oauthBusy = false;
   private oauthPollTimer: number | null = null;
-  private lastSwitchHandoff: { targetEmail: string | null; handoffUrl: string | null } | null = null;
+  private lastSwitchHandoff: { targetEmail: string | null; handoffUrl: string | null; switchMode?: AgySwitchMode | null } | null = null;
   private pollErrorCount = 0;
   private disposed = false;
 
@@ -1132,6 +1210,56 @@ export class AgyAccountsController {
       this.render();
       return true;
     }
+    if (action === "toggle-warmup-details") {
+      this.showWarmupDetails = !this.showWarmupDetails;
+      this.render();
+      return true;
+    }
+    if (action === "toggle-warmup") {
+      if (this.warmupSaving || this.warmupRunning) return true;
+      const draft = this.collectWarmupDraft();
+      const nextEnabled = !draft.enabled;
+      this.warmupDraft = { ...draft, enabled: nextEnabled };
+      await this.saveWarmupConfig(this.warmupDraft);
+      return true;
+    }
+    if (action === "warmup-add-slot") {
+      if (this.warmupSaving || this.warmupRunning) return true;
+      const draft = this.collectWarmupDraft();
+      if (draft.times.length < 6) {
+        const candidates = ["08:00", "13:00", "18:00", "09:00", "14:00", "20:00", "07:00", "12:00"];
+        const nextSlot = candidates.find((c) => !draft.times.includes(c)) || "12:00";
+        this.warmupDraft = { ...draft, times: [...draft.times, nextSlot] };
+        this.render();
+      }
+      return true;
+    }
+    if (action === "warmup-del-slot") {
+      if (this.warmupSaving || this.warmupRunning) return true;
+      const idx = Number(button.dataset.slotIdx ?? -1);
+      const draft = this.collectWarmupDraft();
+      if (idx >= 0 && idx < draft.times.length && draft.times.length > 1) {
+        draft.times.splice(idx, 1);
+        this.warmupDraft = draft;
+        this.render();
+      }
+      return true;
+    }
+    if (action === "warmup-save") {
+      if (this.warmupSaving || this.warmupRunning) return true;
+      const { draft, invalid } = this.collectWarmupDraftStrict();
+      if (invalid) {
+        showToast(t("agyToastAutoFailed"), true);
+        return true;
+      }
+      await this.saveWarmupConfig(draft);
+      return true;
+    }
+    if (action === "warmup-run-now") {
+      if (this.warmupSaving || this.warmupRunning) return true;
+      await this.runWarmupNow();
+      return true;
+    }
     if (action === "dismiss-switch-banner") {
       if (this.autoSwitchSaving) return true;
       await this.dismissSwitchNotice();
@@ -1157,6 +1285,12 @@ export class AgyAccountsController {
     if (action === "toggle-direct-query") {
       if (!this.overview || this.autoSwitchSaving) return true;
       await this.updateAutoSwitch({ directBackupQueryEnabled: !this.overview.directBackupQueryEnabled });
+      return true;
+    }
+    if (action === "toggle-seamless-reload") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      const current = this.overview.seamlessReloadEnabled !== false;
+      await this.updateAutoSwitch({ seamlessReloadEnabled: !current });
       return true;
     }
     if (action === "enable-direct-query") {
@@ -1192,6 +1326,97 @@ export class AgyAccountsController {
       return true;
     }
     return false;
+  }
+
+  private getSavedWarmupConfig(): { enabled: boolean; times: string[] } {
+    const cfg = this.overview?.warmup?.config;
+    const times = Array.isArray(cfg?.times) && cfg.times.length ? [...cfg.times] : ["08:00"];
+    return { enabled: Boolean(cfg?.enabled), times };
+  }
+
+  private collectWarmupDraftStrict(): { draft: { enabled: boolean; times: string[] }; invalid: boolean } {
+    const base = this.warmupDraft || this.getSavedWarmupConfig();
+    const inputs = Array.from(this.hostEl?.querySelectorAll<HTMLInputElement>("[data-agy-warmup-time]") || []);
+    if (!inputs.length) {
+      return { draft: { enabled: base.enabled, times: [...base.times] }, invalid: false };
+    }
+    const timeRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
+    const times: string[] = [];
+    let invalid = false;
+    for (const inp of inputs) {
+      const val = (inp.value || "").trim();
+      if (!timeRe.test(val)) {
+        invalid = true;
+        continue;
+      }
+      if (!times.includes(val)) times.push(val);
+    }
+    times.sort();
+    return {
+      draft: { enabled: base.enabled, times: times.length ? times.slice(0, 6) : ["08:00"] },
+      invalid,
+    };
+  }
+
+  private collectWarmupDraft(): { enabled: boolean; times: string[] } {
+    return this.collectWarmupDraftStrict().draft;
+  }
+
+  private async saveWarmupConfig(cfg: { enabled: boolean; times: string[] }): Promise<void> {
+    this.warmupSaving = true;
+    this.render();
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_WARMUP,
+        arguments: { action: "configure", enabled: cfg.enabled, times: cfg.times },
+      });
+      if (this.disposed) return;
+      const payload = extractStructuredPayload<{ ok?: boolean; warmup?: AgyWarmupStatus }>(res);
+      if (payload?.warmup && this.overview) {
+        this.overview = { ...this.overview, warmup: payload.warmup };
+        this.warmupDraft = {
+          enabled: Boolean(payload.warmup.config.enabled),
+          times: payload.warmup.config.times.length ? [...payload.warmup.config.times] : ["08:00"],
+        };
+        showToast(t("agyWarmupSavedToast"));
+      } else {
+        showToast(t("agyToastAutoFailed"), true);
+      }
+    } catch {
+      showToast(t("agyToastAutoFailed"), true);
+    } finally {
+      this.warmupSaving = false;
+      this.render();
+    }
+  }
+
+  private async runWarmupNow(): Promise<void> {
+    this.warmupRunning = true;
+    this.render();
+    try {
+      const res = await this.app.callServerTool({
+        name: MCP_TOOLS.AGY_APP_WARMUP,
+        arguments: { action: "run_now" },
+      });
+      if (this.disposed) return;
+      const payload = extractStructuredPayload<{ ok?: boolean; warmup?: AgyWarmupStatus; run?: AgyWarmupRunEntry }>(res);
+      if (payload?.warmup && this.overview) {
+        this.overview = { ...this.overview, warmup: payload.warmup };
+      }
+      const runStatus = payload?.run?.status || payload?.warmup?.last_run?.status;
+      if (payload?.ok || runStatus === "ok") {
+        showToast(t("agyWarmupRunOkToast"));
+      } else if (runStatus === "desktop_offline") {
+        showToast(t("agyWarmupRunOfflineToast"), true);
+      } else {
+        showToast(t("agyWarmupRunFailToast"), true);
+      }
+    } catch {
+      showToast(t("agyWarmupRunFailToast"), true);
+    } finally {
+      this.warmupRunning = false;
+      this.render();
+    }
   }
 
   private async startOAuthLogin(): Promise<void> {
@@ -1524,6 +1749,7 @@ export class AgyAccountsController {
     proactiveEarliestReset?: boolean;
     lowQuotaThresholdPct?: number;
     directBackupQueryEnabled?: boolean;
+    seamlessReloadEnabled?: boolean;
   }): Promise<void> {
     if (this.autoSwitchSaving) return;
     this.autoSwitchSaving = true;
@@ -1544,6 +1770,9 @@ export class AgyAccountsController {
         const directPersistedOk =
           patch.directBackupQueryEnabled === undefined ||
           data.directBackupQueryEnabled === patch.directBackupQueryEnabled;
+        const seamlessPersistedOk =
+          patch.seamlessReloadEnabled === undefined ||
+          data.seamlessReloadEnabled === patch.seamlessReloadEnabled;
         const autoPersistedOk =
           !hasAutoFields ||
           (data.autoSwitch.status !== "error" &&
@@ -1553,7 +1782,7 @@ export class AgyAccountsController {
               data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset) &&
             (patch.lowQuotaThresholdPct === undefined ||
               data.autoSwitch.lowQuotaThresholdPct === patch.lowQuotaThresholdPct));
-        const persistedOk = directPersistedOk && autoPersistedOk;
+        const persistedOk = directPersistedOk && seamlessPersistedOk && autoPersistedOk;
         if (persistedOk) {
           this.overviewReqSeq += 1;
           this.overview = {
@@ -1561,6 +1790,9 @@ export class AgyAccountsController {
             autoSwitch: data.autoSwitch,
             ...(typeof data.directBackupQueryEnabled === "boolean"
               ? { directBackupQueryEnabled: data.directBackupQueryEnabled }
+              : {}),
+            ...(typeof data.seamlessReloadEnabled === "boolean"
+              ? { seamlessReloadEnabled: data.seamlessReloadEnabled }
               : {}),
           };
           shouldRefreshOverview = patch.directBackupQueryEnabled === true;
@@ -1630,8 +1862,15 @@ export class AgyAccountsController {
           handoffUrl: isTrustedGoogleChooserUrl(data.handoffUrl)
             ? data.handoffUrl
             : buildFallbackChooserUrl(data.targetEmail || targetEmail),
+          switchMode: data.switchMode ?? null,
         };
-        showToast(t("agyToastSwitchScheduled"));
+        const toastMsg =
+          data.switchMode === "service_reload"
+            ? t("agyToastSwitchSeamless")
+            : data.fallbackReason === "cooldown"
+              ? t("agyToastSwitchFallbackCooldown")
+              : t("agyToastSwitchScheduled");
+        showToast(toastMsg);
       } else if (data.status === "already_active") {
         showToast(t("agyToastSwitchAlready"));
       } else if (data.status === "blocked") {
@@ -1873,6 +2112,7 @@ export class AgyAccountsController {
     const bannerHtml = this.buildSwitchBannerHtml(ov);
     const offloadHtml = this.buildOffloadAdviceHtml(ov);
     const autoHtml = ov.autoSwitch ? this.buildAutoSwitchHtml(ov.autoSwitch, ov) : "";
+    const warmupHtml = ov.warmup ? this.buildWarmupCardHtml(ov.warmup) : "";
     const bufferPct = typeof ov.autoSwitch?.lowQuotaThresholdPct === "number" ? ov.autoSwitch.lowQuotaThresholdPct : 10;
     const sorted = sortAccounts(ov.accounts, bufferPct);
     let standbySeq = 0;
@@ -1891,7 +2131,7 @@ export class AgyAccountsController {
         <div class="agy-head-left">
           <div class="agy-head-title-row">
             <span class="agy-head-title">${escapeHtml(t("agyTitle"))}</span>
-            <span class="agy-pill mono tabular">${ov.accounts.length}</span>
+            <span class="agy-pill is-accent mono tabular">${ov.accounts.length}</span>
             ${ov.codexBusy ? `<span class="agy-pill is-warn">${escapeHtml(t("agyAutoStatusCodexBusy"))}</span>` : ""}
           </div>
         </div>
@@ -1906,6 +2146,7 @@ export class AgyAccountsController {
       ${bannerHtml}
       ${offloadHtml}
       ${autoHtml}
+      ${warmupHtml}
       ${cardsHtml}
     </div>`;
   }
@@ -1995,9 +2236,10 @@ export class AgyAccountsController {
     if (sw.status === "restart_pending" || this.lastSwitchHandoff) {
       const targetEmail = sw.targetEmail || this.lastSwitchHandoff?.targetEmail || "";
       const chooserUrl = this.lastSwitchHandoff?.handoffUrl || buildFallbackChooserUrl(targetEmail);
+      const isSeamless = (sw.switchMode || this.lastSwitchHandoff?.switchMode) === "service_reload";
       return `<div class="agy-banner is-info" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerRestartPendingTitle", { email: targetEmail }))}</div>
-        <div class="agy-banner-desc">${escapeHtml(t("agyBannerRestartPendingDesc"))}</div>
+        <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerSeamlessPendingDesc") : t("agyBannerRestartPendingDesc"))}</div>
         <div class="agy-banner-actions">
           ${chooserUrl ? `<button type="button" class="btn btn-primary" data-agy-action="open-chooser" data-agy-url="${escapeHtml(chooserUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("agyOpenGoogleChooser"))}</span></button>` : ""}
           ${targetEmail ? `<button type="button" class="btn btn-subtle" data-agy-action="copy-email" data-agy-email="${escapeHtml(targetEmail)}">${ICONS.copy}<span>${escapeHtml(t("agyCopyEmail"))}</span></button>` : ""}
@@ -2011,9 +2253,10 @@ export class AgyAccountsController {
       ov.active?.email &&
       sw.targetEmail.toLowerCase() === ov.active.email.toLowerCase()
     ) {
+      const isSeamless = sw.switchMode === "service_reload";
       return `<div class="agy-banner is-ok" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerVerifiedTitle", { email: sw.targetEmail }))}</div>
-        <div class="agy-banner-desc">${escapeHtml(t("agyBannerVerifiedDesc"))}</div>
+        <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerVerifiedSeamlessDesc") : t("agyBannerVerifiedDesc"))}</div>
         <div class="agy-banner-actions">
           <button type="button" class="btn btn-subtle" data-agy-action="dismiss-switch-banner" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyDismissBannerBtn"))}</button>
         </div>
@@ -2096,12 +2339,22 @@ export class AgyAccountsController {
       );
     }
 
+    const bufferPctNum =
+      typeof auto.lowQuotaThresholdPct === "number" && Number.isFinite(auto.lowQuotaThresholdPct)
+        ? Math.max(0, Math.min(50, auto.lowQuotaThresholdPct))
+        : 10;
+    const drainMode = bufferPctNum <= 0;
     const bufferPct = formatThresholdPct(auto.lowQuotaThresholdPct, 10);
+    const bufferChipHtml = drainMode
+      ? `<span class="agy-pill is-accent">${escapeHtml(t("autoBufferDrainChip"))}</span>`
+      : `<span class="agy-pill is-info mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>`;
     const shortCand = auto.nextCandidate?.email ? auto.nextCandidate.email.split("@")[0] || auto.nextCandidate.email : null;
-    const summaryChips: string[] = [
-      `<span class="agy-pill mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>`,
-    ];
-    if (auto.enabled && auto.proactiveEarliestReset) {
+    const seamlessEnabled = ov.seamlessReloadEnabled !== false;
+    const summaryChips: string[] = [bufferChipHtml];
+    if (seamlessEnabled) {
+      summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadChip"))}</span>`);
+    }
+    if (auto.enabled && auto.proactiveEarliestReset && !drainMode) {
       summaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
     }
     if (shortCand) {
@@ -2116,14 +2369,14 @@ export class AgyAccountsController {
 
     const advancedHtml = this.showAdvanced
       ? `<div class="agy-adv-panel">
-          <div class="agy-toggle-desc">${escapeHtml(t("agyAutoEnableDesc", { pct: bufferPct }))}</div>
+          <div class="agy-toggle-desc">${escapeHtml(drainMode ? t("agyAutoEnableDescDrain") : t("agyAutoEnableDesc", { pct: bufferPct }))}</div>
           ${summaryChips.length ? `<div class="agy-auto-chips" style="padding-top:2px;">${summaryChips.join("")}</div>` : ""}
-          <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
+          <div class="agy-toggle-row ${auto.enabled && !drainMode ? "" : "is-disabled"}">
             <div class="agy-toggle-text">
               <span class="agy-toggle-label">${escapeHtml(t("agyAutoProactiveLabel"))}</span>
-              <span class="agy-toggle-desc">${escapeHtml(t("agyAutoProactiveDesc"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(drainMode ? t("agyAutoProactiveDrainNote") : t("agyAutoProactiveDesc"))}</span>
             </div>
-            <button type="button" class="agy-switch" role="switch" aria-checked="${auto.proactiveEarliestReset}" aria-label="${escapeHtml(t("agyAutoProactiveLabel"))}" data-agy-action="toggle-proactive" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${auto.proactiveEarliestReset && !drainMode}" aria-label="${escapeHtml(t("agyAutoProactiveLabel"))}" data-agy-action="toggle-proactive" ${!auto.enabled || drainMode || this.autoSwitchSaving ? "disabled" : ""}>
               <span class="agy-switch-thumb"></span>
             </button>
           </div>
@@ -2137,6 +2390,18 @@ export class AgyAccountsController {
               <span class="agy-buffer-unit">%</span>
               <button type="button" class="btn btn-subtle agy-buffer-save" data-agy-action="save-buffer" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
             </div>
+          </div>
+          <div class="agy-toggle-row">
+            <div class="agy-toggle-text">
+              <div class="agy-toggle-label-row">
+                <span class="agy-toggle-label">${escapeHtml(t("agySeamlessReloadLabel"))}</span>
+                <span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadBadge"))}</span>
+              </div>
+              <span class="agy-toggle-desc">${escapeHtml(t("agySeamlessReloadDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${seamlessEnabled}" aria-label="${escapeHtml(t("agySeamlessReloadLabel"))}" data-agy-action="toggle-seamless-reload" ${this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
           </div>
           <div class="agy-toggle-row">
             <div class="agy-toggle-text">
@@ -2160,7 +2425,7 @@ export class AgyAccountsController {
         <div class="agy-auto-head-left">
           <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("agyAutoTitle"))}</span></span>
           <span class="agy-pill ${status.cls}">${escapeHtml(status.label)}</span>
-          <span class="agy-pill mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>
+          ${bufferChipHtml}
         </div>
         <div class="agy-auto-head-right">
           <button type="button" class="agy-adv-btn ${this.showAdvanced ? "is-open" : ""}" data-agy-action="toggle-advanced" aria-expanded="${this.showAdvanced}">
@@ -2174,6 +2439,102 @@ export class AgyAccountsController {
       </div>
       ${alertBannerHtml}
       ${advancedHtml}
+    </section>`;
+  }
+
+  private buildWarmupCardHtml(warmup: AgyWarmupStatus): string {
+    const saved = {
+      enabled: Boolean(warmup.config?.enabled),
+      times: Array.isArray(warmup.config?.times) && warmup.config.times.length ? warmup.config.times : ["08:00"],
+    };
+    const draft = this.warmupDraft || saved;
+    const slots = draft.times.length ? draft.times : ["08:00"];
+    const busy = Boolean(this.warmupSaving || this.warmupRunning || warmup.running);
+    const ext = warmup.external_schedules || null;
+    const extRedundant = Boolean(ext?.warmup_redundant);
+    const summarySlots = saved.times.length <= 2 ? saved.times.join(" · ") : `${saved.times[0]} +${saved.times.length - 1}`;
+
+    const metaLines: string[] = [];
+    const osSync = warmup.os_sync;
+    if (!saved.enabled) {
+      metaLines.push(`<div>${escapeHtml(t("codexWarmupOsDisabled"))}</div>`);
+    } else if (osSync?.error) {
+      metaLines.push(`<div>${escapeHtml(t("codexWarmupOsErr", { err: osSync.error }))}</div>`);
+    } else if (osSync?.mode === "windows_schtasks") {
+      metaLines.push(`<div>${escapeHtml(t("codexWarmupOsSynced", { n: osSync.tasks?.length ?? saved.times.length }))}</div>`);
+    } else {
+      metaLines.push(`<div>${escapeHtml(t("codexWarmupOsFallback"))}</div>`);
+    }
+    if (warmup.last_run?.ran_at) {
+      const lr = warmup.last_run;
+      const age = formatRelativeAge(lr.ran_at) || "0s";
+      const emailPart = lr.account_email ? ` · ${lr.account_email}` : "";
+      if (lr.status === "ok") {
+        metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunOk", { slot: lr.slot, age, email: emailPart }))}</div>`);
+      } else if (lr.status === "desktop_offline") {
+        metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunOffline", { slot: lr.slot, age }))}</div>`);
+      } else {
+        metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunErr", { slot: lr.slot, age, err: lr.error || lr.status }))}</div>`);
+      }
+    }
+
+    const slotsHtml = slots
+      .map(
+        (slot, idx) => `<span class="warmup-slot-pill">
+          <input type="time" class="warmup-time-input mono" data-agy-warmup-time data-slot-idx="${idx}" value="${escapeHtml(slot)}" ${busy ? "disabled" : ""} />
+          <button type="button" class="warmup-slot-del" data-agy-action="warmup-del-slot" data-slot-idx="${idx}" title="${escapeHtml(t("codexWarmupRemoveSlot"))}" ${busy || slots.length <= 1 ? "disabled" : ""}>×</button>
+        </span>`,
+      )
+      .join("");
+
+    const bodyHtml = this.showWarmupDetails
+      ? `<div class="agy-adv-panel">
+          ${renderExternalSchedulesBanner(ext, "agy")}
+          <div class="agy-toggle-desc">${escapeHtml(t("agyWarmupDesc"))}</div>
+          <div class="agy-auto-chips" style="padding-top:1px;">
+            <span class="agy-pill is-ok">${escapeHtml(t("agyWarmupScopeBadge"))}</span>
+          </div>
+          <div class="warmup-section">
+            <div class="warmup-label">${escapeHtml(t("codexWarmupTimesLabel"))}</div>
+            <div class="warmup-slots">
+              ${slotsHtml}
+              ${slots.length < 6 ? `<button type="button" class="btn btn-subtle" style="height:24px;padding:0 8px;font-size:11px;" data-agy-action="warmup-add-slot" ${busy ? "disabled" : ""}>${escapeHtml(t("codexWarmupAddSlot"))}</button>` : ""}
+            </div>
+            <div class="warmup-actions">
+              <div class="warmup-actions-right">
+                <button type="button" class="btn btn-primary" style="height:26px;padding:0 10px;font-size:11.5px;" data-agy-action="warmup-save" ${busy ? "disabled" : ""}>${escapeHtml(t("codexWarmupSave"))}</button>
+                <button type="button" class="btn btn-subtle" style="height:26px;padding:0 10px;font-size:11.5px;" data-agy-action="warmup-run-now" ${busy ? "disabled" : ""}>${escapeHtml(this.warmupRunning || warmup.running ? t("codexWarmupRunning") : t("codexWarmupRunNow"))}</button>
+              </div>
+            </div>
+          </div>
+          ${metaLines.length ? `<div class="agy-auto-meta">${metaLines.join("")}</div>` : ""}
+        </div>`
+      : "";
+
+    const headerPillHtml = saved.enabled
+      ? `<span class="agy-pill is-violet">${escapeHtml(t("codexWarmupOn"))}</span>
+         <span class="agy-pill is-violet mono tabular" title="${escapeHtml(saved.times.join(", "))}">${escapeHtml(summarySlots)}</span>`
+      : extRedundant
+        ? `<span class="agy-pill is-ok">${escapeHtml(t("warmupExtDetectedPill"))}</span>`
+        : `<span class="agy-pill is-warn">${escapeHtml(t("codexWarmupOff"))}</span>`;
+
+    return `<section class="agy-auto-card">
+      <div class="agy-auto-head">
+        <div class="agy-auto-head-left">
+          <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("agyWarmupTitleShort"))}</span></span>
+          ${headerPillHtml}
+        </div>
+        <div class="agy-auto-head-right">
+          <button type="button" class="agy-adv-btn ${this.showWarmupDetails ? "is-open" : ""}" data-agy-action="toggle-warmup-details" aria-expanded="${this.showWarmupDetails}">
+            <span>${escapeHtml(this.showWarmupDetails ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
+            <span aria-hidden="true">${this.showWarmupDetails ? "▴" : "▾"}</span>
+          </button>
+          <button type="button" class="agy-switch" role="switch" aria-checked="${draft.enabled}" aria-label="${escapeHtml(t("agyWarmupTitle"))}" data-agy-action="toggle-warmup" ${busy ? "disabled" : ""}>
+            <span class="agy-switch-thumb"></span>
+          </button>
+        </div>
+      </div>
+      ${bodyHtml}
     </section>`;
   }
 

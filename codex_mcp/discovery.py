@@ -67,7 +67,19 @@ def _extract_windowsapps_root_from_config(config_path: Path) -> str | None:
 
 def _default_codex_home() -> Path:
     home = os.environ.get("CODEX_HOME", "").strip()
-    return Path(home) if home else Path.home() / ".codex"
+    if home:
+        return Path(home)
+    primary = Path.home() / ".codex"
+    if sys.platform == "win32" and not (primary / "config.toml").is_file():
+        hd = os.environ.get("HOMEDRIVE", "").strip()
+        hp = os.environ.get("HOMEPATH", "").strip()
+        if hd and hp:
+            fallback = Path(f"{hd}{hp}") / ".codex"
+            if fallback != primary and (
+                (fallback / "config.toml").is_file() or (fallback / "auth.json").is_file()
+            ):
+                return fallback
+    return primary
 
 
 def find_codex_exe(
@@ -132,6 +144,7 @@ def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
         "default_reasoning_effort": None,
         "service_tier": None,
         "cached_models": {},
+        "mcp_server_names": [],
     }
 
     if config_path.is_file():
@@ -140,6 +153,11 @@ def read_codex_defaults(codex_home: Path | None = None) -> dict[str, Any]:
             defaults["default_model"] = parsed.get("model")
             defaults["default_reasoning_effort"] = parsed.get("model_reasoning_effort")
             defaults["service_tier"] = parsed.get("service_tier")
+            mcp_servers = parsed.get("mcp_servers")
+            if isinstance(mcp_servers, dict):
+                defaults["mcp_server_names"] = sorted(
+                    k.strip() for k in mcp_servers.keys() if isinstance(k, str) and k.strip()
+                )
         except (OSError, tomllib.TOMLDecodeError):
             pass
 

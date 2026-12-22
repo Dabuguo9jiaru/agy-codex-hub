@@ -36,6 +36,7 @@ from codex_mcp.account_pool import (
 )
 from codex_mcp.prefs import DEFAULT_PREFS, read_prefs
 from codex_mcp.proc import run_noninteractive
+from codex_mcp.schedule_detector import detect_codex_external_schedules
 
 
 WARMUP_STATE_FILENAME = "codex-mcp-warmup-state.json"
@@ -686,6 +687,11 @@ class DailyWarmupManager:
             today_by_account[aid].sort(key=lambda r: (str(r.get("slot") or ""), int(r.get("ran_at") or 0)))
 
         next_slot = self._compute_next_slot(norm, now_dt)
+        normalized_accounts = AccountPoolStore.normalize_accounts(accounts_cfg)
+        try:
+            external_schedules = detect_codex_external_schedules(normalized_accounts)
+        except Exception:
+            external_schedules = None
         return {
             "config": norm,
             "target_account_ids": target_ids if norm["enabled"] else [],
@@ -696,6 +702,7 @@ class DailyWarmupManager:
             "last_by_account": last_by_account,
             "today_by_account": today_by_account,
             "last_batch": state.get("last_batch"),
+            "external_schedules": external_schedules,
         }
 
     @staticmethod

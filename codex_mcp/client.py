@@ -33,11 +33,13 @@ from codex_mcp.account_pool import (
     MANUAL_PIN_SEC,
     AccountPoolStore,
     _auth_file_for_home,
+    _read_auth_identity,
     _decode_jwt_payload,
     _has_auth_file,
     is_usage_limit_error,
     parse_usage_limit_reset_hint,
 )
+from codex_mcp.agy.host_api import create_conversation_with_prompt
 from codex_mcp.agy_sessions import inspect_conversation_states, is_conversation_id, resolve_session_titles
 from codex_mcp.context_pack import (
     format_context_pack_block,
@@ -49,6 +51,21 @@ from codex_mcp.context_pack import (
 from codex_mcp.decision_cards import build_decision_card as _build_decision_card
 from codex_mcp.discovery import find_codex_exe, read_codex_defaults
 from codex_mcp.doctor import collect_config_warnings
+from codex_mcp.global_rules import manage_global_rules
+from codex_mcp.pi_runner import (
+    PiActiveTurn,
+    PiThreadStore,
+    is_pi_thread_id,
+    run_pi_turn,
+    validate_pi_thread_id,
+)
+from codex_mcp.pi_runtime import (
+    get_pi_status,
+    inspect_codex_auth,
+    remove_managed_pi_runtime,
+    setup_pi_runtime,
+    sync_codex_auth_to_pi,
+)
 from codex_mcp.git_audit import (
     _git_root,
     collect_artifact_context,
@@ -61,7 +78,13 @@ from codex_mcp.git_audit import (
 )
 from codex_mcp.jobs import ExecutionJob, JobManager, execution_stage
 from codex_mcp.playbook import PlaybookStore
-from codex_mcp.profiles import REVIEWER_ROLES, ProfileStore
+from codex_mcp.profiles import (
+    DEFAULT_ANTI_BLOAT_DIRECTIVE,
+    DEFAULT_REVIEW_GATE_DIRECTIVE,
+    REVIEWER_ROLES,
+    ProfileStore,
+    resolve_profile_two_stage,
+)
 from codex_mcp.quota_decisions import (
     QuotaDecisionStore,
     default_decisions_db_path,
@@ -81,6 +104,7 @@ from codex_mcp.prefs import (
 from codex_mcp.routing import (
     EXECUTION_TRACKS,
     audit_track_compliance,
+    compute_elastic_effort,
     decide_route,
     get_routing_policy,
     validate_direct_scope,
@@ -91,14 +115,15 @@ from codex_mcp.sidebar_state import (
     normalize_sidebar_sync as _normalize_sidebar_sync,
     permanent_session_key as _permanent_session_key,
 )
-from codex_mcp.telemetry import TelemetryStore, _normalize_token_usage
+from codex_mcp.progress import PROGRESS_FIELDS, TurnProgressTracker, initial_progress
+from codex_mcp.telemetry import TelemetryStore
 from codex_mcp.tibo_monitor import TiboResetMonitor
 from codex_mcp.tool_registry import public_name_for
 from codex_mcp.warmup import DailyWarmupManager, normalize_daily_warmup_config
 from codex_mcp.waves import WaveManager
 
 
-DEFAULT_HIGH_COST_MODEL_TOKENS = ("astra",)
+DEFAULT_HIGH_COST_MODEL_TOKENS: tuple[str, ...] = ()
 DEFAULT_QUOTA_WARN_PERCENT = 80
 DEFAULT_IMAGE_VARIANTS = 2
 DEFAULT_MCP_HANDOFF_SEC = 140.0
@@ -107,17 +132,6 @@ MCP_REQUEST_TIMEOUT_SEC = 180.0
 TURN_START_RECOVERY_SEC = 20.0
 _IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
 
-
-_ITEM_LABELS = {
-    "commandExecution": "command execution",
-    "fileChange": "file changes",
-    "reasoning": "reasoning",
-    "agentMessage": "agent message",
-    "mcpToolCall": "MCP tool call",
-    "dynamicToolCall": "dynamic tool call",
-    "webSearch": "web search",
-    "plan": "plan",
-}
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -334,6 +348,8 @@ class CodexAppServerClient:
         self.agy_quota_provider = agy_quota_provider
         self._resolved_exe: str | None = None
         self._proc: subprocess.Popen[str] | None = None
+        self._starting_proc: subprocess.Popen[str] | None = None
+        self._pending_slim_restart = False
         self._lifecycle_lock = threading.RLock()
         self._write_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -397,6 +413,10 @@ class CodexAppServerClient:
         self._quota_cache_path = self.telemetry.path.parent / "codex-mcp-quota-cache.json"
         self._quota_guard_path = self.telemetry.path.parent / "codex-mcp-quota-guard.json"
         self.account_pool = AccountPoolStore(self.telemetry.path.parent / "codex-mcp-account-pool.json")
+        self.pi_thread_store = PiThreadStore(
+            home_dir=self.telemetry.path.parent if os.environ.get("CODEX_TELEMETRY_FILE", "").strip() else None
+        )
+        self._pi_active_turns: dict[str, PiActiveTurn] = {}
         self.tibo_monitor = TiboResetMonitor(self.telemetry.path.parent / "codex-mcp-tibo-cache.json")
         self.profile_store = ProfileStore(self.telemetry.path.parent / "profiles")
         self.playbook_store = PlaybookStore(self.telemetry.path.parent / "codex-mcp-playbooks.json")
@@ -437,16 +457,201 @@ class CodexAppServerClient:
         primary = prefs["auto_primary_model"].strip() or fallback
         if prefs["mode"] == "manual":
             primary = prefs["manual_model"].strip() or primary
-        return {**prefs, "primary_model": primary, "effective_mode": prefs["mode"]}
+        out = {
+            **prefs,
+            "primary_model": primary,
+            "effective_mode": prefs["mode"],
+        }
+        return out
 
     def get_prefs(self, session_key: str | None = None) -> dict[str, Any]:
         return self._with_effective_prefs(read_prefs(self._prefs_path, session_key=session_key))
+
+    def manage_global_rules(self, *, action: str = "status", scope: str = "all") -> dict[str, Any]:
+        accounts = self.account_pool.normalize_accounts(self.get_prefs().get("codex_accounts"))
+        active = self.account_pool.get_active_account(accounts, persist=False)
+        return manage_global_rules(accounts, active["id"], action=action, scope=scope)
+
+    def _active_account_snapshot(self, prefs: dict[str, Any] | None = None) -> tuple[str, Path]:
+        eff_prefs = prefs if prefs is not None else self.get_prefs()
+        account = self.account_pool.get_active_account(eff_prefs.get("codex_accounts"), persist=False)
+        auth_file = _auth_file_for_home(account.get("codex_home"))
+        return str(account["id"]), auth_file.parent
+
+    def _active_account_id(self, prefs: dict[str, Any] | None = None) -> str:
+        return self._active_account_snapshot(prefs)[0]
+
+    @staticmethod
+    def _resolve_engine(prefs: dict[str, Any], *, explicit_engine: str | None = None) -> str:
+        chosen = (explicit_engine or prefs.get("execution_engine") or "codex").strip().lower()
+        return "pi" if chosen == "pi" else "codex"
+
+    def _freeze_job_engine(self, engine: str) -> None:
+        job = self._current_job()
+        if job is None:
+            return
+        self.job_manager.update_progress(job, engine=engine)
+        spec = getattr(job, "resume_spec", None)
+        if isinstance(spec, dict) and isinstance(spec.get("args"), dict):
+            spec["args"]["execution_engine"] = engine
+
+    @staticmethod
+    def _validate_engine_thread_id(engine: str, thread_id: str | None) -> None:
+        if not thread_id:
+            return
+        if engine == "pi":
+            if not is_pi_thread_id(thread_id):
+                raise ValueError(f"Thread '{thread_id}' belongs to Codex engine and cannot be resumed under Pi Agent.")
+            validate_pi_thread_id(thread_id)
+        elif is_pi_thread_id(thread_id):
+            raise ValueError(f"Thread '{thread_id}' belongs to Pi Agent and cannot be resumed under Codex engine.")
+
+    def _get_pi_thread_metadata(self, thread_id: str) -> dict[str, Any]:
+        meta = self.pi_thread_store.get(thread_id)
+        if meta is None:
+            raise ValueError(f"Pi thread '{thread_id}' not found.")
+        return meta
+
+    def get_codex_runtime_status(
+        self,
+        *,
+        prefs: dict[str, Any] | None = None,
+        account_id: str | None = None,
+        codex_home: Path | None = None,
+    ) -> dict[str, Any]:
+        """Fast, read-only local readiness check for official Codex binary and auth state."""
+        if account_id is None or codex_home is None:
+            eff_prefs = prefs if prefs is not None else self.get_prefs()
+            snap_id, snap_home = self._active_account_snapshot(eff_prefs)
+            account_id = account_id or snap_id
+            codex_home = codex_home or snap_home
+
+        exe: str | None = None
+        exe_error: str | None = None
+        cached = self._resolved_exe
+        if cached and os.path.isfile(cached):
+            exe = os.path.normpath(cached)
+        else:
+            try:
+                exe = find_codex_exe(self._explicit_exe)
+            except (OSError, FileNotFoundError) as exc:
+                exe_error = str(exc)
+
+        version: str | None = None
+        if self._user_agent:
+            ua_match = re.search(r"codex_mcp/(\d+(?:\.\d+)+(?:[-+.\w]*)?)", self._user_agent)
+            if ua_match:
+                version = ua_match.group(1)
+        if not version and exe:
+            appx_match = re.search(r"OpenAI\.Codex_(\d+(?:\.\d+)+)_", exe, re.IGNORECASE)
+            if appx_match:
+                version = appx_match.group(1)
+
+        # Read auth metadata only — never expose raw tokens or API keys.
+        raw_auth = inspect_codex_auth(codex_home)
+        raw_mode = str(raw_auth.get("mode") or "missing")
+        allow_api_key = self._allow_api_key()
+        auth_ready = False
+        auth_mode = "missing"
+        auth_error: str | None = None
+        if raw_auth.get("available") and raw_mode == "oauth":
+            auth_ready = True
+            auth_mode = "chatgpt_official"
+        elif raw_auth.get("available") and raw_mode == "api_key":
+            auth_mode = "api_key"
+            auth_ready = allow_api_key
+            if not allow_api_key:
+                auth_error = "auth.json contains OPENAI_API_KEY, but CODEX_ALLOW_API_KEY is not enabled."
+        elif raw_mode == "error":
+            auth_error = str(raw_auth.get("error") or "Invalid auth.json")
+
+        ident = _read_auth_identity(str(codex_home))
+        email = raw_auth.get("email") or ident.get("email")
+        plan_type = ident.get("plan_type") or (
+            str(self._account.get("planType")).strip().lower()
+            if isinstance(self._account.get("planType"), str) and self._account.get("planType").strip()
+            else None
+        )
+        installed = bool(exe)
+        error = exe_error if not installed else (auth_error if not auth_ready else None)
+        return {
+            "installed": installed,
+            "codex_exe": exe,
+            "version": version,
+            "auth_ready": auth_ready,
+            "auth_mode": auth_mode,
+            "email": email,
+            "plan_type": plan_type,
+            "account_id": str(account_id),
+            "codex_home": str(codex_home),
+            "ready": bool(installed and auth_ready),
+            "error": error,
+        }
+
+    def manage_pi_agent(
+        self,
+        *,
+        action: str = "status",
+        force_reinstall: bool = False,
+        switch_to_pi: bool = False,
+        session_key: str | None = None,
+    ) -> dict[str, Any]:
+        prefs = self.get_prefs(session_key=session_key)
+        account_id, codex_home = self._active_account_snapshot(prefs)
+        current_engine = self._resolve_engine(prefs)
+        codex_runtime = self.get_codex_runtime_status(prefs=prefs, account_id=account_id, codex_home=codex_home)
+        if action == "status":
+            st = get_pi_status(codex_home, account_id, execution_engine=current_engine)
+            st["codex_runtime"] = codex_runtime
+            return st
+        if action == "setup":
+            res = setup_pi_runtime(codex_home, account_id, force_reinstall=force_reinstall)
+            if switch_to_pi and res.get("ok") and res.get("status", {}).get("ready"):
+                updated = self.set_prefs({"execution_engine": "pi"}, session_key=session_key)
+                res["status"]["execution_engine"] = updated.get("execution_engine", "pi")
+                res["switched_to_pi"] = True
+            else:
+                res["status"]["execution_engine"] = current_engine
+                res["switched_to_pi"] = False
+            if isinstance(res.get("status"), dict):
+                res["status"]["codex_runtime"] = codex_runtime
+            return res
+        if action == "sync_auth":
+            sync_res = sync_codex_auth_to_pi(codex_home, account_id)
+            st = get_pi_status(codex_home, account_id, execution_engine=current_engine)
+            st["codex_runtime"] = codex_runtime
+            return {
+                "ok": bool(sync_res["ok"]),
+                "action": "sync_auth",
+                "synced": bool(sync_res["synced"]),
+                "email": sync_res.get("email"),
+                "error": sync_res.get("error"),
+                "status": st,
+                "message": (
+                    f"Synced Codex auth ({sync_res.get('email') or sync_res.get('provider')}) to Pi Agent."
+                    if sync_res["ok"]
+                    else (sync_res.get("error") or "Auth sync failed.")
+                ),
+            }
+        if action == "remove_managed":
+            res = remove_managed_pi_runtime(codex_home, account_id)
+            if current_engine == "pi" and not res.get("status", {}).get("installed"):
+                self.set_prefs({"execution_engine": "codex"}, session_key=session_key)
+                res["status"]["execution_engine"] = "codex"
+            else:
+                res["status"]["execution_engine"] = current_engine
+            if isinstance(res.get("status"), dict):
+                res["status"]["codex_runtime"] = codex_runtime
+            return res
+        raise ValueError(f"Unsupported Pi Agent action: {action!r}")
 
     def adopt_session_override(self, source_key: str, target_key: str) -> dict[str, Any]:
         adopted = self._with_effective_prefs(adopt_session_override(
             self._prefs_path, source_key=source_key, target_key=target_key
         ))
-        self._decision_store().adopt_session(source_key, target_key)
+        source_key, target_key = source_key.strip(), target_key.strip()
+        if source_key != target_key:
+            self._decision_store().adopt_session(source_key, target_key)
         return adopted
 
     def _decision_store(self) -> QuotaDecisionStore:
@@ -479,6 +684,8 @@ class CodexAppServerClient:
             val = job.get(key)
             if val is not None and val != []:
                 args[key] = list(val) if isinstance(val, list) else val
+        if job.get("engine"):
+            args["execution_engine"] = job["engine"]
         if tool == "codex_review" and args.get("prompt"):
             args.setdefault("acceptance_criteria", args.pop("prompt"))
         return sanitize_resume_spec({"tool": tool, "args": args})
@@ -623,9 +830,21 @@ class CodexAppServerClient:
                 )
             if "daily_warmup" in updates:
                 updates = {**updates, "daily_warmup": normalize_daily_warmup_config(updates["daily_warmup"], strict=True)}
+            prev_slim = bool(self.get_prefs().get("slim_codex_runtime", True)) if "slim_codex_runtime" in updates else None
             result = self._with_effective_prefs(write_prefs(
                 self._prefs_path, updates, session_key=session_key, reset_session_override=reset_session_override
             ))
+            if prev_slim is not None and bool(result.get("slim_codex_runtime", True)) != prev_slim:
+                with self._state_lock:
+                    in_flight = self._in_flight_turns
+                if self._proc is not None:
+                    if in_flight == 0:
+                        self._pending_slim_restart = False
+                        self._terminate_proc_locked()
+                    else:
+                        self._pending_slim_restart = True
+                else:
+                    self._pending_slim_restart = False
             if "daily_warmup" in updates:
                 try:
                     self.warmup_manager.sync_schedule(result["daily_warmup"])
@@ -642,6 +861,25 @@ class CodexAppServerClient:
                     self._clear_tibo_baseline(aid)
                 if next_active_id != prev_active_id or prev_active_id in changed:
                     self._clear_account_connection_locked()
+            if "quota_guard_5h_min_remaining_percent" in updates:
+                new_threshold, _, _ = effective_codex_guard_threshold(result)
+                active_acc = self.account_pool.get_active_account(result.get("codex_accounts"), persist=False)
+                with self._state_lock:
+                    cur_pause = dict(self._quota_guard_state) if self._quota_guard_state else None
+                if (
+                    cur_pause
+                    and cur_pause.get("paused")
+                    and cur_pause.get("account_id") in (None, active_acc["id"])
+                    and cur_pause.get("reason") == "5h_quota_low"
+                    and type(cur_pause.get("primary_remaining_percent")) in (int, float)
+                    and float(cur_pause["primary_remaining_percent"]) > new_threshold
+                ):
+                    with self._state_lock:
+                        self._pending_rotation_after_drain = None
+                    self._set_quota_guard_state_locked(None)
+                    rt = self.account_pool.get_runtime(active_acc["id"])
+                    if rt.get("paused") and rt.get("reason") == "5h_quota_low":
+                        self.account_pool.update_runtime(active_acc["id"], {"paused": False, "reason": None})
             return result
 
     def _clear_tibo_baseline(self, account_id: str) -> None:
@@ -840,18 +1078,84 @@ class CodexAppServerClient:
         stage: Literal["plan", "execute", "review"],
         prefs: dict[str, Any],
         allow_high_cost_model: bool = False,
+        profile_id: str | None = None,
+        cwd: str | None = None,
     ) -> tuple[str, str | None]:
         primary = prefs["primary_model"]
         if prefs["mode"] == "manual":
             return primary, prefs["manual_reasoning_effort"]
 
-        default_model = (prefs["auto_review_model"].strip() or primary) if stage == "review" else primary
-        chosen = self._guard_auto_model((model or "").strip() or default_model, prefs, allow_high_cost_model)
-        effort = prefs["auto_effort_by_stage"][stage] if reasoning_effort is None else reasoning_effort
-        return chosen, effort
+        overrides_map = prefs.get("profile_model_overrides") if isinstance(prefs.get("profile_model_overrides"), dict) else {}
+        explicit_pid = (profile_id or "").strip()
+        pref_pid = str(prefs.get("default_profile") or "auto").strip()
+        resolved_pid = explicit_pid or (pref_pid if pref_pid and pref_pid != "auto" else "")
+        use_profile_models = bool(resolved_pid) or bool(overrides_map.get("software_engineering"))
+        profile_stage_model: str | None = None
+        profile_stage_effort: str | None = None
+        if use_profile_models:
+            target_pid = resolved_pid or "software_engineering"
+            prof_obj = self.profile_store.get_profile(target_pid, cwd=cwd)
+            if prof_obj is not None:
+                two_stage = resolve_profile_two_stage(prof_obj, overrides_map.get(prof_obj["id"]))
+                if stage == "plan":
+                    profile_stage_model = two_stage["design"]["codex_model"]
+                    profile_stage_effort = two_stage["design"]["codex_effort"]
+                elif stage == "execute":
+                    profile_stage_model = two_stage["delivery"]["codex_model"]
+                    profile_stage_effort = two_stage["delivery"]["codex_effort"]
+                else:
+                    profile_stage_model = two_stage["delivery"]["review_codex_model"]
+                    profile_stage_effort = two_stage["delivery"]["review_codex_effort"]
 
-    def _guard_auto_model(self, chosen: str, prefs: dict[str, Any], allow_high_cost_model: bool) -> str:
+        default_model = profile_stage_model or ((prefs["auto_review_model"].strip() or primary) if stage == "review" else primary)
+        chosen = self._guard_auto_model(
+            (model or "").strip() or default_model,
+            prefs,
+            allow_high_cost_model,
+            profile_model=profile_stage_model,
+        )
+        if reasoning_effort is not None:
+            return chosen, reasoning_effort
+
+        base_efforts = dict(prefs["auto_effort_by_stage"])
+        if profile_stage_effort:
+            base_efforts[stage] = profile_stage_effort
+        elastic_cfg = prefs.get("quota_elasticity")
+        if isinstance(elastic_cfg, dict) and elastic_cfg.get("enabled", False):
+            cached_quota = self.get_cached_rate_limits()
+            codex_5h = None
+            codex_weekly = None
+            if isinstance(cached_quota, dict) and cached_quota.get("available"):
+                p = cached_quota.get("primary")
+                s = cached_quota.get("secondary")
+                if isinstance(p, dict):
+                    codex_5h = p.get("remaining_percent")
+                if isinstance(s, dict):
+                    codex_weekly = s.get("remaining_percent")
+            if codex_5h is not None or codex_weekly is not None:
+                budget = compute_elastic_effort(
+                    base_efforts=base_efforts,
+                    profile_effort_curve={},
+                    risk_level="medium",
+                    mode="auto",
+                    quota_elasticity=elastic_cfg,
+                    codex_5h_remaining=codex_5h,
+                    codex_weekly_remaining=codex_weekly,
+                )
+                return chosen, budget["efforts"].get(stage) or base_efforts[stage]
+        return chosen, base_efforts[stage]
+
+    def _guard_auto_model(
+        self,
+        chosen: str,
+        prefs: dict[str, Any],
+        allow_high_cost_model: bool,
+        *,
+        profile_model: str | None = None,
+    ) -> str:
         user_models = {prefs["auto_primary_model"].strip(), prefs["auto_review_model"].strip()}
+        if profile_model:
+            user_models.add(profile_model.strip())
         if (
             prefs["block_high_cost_models"]
             and chosen not in user_models
@@ -1068,6 +1372,8 @@ class CodexAppServerClient:
                 except ValueError:
                     continue
 
+                if not isinstance(event, dict):
+                    continue
                 if "method" in event and "id" in event:
                     try:
                         self._send_json(
@@ -1093,26 +1399,30 @@ class CodexAppServerClient:
                     continue
 
                 params = event.get("params") or {}
-                thread_id = params.get("threadId")
-                if thread_id:
+                thread_id = params.get("threadId") if isinstance(params, dict) else None
+                if isinstance(thread_id, str) and thread_id:
                     with self._state_lock:
-                        if event.get("method") == "turn/completed" and thread_id in self._threads:
+                        if self._proc is not proc:
+                            break
+                        if (event.get("method") == "turn/completed" and thread_id in self._threads
+                                and isinstance(params.get("turn"), dict)):
                             completed_turn_id = (params.get("turn") or {}).get("id")
                             active_tid = self._threads[thread_id].get("active_turn_id")
                             if not completed_turn_id or active_tid in (True, completed_turn_id):
                                 self._threads[thread_id].pop("active_turn_id", None)
                         queue = self._thread_queues.get(thread_id)
-                    if queue is not None:
-                        queue.put(event)
+                        if queue is not None:
+                            queue.put(event)
         finally:
             stderr_thread.join(timeout=0.5)
             with self._state_lock:
                 if self._proc is proc:
-                    self._notify_disconnected_locked()
+                    self._notify_disconnected_locked(bump_job_gen=(proc is not self._starting_proc))
 
-    def _notify_disconnected_locked(self) -> None:
+    def _notify_disconnected_locked(self, *, bump_job_gen: bool = True) -> None:
         self._connection_generation += 1
-        self._job_connection_generation += 1
+        if bump_job_gen:
+            self._job_connection_generation += 1
         self._live_quota_identity = None
         for meta in self._threads.values():
             meta.pop("active_turn_id", None)
@@ -1175,15 +1485,89 @@ class CodexAppServerClient:
             if proc is not None and self._proc is proc:
                 self._reset_connection_locked()
 
+    def _apply_pending_slim_restart(self) -> None:
+        with self._lifecycle_lock:
+            with self._state_lock:
+                pending = self._pending_slim_restart
+                in_flight = self._in_flight_turns
+            if not pending or in_flight != 0:
+                return
+            self._pending_slim_restart = False
+            if self._proc is not None:
+                self._terminate_proc_locked()
+
     def ensure_started(self) -> None:
         with self._lifecycle_lock:
             self._check_job_connection()
+            with self._state_lock:
+                pending_slim = self._pending_slim_restart
+                in_flight = self._in_flight_turns
+            if pending_slim and in_flight == 0 and self._proc is not None:
+                self._pending_slim_restart = False
+                self._terminate_proc_locked(bump_job_gen=False)
             if self._proc is not None and self._proc.poll() is None:
                 return
             self._start_locked()
 
+    def _slim_runtime_enabled(self) -> bool:
+        env_override = os.environ.get("CODEX_SLIM_RUNTIME", "").strip().lower()
+        if env_override in {"0", "false", "no", "off"}:
+            return False
+        if env_override in {"1", "true", "yes", "on"}:
+            return True
+        try:
+            return bool(self.get_prefs().get("slim_codex_runtime", True))
+        except Exception:
+            return True
+
+    def _build_app_server_extra_args(self, *, slim: bool) -> list[str]:
+        if not slim:
+            return []
+        extra: list[str] = [
+            "-c", "model_verbosity=low",
+            "-c", "memories.use_memories=false",
+            "-c", "memories.generate_memories=false",
+            "--disable", "memories",
+            "--disable", "plugins",
+        ]
+        try:
+            defaults = read_codex_defaults(self._active_codex_home_path())
+            for server_name in defaults.get("mcp_server_names") or []:
+                if not isinstance(server_name, str) or not server_name.strip():
+                    continue
+                if re.fullmatch(r"[A-Za-z0-9_-]+", server_name):
+                    key_expr = f"mcp_servers.{server_name}.enabled=false"
+                else:
+                    escaped = server_name.replace("\\", "\\\\").replace('"', '\\"')
+                    key_expr = f'mcp_servers."{escaped}".enabled=false'
+                extra.extend(["-c", key_expr])
+        except Exception:
+            pass
+        return extra
+
     def _start_locked(self) -> None:
-        self._terminate_proc_locked()
+        want_slim = self._slim_runtime_enabled()
+        attempts = [True, False] if want_slim else [False]
+        last_exc: Exception | None = None
+        for idx, use_slim in enumerate(attempts):
+            has_fallback = use_slim and (idx + 1 < len(attempts))
+            try:
+                self._start_once_locked(use_slim=use_slim, preserve_job_gen_on_fail=has_fallback)
+                return
+            except Exception as exc:
+                last_exc = exc
+                if has_fallback:
+                    logging.warning(
+                        "Slim Codex app-server launch failed (%s); falling back to standard launch.",
+                        str(exc).splitlines()[0][:200],
+                    )
+                    continue
+                raise
+        if last_exc is not None:
+            raise last_exc
+
+    def _start_once_locked(self, *, use_slim: bool, preserve_job_gen_on_fail: bool = False) -> None:
+        self._terminate_proc_locked(bump_job_gen=not preserve_job_gen_on_fail)
         with self._state_lock:
             self._connection_generation += 1
             self._live_quota_identity = None
@@ -1194,9 +1578,10 @@ class CodexAppServerClient:
         self._account = {}
         exe = self.codex_exe
         env = self._build_env()
+        extra_args = self._build_app_server_extra_args(slim=use_slim)
         try:
             proc = subprocess.Popen(
-                [exe, "app-server", "--stdio"],
+                [exe, "app-server", "--stdio", *extra_args],
                 cwd=str(Path.home()),
                 env=env,
                 stdin=subprocess.PIPE,
@@ -1208,7 +1593,9 @@ class CodexAppServerClient:
             )
         except OSError as exc:
             raise self._app_server_error(f"Could not start Codex app-server: {exc}") from exc
-        self._proc = proc
+        with self._state_lock:
+            self._proc = proc
+            self._starting_proc = proc if preserve_job_gen_on_fail else None
         stderr_thread = threading.Thread(target=self._read_stderr, args=(proc, self._stderr_tail), daemon=True)
         self._stderr_thread = stderr_thread
         stderr_thread.start()
@@ -1230,12 +1617,19 @@ class CodexAppServerClient:
                     "Codex app-server did not report an active ChatGPT login. Run `codex login` first."
                 )
             self._account = account
+            with self._state_lock:
+                if self._starting_proc is proc:
+                    self._starting_proc = None
+                self._pending_slim_restart = False
         except Exception as exc:
-            self._terminate_proc_locked()
+            self._terminate_proc_locked(bump_job_gen=not preserve_job_gen_on_fail)
+            with self._state_lock:
+                if self._starting_proc is proc:
+                    self._starting_proc = None
             message = str(exc).partition("\nCodex app-server stderr:\n")[0]
             raise self._app_server_error(message) from exc
 
-    def _terminate_proc_locked(self) -> None:
+    def _terminate_proc_locked(self, *, bump_job_gen: bool = True) -> None:
         with self._state_lock:
             proc = self._proc
             self._proc = None
@@ -1256,7 +1650,7 @@ class CodexAppServerClient:
                 self._stderr_thread.join(timeout=0.5)
                 self._stderr_thread = None
             with self._state_lock:
-                self._notify_disconnected_locked()
+                self._notify_disconnected_locked(bump_job_gen=bump_job_gen)
             for stream in (proc.stdin, proc.stdout):
                 if stream is not None:
                     try:
@@ -1296,6 +1690,14 @@ class CodexAppServerClient:
             self.cancel_browser_account_login()
         except Exception:
             pass
+        with self._state_lock:
+            pi_turns = list(self._pi_active_turns.values())
+        for active in pi_turns:
+            try:
+                active.request_abort()
+                active.shutdown_process(grace_sec=1.0)
+            except Exception:
+                pass
         with self._lifecycle_lock:
             self._reset_connection_locked()
             self.release_agy_restart_window()
@@ -1589,6 +1991,106 @@ class CodexAppServerClient:
         }
         return new_tid, meta
 
+    def _execute_pi_turn(
+        self,
+        *,
+        prompt: str,
+        cwd: str,
+        sandbox: str,
+        model: str | None = None,
+        reasoning_effort: str | None = None,
+        thread_id: str | None = None,
+        allow_tools: bool = True,
+        timeout_sec: float = 600.0,
+        progress_cb: Any = None,
+        milestone_cb: Any = None,
+        progress_snapshot_cb: Any = None,
+        before_turn: Callable[[], None] | None = None,
+        session_key: str | None = None,
+        stage: str = "other",
+    ) -> dict[str, Any]:
+        if before_turn is not None:
+            before_turn()
+
+        prefs = self.get_prefs(session_key=session_key)
+        defaults = read_codex_defaults(self._active_codex_home_path())
+        effective_model = (model or "").strip() or prefs.get("primary_model") or defaults.get("default_model") or DEFAULT_PRIMARY_MODEL
+        account_id_at_start, codex_home = self._active_account_snapshot(prefs)
+
+        job = self._current_job()
+        turn_entered = False
+        with self._lifecycle_lock:
+            self._check_job_connection()
+            connection_generation = self._connection_generation
+            if job is not None:
+                self._check_job(job)
+            else:
+                self._check_agy_restart_window_locked()
+                with self._state_lock:
+                    self._in_flight_turns += 1
+                    turn_entered = True
+
+        def _on_register(turn_id: str, active: PiActiveTurn) -> None:
+            with self._state_lock:
+                self._pi_active_turns[turn_id] = active
+            if job is not None:
+                if not self.job_manager.begin_turn(job):
+                    active.request_abort()
+                    return
+                if self.job_manager.update_progress(job, thread_id=thread_id, turn_id=turn_id, engine="pi"):
+                    active.request_abort()
+
+        def _on_unregister(turn_id: str) -> None:
+            with self._state_lock:
+                self._pi_active_turns.pop(turn_id, None)
+
+        def _check_cancelled() -> bool:
+            if self._shutdown_signal.done():
+                return True
+            if job is not None and (job.get("cancel_requested") or job.get("status") != "running"):
+                return True
+            return False
+
+        try:
+            res = run_pi_turn(
+                prompt=prompt,
+                cwd=cwd,
+                sandbox=sandbox,
+                model=effective_model,
+                reasoning_effort=reasoning_effort,
+                codex_home=codex_home,
+                account_id=account_id_at_start,
+                thread_store=self.pi_thread_store,
+                thread_id=thread_id,
+                allow_tools=allow_tools,
+                timeout_sec=timeout_sec,
+                session_key=session_key,
+                progress_cb=progress_cb,
+                milestone_cb=milestone_cb,
+                progress_snapshot_cb=progress_snapshot_cb,
+                check_cancelled=_check_cancelled,
+                on_register_active=_on_register,
+                on_unregister_active=_on_unregister,
+            )
+            return res
+        except RuntimeError as exc:
+            if _check_cancelled() or "PI_TURN_CANCELLED" in str(exc):
+                raise _JobCancelled("Job cancelled by user.") from exc
+            if _looks_like_quota_exhausted_error(exc) and self._active_account_id() == account_id_at_start:
+                raise self._handle_usage_limit_error(
+                    exc,
+                    admitted=job is not None,
+                    connection_generation=connection_generation,
+                    session_key=session_key,
+                    stage=stage,
+                ) from exc
+            raise
+        finally:
+            if turn_entered:
+                self._rotate_after_drain(self._release_turn())
+                self._apply_pending_slim_restart()
+                self._maybe_proactive_rotate_earliest_reset()
+
     def _execute_turn(
         self,
         *,
@@ -1601,12 +2103,32 @@ class CodexAppServerClient:
         timeout_sec: float = 180.0,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        progress_snapshot_cb: Any = None,
         before_turn: Callable[[], None] | None = None,
         session_key: str | None = None,
         stage: str = "other",
+        engine: str = "codex",
+        allow_tools: bool = True,
     ) -> dict[str, Any]:
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
+        if engine == "pi":
+            return self._execute_pi_turn(
+                prompt=prompt,
+                cwd=cwd,
+                sandbox=sandbox,
+                model=model,
+                reasoning_effort=reasoning_effort,
+                thread_id=thread_id,
+                allow_tools=allow_tools,
+                timeout_sec=timeout_sec,
+                progress_cb=progress_cb,
+                milestone_cb=milestone_cb,
+                progress_snapshot_cb=progress_snapshot_cb,
+                before_turn=before_turn,
+                session_key=session_key,
+                stage=stage,
+            )
 
         if before_turn is not None:
             before_turn()
@@ -1647,8 +2169,8 @@ class CodexAppServerClient:
                         self._threads[tid] = {**tracked, "session_key": session_key}
             return self._run_turn(
                 tid, meta, prompt, cwd, sandbox, model, reasoning_effort, timeout_sec, t0, progress_cb, milestone_cb,
-                before_turn=before_turn,
-                session_key=session_key, stage=stage,
+                before_turn=before_turn, progress_snapshot_cb=progress_snapshot_cb,
+                thread_reused=bool(thread_id), session_key=session_key, stage=stage,
             )
 
     def _run_turn(
@@ -1665,6 +2187,8 @@ class CodexAppServerClient:
         progress_cb: Any,
         milestone_cb: Any,
         *,
+        progress_snapshot_cb: Any = None,
+        thread_reused: bool = False,
         before_turn: Callable[[], None] | None = None,
         session_key: str | None = None,
         stage: str = "other",
@@ -1682,10 +2206,42 @@ class CodexAppServerClient:
         connection_generation: int | None = None
         remote_turn_active = False
         already_interrupted = False
-        token_usage: dict[str, int] | None = None
+        tracker = None
+        try:
+            tracker = TurnProgressTracker(cwd=cwd)
+            if thread_reused:
+                tracker.set_token_baseline(meta.get("_token_total"))
+        except Exception:
+            logging.debug("Cannot initialize turn progress", exc_info=True)
+        token_usage = token_scope = thread_total = None
+        last_publish = 0.0
         turn_entered = False
         final_messages: list[str] = []
         all_messages: list[str] = []
+
+        def publish_progress(*, best_effort: bool = False) -> str | None:
+            nonlocal last_publish, token_usage, token_scope, thread_total
+            if tracker is None:
+                return None
+            try:
+                snap = tracker.snapshot()
+                token_usage = dict(snap["token_usage"]) if snap["token_usage"] is not None else None
+                token_scope = snap["token_usage_scope"]
+                thread_total = tracker.thread_total
+            except Exception:
+                logging.debug("Cannot snapshot turn progress", exc_info=True)
+                return None
+            last_publish = time.monotonic()
+            note = snap["progress_note"]
+            if progress_snapshot_cb:
+                if best_effort:
+                    try:
+                        progress_snapshot_cb(snap)
+                    except Exception:
+                        logging.debug("Cannot publish final progress snapshot", exc_info=True)
+                else:
+                    progress_snapshot_cb(snap)
+            return note
 
         def report_progress(note: str) -> None:
             if not progress_cb:
@@ -1741,6 +2297,7 @@ class CodexAppServerClient:
             with self._state_lock:
                 if tid in self._threads and self._connection_generation == connection_generation:
                     self._threads[tid]["active_turn_id"] = turn_id or True
+                    self._threads[tid].pop("_token_total", None)
             if job is not None and self.job_manager.update_progress(job, thread_id=tid, turn_id=turn_id):
                 self._try_interrupt(tid, turn_id)
                 already_interrupted = True
@@ -1786,39 +2343,45 @@ class CodexAppServerClient:
                             self._threads[tid].pop("active_turn_id", None)
                     raise self._app_server_error("Codex app-server connection closed during turn.", stderr_tail)
 
+                if not isinstance(event, dict):
+                    continue
                 method = event.get("method")
-                params = event.get("params") or {}
+                params = event.get("params")
+                if not isinstance(method, str) or not isinstance(params, dict):
+                    continue
                 if turn_id and params.get("turnId", turn_id) != turn_id:
                     continue
-                item = params.get("item") or {}
 
-                if method == "thread/tokenUsage/updated":
-                    last_activity = time.monotonic()
-                    tu = params.get("tokenUsage") or {}
-                    normalized = _normalize_token_usage(tu.get("last") or tu.get("total"))
-                    if normalized is not None:
-                        token_usage = normalized
-                elif method in {"item/started", "item/completed"}:
-                    last_activity = time.monotonic()
-                    kind = item.get("type")
-                    if not kind:
+                if method in ("item/started", "item/completed"):
+                    item = params.get("item")
+                    if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                         continue
+                    last_activity = time.monotonic()
+                    kind = item["type"]
                     completed = method == "item/completed"
-                    item_label = _ITEM_LABELS.get(kind, kind)
-                    label = f"{'Completed' if completed else 'Started'} {item_label}"
                     if completed and kind == "agentMessage":
                         text = item.get("text") or ""
-                        if text:
+                        if isinstance(text, str) and text:
                             all_messages.append(text)
                             if item.get("phase") == "final_answer":
                                 final_messages.append(text)
-                            label = text[:200]
+                    if tracker is not None:
+                        try:
+                            if completed:
+                                tracker.on_item_completed(item)
+                            else:
+                                tracker.on_item_started(item)
+                        except Exception:
+                            logging.debug("Cannot track turn item", exc_info=True)
+                    label = publish_progress() or "running"
                     last_step = label[:120]
                     report_progress(label)
                     if milestone_cb:
                         milestone_cb(kind, label)
                 elif method == "turn/completed":
-                    turn = params.get("turn") or {}
+                    turn = params.get("turn")
+                    if not isinstance(turn, dict):
+                        continue
                     if turn_id and turn.get("id") and turn.get("id") != turn_id:
                         continue
                     remote_turn_active = False
@@ -1849,9 +2412,12 @@ class CodexAppServerClient:
                             self._threads[tid]["reasoning_effort"] = effective_effort
                             self._threads[tid]["last_used"] = time.time()
                             self._threads[tid]["turn_count"] = self._threads[tid].get("turn_count", 0) + 1
+                            if thread_total is not None:
+                                self._threads[tid]["_token_total"] = thread_total
 
                     return {
                         "status": "completed",
+                        "engine": "codex",
                         "thread_id": tid,
                         "turn_id": turn.get("id") or turn_id,
                         "model": effective_model,
@@ -1860,8 +2426,38 @@ class CodexAppServerClient:
                         "cwd": cwd,
                         "duration_ms": int((time.monotonic() - t0) * 1000),
                         "token_usage": token_usage,
+                        "token_usage_scope": token_scope,
                         "text": output_text,
                     }
+                elif method in (
+                    "turn/plan/updated", "thread/tokenUsage/updated", "thread/compacted",
+                    "item/reasoning/summaryTextDelta", "item/agentMessage/delta", "item/mcpToolCall/progress",
+                ):
+                    streaming = method.startswith("item/")
+                    if streaming and not (params.get("delta") or params.get("message")):
+                        continue
+                    last_activity = time.monotonic()
+                    if tracker is None:
+                        continue
+                    try:
+                        if method == "turn/plan/updated":
+                            tracker.on_plan_updated(params["plan"], params.get("explanation"))
+                        elif method == "thread/tokenUsage/updated":
+                            if not tracker.on_token_usage(params["tokenUsage"], thread_reused):
+                                continue
+                        elif method == "thread/compacted":
+                            tracker.on_thread_compacted()
+                        elif method == "item/reasoning/summaryTextDelta":
+                            tracker.on_reasoning_summary_delta(params["itemId"], params["summaryIndex"], params["delta"])
+                        elif method == "item/agentMessage/delta":
+                            tracker.on_agent_message_delta(params["itemId"], params["delta"])
+                        else:
+                            tracker.on_mcp_progress(params["itemId"], params["message"])
+                    except Exception:
+                        logging.debug("Cannot track turn notification %s", method, exc_info=True)
+                        continue
+                    if not streaming or last_activity - last_publish >= 0.25:
+                        publish_progress()
         finally:
             if remote_turn_active:
                 self._drain_or_reset_turn(
@@ -1877,7 +2473,9 @@ class CodexAppServerClient:
                     self._thread_queues.pop(tid)
             if turn_entered:
                 self._rotate_after_drain(self._release_turn())
+                self._apply_pending_slim_restart()
                 self._maybe_proactive_rotate_earliest_reset()
+            publish_progress(best_effort=True)
 
     def _release_turn(self) -> int | None:
         with self._state_lock:
@@ -2056,11 +2654,11 @@ class CodexAppServerClient:
             if job.quota_decision_id:
                 self._check_job(job, in_turn=True)
 
-    def _job_step(self, call_id: str, kind: str, label: str) -> None:
-        self.telemetry.record_step(call_id, kind, label)
+    def _job_step(self, call_id: str, snap: dict[str, Any]) -> None:
+        self.telemetry.apply_progress_snapshot(call_id, snap)
         job = self._current_job()
         if job is not None:
-            self.job_manager.append_step(job, kind, label)
+            self.job_manager.apply_progress_snapshot(job, snap)
 
     def _start_job_worker(
         self, job: ExecutionJob, runner: Callable[[], dict[str, Any]],
@@ -2093,6 +2691,8 @@ class CodexAppServerClient:
                 claimed = job["claimed"]
                 self._job_context.__dict__.clear()
                 rotation_generation = self._release_turn() if claimed else None
+                if claimed:
+                    self._apply_pending_slim_restart()
                 if job.quota_decision_id and not self._shutdown_signal.done():
                     try:
                         self._decision_store().mark_resume_finished(
@@ -2163,7 +2763,7 @@ class CodexAppServerClient:
         self.job_manager.wait(job, remaining, until_terminal=True)
         snapshot = self.job_manager.mark_handed_off(job)
         if snapshot["status"] == "completed":
-            return snapshot["result"]
+            return job["result"]
         if snapshot["status"] != "running":
             self.job_manager.discard_unsubmitted_failure(job)
             if errors:
@@ -2173,9 +2773,9 @@ class CodexAppServerClient:
             raise RuntimeError(snapshot["error"] or f"Codex job {job.job_id} was {snapshot['status']}.")
         return {
             **{key: snapshot[key] for key in (
-                "status", "handed_off", "job_id", "tool", "thread_id", "model", "reasoning_effort",
-                "progress_note", "steps", "elapsed_ms",
-            )},
+                "status", "handed_off", "job_id", "tool", "engine", "thread_id", "model", "reasoning_effort",
+                "elapsed_ms", *PROGRESS_FIELDS,
+            ) if key in snapshot},
             "next_action": (
                 f"Task is still running in background. Call {public_name_for('codex_task_status')}(job_id={job.job_id!r}, "
                 "wait_sec=120) to wait for completion without hitting the 180s MCP timeout."
@@ -2185,6 +2785,11 @@ class CodexAppServerClient:
     def _try_interrupt(self, thread_id: str, turn_id: str | None) -> bool:
         if not turn_id:
             return False
+        with self._state_lock:
+            pi_active = self._pi_active_turns.get(turn_id)
+        if pi_active is not None:
+            pi_active.request_abort()
+            return True
         try:
             self._request("turn/interrupt", {"threadId": thread_id, "turnId": turn_id}, timeout_sec=5.0)
             return True
@@ -2224,7 +2829,6 @@ class CodexAppServerClient:
         agy_advice = self._agy_offload_advice()
         agy_5h = agy_advice.get("geminiFiveHourPct") if isinstance(agy_advice, dict) else None
 
-        # Pre-resolve profile so closed-loop playbook hints target the exact profile.
         effective_default_profile = prefs.get("default_profile") or "auto"
         if effective_default_profile == "auto" and cwd:
             try:
@@ -2251,12 +2855,13 @@ class CodexAppServerClient:
             codex_enabled=bool(prefs["codex_enabled"]),
             profile_hint=profile_hint,
             default_profile=effective_default_profile,
-            execution_bias=prefs["execution_bias"],
-            autonomy_level=prefs["default_autonomy"],
+            collaboration_intensity=str(prefs.get("collaboration_intensity") or "standard"),
+            autonomy_level=str(prefs["default_autonomy"]),
             mode=prefs["mode"],
             manual_effort=prefs.get("manual_reasoning_effort"),
-            auto_effort_by_stage=prefs.get("auto_effort_by_stage"),
+            auto_effort_by_stage=prefs["auto_effort_by_stage"],
             quota_elasticity=prefs.get("quota_elasticity"),
+            profile_model_overrides=prefs.get("profile_model_overrides"),
             target_paths=target_paths,
             estimated_files=estimated_files,
             estimated_lines=estimated_lines,
@@ -2296,9 +2901,166 @@ class CodexAppServerClient:
         saved = self.profile_store.save_profile(profile)
         return {"ok": True, "profile": saved, **self.list_profiles()}
 
-    def delete_custom_profile(self, profile_id: str) -> dict[str, Any]:
+    def delete_custom_profile(self, profile_id: str, *, session_key: str | None = None) -> dict[str, Any]:
         res = self.profile_store.delete_profile(profile_id)
+        pid = res["profile_id"]
+        g_prefs = self.get_prefs(session_key=None)
+        g_updates: dict[str, Any] = {}
+        if g_prefs.get("default_profile") == pid:
+            g_updates["default_profile"] = "auto"
+        if isinstance(g_prefs.get("profile_model_overrides"), dict) and pid in g_prefs["profile_model_overrides"]:
+            g_updates["profile_model_overrides"] = {pid: None}
+        if g_updates:
+            self.set_prefs(g_updates, session_key=None)
+        if session_key:
+            s_prefs = self.get_prefs(session_key=session_key)
+            if s_prefs.get("has_session_override"):
+                s_updates: dict[str, Any] = {}
+                if s_prefs.get("default_profile") == pid:
+                    s_updates["default_profile"] = "auto"
+                if isinstance(s_prefs.get("profile_model_overrides"), dict) and pid in s_prefs["profile_model_overrides"]:
+                    s_updates["profile_model_overrides"] = {pid: None}
+                if s_updates:
+                    self.set_prefs(s_updates, session_key=session_key)
         return {"ok": True, **res, **self.list_profiles()}
+
+    def manage_profiles(
+        self,
+        *,
+        action: str = "list",
+        profile: dict[str, Any] | None = None,
+        profile_id: str | None = None,
+        query: str | None = None,
+        scope: str | None = None,
+        enable_codex: bool = False,
+        session_key: str | None = None,
+        cwd: str | None = None,
+    ) -> dict[str, Any]:
+        act = (action or "list").strip().lower()
+        norm_scope = scope.strip().lower() if isinstance(scope, str) and scope.strip() else None
+        if norm_scope not in (None, "global", "session"):
+            raise ValueError(f"Unsupported scope: {scope!r}. Expected 'global' or 'session'.")
+        if norm_scope == "session" and not (isinstance(session_key, str) and session_key.strip()):
+            raise ValueError("session_key is required when scope='session'.")
+        target_session = None if norm_scope == "global" else session_key
+        if act == "list":
+            prefs = self.get_prefs(session_key=session_key)
+            return {"ok": True, "action": "list", "default_profile": prefs.get("default_profile") or "auto", **self.list_profiles(cwd=cwd)}
+        if act == "get":
+            found = self._find_profile(profile_id=profile_id, query=query, cwd=cwd)
+            if found is None:
+                raise ValueError(f"Domain profile not found: {profile_id or query!r}.")
+            return {"ok": True, "action": "get", "profile": found}
+        if act == "save":
+            return {"action": "save", **self.save_custom_profile(profile)}  # type: ignore[arg-type]
+        if act == "delete":
+            pid = (profile_id or "").strip()
+            if not pid and query:
+                found = self._find_profile(query=query, cwd=cwd, allow_ambiguous=False)
+                if found:
+                    pid = found["id"]
+            return {"action": "delete", **self.delete_custom_profile(pid, session_key=session_key)}
+        if act == "activate":
+            if (profile_id or query or "").strip().lower() == "auto":
+                updated = self.set_prefs({"default_profile": "auto"}, session_key=target_session)
+                return {"ok": True, "action": "activate", "profile": None, "default_profile": "auto", "prefs": updated, "scope": "global" if target_session is None else "session"}
+            found = self._find_profile(profile_id=profile_id, query=query, cwd=cwd)
+            if found is None:
+                raise ValueError(f"Domain profile not found: {profile_id or query!r}.")
+            updates: dict[str, Any] = {"default_profile": found["id"]}
+            if enable_codex and target_session is not None:
+                updates["codex_enabled"] = True
+            updated = self.set_prefs(updates, session_key=target_session)
+            return {
+                "ok": True,
+                "action": "activate",
+                "profile": found,
+                "default_profile": found["id"],
+                "prefs": updated,
+                "scope": "global" if target_session is None else "session",
+            }
+        raise ValueError(f"Unsupported profiles action: {action!r}")
+
+    def _find_profile(
+        self,
+        *,
+        profile_id: str | None = None,
+        query: str | None = None,
+        cwd: str | None = None,
+        allow_ambiguous: bool = True,
+    ) -> dict[str, Any] | None:
+        if profile_id and profile_id.strip():
+            return self.profile_store.get_profile(profile_id.strip(), cwd=cwd)
+        if not query or not query.strip():
+            return None
+        ql = query.strip().lower()
+        profiles = self.profile_store.list_profiles(cwd=cwd)
+        exact = [
+            p for p in profiles
+            if p["id"].lower() == ql or p.get("name", "").lower() == ql or p.get("name_zh", "").lower() == ql
+        ]
+        if len(exact) == 1:
+            return exact[0]
+        if len(exact) > 1:
+            if not allow_ambiguous:
+                ids = ", ".join(p["id"] for p in exact)
+                raise ValueError(f"Ambiguous profile query {query!r} matched multiple profiles: {ids}. Specify exact profile_id.")
+            return exact[0]
+        partial = [
+            p for p in profiles
+            if ql in p["id"].lower() or ql in p.get("name", "").lower() or ql in p.get("name_zh", "").lower()
+        ]
+        if len(partial) == 1:
+            return partial[0]
+        if len(partial) > 1:
+            if not allow_ambiguous:
+                ids = ", ".join(p["id"] for p in partial)
+                raise ValueError(f"Ambiguous profile query {query!r} matched multiple profiles: {ids}. Specify exact profile_id.")
+            return partial[0]
+        return None
+
+    def launch_profile_skill(
+        self,
+        *,
+        name: str | None = None,
+        source_text: str | None = None,
+        template_mode: str | None = None,
+        base_profile_id: str | None = None,
+        skill_command: str = "/codex-profile",
+    ) -> dict[str, Any]:
+        cmd = (skill_command or "/codex-profile").strip()
+        if not cmd.startswith("/"):
+            cmd = f"/{cmd}"
+        clean_name = (name or "").strip()[:60]
+        clean_src = (source_text or "").strip()[:12000]
+        clean_tpl = (template_mode or "").strip().lower()
+        if clean_tpl not in {"template_edit", "distill_custom"}:
+            clean_tpl = ""
+        clean_base_id = (base_profile_id or "").strip()[:48]
+        base_label = clean_base_id
+        if clean_base_id:
+            ref_prof = self.profile_store.get_profile(clean_base_id)
+            if ref_prof:
+                base_label = f"{ref_prof.get('name_zh') or ref_prof['name']} ({ref_prof['id']})"
+        tpl_labels = {
+            "template_edit": "方式 1 · 基于标准两阶段领域画像模板微调（Neon 初稿定稿 + Astra 审核/实施/验收）",
+            "distill_custom": "方式 2 · 从参考方法论 / 场景描述自动提炼并对齐两阶段领域画像契约",
+        }
+        parts = [cmd]
+        if clean_tpl or clean_name or clean_src or clean_base_id:
+            parts.append("请帮我创建一个新的自定义领域协同画像：")
+            if clean_tpl:
+                parts.append(f"生成方式：{tpl_labels[clean_tpl]}")
+            if clean_tpl == "template_edit" and base_label:
+                parts.append(f"参考基准画像：{base_label}")
+            if clean_name:
+                parts.append(f"期望画像名称：{clean_name}")
+            if clean_src:
+                parts.append(f"\n参考场景 / 方法论 / 定制要求：\n{clean_src}")
+        prompt = "\n".join(parts)
+        title = f"创建自定义领域画像：{clean_name}" if clean_name else "创建自定义领域画像 (/codex-profile)"
+        res = create_conversation_with_prompt(prompt, title=title, tags=["codex-profile"])
+        return {"ok": True, **res}
 
     def get_playbook_overview(self, *, cwd: str | None = None, profile_id: str | None = None) -> dict[str, Any]:
         snap = self.telemetry.get_snapshot(limit=50)
@@ -2379,6 +3141,7 @@ class CodexAppServerClient:
         self._ensure_codex_enabled(prefs, session_key, stage="execute")
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
+        frozen_engine = self._resolve_engine(prefs)
         return self.wave_manager.dispatch_wave(
             start_task_fn=self.start_task,
             task_status_fn=self.task_status,
@@ -2393,6 +3156,7 @@ class CodexAppServerClient:
             max_parallel=max_parallel,
             allow_high_cost_model=allow_high_cost_model,
             timeout_sec=timeout_sec,
+            execution_engine=frozen_engine,
         )
 
     def wave_status(
@@ -2424,6 +3188,7 @@ class CodexAppServerClient:
         profile_id: str | None = None,
         dispute_points: list[dict[str, Any]] | None = None,
         consensus_summary: str | None = None,
+        _execution_engine: str | None = None,
     ) -> dict[str, Any]:
         effective_mode = (mode or ("blind_plan" if blind_plan else "normal")).strip().lower()
         if effective_mode not in {"normal", "blind_plan", "cross_exam"}:
@@ -2463,11 +3228,14 @@ class CodexAppServerClient:
                 prompt = prompt.rstrip() + format_context_pack_block(validated_pack)
 
         prefs = self.get_prefs(session_key=session_key)
+        engine = self._resolve_engine(prefs, explicit_engine=_execution_engine)
+        self._freeze_job_engine(engine)
         self._ensure_codex_enabled(prefs, session_key, stage="plan")
+        self._validate_engine_thread_id(engine, thread_id)
         if thread_id:
             self._hold_job_thread(thread_id)
-            self._admit_job(prefs)
-            tracked = self._get_thread_metadata(thread_id, session_key)
+            self._admit_job(prefs, engine=engine)
+            tracked = self._get_pi_thread_metadata(thread_id) if engine == "pi" else self._get_thread_metadata(thread_id, session_key)
             self._check_read_only_thread(thread_id, tracked)
             thread_cwd = tracked.get("cwd")
             if not thread_cwd:
@@ -2477,13 +3245,20 @@ class CodexAppServerClient:
             cwd = thread_cwd
 
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, stage="plan", prefs=prefs, allow_high_cost_model=allow_high_cost_model
+            model,
+            reasoning_effort,
+            stage="plan",
+            prefs=prefs,
+            allow_high_cost_model=allow_high_cost_model,
+            profile_id=profile["id"] if profile else profile_id,
+            cwd=cwd,
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
         target_cwd = cwd or self._get_ask_cwd()
         defaults = read_codex_defaults(self._active_codex_home_path())
         call_id = self.telemetry.start_call(
             tool="codex_ask",
+            job_id=(self._current_job() or {}).get("job_id"),
             session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
@@ -2493,6 +3268,7 @@ class CodexAppServerClient:
             thread_id=thread_id,
             profile_id=profile["id"] if profile else profile_id,
             autonomy_level=prefs.get("default_autonomy"),
+            engine=engine,
         )
         t0 = time.monotonic()
 
@@ -2505,6 +3281,7 @@ class CodexAppServerClient:
                 self._admit_job(
                     prefs, cwd=target_cwd, sandbox="read-only", model=guarded_model,
                     reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                    engine=engine,
                 )
                 res = self._execute_turn(
                     prompt=prompt,
@@ -2515,9 +3292,10 @@ class CodexAppServerClient:
                     thread_id=thread_id,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                    progress_snapshot_cb=lambda snap: self._job_step(call_id, snap),
                     before_turn=lambda: self._check_job_enabled(session_key),
                     session_key=session_key, stage="plan",
+                    engine=engine,
                 )
             if is_blind:
                 res["blind_plan"] = {
@@ -2546,6 +3324,7 @@ class CodexAppServerClient:
                 token_usage=res.get("token_usage"),
                 summary_preview=res.get("text", ""),
                 profile_id=profile["id"] if profile else profile_id,
+                engine=res.get("engine") or engine,
             )
             return res
         except Exception as exc:
@@ -2580,15 +3359,20 @@ class CodexAppServerClient:
         wave_id: str | None = None,
         progress_cb: Any = None,
         milestone_cb: Any = None,
+        progress_snapshot_cb: Any = None,
         _telemetry_tool: str = "codex_run_task",
         _job_id: str | None = None,
         _execution_options: tuple[str, str | None] | None = None,
+        _execution_engine: str | None = None,
     ) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
+        engine = self._resolve_engine(prefs, explicit_engine=_execution_engine)
+        self._freeze_job_engine(engine)
         if (job := self._current_job()) is not None and job["claimed"]:
             self._check_job_enabled(session_key)
         else:
             self._ensure_codex_enabled(prefs, session_key, stage="execute")
+        self._validate_engine_thread_id(engine, thread_id)
         if sandbox not in {"read-only", "workspace-write"}:
             raise ValueError("sandbox must be 'read-only' or 'workspace-write'.")
         if execution_track is not None and execution_track not in EXECUTION_TRACKS:
@@ -2600,14 +3384,24 @@ class CodexAppServerClient:
         validated_pack = validate_context_pack(context_pack, blind_mode=False)
         if thread_id:
             self._hold_job_thread(thread_id)
-            self._admit_job(prefs)
-            tracked = self._get_thread_metadata(thread_id, session_key)
+            self._admit_job(prefs, engine=engine)
+            tracked = self._get_pi_thread_metadata(thread_id) if engine == "pi" else self._get_thread_metadata(thread_id, session_key)
             self._check_thread_workspace(thread_id, tracked.get("cwd"), cwd)
         guarded_model, reasoning_effort = _execution_options or self._resolve_execution_options(
-            model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
+            model,
+            reasoning_effort,
+            stage="execute",
+            prefs=prefs,
+            allow_high_cost_model=allow_high_cost_model,
+            profile_id=profile_id,
+            cwd=cwd,
         )
         effective_timeout = _resolve_timeout(timeout_sec, 900.0)
         prompt_with_pack = prompt.rstrip() + format_context_pack_block(validated_pack) if validated_pack else prompt
+        if sandbox == "workspace-write":
+            prof_obj = self.profile_store.get_profile(profile_id, cwd=cwd) if profile_id else None
+            anti_bloat = ((prof_obj or {}).get("two_stage_workflow") or {}).get("anti_bloat_directive") or DEFAULT_ANTI_BLOAT_DIRECTIVE
+            prompt_with_pack = f"{prompt_with_pack.rstrip()}\n\n[Execution Discipline]\n{anti_bloat}"
         effective_prompt = self._augment_scoped_prompt(prompt_with_pack, allowed_paths, forbidden_paths)
 
         defaults = read_codex_defaults(self._active_codex_home_path())
@@ -2625,6 +3419,7 @@ class CodexAppServerClient:
             profile_id=profile_id,
             wave_id=wave_id,
             autonomy_level=prefs.get("default_autonomy"),
+            engine=engine,
         )
         t0 = time.monotonic()
 
@@ -2634,10 +3429,10 @@ class CodexAppServerClient:
             if progress_cb:
                 progress_cb(tid, turn_id, m, e, st, note)
 
-        def _combined_milestone(kind: str, label: str) -> None:
-            self._job_step(call_id, kind, label)
-            if milestone_cb:
-                milestone_cb(kind, label)
+        def _combined_snapshot(snap: dict[str, Any]) -> None:
+            self._job_step(call_id, snap)
+            if progress_snapshot_cb:
+                progress_snapshot_cb(snap)
 
         before_map = None
         delta: dict[str, Any] = {}
@@ -2658,6 +3453,7 @@ class CodexAppServerClient:
                     self._admit_job(
                         prefs, cwd=cwd, sandbox=sandbox, model=guarded_model,
                         reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                        engine=engine,
                     )
                     result = self._execute_turn(
                         prompt=effective_prompt,
@@ -2668,9 +3464,11 @@ class CodexAppServerClient:
                         thread_id=thread_id,
                         timeout_sec=effective_timeout,
                         progress_cb=_combined_progress,
-                        milestone_cb=_combined_milestone,
+                        milestone_cb=milestone_cb,
+                        progress_snapshot_cb=_combined_snapshot,
                         before_turn=lambda: self._check_job_enabled(session_key),
                         session_key=session_key, stage="execute",
+                        engine=engine,
                     )
                     delta = _audit_workspace()
                 except Exception:
@@ -2702,6 +3500,7 @@ class CodexAppServerClient:
                 track_reasons=track_audit.get("reason_codes"),
                 changed_files=result.get("changed_files"),
                 diff_stat=result.get("diff_stat", ""),
+                engine=result.get("engine") or engine,
             )
             return result
         except Exception as exc:
@@ -2745,14 +3544,17 @@ class CodexAppServerClient:
         profile_id: str | None = None,
         wave_id: str | None = None,
         _resume_claim: dict[str, Any] | None = None,
+        _execution_engine: str | None = None,
     ) -> dict[str, Any]:
         prefs = self.get_prefs(session_key=session_key)
+        engine = self._resolve_engine(prefs, explicit_engine=_execution_engine)
+        self._validate_engine_thread_id(engine, thread_id)
         start_resume_spec = {
             "tool": "codex_start_task",
             "args": {
                 "prompt": prompt, "cwd": cwd, "sandbox": sandbox, "thread_id": thread_id,
                 "allowed_paths": allowed_paths, "forbidden_paths": forbidden_paths,
-                "model": model, "reasoning_effort": reasoning_effort,
+                "model": model, "reasoning_effort": reasoning_effort, "execution_engine": engine,
                 "allow_high_cost_model": allow_high_cost_model, "timeout_sec": timeout_sec,
                 "session_key": session_key, "execution_track": execution_track,
                 "profile_id": profile_id, "wave_id": wave_id,
@@ -2776,13 +3578,23 @@ class CodexAppServerClient:
             validate_direct_scope(cwd, allowed_paths)
         if task_tier not in {"simple", "medium", "complex"}:
             raise ValueError("task_tier must be 'simple', 'medium', or 'complex'.")
-        with self._state_lock:
-            tracked = self._threads.get(thread_id) if thread_id else None
+        if engine == "pi":
+            tracked = self._get_pi_thread_metadata(thread_id) if thread_id else None
             thread_cwd = tracked.get("cwd") if tracked is not None else None
+        else:
+            with self._state_lock:
+                tracked = self._threads.get(thread_id) if thread_id else None
+                thread_cwd = tracked.get("cwd") if tracked is not None else None
         if thread_id and tracked is not None:
             self._check_thread_workspace(thread_id, thread_cwd, cwd)
         guarded_model, reasoning_effort = self._resolve_execution_options(
-            model, reasoning_effort, stage="execute", prefs=prefs, allow_high_cost_model=allow_high_cost_model
+            model,
+            reasoning_effort,
+            stage="execute",
+            prefs=prefs,
+            allow_high_cost_model=allow_high_cost_model,
+            profile_id=profile_id,
+            cwd=cwd,
         )
         if sandbox == "workspace-write":
             root, norm_allowed = self._workspace_write_scope(cwd, allowed_paths)
@@ -2798,17 +3610,17 @@ class CodexAppServerClient:
             job = self.job_manager.create_job(
                 "codex_start_task", for_worker=True,
                 cwd=cwd, sandbox=sandbox, model=expected_model, reasoning_effort=expected_effort,
-                thread_id=thread_id, prompt=prompt, allowed_paths=allowed_paths,
+                engine=engine, thread_id=thread_id, prompt=prompt, allowed_paths=allowed_paths,
                 forbidden_paths=forbidden_paths, session_key=prefs["session_key"],
                 resume_spec=start_resume_spec,
             )
 
         def validate_saved_thread() -> None:
             self._hold_job_thread(thread_id)
-            self._admit_job(prefs)
+            self._admit_job(prefs, engine=engine)
             self._check_job_enabled(session_key)
-            tracked = self._get_thread_metadata(thread_id, session_key)
-            self._check_thread_workspace(thread_id, tracked.get("cwd"), cwd)
+            tracked_meta = self._get_pi_thread_metadata(thread_id) if engine == "pi" else self._get_thread_metadata(thread_id, session_key)
+            self._check_thread_workspace(thread_id, tracked_meta.get("cwd"), cwd)
 
         def runner() -> dict[str, Any]:
             return self.run_task(
@@ -2827,6 +3639,7 @@ class CodexAppServerClient:
                 _telemetry_tool="codex_start_task",
                 _job_id=job.job_id,
                 _execution_options=(guarded_model, reasoning_effort),
+                _execution_engine=engine,
             )
 
         preflight = validate_saved_thread if thread_id and tracked is None and not waiting_for_rotation else None
@@ -2836,6 +3649,7 @@ class CodexAppServerClient:
         response: dict[str, Any] = {
             "job_id": job.job_id,
             "status": "running",
+            "engine": engine,
             "model": expected_model,
             "reasoning_effort": expected_effort,
             "sandbox": sandbox,
@@ -2843,8 +3657,8 @@ class CodexAppServerClient:
             "cwd": cwd,
             "allowed_paths": list(allowed_paths or []),
             "forbidden_paths": list(forbidden_paths or []),
+            **initial_progress(),
             "progress_note": "starting",
-            "steps": [],
         }
         quota_warning = self._build_quota_warning()
         if quota_warning:
@@ -2871,9 +3685,12 @@ class CodexAppServerClient:
         artifact_paths: list[str] | None = None,
         artifact_text: str | None = None,
         producer_model: str | None = None,
+        _execution_engine: str | None = None,
     ) -> dict[str, Any]:
         """Run an isolated read-only evidence-backed review (code_diff or non-git artifact_rubric)."""
         prefs = self.get_prefs(session_key=session_key)
+        review_engine = self._resolve_engine(prefs, explicit_engine=_execution_engine)
+        self._freeze_job_engine(review_engine)
         self._ensure_codex_enabled(prefs, session_key, stage="review")
         if not os.path.isdir(cwd):
             raise ValueError(f"Working directory does not exist: {cwd}")
@@ -2898,6 +3715,8 @@ class CodexAppServerClient:
             stage="review",
             prefs=prefs,
             allow_high_cost_model=allow_high_cost_model,
+            profile_id=effective_profile_id if profile_id else None,
+            cwd=cwd,
         )
         effective_timeout = _resolve_timeout(timeout_sec, 600.0)
 
@@ -2953,10 +3772,15 @@ class CodexAppServerClient:
                 f"## 未跟踪新文件预览\n{untracked_block}\n"
             )
 
+        review_gate_directive = (
+            ((profile or {}).get("two_stage_workflow") or {}).get("review_gate_directive")
+            or DEFAULT_REVIEW_GATE_DIRECTIVE
+        )
         review_prompt = (
             f"你是{role_desc}（只看不改，严禁修改任何文件；领域画像：`{effective_profile_id}`，角色：`{effective_role}`）。\n"
             f"当前为第 {review_round}/2 轮终审。请对照下方验收标准、领域阻断标准与执行实证，逐条审查提交产物，"
-            "必要时可在只读模式下检查相关源码或文件以确认事实。\n\n"
+            "必要时可在只读模式下检查相关源码或文件以确认事实。\n"
+            f"【终审放行纪律】{review_gate_directive}\n\n"
             "问题严格分为两级：\n"
             "1. blockers（【挡上线】）：满足下方领域阻断标准或明显未满足验收标准，必须讲清触发条件与具体位置。\n"
             "2. suggestions（【建议】）：代码风格、可维护性或锦上添花的优化项，不挡上线。\n\n"
@@ -2982,6 +3806,7 @@ class CodexAppServerClient:
         defaults = read_codex_defaults(self._active_codex_home_path())
         call_id = self.telemetry.start_call(
             tool="codex_review",
+            job_id=(self._current_job() or {}).get("job_id"),
             session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
@@ -2992,6 +3817,7 @@ class CodexAppServerClient:
             profile_id=effective_profile_id,
             autonomy_level=prefs.get("default_autonomy"),
             review_round=review_round,
+            engine=review_engine,
         )
         t0 = time.monotonic()
 
@@ -3003,6 +3829,7 @@ class CodexAppServerClient:
             self._admit_job(
                 prefs, cwd=cwd, sandbox="read-only", model=guarded_model,
                 reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
+                engine=review_engine,
             )
             res = self._execute_turn(
                 prompt=review_prompt,
@@ -3013,9 +3840,10 @@ class CodexAppServerClient:
                 thread_id=None,
                 timeout_sec=effective_timeout,
                 progress_cb=_on_progress,
-                milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                progress_snapshot_cb=lambda snap: self._job_step(call_id, snap),
                 before_turn=lambda: self._check_job_enabled(session_key),
                 session_key=session_key, stage="review",
+                engine=review_engine,
             )
             parsed = self._parse_review_response(res.get("text", ""))
             res.update(
@@ -3062,6 +3890,7 @@ class CodexAppServerClient:
                 blocker_categories=parsed.get("blocker_categories", []),
                 review_round=review_round,
                 cross_model_verified=cross_model_verified,
+                engine=res.get("engine") or review_engine,
             )
             return res
         except Exception as exc:
@@ -3134,6 +3963,7 @@ class CodexAppServerClient:
         defaults = read_codex_defaults(self._active_codex_home_path())
         call_id = self.telemetry.start_call(
             tool="codex_generate_image",
+            job_id=(self._current_job() or {}).get("job_id"),
             session_key=prefs["session_key"],
             model=guarded_model,
             reasoning_effort=reasoning_effort or defaults.get("default_reasoning_effort"),
@@ -3166,9 +3996,10 @@ class CodexAppServerClient:
                     thread_id=None,
                     timeout_sec=effective_timeout,
                     progress_cb=_on_progress,
-                    milestone_cb=lambda kind, label: self._job_step(call_id, kind, label),
+                    progress_snapshot_cb=lambda snap: self._job_step(call_id, snap),
                     before_turn=lambda: self._check_job_enabled(session_key),
                     session_key=session_key, stage="other",
+                    engine="codex",
                 )
                 after_imgs = _snapshot_images()
             generated_files = sorted(
@@ -3245,10 +4076,11 @@ class CodexAppServerClient:
 
     def manage_threads(self, action: str, thread_id: str | None = None) -> dict[str, Any]:
         if action in ("list", "prune_archived"):
+            pi_threads = self.pi_thread_store.list_all()
             with self._state_lock:
                 inspected_threads = dict(self._threads)
                 session_keys = {
-                    meta["session_key"] for meta in inspected_threads.values()
+                    meta["session_key"] for meta in (*inspected_threads.values(), *pi_threads.values())
                     if is_conversation_id(meta.get("session_key"))
                 }
             states = inspect_conversation_states(session_keys)
@@ -3266,12 +4098,21 @@ class CodexAppServerClient:
                         del self._threads[tid]
                         self._thread_locks.pop(tid, None)
                         pruned.append(tid)
-                if action == "prune_archived":
-                    return {"action": action, "pruned_count": len(pruned), "pruned_thread_ids": sorted(pruned)}
-                threads = [
-                    {k: v for k, v in meta.items() if k != "active_turn_id"}
+                active_pi_lock_users = set(self._thread_lock_users)
+                codex_threads = [
+                    {"engine": "codex", **{k: v for k, v in meta.items() if k not in ("active_turn_id", "_token_total")}}
                     for meta in self._threads.values()
                 ]
+            remaining_pi: list[dict[str, Any]] = []
+            for tid, meta in pi_threads.items():
+                if tid not in active_pi_lock_users and states.get(meta.get("session_key"), {}).get("state") in prune_states:
+                    self.pi_thread_store.remove(tid, delete_session=True)
+                    pruned.append(tid)
+                else:
+                    remaining_pi.append({"engine": "pi", **{k: v for k, v in meta.items() if k != "session_file"}})
+            if action == "prune_archived":
+                return {"action": action, "pruned_count": len(pruned), "pruned_thread_ids": sorted(pruned)}
+            threads = [*codex_threads, *remaining_pi]
             for thread in threads:
                 key = thread.setdefault("session_key", None)
                 metadata = states.get(key, {})
@@ -3290,6 +4131,12 @@ class CodexAppServerClient:
         if action == "close":
             if not thread_id:
                 raise ValueError("thread_id is required when action is 'close'.")
+            if is_pi_thread_id(thread_id):
+                removed_pi = self.pi_thread_store.remove(thread_id, delete_session=True)
+                with self._state_lock:
+                    if thread_id not in self._thread_lock_users:
+                        self._thread_locks.pop(thread_id, None)
+                return {"action": "close", "thread_id": thread_id, "closed": removed_pi}
             with self._state_lock:
                 removed = self._threads.pop(thread_id, None)
                 if thread_id not in self._thread_lock_users:
@@ -3306,6 +4153,7 @@ class CodexAppServerClient:
                 with self._state_lock:
                     cleared = len(self._threads)
                     self._clear_threads_locked()
+            cleared += self.pi_thread_store.clear_all()
             return {"action": "reset", "cleared_threads": cleared}
 
         raise ValueError("action must be one of: 'list', 'close', 'reset', 'prune_archived'.")
@@ -3615,6 +4463,7 @@ class CodexAppServerClient:
                 session_key=session_key,
                 execution_track=args.get("execution_track"),
                 _resume_claim=decision,
+                _execution_engine=args.get("execution_engine"),
             )
 
         # Validate admission before reserving a worker slot.
@@ -3647,6 +4496,7 @@ class CodexAppServerClient:
                     user_request=args.get("user_request"),
                     context_paths=args.get("context_paths"),
                     constraints=args.get("constraints"),
+                    _execution_engine=args.get("execution_engine"),
                 )
             if tool == "codex_review":
                 return self.review(
@@ -3660,6 +4510,7 @@ class CodexAppServerClient:
                     allow_high_cost_model=bool(args.get("allow_high_cost_model", False)),
                     timeout_sec=args.get("timeout_sec"),
                     session_key=session_key,
+                    _execution_engine=args.get("execution_engine"),
                 )
             return self.generate_image(
                 prompt=args["prompt"],
@@ -3869,33 +4720,91 @@ class CodexAppServerClient:
                 break
         return recent
 
+    def _telemetry_revision(
+        self,
+        *,
+        base_rev: str,
+        active_waves: list[dict[str, Any]],
+        session_key: str | None,
+        session_only: bool,
+        cached_quota: dict[str, Any] | None,
+        extra_rev: Any = None,
+    ) -> str:
+        waves_fp = [
+            (
+                w.get("wave_id"),
+                w.get("status"),
+                (w.get("aggregated") or {}).get("completed_count"),
+                (w.get("aggregated") or {}).get("total_count"),
+            )
+            for w in active_waves
+        ]
+        decisions_fp: list[tuple[Any, ...]] = []
+        try:
+            decs = self._decision_store().list_decisions(
+                session_key=session_key if session_only else None,
+                include_resolved=True,
+            )
+            decisions_fp = [
+                (d.get("decision_id"), d.get("revision"), d.get("status"), d.get("action"))
+                for d in decs[:12]
+                if d.get("source") == "codex"
+            ]
+        except sqlite3.Error:
+            pass
+        quota_fp = None
+        if isinstance(cached_quota, dict):
+            guard = cached_quota.get("quota_guard") or {}
+            quota_fp = (
+                cached_quota.get("account_id"),
+                (cached_quota.get("primary") or {}).get("remaining_percent"),
+                (cached_quota.get("secondary") or {}).get("remaining_percent"),
+                guard.get("paused"),
+                guard.get("reason"),
+            )
+        pool_fp = None
+        try:
+            pool_state = self.get_accounts_status()
+            pool_fp = (
+                pool_state.get("active_account_id"),
+                pool_state.get("healthy_accounts"),
+                pool_state.get("total_accounts"),
+                (pool_state.get("pending_login") or {}).get("active"),
+            )
+        except Exception:
+            pass
+        raw = json.dumps(
+            {
+                "b": base_rev,
+                "w": waves_fp,
+                "dec": decisions_fp,
+                "q": quota_fp,
+                "p": pool_fp,
+                "x": extra_rev,
+            },
+            sort_keys=True,
+            default=str,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
     def get_telemetry(
-        self, limit: int = 50, *, session_key: str | None = None, session_only: bool = False,
+        self,
+        limit: int = 50,
+        *,
+        session_key: str | None = None,
+        session_only: bool = False,
+        revision: str | None = None,
+        extra_rev: Any = None,
     ) -> dict[str, Any]:
         defaults = read_codex_defaults(self._active_codex_home_path())
-        snap = self.telemetry.get_snapshot(
-            limit=limit,
-            session_key=session_key,
-            session_only=session_only,
-            defaults={
-                "default_model": defaults.get("default_model"),
-                "default_reasoning_effort": defaults.get("default_reasoning_effort"),
-                "codex_exe": self._resolved_exe,
-            },
-        )
-        session_keys = {
-            key
-            for section in ("active_calls", "history")
-            for entry in snap.get(section, ())
-            if isinstance(key := entry.get("session_key"), str) and key
+        defaults_payload = {
+            "default_model": defaults.get("default_model"),
+            "default_reasoning_effort": defaults.get("default_reasoning_effort"),
+            "codex_exe": self._resolved_exe,
         }
-        snap["session_titles"] = resolve_session_titles(session_keys)
-        snap["active_waves"] = self.wave_manager.list_active_waves(
+        active_waves = self.wave_manager.list_active_waves(
             session_key=session_key, session_only=session_only,
-        )
-        self._project_quota_decisions_onto_history(
-            snap.get("history") or [],
-            session_key=session_key if session_only else None,
         )
         if self._lifecycle_lock.acquire(blocking=False):
             try:
@@ -3913,8 +4822,45 @@ class CodexAppServerClient:
                 if cached_quota is not None:
                     cached_quota["quota_guard"] = dict(self._quota_guard_state or {})
                     self._attach_quota_refresh_hint(cached_quota)
+
+        base_rev, has_active = self.telemetry.compute_revision(
+            limit=limit,
+            defaults=defaults_payload,
+            session_key=session_key,
+            session_only=session_only,
+        )
+        full_rev = self._telemetry_revision(
+            base_rev=base_rev,
+            active_waves=active_waves,
+            session_key=session_key,
+            session_only=session_only,
+            cached_quota=cached_quota,
+            extra_rev=extra_rev,
+        )
+        if revision and not has_active and revision == full_rev:
+            return {"unchanged": True, "revision": full_rev}
+
+        snap = self.telemetry.get_snapshot(
+            limit=limit,
+            session_key=session_key,
+            session_only=session_only,
+            defaults=defaults_payload,
+        )
+        session_keys = {
+            key
+            for section in ("active_calls", "history")
+            for entry in snap.get(section, ())
+            if isinstance(key := entry.get("session_key"), str) and key
+        }
+        snap["session_titles"] = resolve_session_titles(session_keys)
+        snap["active_waves"] = active_waves
+        self._project_quota_decisions_onto_history(
+            snap.get("history") or [],
+            session_key=session_key if session_only else None,
+        )
         if cached_quota is not None:
             snap["quota"] = cached_quota
+        snap["revision"] = full_rev
         return snap
 
     def _project_quota_decisions_onto_history(
@@ -4339,7 +5285,9 @@ class CodexAppServerClient:
             if snapshot is None or not active["enabled"]:
                 return None
             now = time.time()
-            threshold = float(prefs.get("quota_guard_5h_min_remaining_percent", 5))
+            threshold, _, _ = effective_codex_guard_threshold(prefs)
+            if threshold <= 0:
+                return None
             candidate = self.account_pool.pick_auto_switch_candidate(
                 configured, now_ts=now, min_remaining_percent=threshold,
             )
@@ -5334,7 +6282,12 @@ class CodexAppServerClient:
             hard_block = persisted.get("reason") in _HARD_QUOTA_REASONS
             fetched_at = float((current_quota or {}).get("fetched_at") or 0)
             fresh = fetched_at > triggered_at or (quota is not None and (not fetched_at or fetched_at >= triggered_at))
-            recovered = fresh and quota_recovered(current_quota, persisted)
+            threshold_lowered_unlock = (
+                persisted.get("reason") == "5h_quota_low"
+                and type(persisted.get("primary_remaining_percent")) in (int, float)
+                and float(persisted["primary_remaining_percent"]) > threshold
+            )
+            recovered = threshold_lowered_unlock or (fresh and quota_recovered(current_quota, persisted))
             if not recovered and expired and allow_live_refresh:
                 refreshed = self._fetch_rate_limits_live(_defer_withdrawal=_defer_withdrawal)
                 if refreshed.get("available"):

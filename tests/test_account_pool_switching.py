@@ -609,6 +609,102 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
         self.assertIsNone(self.client.account_pool.manual_pin_until())
 
+    def test_zero_5h_buffer_drains_quota_to_zero_without_proactive_preemption_or_reserve(self):
+        from codex_mcp.prefs import effective_codex_guard_threshold
+
+        now = time.time()
+        earlier_reset = int(now) + 3600
+        later_reset = int(now) + 24 * 3600
+        self.client.account_pool.update_runtime(
+            "a",
+            {
+                "primary_remaining_percent": 60.0,
+                "secondary_remaining_percent": 70.0,
+                "secondary_resets_at": later_reset,
+                "last_checked_at": now,
+            },
+        )
+        self.client.account_pool.update_runtime(
+            "b",
+            {
+                "primary_remaining_percent": 90.0,
+                "secondary_remaining_percent": 80.0,
+                "secondary_resets_at": earlier_reset,
+                "last_checked_at": now,
+            },
+        )
+        # Even if legacy handback_wrapup_owner == "codex", buffer == 0 must yield effective 0%.
+        self.client.set_prefs({
+            "quota_guard_5h_min_remaining_percent": 0,
+            "handback_wrapup_owner": "codex",
+            "codex_wrapup_reserve_percent": 4,
+        })
+        self.assertEqual(effective_codex_guard_threshold(self.client.get_prefs()), (0.0, 0.0, 0.0))
+
+        # Status must report proactive_earliest_reset=False when buffer is 0.
+        status = self.client.get_accounts_status()
+        self.assertFalse(status["auto_switch"]["proactive_earliest_reset"])
+
+        # Proactive earliest-reset rotation must NOT switch away while account A still has quota!
+        self.client._account = {"type": "chatgpt"}
+        self.client._proc = mock.Mock(poll=mock.Mock(return_value=None))
+        raw_a_healthy = {
+            "rateLimits": {
+                "primary": {"usedPercent": 40, "resetsAt": int(now) + 1800},
+                "secondary": {"usedPercent": 30, "resetsAt": later_reset},
+            }
+        }
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(
+            self.client, "_request", return_value=raw_a_healthy
+        ):
+            self.client.get_rate_limits(force=True)
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+
+        # At 1% remaining: stays on A (not paused, not switched).
+        raw_a_one = {
+            "rateLimits": {
+                "primary": {"usedPercent": 99, "resetsAt": int(now) + 1800},
+                "secondary": {"usedPercent": 30, "resetsAt": later_reset},
+            }
+        }
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(
+            self.client, "_request", return_value=raw_a_one
+        ):
+            res_one = self.client.get_rate_limits(force=True)
+        self.assertFalse(res_one["quota_guard"]["paused"])
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+
+        # Lowering buffer from 5% -> 0% while previously paused at 3% immediately clears stale 5h_quota_low pause.
+        self.client.set_prefs({"quota_guard_5h_min_remaining_percent": 5, "handback_wrapup_owner": "antigravity"})
+        three_pct_quota = {
+            "available": True,
+            "account_id": "a",
+            "fetched_at": int(now),
+            "ordinary_usage_allowed": True,
+            "primary": {"used_percent": 97, "remaining_percent": 3, "resets_at": int(now) + 1800},
+            "secondary": {"used_percent": 30, "remaining_percent": 70, "resets_at": later_reset},
+        }
+        self.client._quota_cache = (time.monotonic(), three_pct_quota)
+        paused_at_5 = self.client.evaluate_quota_guard(quota=three_pct_quota)
+        self.assertTrue(paused_at_5["paused"])
+        self.client.set_prefs({"quota_guard_5h_min_remaining_percent": 0})
+        unlocked_at_0 = self.client.evaluate_quota_guard(quota=three_pct_quota)
+        self.assertFalse(unlocked_at_0["paused"])
+
+        # At 0% remaining: now exhausted -> pauses & hot-swaps to B!
+        raw_a_zero = {
+            "rateLimits": {
+                "primary": {"usedPercent": 100, "resetsAt": int(now) + 1800},
+                "secondary": {"usedPercent": 30, "resetsAt": later_reset},
+            }
+        }
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(
+            self.client, "_request", return_value=raw_a_zero
+        ):
+            res_zero = self.client.get_rate_limits(force=True)
+        self.assertTrue(res_zero["quota_guard"]["paused"])
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
 
 if __name__ == "__main__":
     unittest.main()

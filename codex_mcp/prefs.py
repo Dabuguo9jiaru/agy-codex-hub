@@ -17,28 +17,32 @@ from codex_mcp.git_audit import _git_root
 
 
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
-EXECUTION_BIASES = ("capability_native", "codex_heavy", "agy_heavy")
+EXECUTION_ENGINES = ("codex", "pi")
+COLLABORATION_INTENSITIES = ("light", "standard", "strict")
 AUTONOMY_LEVELS = ("autopilot", "checkpoint", "copilot")
 ELASTICITY_MODES = ("balanced", "conservative", "aggressive")
 _PROFILE_PREF_PATTERN = re.compile(r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$")
+_PROFILE_OVERRIDE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
 
 DEFAULT_PREFS = {
     "schema_version": 4,
     "codex_enabled": False,
+    "execution_engine": "codex",
     "default_profile": "auto",
-    "execution_bias": "capability_native",
+    "collaboration_intensity": "standard",
     "default_autonomy": "checkpoint",
     "quota_elasticity": {
-        "enabled": True,
+        "enabled": False,
         "mode": "balanced",
     },
+    "profile_model_overrides": {},
     "mode": "auto",
     "manual_model": DEFAULT_PRIMARY_MODEL,
     "manual_reasoning_effort": "medium",
     "auto_primary_model": DEFAULT_PRIMARY_MODEL,
     "auto_review_model": "",
     "auto_effort_by_stage": {"plan": "medium", "execute": "high", "review": "medium"},
-    "block_high_cost_models": True,
+    "block_high_cost_models": False,
     "auto_check_update": False,
     "sidebar_default_view": "all",
     "quota_guard_5h_min_remaining_percent": 5,
@@ -46,6 +50,7 @@ DEFAULT_PREFS = {
     "handback_wrapup_owner": "antigravity",
     "codex_wrapup_reserve_percent": 3,
     "tibo_monitor_enabled": True,
+    "slim_codex_runtime": True,
     "account_rotation_enabled": True,
     "account_proactive_earliest_reset": True,
     "codex_accounts": [],
@@ -68,10 +73,12 @@ DEFAULT_PREFS = {
 }
 SESSION_PREF_FIELDS = {
     "codex_enabled",
+    "execution_engine",
     "default_profile",
-    "execution_bias",
+    "collaboration_intensity",
     "default_autonomy",
     "quota_elasticity",
+    "profile_model_overrides",
     "mode",
     "manual_model",
     "manual_reasoning_effort",
@@ -90,6 +97,7 @@ ACCOUNT_PREF_FIELDS = {
     "sidebar_default_view",
     "quota_guard_5h_min_remaining_percent",
     "tibo_monitor_enabled",
+    "slim_codex_runtime",
     "account_rotation_enabled",
     "account_proactive_earliest_reset",
     "codex_accounts",
@@ -158,15 +166,35 @@ _QUOTA_ELASTICITY_SCHEMA = {
         "mode": {"type": "string", "enum": list(ELASTICITY_MODES)},
     },
 }
+_PROFILE_MODEL_OVERRIDE_ENTRY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "design_agy_model": {"type": "string"},
+        "design_codex_model": {"type": "string"},
+        "design_codex_effort": {"type": "string", "enum": ["", *REASONING_EFFORTS]},
+        "execute_codex_model": {"type": "string"},
+        "execute_codex_effort": {"type": "string", "enum": ["", *REASONING_EFFORTS]},
+        "review_agy_model": {"type": "string"},
+        "review_codex_model": {"type": "string"},
+        "review_codex_effort": {"type": "string", "enum": ["", *REASONING_EFFORTS]},
+    },
+}
+_PROFILE_MODEL_OVERRIDES_SCHEMA = {
+    "type": "object",
+    "additionalProperties": True,
+}
 PREFS_UPDATE_SCHEMA = {
     "type": "object",
     "additionalProperties": False,
     "properties": {
         "codex_enabled": {"type": "boolean"},
+        "execution_engine": {"type": "string", "enum": list(EXECUTION_ENGINES)},
         "default_profile": {"type": "string", "pattern": r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$"},
-        "execution_bias": {"type": "string", "enum": list(EXECUTION_BIASES)},
+        "collaboration_intensity": {"type": "string", "enum": list(COLLABORATION_INTENSITIES)},
         "default_autonomy": {"type": "string", "enum": list(AUTONOMY_LEVELS)},
         "quota_elasticity": _QUOTA_ELASTICITY_SCHEMA,
+        "profile_model_overrides": _PROFILE_MODEL_OVERRIDES_SCHEMA,
         "mode": {"type": "string", "enum": ["auto", "manual"]},
         "manual_model": {"type": "string"},
         "manual_reasoning_effort": _EFFORT_SCHEMA,
@@ -185,6 +213,7 @@ PREFS_UPDATE_SCHEMA = {
         "handback_wrapup_owner": {"type": "string", "enum": ["antigravity", "codex"]},
         "codex_wrapup_reserve_percent": {"type": "number", "minimum": 0, "maximum": 20},
         "tibo_monitor_enabled": {"type": "boolean"},
+        "slim_codex_runtime": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
         "codex_accounts": {
@@ -255,15 +284,18 @@ _V1_PREFS_SCHEMA = {
             if key not in {
                 "auto_effort_by_stage",
                 "codex_enabled",
+                "execution_engine",
                 "default_profile",
-                "execution_bias",
+                "collaboration_intensity",
                 "default_autonomy",
                 "quota_elasticity",
+                "profile_model_overrides",
                 "sidebar_default_view",
                 "quota_guard_5h_min_remaining_percent",
                 "handback_wrapup_owner",
                 "codex_wrapup_reserve_percent",
                 "tibo_monitor_enabled",
+                "slim_codex_runtime",
                 "account_rotation_enabled",
                 "account_proactive_earliest_reset",
                 "codex_accounts",
@@ -291,7 +323,44 @@ _SCHEMA_TYPES = {
 }
 
 
+def _merge_profile_model_overrides(current: Any, updates: Any, field: str) -> dict[str, dict[str, str]]:
+    if not isinstance(updates, dict):
+        raise ValueError(f"{field} must be of type object.")
+    merged: dict[str, dict[str, str]] = deepcopy(current) if isinstance(current, dict) else {}
+    if len(updates) > 32:
+        raise ValueError(f"{field} supports at most 32 profile override entries.")
+    for raw_pid, raw_entry in updates.items():
+        if not isinstance(raw_pid, str) or not _PROFILE_OVERRIDE_ID_PATTERN.fullmatch(raw_pid.strip()):
+            raise ValueError(f"{field} has invalid profile id: {raw_pid!r}.")
+        pid = raw_pid.strip()
+        if raw_entry is None or (isinstance(raw_entry, dict) and not raw_entry):
+            merged.pop(pid, None)
+            continue
+        if not isinstance(raw_entry, dict):
+            raise ValueError(f"{field}.{pid} must be of type object or null.")
+        entry = dict(merged.get(pid) or {})
+        validated = _merge(entry, raw_entry, _PROFILE_MODEL_OVERRIDE_ENTRY_SCHEMA, f"{field}.{pid}")
+        cleaned = {
+            k: v.strip()
+            for k, v in validated.items()
+            if isinstance(v, str) and v.strip()
+        }
+        if cleaned:
+            merged[pid] = cleaned
+        else:
+            merged.pop(pid, None)
+    if len(merged) > 32:
+        raise ValueError(f"{field} supports at most 32 profile override entries.")
+    return merged
+
+
 def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> Any:
+    if (
+        schema is _PROFILE_MODEL_OVERRIDES_SCHEMA
+        or field == "profile_model_overrides"
+        or field.endswith(".profile_model_overrides")
+    ):
+        return _merge_profile_model_overrides(current, updates, field)
     kind = schema["type"]
     if type(updates) not in _SCHEMA_TYPES[kind]:
         raise ValueError(f"{field} must be of type {kind}.")
@@ -325,15 +394,26 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
     return updates
 
 
-def _migrate_legacy_strategy(doc: dict[str, Any], field: str) -> None:
-    """Translate legacy v1-v3 `delegation_strategy` into Day-1 v4 `execution_bias` on read."""
-    if "delegation_strategy" not in doc:
-        return
-    raw = doc.pop("delegation_strategy")
-    if raw not in ("balanced", "codex_first"):
-        raise ValueError(f"{field}.delegation_strategy must be one of balanced, codex_first.")
-    if "execution_bias" not in doc:
-        doc["execution_bias"] = "codex_heavy" if raw == "codex_first" else "capability_native"
+def _migrate_legacy_strategy(doc: dict[str, Any], field: str, *, allow_delegation_strategy: bool = True) -> None:
+    """Translate legacy `delegation_strategy` (v1-v3), `execution_bias`, and `active_custom_mode` on read."""
+    doc.pop("active_custom_mode", None)
+    if allow_delegation_strategy and "delegation_strategy" in doc:
+        raw = doc.pop("delegation_strategy")
+        if raw not in ("balanced", "codex_first"):
+            raise ValueError(f"{field}.delegation_strategy must be one of balanced, codex_first.")
+        if "collaboration_intensity" not in doc and "execution_bias" not in doc:
+            doc["collaboration_intensity"] = "strict" if raw == "codex_first" else "standard"
+    if "execution_bias" in doc:
+        raw_bias = doc.pop("execution_bias")
+        bias_to_intensity = {
+            "agy_heavy": "light",
+            "capability_native": "standard",
+            "codex_heavy": "strict",
+        }
+        if raw_bias not in bias_to_intensity:
+            raise ValueError(f"{field}.execution_bias must be one of {', '.join(bias_to_intensity)}.")
+        if "collaboration_intensity" not in doc:
+            doc["collaboration_intensity"] = bias_to_intensity[raw_bias]
 
 
 def _resolve_project_directory(cwd: str) -> Path:
@@ -355,6 +435,8 @@ def effective_codex_guard_threshold(
     at `base + reserve` so the reserved margin remains available for Codex wrap-up.
     """
     base = max(0.0, min(50.0, float(prefs.get("quota_guard_5h_min_remaining_percent", 5))))
+    if base <= 0.0:
+        return 0.0, 0.0, 0.0
     owner = prefs.get("handback_wrapup_owner")
     raw_reserve = max(0.0, min(20.0, float(prefs.get("codex_wrapup_reserve_percent", 3))))
     reserve = raw_reserve if (include_wrapup_reserve and owner == "codex") else 0.0
@@ -435,14 +517,17 @@ def _load_prefs(path: Path) -> dict[str, Any]:
                 "review": tiers.get("complex_review") or tiers.get("medium_review") or "medium",
             }
     else:
-        if version in {2, 3}:
-            _migrate_legacy_strategy(saved, "prefs")
+        if version in {2, 3, 4}:
+            _migrate_legacy_strategy(saved, "prefs", allow_delegation_strategy=version in {2, 3})
         if "project_overrides" in saved:
             legacy_projects = saved.pop("project_overrides")
             if not isinstance(legacy_projects, dict):
                 raise ValueError("prefs.project_overrides must be of type object.")
             for key, patch in legacy_projects.items():
-                _merge({}, patch, _LEGACY_PROJECT_PREFS_SCHEMA, f"prefs.project_overrides[{key!r}]")
+                patch_copy = deepcopy(patch) if isinstance(patch, dict) else patch
+                if isinstance(patch_copy, dict):
+                    _migrate_legacy_strategy(patch_copy, f"prefs.project_overrides[{key!r}]")
+                _merge({}, patch_copy, _LEGACY_PROJECT_PREFS_SCHEMA, f"prefs.project_overrides[{key!r}]")
         if version in {3, 4}:
             session_overrides = saved.pop("session_overrides", {})
             if not isinstance(session_overrides, dict):
@@ -462,12 +547,15 @@ def _load_prefs(path: Path) -> dict[str, Any]:
         if not isinstance(raw_patch, dict):
             raise ValueError(f"prefs.session_overrides[{key!r}] must be of type object.")
         patch = deepcopy(raw_patch)
+        if version in {3, 4}:
+            _migrate_legacy_strategy(
+                patch,
+                f"prefs.session_overrides[{key!r}]",
+                allow_delegation_strategy=version == 3,
+            )
         if version == 3:
-            _migrate_legacy_strategy(patch, f"prefs.session_overrides[{key!r}]")
-        overrides[key] = _merge(
-            {**_session_snapshot(prefs), "quota_exhausted_behavior": DEFAULT_PREFS["quota_exhausted_behavior"]},
-            patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]",
-        )
+            patch.setdefault("quota_exhausted_behavior", DEFAULT_PREFS["quota_exhausted_behavior"])
+        overrides[key] = _merge({}, patch, _SESSION_PREFS_SCHEMA, f"prefs.session_overrides[{key!r}]")
     return prefs
 
 
@@ -475,18 +563,75 @@ def _session_snapshot(prefs: dict[str, Any]) -> dict[str, Any]:
     return deepcopy({key: value for key, value in prefs.items() if key in SESSION_PREF_FIELDS})
 
 
+_LEGACY_SNAPSHOT_CORE_FIELDS = SESSION_PREF_FIELDS - {"profile_model_overrides", "execution_engine"}
+
+
+def _thaw_snapshot(override: dict[str, Any], prefs: dict[str, Any]) -> None:
+    if not _LEGACY_SNAPSHOT_CORE_FIELDS.issubset(override):
+        return
+    for key in list(override):
+        if key == "codex_enabled" or key not in SESSION_PREF_FIELDS:
+            continue
+        value = override[key]
+        if key in ("auto_effort_by_stage", "quota_elasticity") and isinstance(value, dict):
+            base_map = prefs.get(key) if isinstance(prefs.get(key), dict) else {}
+            cleaned = {k: v for k, v in value.items() if v != base_map.get(k)}
+            if cleaned:
+                override[key] = cleaned
+            else:
+                del override[key]
+        elif key == "profile_model_overrides" and isinstance(value, dict):
+            base_profiles = prefs.get(key) if isinstance(prefs.get(key), dict) else {}
+            cleaned_profiles: dict[str, dict[str, str]] = {}
+            for pid, entry in value.items():
+                if not isinstance(entry, dict):
+                    continue
+                base_entry = base_profiles.get(pid) if isinstance(base_profiles.get(pid), dict) else {}
+                diff_entry = {fk: fv for fk, fv in entry.items() if fv != base_entry.get(fk)}
+                if diff_entry:
+                    cleaned_profiles[pid] = diff_entry
+            if cleaned_profiles:
+                override[key] = cleaned_profiles
+            else:
+                del override[key]
+        elif value == prefs[key]:
+            del override[key]
+
+
+def _overlay_session(base: dict[str, Any], patch: dict[str, Any], *, enforce_limit: bool = False) -> None:
+    for key, value in patch.items():
+        if key == "profile_model_overrides":
+            profiles = base.get(key, {})
+            merged_keys = list(value | profiles)
+            if enforce_limit and len(merged_keys) > 32:
+                raise ValueError("profile_model_overrides supports at most 32 profile override entries.")
+            # Reserve slots for explicit session profiles before filling from defaults.
+            base[key] = {
+                pid: {**profiles.get(pid, {}), **value.get(pid, {})}
+                for pid in merged_keys[:32]
+            }
+        elif key in ("auto_effort_by_stage", "quota_elasticity"):
+            base.setdefault(key, {}).update(value)
+        else:
+            base[key] = value
+
+
 def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str, Any]:
     overrides = prefs["session_overrides"]
     override = overrides.get(session_key)
-    session_prefs = prefs if override is None else override
+    effective_session = _session_snapshot(prefs)
+    if override is not None:
+        _overlay_session(effective_session, override)
     return {
-        **deepcopy({key: session_prefs[key] for key in SESSION_PREF_FIELDS}),
+        **effective_session,
         **deepcopy({key: prefs[key] for key in ACCOUNT_PREF_FIELDS}),
         "global_codex_enabled": bool(prefs["codex_enabled"]),
         "global_quota_exhausted_behavior": prefs["quota_exhausted_behavior"],
         "prefs_scope": "session" if override is not None else "global",
         "session_key": session_key,
         "has_session_override": override is not None,
+        "session_override_keys": sorted(override) if override is not None else [],
+        "has_policy_override": override is not None and any(k != "codex_enabled" for k in override),
         "session_override_count": len(overrides),
     }
 
@@ -519,7 +664,9 @@ def _write_prefs_atomic(path: Path, prefs: dict[str, Any]) -> None:
             temp_path.unlink(missing_ok=True)
 
 
-def adopt_session_override(path: Path, *, source_key: str, target_key: str) -> dict[str, Any]:
+def adopt_session_override(
+    path: Path, *, source_key: str, target_key: str, merge_into_existing: bool = True,
+) -> dict[str, Any]:
     """Migrate a temporary `conv-*` sidebar override onto a permanent conversation key."""
     source_key = validate_session_key(source_key)
     target_key = validate_session_key(target_key)
@@ -532,9 +679,18 @@ def adopt_session_override(path: Path, *, source_key: str, target_key: str) -> d
         prefs = _load_prefs(path)
         overrides = prefs["session_overrides"]
         if source_key in overrides:
-            migrated = overrides.pop(source_key)
+            migrated = deepcopy(overrides[source_key])
+            _thaw_snapshot(migrated, prefs)
             if target_key not in overrides:
+                overrides.pop(source_key)
                 overrides[target_key] = migrated
+            elif merge_into_existing:
+                merged_target = deepcopy(overrides[target_key])
+                _overlay_session(merged_target, migrated, enforce_limit=True)
+                overrides.pop(source_key)
+                overrides[target_key] = merged_target
+            else:
+                overrides.pop(source_key)
             _write_prefs_atomic(path, prefs)
         return _effective_prefs(prefs, target_key)
 
@@ -564,7 +720,10 @@ def write_prefs(
                 return _effective_prefs(prefs, key)
             del overrides[key]
         elif key is None:
+            prev_global = deepcopy(prefs)
             _merge(prefs, updates, PREFS_UPDATE_SCHEMA, "prefs")
+            for override in overrides.values():
+                _thaw_snapshot(override, prev_global)
             prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
         else:
             if not updates:
@@ -572,8 +731,12 @@ def write_prefs(
             if key not in overrides:
                 if len(overrides) >= _MAX_SESSION_OVERRIDES:
                     raise ValueError(f"session_overrides is limited to {_MAX_SESSION_OVERRIDES} entries.")
-                overrides[key] = _session_snapshot(prefs)
-            _merge(overrides[key], updates, _SESSION_PREFS_SCHEMA, "prefs")
+                overrides[key] = {}
+            override = _merge(overrides[key], updates, _SESSION_PREFS_SCHEMA, "prefs")
+            if "profile_model_overrides" in updates and not override["profile_model_overrides"]:
+                del override["profile_model_overrides"]
+            if not override:
+                del overrides[key]
         prefs["schema_version"] = 4
         _write_prefs_atomic(path, prefs)
         return _effective_prefs(prefs, key)

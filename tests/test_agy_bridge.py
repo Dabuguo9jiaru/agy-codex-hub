@@ -582,6 +582,7 @@ class TestNativeInProcessBridge(unittest.TestCase):
                 connect_host_fn=lambda: FakeHost(),
                 resolve_executable_fn=lambda: str(self.fake_exe),
                 get_host_pid_fn=lambda _exe=None: 1234,
+                capture_services_fn=lambda **_kwargs: None,
                 relaunch_fn=fake_relaunch,
             )
 

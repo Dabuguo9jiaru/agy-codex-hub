@@ -172,7 +172,15 @@ def resolve_sidecar_env_connection(env: dict[str, str] | None = None) -> dict[st
     return {"origins": origins, "csrfToken": csrf} if origins else None
 
 
-def _loopback_post_json(origin: str, path: str, body: dict[str, Any], csrf_token: str, timeout_sec: float = 8.0) -> dict[str, Any]:
+def _loopback_post_json(
+    origin: str,
+    path: str,
+    body: dict[str, Any],
+    csrf_token: str,
+    timeout_sec: float = 8.0,
+    *,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
     parsed = urlparse(origin)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port
@@ -184,6 +192,8 @@ def _loopback_post_json(origin: str, path: str, body: dict[str, Any], csrf_token
         "x-codeium-csrf-token": csrf_token,
         "Content-Length": str(len(payload)),
     }
+    if extra_headers:
+        headers.update(extra_headers)
     conn: http.client.HTTPConnection
     if parsed.scheme == "https":
         ctx = ssl.create_default_context()
@@ -229,6 +239,113 @@ class LocalHostClient:
             if self.fallback_origin and self.fallback_origin != self.origin:
                 return self._post(self.fallback_origin, path, payload, self.csrf_token, timeout_sec)
             raise
+
+    def call_product_service(
+        self,
+        service_path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        timeout_sec: float = 8.0,
+    ) -> dict[str, Any]:
+        """Invoke a Connect HTTP+JSON product.v1.* service (e.g., ConversationService)."""
+        payload = body if isinstance(body, dict) else {}
+        headers = {"x-antigravity-csrf-token": self.csrf_token}
+        origins = [self.origin]
+        if self.fallback_origin and self.fallback_origin != self.origin:
+            origins.append(self.fallback_origin)
+        last_err: Exception | None = None
+        for orig in origins:
+            try:
+                if self._post is _loopback_post_json:
+                    return _loopback_post_json(
+                        orig, service_path, payload, self.csrf_token, timeout_sec, extra_headers=headers
+                    )
+                return self._post(orig, service_path, payload, self.csrf_token, timeout_sec)
+            except Exception as exc:
+                last_err = exc
+        raise last_err or RuntimeError("product_service_call_failed")
+
+
+def create_conversation_with_prompt(
+    prompt: str,
+    *,
+    title: str | None = None,
+    model: str | None = None,
+    tags: list[str] | None = None,
+    project_id: str | None = None,
+    archive_after_create: bool = False,
+    client: LocalHostClient | None = None,
+    env: dict[str, str] | None = None,
+    home_dir: Path | str | None = None,
+    daemon_dir: Path | str | None = None,
+    pid_alive_fn: Callable[[int], bool] | None = None,
+    post_fn: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Create a new local Antigravity conversation with an initial prompt via ConversationService."""
+    text = str(prompt or "").strip()
+    if not text:
+        raise ValueError("prompt must be non-empty.")
+    source_env = env if env is not None else os.environ
+    effective_project = (project_id or str(source_env.get("ANTIGRAVITY_PROJECT_ID") or "")).strip()
+    body: dict[str, Any] = {"prompt": [{"text": text}]}
+    if title and title.strip():
+        body["title"] = title.strip()[:120]
+    if model and model.strip():
+        body["model"] = model.strip()[:64]
+    if tags:
+        clean_tags = [str(t).strip() for t in tags if isinstance(t, str) and t.strip()]
+        if clean_tags:
+            body["tags"] = clean_tags[:8]
+    if effective_project:
+        body["projectId"] = effective_project
+
+    if client is None:
+        try:
+            client = connect_local_host(
+                home_dir=home_dir,
+                daemon_dir=daemon_dir,
+                env=env,
+                pid_alive_fn=pid_alive_fn,
+                post_fn=post_fn,
+            )
+        except Exception as exc:
+            return {
+                "launched": False,
+                "conversation_id": None,
+                "prompt": text,
+                "fallback_reason": f"host_unavailable: {exc}",
+            }
+
+    try:
+        res = client.call_product_service("/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0)
+        conv = res.get("conversation") if isinstance(res.get("conversation"), dict) else res
+        conv_id = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
+        archived = False
+        if archive_after_create and conv_id:
+            try:
+                client.call_product_service(
+                    "/product.v1.ConversationService/UpdateConversation",
+                    {"conversationId": conv_id, "annotations": {"archived": True}},
+                    timeout_sec=5.0,
+                )
+                archived = True
+            except Exception:
+                archived = False
+        return {
+            "launched": True,
+            "conversation_id": conv_id or None,
+            "archived": archived,
+            "prompt": text,
+            "fallback_reason": None,
+        }
+    except Exception as exc:
+        return {
+            "launched": False,
+            "conversation_id": None,
+            "archived": False,
+            "prompt": text,
+            "fallback_reason": f"conversation_service_error: {exc}",
+        }
 
 
 def connect_local_host(

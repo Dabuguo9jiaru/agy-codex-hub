@@ -2,23 +2,45 @@ import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import {
+  arbitrateSidebarForegroundEvents,
   captureConfigSyncSnapshot,
   decideModelContextAction,
   decideSidebarActivationSync,
-  decideSidebarInvocationSync,
   decideSidebarStatusSync,
   isCodexQuotaKnownUnavailable,
   normalizeSidebarActivation,
   normalizeSidebarInvocation,
   normalizeSidebarSync,
+  normalizeSidebarView,
   updatePendingConfigSync,
   type PendingConfigSyncState,
   type SidebarInvocationEvent,
+  type SidebarViewEvent,
 } from "./context-sync.js";
 import { QUOTA_DECISIONS_CSS, QuotaDecisionsController } from "./quota-decisions.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
-import { ICONS, stepKindIcon } from "./icons.js";
+import { ICONS } from "./icons.js";
+import {
+  ORCH_UI_CSS,
+  formatSessionContextText,
+  profileDisplayLabel,
+  profileShortLabel,
+  formatGlobalRulesActionToast,
+  renderOrchestrationCockpit,
+  renderSidebarReadyCard,
+  resolveEffectiveTwoStage,
+} from "./orchestration-ui.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import {
+  PROGRESS_UI_CSS,
+  computeProgressSignature,
+  formatDisplayPrompt,
+  formatTokensWithScope,
+  renderCallProgressBlock,
+  renderCallStepsBlock,
+  renderTaskRoleChip,
+  resolveHonestActionCount,
+} from "./progress-ui.js";
 import { formatPublicToolName, MCP_TOOLS } from "./tool-names.js";
 import {
   APP_VERSION,
@@ -37,10 +59,12 @@ import {
   flashCopyButton,
   formatClockTime,
   formatDuration,
+  formatCompactMonthDayTime,
   formatQuotaPct,
   formatQuotaWindowShort,
   formatQuotaWindowTitle,
   formatRelativeAge,
+  formatResetCreditExpiry,
   formatTokens,
   FROSTED_BASE_CSS,
   inspectHotReloadFirstChunk,
@@ -52,11 +76,14 @@ import {
   normalizeWarmupDraft,
   shouldAutoRefreshQuota,
   normalizeAutonomyLevel,
+  normalizeCollaborationIntensity,
   normalizeDefaultProfile,
-  normalizeExecutionBias,
+  normalizeExecutionEngine,
   normalizeExhaustedBehavior,
+  normalizeProfileModelOverrides,
   normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
+  normalizeSharedUserPrefs,
   normalizeTelemetrySnapshot,
   normalizeWrapupOwner,
   normalizeWrapupReservePct,
@@ -68,11 +95,17 @@ import {
   renderFileChips,
   renderGithubButton,
   renderLangButton,
+  renderMiniRingSvg,
   renderResetScenarioBuilder,
+  resolvePhaseBadgeLabel,
+  resolvePhaseColor,
+  resolvePhaseTitle,
   formatCountdownShort,
   formatShortDateTime,
   renderTiboInsightsCard,
+  renderTiboLastResetBadge,
   renderTiboSaysBadge,
+  resolveQuotaTone,
   saveScopedPendingRedeemKey,
   setElementHtmlIfChanged,
   shortCwd,
@@ -85,8 +118,12 @@ import {
   type ConsumeResetCreditPayload,
   type DailyWarmupConfig,
   type DomainProfilePayload,
+  type GlobalRulesPayload,
   type HotReloadChunkPayload,
+  type PiAgentActionPayload,
+  type PiAgentStatusPayload,
   type ModelListPayload,
+  type ProfileModelOverrideEntry,
   type QuotaPayload,
   type QuotaWindow,
   type ResetCreditMetric,
@@ -102,9 +139,10 @@ const DEFAULT_EFFORTS: string[] = [...DEFAULT_REASONING_EFFORTS];
 const DEFAULT_PREFS: UserPrefsPayload = {
   codex_enabled: false,
   default_profile: "auto",
-  execution_bias: "capability_native",
+  collaboration_intensity: "standard",
   default_autonomy: "checkpoint",
-  quota_elasticity: { enabled: true, mode: "balanced" },
+  quota_elasticity: { enabled: false, mode: "balanced" },
+  profile_model_overrides: {},
   mode: "auto",
   manual_model: "gpt-6.2-sol",
   manual_reasoning_effort: "medium",
@@ -115,7 +153,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     execute: "high",
     review: "medium",
   },
-  block_high_cost_models: true,
+  block_high_cost_models: false,
   quota_guard_5h_min_remaining_percent: 5,
   quota_exhausted_behavior: "auto_handback",
   handback_wrapup_owner: "antigravity",
@@ -138,6 +176,8 @@ const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
 ${AGY_ACCOUNTS_CSS}
 ${QUOTA_DECISIONS_CSS}
+${ORCH_UI_CSS}
+${PROGRESS_UI_CSS}
 html, body {
   width: 100%; max-width: 100%;
   height: 100%; min-height: 100%;
@@ -294,33 +334,140 @@ body {
   margin-left: auto; min-width: 0;
 }
 .sb-head-divider { width: 1px; height: 14px; background: var(--fg-border); flex: none; }
-.sb-codex-toggle {
-  display: inline-flex; align-items: center; gap: 6px;
-  height: 25px; padding: 0 7px 0 9px; border-radius: 999px;
-  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
-  color: var(--fg-muted); font-family: var(--fg-sans); font-size: var(--fg-fs-xs);
-  font-weight: var(--fg-w-semibold); line-height: 1; cursor: pointer; white-space: nowrap;
-  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+@keyframes sbCodexAuroraFlow {
+  0% { background-position: 0% 50%, 0% 50%; }
+  50% { background-position: 100% 50%, 100% 50%; }
+  100% { background-position: 0% 50%, 0% 50%; }
 }
-.sb-codex-toggle:hover:not(:disabled) { border-color: var(--fg-border-strong); color: var(--fg-text); }
+@keyframes sbCodexTrackFlow {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+.sb-codex-toggle {
+  position: relative;
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 7px 0 10px; border-radius: 999px;
+  border: 1.5px solid transparent;
+  background-image:
+    linear-gradient(125deg, color-mix(in srgb, var(--fg-surface) 92%, #eef2ff), color-mix(in srgb, var(--fg-surface-2) 94%, #f5f3ff)),
+    linear-gradient(115deg, #6366f1, #8b5cf6, #06b6d4, #10b981, #6366f1);
+  background-origin: border-box;
+  background-clip: padding-box, border-box;
+  background-size: 100% 100%, 240% 240%;
+  box-shadow:
+    0 1px 4px color-mix(in srgb, #6366f1 16%, transparent),
+    inset 0 1px 0 color-mix(in srgb, #fff 55%, transparent);
+  color: var(--fg-text); font-family: var(--fg-sans); font-size: var(--fg-fs-xs);
+  font-weight: var(--fg-w-semibold); line-height: 1; cursor: pointer; white-space: nowrap;
+  transition: transform 160ms ease, box-shadow 200ms ease, filter 180ms ease;
+}
+.sb-codex-toggle > span:first-child {
+  background: linear-gradient(105deg, #4f46e5 0%, #7c3aed 52%, #0891b2 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  letter-spacing: 0.01em;
+}
+[data-theme="dark"] .sb-codex-toggle {
+  background-image:
+    linear-gradient(125deg, color-mix(in srgb, var(--fg-surface) 88%, #1e1b4b), color-mix(in srgb, var(--fg-surface-2) 90%, #172554)),
+    linear-gradient(115deg, #818cf8, #c084fc, #22d3ee, #34d399, #818cf8);
+  box-shadow:
+    0 1px 8px color-mix(in srgb, #818cf8 22%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+}
+[data-theme="dark"] .sb-codex-toggle > span:first-child {
+  background: linear-gradient(105deg, #a5b4fc 0%, #d8b4fe 52%, #67e8f9 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.sb-codex-toggle:hover:not(:disabled) {
+  transform: translateY(-0.5px);
+  animation: sbCodexAuroraFlow 4.2s ease infinite;
+  box-shadow:
+    0 2px 10px color-mix(in srgb, #6366f1 28%, transparent),
+    0 0 14px color-mix(in srgb, #06b6d4 18%, transparent),
+    inset 0 1px 0 color-mix(in srgb, #fff 60%, transparent);
+}
+.sb-codex-toggle:active:not(:disabled) { transform: translateY(0); }
 .sb-codex-toggle:disabled { opacity: 0.6; cursor: wait; }
 .sb-codex-toggle.is-on {
-  border-color: color-mix(in srgb, var(--fg-ok) 45%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-ok) 12%, var(--fg-surface));
-  color: var(--fg-ok);
+  background-image:
+    linear-gradient(120deg, color-mix(in srgb, #10b981 14%, var(--fg-surface)), color-mix(in srgb, #06b6d4 12%, var(--fg-surface)), color-mix(in srgb, #8b5cf6 14%, var(--fg-surface))),
+    linear-gradient(115deg, #10b981, #06b6d4, #3b82f6, #8b5cf6, #ec4899, #10b981);
+  background-size: 220% 220%, 280% 280%;
+  animation: sbCodexAuroraFlow 5.5s linear infinite;
+  box-shadow:
+    0 2px 12px color-mix(in srgb, #06b6d4 28%, transparent),
+    0 0 16px color-mix(in srgb, #8b5cf6 22%, transparent),
+    inset 0 1px 0 color-mix(in srgb, #fff 55%, transparent);
+}
+.sb-codex-toggle.is-on > span:first-child {
+  background: linear-gradient(100deg, #059669 0%, #0284c7 48%, #7c3aed 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+[data-theme="dark"] .sb-codex-toggle.is-on {
+  background-image:
+    linear-gradient(120deg, color-mix(in srgb, #10b981 20%, var(--fg-surface)), color-mix(in srgb, #06b6d4 18%, var(--fg-surface)), color-mix(in srgb, #8b5cf6 22%, var(--fg-surface))),
+    linear-gradient(115deg, #34d399, #22d3ee, #60a5fa, #c084fc, #f472b6, #34d399);
+  box-shadow:
+    0 2px 14px color-mix(in srgb, #22d3ee 32%, transparent),
+    0 0 18px color-mix(in srgb, #c084fc 28%, transparent),
+    inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+[data-theme="dark"] .sb-codex-toggle.is-on > span:first-child {
+  background: linear-gradient(100deg, #6ee7b7 0%, #67e8f9 48%, #e9d5ff 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+.sb-codex-toggle[data-quota-unavailable="1"] {
+  animation: none;
+  background-image:
+    linear-gradient(125deg, color-mix(in srgb, var(--fg-warn) 10%, var(--fg-surface)), var(--fg-surface-2)),
+    linear-gradient(115deg, var(--fg-warn), var(--fg-err));
+  box-shadow: 0 1px 5px color-mix(in srgb, var(--fg-warn) 18%, transparent);
+}
+.sb-codex-toggle[data-quota-unavailable="1"] > span:first-child {
+  background: none;
+  color: var(--fg-warn);
 }
 .sb-codex-track {
-  position: relative; width: 26px; height: 14px; border-radius: 999px; flex: none;
-  background: color-mix(in srgb, var(--fg-muted) 34%, transparent);
-  transition: background 160ms ease;
+  position: relative; width: 28px; height: 15px; border-radius: 999px; flex: none;
+  background: linear-gradient(120deg, color-mix(in srgb, #6366f1 28%, var(--fg-border-strong)), color-mix(in srgb, #8b5cf6 24%, var(--fg-border-strong)));
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.16);
+  transition: background 180ms ease, box-shadow 180ms ease;
 }
-.sb-codex-toggle.is-on .sb-codex-track { background: var(--fg-ok); }
+.sb-codex-toggle.is-on .sb-codex-track {
+  background: linear-gradient(110deg, #10b981 0%, #06b6d4 45%, #6366f1 78%, #a855f7 100%);
+  background-size: 200% 200%;
+  animation: sbCodexTrackFlow 4s ease infinite;
+  box-shadow:
+    inset 0 1px 2px rgba(0, 0, 0, 0.14),
+    0 0 8px color-mix(in srgb, #06b6d4 48%, transparent);
+}
 .sb-codex-thumb {
-  position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%;
-  background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-  transition: transform 160ms cubic-bezier(.22, 1, .36, 1);
+  position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%;
+  background: radial-gradient(circle at 35% 30%, #ffffff 0%, #f1f5f9 100%);
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transition: transform 180ms cubic-bezier(.22, 1, .36, 1), box-shadow 180ms ease;
 }
-.sb-codex-toggle.is-on .sb-codex-thumb { transform: translateX(12px); }
+.sb-codex-toggle.is-on .sb-codex-thumb {
+  transform: translateX(13px);
+  box-shadow: 0 0 7px rgba(255, 255, 255, 0.9), 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sb-codex-toggle,
+  .sb-codex-toggle:hover:not(:disabled),
+  .sb-codex-toggle.is-on,
+  .sb-codex-toggle.is-on .sb-codex-track {
+    animation: none;
+  }
+}
 .sb-head .controls { flex: none; display: inline-flex; align-items: center; gap: 5px; }
 .sb-head .btn {
   height: 25px; padding: 0 9px; border-radius: 999px;
@@ -509,6 +656,15 @@ body {
   display: block; padding-block: 2px; margin-block: -2px;
   overflow-x: clip; overflow-y: visible; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
+@container (max-width: 590px) {
+  .sb-group-main .sb-chip-elastic { display: none; }
+}
+@container (max-width: 485px) {
+  .sb-group-main .sb-chip-autonomy { display: none; }
+}
+@container (max-width: 470px) {
+  .sb-group-main:has(.sb-chip-cm) .sb-chip-secondary { display: none; }
+}
 @container (max-width: 410px) {
   .sb-group-main .sb-chip-tier { display: none; }
 }
@@ -530,8 +686,32 @@ body {
   .sb-group-bar.has-alert .sb-chip-account { display: none; }
   .sb-group-main .sb-chip-scope { display: none; }
 }
-.sb-accounts-group .sb-chip:not(.is-on):not(.is-off):not(.is-custom):not(.is-warn):not(.is-err) {
+.sb-accounts-group .sb-chip:not(.is-on):not(.is-off):not(.is-custom):not(.is-warn):not(.is-err):not(.is-q-ok):not(.is-q-info):not(.is-q-warn):not(.is-q-err) {
   background: var(--fg-surface-2);
+}
+.sb-chip.is-q-ok {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
+  font-weight: var(--fg-w-semibold);
+}
+.sb-chip.is-q-info {
+  color: var(--fg-info);
+  background: color-mix(in srgb, var(--fg-info) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-info) 32%, transparent);
+  font-weight: var(--fg-w-semibold);
+}
+.sb-chip.is-q-warn {
+  color: var(--fg-warn);
+  background: color-mix(in srgb, var(--fg-warn) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-warn) 38%, transparent);
+  font-weight: var(--fg-w-semibold);
+}
+.sb-chip.is-q-err {
+  color: var(--fg-err);
+  background: color-mix(in srgb, var(--fg-err) 12%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-err) 42%, transparent);
+  font-weight: var(--fg-w-semibold);
 }
 .sb-chip.is-warn {
   color: var(--fg-warn);
@@ -558,6 +738,11 @@ body {
   color: var(--fg-accent);
   background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
   border-color: color-mix(in srgb, var(--fg-accent) 32%, transparent);
+}
+.sb-chip.is-global {
+  color: var(--fg-ok);
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 32%, transparent);
 }
 .sb-chip.is-muted { color: var(--fg-muted); }
 .sb-chip.is-dirty {
@@ -894,6 +1079,8 @@ type HotSidebarState = {
   activeDrawer: "accounts" | "agy" | "quota" | "model" | null;
   telemetryViewMode: "session" | "all";
   hasUserToggledView: boolean;
+  piAgentData?: PiAgentStatusPayload | null;
+  globalRulesData?: GlobalRulesPayload | null;
   reloaded?: boolean;
 };
 
@@ -986,6 +1173,7 @@ let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
 let sidebarDomainProfiles: DomainProfilePayload[] = [];
+let sbInspectedProfileId = "software_engineering";
 let modelListSessionKey: string | null = null;
 let modelListAccountId: string | null = null;
 let committedCodexAccountId = "";
@@ -1048,7 +1236,11 @@ const quotaInFlightByKey = new Map<string, Promise<void>>();
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
 let stickyLiveCallId: string | null = null;
+const expandedPlanCallIds = new Set<string>();
+const expandedStepsCallIds = new Set<string>();
 let telemetryPollTimer: number | null = null;
+let lastTelemetryRevision: string | null = null;
+let sbWindowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
 let livePhase: OrbState = "idle";
 let currentCwd = "";
 let currentThreadId = "";
@@ -1094,7 +1286,12 @@ let statusSyncInitialized = Boolean(hotState && typeof hotState.lastSeenSyncSeq 
 let lastSeenSyncSeq = hotState?.lastSeenSyncSeq ?? 0;
 let invocationSyncInitialized = Boolean(hotState && typeof hotState.lastSeenInvocationSeq === "number");
 let lastSeenInvocationSeq = hotState?.lastSeenInvocationSeq ?? 0;
+let lastAppliedInvocationMs = 0;
 let pendingInvocationWhileSaving: SidebarInvocationEvent | null = null;
+let viewSyncInitialized = false;
+let lastSeenViewKey: string | null = null;
+let lastSeenViewMtimeUs = 0;
+let pendingViewWhileSaving: SidebarViewEvent | null = null;
 let draftSessionKey: string | null = hostBoundSessionKey;
 let suppressTempReplayForKey: string | null = null;
 let currentSessionTitle: string | null = null;
@@ -1102,10 +1299,22 @@ let recentSessions: SidebarSessionItem[] = [];
 let bindingGeneration = 0;
 const pendingToolInputGensByKey = new Map<string, number>();
 const pendingTempAdoptionByKey = new Map<string, string>();
+const pendingTempAdoptTargetByTempKey = new Map<string, { permanentKey: string; gen: number }>();
 let pendingAnonToolInputGen: number | null = null;
 let viewPersistInFlight = false;
 let viewPersistQueuedMode: TelemetryViewMode | null = null;
 let pendingConfigSync: PendingConfigSyncState = hotState?.pendingConfigSync ?? null;
+let sbAccOpen = { model: false, exhausted: false, profiles: false, rules: false, pi: false };
+let sbGlobalRulesData: GlobalRulesPayload | null = hotState?.globalRulesData ?? null;
+let sbGlobalRulesLoading = false;
+let sbGlobalRulesBusy = false;
+let sbGlobalRulesError: string | null = null;
+let sbGlobalRulesReqSeq = 0;
+let sbPiAgentData: PiAgentStatusPayload | null = hotState?.piAgentData ?? null;
+let sbPiAgentLoading = false;
+let sbPiAgentBusy = false;
+let sbPiAgentError: string | null = null;
+let sbPiAgentReqSeq = 0;
 let lastSyncedContextSig = "";
 let lastSyncedContextKey = "";
 let contextSyncInFlight = false;
@@ -1130,6 +1339,7 @@ function clearDisplayedExecutionState(): void {
 function bumpBindingGeneration(clearDisplay = true): number {
   bindingGeneration += 1;
   telemetryReqSeq += 1;
+  lastTelemetryRevision = null;
   if (clearDisplay) clearDisplayedExecutionState();
   return bindingGeneration;
 }
@@ -1280,6 +1490,19 @@ function generateSessionKey(): string {
   return `conv-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
 }
 
+function ensureSessionKeyForWrite(): string {
+  if (hostBoundSessionKey) return hostBoundSessionKey;
+  if (currentSessionKey && currentSessionKey.startsWith("conv-")) {
+    hostBoundSessionKey = currentSessionKey;
+    return hostBoundSessionKey;
+  }
+  const fresh = generateSessionKey();
+  hostBoundSessionKey = fresh;
+  currentSessionKey = fresh;
+  draftSessionKey = fresh;
+  return fresh;
+}
+
 function buildAgyAlertLine(agyAlert: ReturnType<AgyAccountsController["getCollapsedAlert"]>): string {
   if (!agyAlert) return "";
   const agyReset = agyAlert.resetsAtIso || "unknown";
@@ -1304,12 +1527,6 @@ function buildModelContextText(
   p: UserPrefsPayload,
   opts: { includeDisableAck?: boolean } = {},
 ): string {
-  const policyVer = p.routing_policy?.policy_version || "v3";
-  const profile = normalizeDefaultProfile(p.default_profile);
-  const bias = normalizeExecutionBias(p.execution_bias);
-  const autonomy = normalizeAutonomyLevel(p.default_autonomy);
-  const elastic = normalizeQuotaElasticity(p.quota_elasticity);
-  const routeClause = `policy=${policyVer} | profile=${profile} | execution_bias=${bias} | autonomy=${autonomy} | quota_elasticity=${elastic.enabled ? elastic.mode : "off"}`;
   const exhaustedBehavior = normalizeExhaustedBehavior(p.quota_exhausted_behavior);
   const guard = quotaData?.quota_guard;
   const agyAlert = agyCtrl.getCollapsedAlert();
@@ -1362,39 +1579,17 @@ function buildModelContextText(
       : "";
   const agyLine = buildAgyAlertLine(agyAlert);
   const decisionLines = quotaDecisionsCtrl.getContextLines(key);
-  const decisionSuffix = decisionLines.length ? `\n${decisionLines.join("\n")}` : "";
-  const sessionToolsText = `${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.CODEX_ASK}, ${MCP_TOOLS.CODEX_RUN_TASK}, ${MCP_TOOLS.CODEX_START_TASK}, ${MCP_TOOLS.CODEX_DISPATCH_WAVE}, ${MCP_TOOLS.CODEX_REVIEW}, ${MCP_TOOLS.CODEX_GENERATE_IMAGE}, ${MCP_TOOLS.OPEN_STATUS}, ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, and ${MCP_TOOLS.BUILD_DECISION_CARD}`;
-  if (!p.codex_enabled && (p.has_session_override || opts.includeDisableAck)) {
-    const ackClause =
-      opts.includeDisableAck && !key.startsWith("conv-")
-        ? ` Call ${MCP_TOOLS.OPEN_STATUS}(session_key="${key}") once at the start of this turn (lightweight local sync, never launches codex.exe) to acknowledge disabling Codex and clear this notice.`
-        : "";
-    const disabledGuidance = agyExhausted
-      ? `This conversation has disabled Codex and AGY Gemini is exhausted.${ackClause} Follow the agy_quota directive above instead of running locally on Gemini. If you call ${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`
-      : `This conversation has disabled Codex.${ackClause} Do NOT call any Codex execution tools; complete tasks locally on Antigravity (subject to any agy_quota directive above). If you call ${MCP_TOOLS.CODEX_ROUTE}, ${MCP_TOOLS.CODEX_LIST_MODELS}, ${MCP_TOOLS.OPEN_STATUS}, or ${MCP_TOOLS.RESOLVE_QUOTA_DECISION}, pass session_key="${key}".`;
-    return [
-      `[Codex Session Config | session_key=${key}]`,
-      `codex_enabled=false | ${routeClause} | exhausted_behavior=${exhaustedBehavior}${agyLine}${decisionSuffix}`,
-      disabledGuidance,
-    ].join("\n");
-  }
-  if (!p.has_session_override) {
-    return [
-      `[Codex Session Config | session_key=${key}]`,
-      `prefs_scope=global | ${routeClause} | exhausted_behavior=${exhaustedBehavior}${guardLine}${agyLine}${decisionSuffix}`,
-      `This conversation follows AGY-Codex Hub global defaults. Call ${MCP_TOOLS.CODEX_ROUTE}(session_key="${key}", ...) for instant v3 routing. Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
-    ].join("\n");
-  }
-  const modelSummary =
-    p.mode === "manual"
-      ? `mode=manual | model=${p.manual_model || "gpt-6.2-sol"} | effort=${p.manual_reasoning_effort || "medium"}`
-      : `mode=auto | primary=${p.auto_primary_model} | review=${p.auto_review_model || "same"} | stages(plan=${p.auto_effort_by_stage.plan}, execute=${p.auto_effort_by_stage.execute}, review=${p.auto_effort_by_stage.review})`;
-  const noteLine = p.orchestration_note ? `\nnote=${p.orchestration_note}` : "";
-  return [
-    `[Codex Session Config | session_key=${key}]`,
-    `codex_enabled=true | ${routeClause} | exhausted_behavior=${exhaustedBehavior} | ${modelSummary}${guardLine}${agyLine}${decisionSuffix}${noteLine}`,
-    `Always pass session_key="${key}" to ${sessionToolsText} in this conversation.`,
-  ].join("\n");
+  return formatSessionContextText({
+    key,
+    prefs: p,
+    domainProfiles: sidebarDomainProfiles,
+    includeDisableAck: opts.includeDisableAck,
+    agyExhausted,
+    guardLine,
+    agyLine,
+    decisionLines,
+    openStatusToolName: MCP_TOOLS.OPEN_STATUS,
+  });
 }
 
 async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
@@ -1491,48 +1686,7 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
 }
 
 function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): UserPrefsPayload {
-  const src = raw || {};
-  const stg = src.auto_effort_by_stage;
-  return {
-    codex_enabled: Boolean(src.codex_enabled),
-    default_profile: normalizeDefaultProfile(src.default_profile),
-    execution_bias: normalizeExecutionBias(src.execution_bias),
-    default_autonomy: normalizeAutonomyLevel(src.default_autonomy),
-    quota_elasticity: normalizeQuotaElasticity(src.quota_elasticity),
-    mode: src.mode === "manual" ? "manual" : "auto",
-    manual_model: src.manual_model ?? DEFAULT_PREFS.manual_model,
-    manual_reasoning_effort: src.manual_reasoning_effort ?? DEFAULT_PREFS.manual_reasoning_effort,
-    auto_primary_model: src.auto_primary_model || DEFAULT_PREFS.auto_primary_model,
-    auto_review_model: src.auto_review_model ?? "",
-    auto_effort_by_stage: {
-      plan: stg?.plan || DEFAULT_PREFS.auto_effort_by_stage.plan,
-      execute: stg?.execute || DEFAULT_PREFS.auto_effort_by_stage.execute,
-      review: stg?.review || DEFAULT_PREFS.auto_effort_by_stage.review,
-    },
-    block_high_cost_models: src.block_high_cost_models ?? true,
-    sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
-    quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),
-    quota_exhausted_behavior: normalizeExhaustedBehavior(src.quota_exhausted_behavior),
-    handback_wrapup_owner: normalizeWrapupOwner(src.handback_wrapup_owner),
-    codex_wrapup_reserve_percent: normalizeWrapupReservePct(src.codex_wrapup_reserve_percent),
-    global_codex_enabled: typeof src.global_codex_enabled === "boolean" ? src.global_codex_enabled : undefined,
-    global_quota_exhausted_behavior:
-      src.global_quota_exhausted_behavior === "ask_user" ||
-      src.global_quota_exhausted_behavior === "wait_for_reset" ||
-      src.global_quota_exhausted_behavior === "auto_handback"
-        ? src.global_quota_exhausted_behavior
-        : undefined,
-    tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
-    account_rotation_enabled: src.account_rotation_enabled !== false,
-    account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
-    orchestration_note: src.orchestration_note ?? "",
-    reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
-    routing_policy: src.routing_policy ?? prefsData?.routing_policy,
-    prefs_scope: src.prefs_scope === "session" ? "session" : "global",
-    session_key: src.session_key ?? null,
-    has_session_override: Boolean(src.has_session_override),
-    session_override_count: Number(src.session_override_count ?? 0),
-  };
+  return normalizeSharedUserPrefs(raw, DEFAULT_PREFS, prefsData?.routing_policy);
 }
 
 function shortModelName(modelId?: string | null): string {
@@ -1540,88 +1694,22 @@ function shortModelName(modelId?: string | null): string {
   return raw.replace(/^gpt-/i, "");
 }
 
-function phaseColor(phase: OrbState): string {
-  switch (phase) {
-    case "coding":
-    case "handed_back":
-      return "var(--fg-info)";
-    case "executing":
-    case "waiting_reset":
-      return "var(--fg-warn)";
-    case "completed":
-      return "var(--fg-ok)";
-    case "failed":
-      return "var(--fg-err)";
-    case "connecting":
-    case "thinking":
-      return "var(--fg-accent)";
-    default:
-      return "var(--fg-muted)";
-  }
-}
-
-function phaseBadgeLabel(phase: OrbState): string {
-  switch (phase) {
-    case "connecting":
-      return t("phaseConnecting");
-    case "thinking":
-      return t("phaseThinking");
-    case "coding":
-      return t("phaseCoding");
-    case "executing":
-      return t("phaseExecuting");
-    case "completed":
-      return t("phaseCompleted");
-    case "handed_back":
-      return t("phaseHandedBack");
-    case "waiting_reset":
-      return t("phaseWaitingReset");
-    case "failed":
-      return t("phaseFailed");
-    default:
-      return t("phaseIdle");
-  }
-}
-
-function phaseTitle(phase: OrbState, elapsed: string): string {
-  switch (phase) {
-    case "connecting":
-      return t("orbWaiting", { time: elapsed });
-    case "thinking":
-      return t("orbThinking", { time: elapsed });
-    case "coding":
-      return t("orbCoding", { time: elapsed });
-    case "executing":
-      return t("orbExecuting", { time: elapsed });
-    case "completed":
-      return t("orbCompleted");
-    case "handed_back":
-      return t("orbHandedBack");
-    case "waiting_reset":
-      return t("orbWaitingReset");
-    case "failed":
-      return t("orbFailed");
-    default:
-      return t("orbIdle");
-  }
-}
+const phaseColor = resolvePhaseColor;
+const phaseBadgeLabel = resolvePhaseBadgeLabel;
+const phaseTitle = resolvePhaseTitle;
 
 function miniRingSvg(remPct: number, tone: string): string {
-  const r = 5.2;
-  const c = 2 * Math.PI * r;
-  const clamped = Math.max(0, Math.min(100, remPct));
-  const dash = (clamped / 100) * c;
-  return `<svg class="mini-ring" viewBox="0 0 14 14" aria-hidden="true">
-    <circle cx="7" cy="7" r="${r}" fill="none" stroke="var(--fg-border-strong)" stroke-width="1.8" />
-    <circle cx="7" cy="7" r="${r}" fill="none" stroke="${tone}" stroke-width="1.8"
-      stroke-dasharray="${dash.toFixed(2)} ${c.toFixed(2)}" stroke-linecap="round" transform="rotate(-90 7 7)" />
-  </svg>`;
+  return renderMiniRingSvg(remPct, tone, 14);
 }
 
 function quotaTone(usedPct: number): { color: string; cls: string; pillCls: string } {
-  if (usedPct >= 90) return { color: "var(--fg-err)", cls: "q-err", pillCls: "is-err" };
-  if (usedPct >= 75) return { color: "var(--fg-warn)", cls: "q-warn", pillCls: "is-warn" };
-  return { color: "var(--fg-ok)", cls: "q-ok", pillCls: "" };
+  const rem = 100 - usedPct;
+  const meta = resolveQuotaTone(rem);
+  return {
+    color: meta.color,
+    cls: meta.barCls,
+    pillCls: meta.level === "err" ? "is-err" : meta.level === "warn" ? "is-warn" : "",
+  };
 }
 
 function formatResetTime(resetsAt?: number | null, isShortWindow = false): string {
@@ -1644,10 +1732,9 @@ function getModelOptions(): { id: string; label: string; efforts: string[] }[] {
   const opts: { id: string; label: string; efforts: string[] }[] = [];
   for (const m of modelList) {
     seen.add(m.id);
-    const highCost = m.id.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
     opts.push({
       id: m.id,
-      label: `${m.id}${highCost}`,
+      label: m.id,
       efforts: m.supported_reasoning_efforts?.length ? m.supported_reasoning_efforts : DEFAULT_EFFORTS,
     });
   }
@@ -1660,8 +1747,7 @@ function getModelOptions(): { id: string; label: string; efforts: string[] }[] {
   ]) {
     if (fallback && !seen.has(fallback)) {
       seen.add(fallback);
-      const highCost = fallback.toLowerCase().includes("astra") ? ` (${t("sbHighCostTag")})` : "";
-      opts.push({ id: fallback, label: `${fallback}${highCost}`, efforts: DEFAULT_EFFORTS });
+      opts.push({ id: fallback, label: fallback, efforts: DEFAULT_EFFORTS });
     }
   }
   return opts;
@@ -1673,49 +1759,12 @@ function getSupportedEfforts(modelId?: string | null): string[] {
 }
 
 function hasUnsavedModelChanges(): boolean {
-  if (!prefsLoaded) return false;
-  const draftWrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
-  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
-  const draftEl = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-  const savedEl = normalizeQuotaElasticity(prefsData.quota_elasticity);
-  if (
-    normalizeDefaultProfile(draftPrefs.default_profile) !== normalizeDefaultProfile(prefsData.default_profile) ||
-    normalizeExecutionBias(draftPrefs.execution_bias) !== normalizeExecutionBias(prefsData.execution_bias) ||
-    normalizeAutonomyLevel(draftPrefs.default_autonomy) !== normalizeAutonomyLevel(prefsData.default_autonomy) ||
-    draftEl.enabled !== savedEl.enabled ||
-    draftEl.mode !== savedEl.mode ||
-    (draftPrefs.quota_exhausted_behavior || "auto_handback") !== (prefsData.quota_exhausted_behavior || "auto_handback") ||
-    draftWrapupOwner !== savedWrapupOwner ||
-    (draftWrapupOwner === "codex" &&
-      normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent) !==
-        normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent)) ||
-    draftPrefs.mode !== prefsData.mode
-  ) {
-    return true;
-  }
-  if (draftPrefs.mode === "manual") {
-    return (
-      (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
-      (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
-    );
-  }
-  return (
-    draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
-    (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
-    draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
-    draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
-    draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
-    Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
-    (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()
-  );
+  return false;
 }
 
 function hasUnsavedQuotaChanges(): boolean {
   if (!prefsLoaded) return false;
-  return (
-    (draftPrefs.tibo_monitor_enabled !== false) !== (prefsData.tibo_monitor_enabled !== false) ||
-    JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy)
-  );
+  return JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy);
 }
 
 function hasActiveDrawerUnsavedChanges(): boolean {
@@ -1739,41 +1788,63 @@ async function confirmDiscardSidebarChanges(): Promise<boolean> {
 function renderEffectiveStatusBar(): void {
   const host = document.getElementById("sb-status-bar-host");
   if (!host) return;
-  const isCustom = Boolean(prefsData.has_session_override);
+  const viewPrefs = activeDrawer === "model" ? draftPrefs : prefsData;
+  const hasPolicyOverride = Boolean(prefsData.has_policy_override);
   const quotaUnavailable = isSidebarCodexQuotaUnavailable();
   const quotaUnavailableChip = quotaUnavailable
-    ? `<span class="sb-chip sb-chip-switch is-muted"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchQuotaUnavailable"))}</span>`
+    ? `<span class="sb-chip sb-chip-switch is-warn"><span class="sb-chip-dot"></span>${escapeHtml(t("sbStatusSwitchQuotaUnavailable"))}</span>`
     : "";
-  const customScopeChip = isCustom
+  const customScopeChip = hasPolicyOverride
     ? `<span class="sb-chip sb-chip-scope is-custom">${escapeHtml(t("sbSessionScopeCustom"))}</span>`
-    : "";
+    : `<span class="sb-chip sb-chip-scope is-global">${escapeHtml(t("sbSessionScopeGlobalShort"))}</span>`;
 
-  const isExhaustedMismatch =
-    isCustom &&
-    prefsData.global_quota_exhausted_behavior === "ask_user" &&
-    prefsData.quota_exhausted_behavior === "auto_handback";
   const askChip =
-    prefsData.quota_exhausted_behavior === "ask_user"
+    viewPrefs.quota_exhausted_behavior === "ask_user"
       ? `<span class="sb-chip sb-chip-secondary is-exhausted-ask">${escapeHtml(t("sbExhaustedAskChip"))}</span>`
-      : prefsData.quota_exhausted_behavior === "wait_for_reset"
+      : viewPrefs.quota_exhausted_behavior === "wait_for_reset"
         ? `<span class="sb-chip sb-chip-secondary is-exhausted-wait">${escapeHtml(t("sbExhaustedWaitChip"))}</span>`
-        : isExhaustedMismatch
-          ? `<span class="sb-chip is-warn">${escapeHtml(t("sbExhaustedMismatchChip"))}</span>`
-          : "";
-  const savedBias = normalizeExecutionBias(prefsData.execution_bias);
-  const savedProf = normalizeDefaultProfile(prefsData.default_profile);
-  const stratLabel =
-    savedProf !== "auto"
-      ? savedProf
-      : savedBias === "codex_heavy"
-        ? t("sbBiasCodexHeavy")
-        : savedBias === "agy_heavy"
-          ? t("sbBiasAgyHeavy")
-          : t("sbBiasNative");
-  const stratToneCls = savedBias === "codex_heavy" ? "is-strat-codex" : "is-strat-balanced";
-  const isManualMode = prefsData.mode === "manual";
-  const modeLabel = isManualMode ? t("sbModeManual") : t("sbModeAuto");
-  const modeToneCls = isManualMode ? "is-mode-manual" : "is-mode-auto";
+        : "";
+
+  const curEngine = normalizeExecutionEngine(viewPrefs.execution_engine);
+  const enginePillChip = curEngine === "pi"
+    ? `<span class="sb-chip is-mode-auto">${escapeHtml(t("sbChipEnginePi"))}</span>`
+    : "";
+  const curIntensity = normalizeCollaborationIntensity(viewPrefs.collaboration_intensity);
+  const curProf = normalizeDefaultProfile(viewPrefs.default_profile);
+  const curAutonomy = normalizeAutonomyLevel(viewPrefs.default_autonomy);
+  const curElastic = normalizeQuotaElasticity(viewPrefs.quota_elasticity);
+  const intensityLabel =
+    curIntensity === "strict"
+      ? t("sbIntensityStrict")
+      : curIntensity === "light"
+        ? t("sbIntensityLight")
+        : t("sbIntensityStandard");
+  const stratToneCls =
+    curIntensity === "strict" ? "is-mode-auto" : curIntensity === "light" ? "is-strat-balanced" : "is-strat-codex";
+  const profileLabel =
+    curProf !== "auto"
+      ? profileShortLabel(curProf, sidebarDomainProfiles.find((p) => p.id === curProf))
+      : "";
+  const profileChip = profileLabel
+    ? `<span class="sb-chip is-mode-auto">${escapeHtml(profileLabel)}</span>`
+    : "";
+  const autonomyLabel =
+    curAutonomy === "autopilot"
+      ? t("sbAutonomyAutopilot")
+      : curAutonomy === "copilot"
+        ? t("sbAutonomyCopilot")
+        : t("sbAutonomyCheckpoint");
+  const autonomyToneCls =
+    curAutonomy === "autopilot" ? "is-mode-auto" : curAutonomy === "copilot" ? "is-mode-manual" : "is-custom";
+  const elasticModeLabel =
+    curElastic.mode === "conservative"
+      ? t("sbElasticityConservative")
+      : curElastic.mode === "aggressive"
+        ? t("sbElasticityAggressive")
+        : t("sbElasticityBalanced");
+  const elasticChip = curElastic.enabled
+    ? `<span class="sb-chip sb-chip-elastic ${curElastic.mode === "conservative" ? "is-on" : curElastic.mode === "aggressive" ? "is-mode-auto" : "is-mode-manual"}">${escapeHtml(t("sbChipElasticPrefix", { mode: elasticModeLabel }))}</span>`
+    : "";
   const activeWaves = snapshot?.active_waves || [];
   const waveChip = activeWaves.length
     ? `<span class="sb-chip is-strat-codex">Wave ${activeWaves[0].aggregated.completed_count}/${activeWaves[0].aggregated.total_count}</span>`
@@ -1781,8 +1852,11 @@ function renderEffectiveStatusBar(): void {
   const detailChips = quotaUnavailable
     ? askChip
     : `
-      <span class="sb-chip sb-chip-strat ${stratToneCls}">${escapeHtml(stratLabel)}</span>
-      <span class="sb-chip sb-chip-tier ${modeToneCls}">${escapeHtml(modeLabel)}</span>
+      ${enginePillChip}
+      ${profileChip}
+      <span class="sb-chip sb-chip-strat ${stratToneCls}">${escapeHtml(intensityLabel)}</span>
+      <span class="sb-chip sb-chip-autonomy ${autonomyToneCls}">${escapeHtml(autonomyLabel)}</span>
+      ${elasticChip}
       ${waveChip}
       ${askChip}`;
   const hasDirty = activeDrawer === "model" && hasUnsavedModelChanges();
@@ -2144,7 +2218,8 @@ function renderDrawer(): void {
       <div class="sb-drawer-scroll" data-drawer-scroll="accounts">
         ${renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "sb", {
           activeQuota: quotaData,
-          proactiveEarliestReset: prefsData.account_rotation_enabled !== false,
+          proactiveEarliestReset:
+            prefsData.account_rotation_enabled !== false && Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5) > 0,
           bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
           autoDetailsOpen: codexAutoDetailsOpen,
           warmupDetailsOpen: codexWarmupDetailsOpen,
@@ -2183,15 +2258,26 @@ function renderDrawer(): void {
     } else if (!q?.available) {
       bodyHtml = `<div class="sb-desc">${escapeHtml(t("quotaUnavailable"))}</div>`;
     } else {
-      const planBadge = q.plan_type ? `<span class="sb-badge">${escapeHtml(String(q.plan_type).toUpperCase())}</span>` : "";
+      const planBadge = q.plan_type ? `<span class="sb-chip is-custom">${escapeHtml(String(q.plan_type).toUpperCase())}</span>` : "";
       const availCards = (q.reset_credits || []).filter((c) => c.status === "available" || c.status === "unknown");
+      const creditExpiry = formatResetCreditExpiry(availCards);
+      const creditExpiryChip = creditExpiry
+        ? `<span class="sb-chip ${creditExpiry.sbTone} mono tabular" title="${escapeHtml(creditExpiry.fullTitle)}">${escapeHtml(creditExpiry.label)}</span>`
+        : "";
       const cardSelectHtml = availCards.length >= 2
         ? `<div class="sb-field">
             <label for="sb-credit-select">${escapeHtml(t("sbCreditSelectCard"))}</label>
             <select id="sb-credit-select" class="sb-select" data-credit-account="${escapeHtml(q.account_id || "")}">
               <option value="" ${!selectedCreditId ? "selected" : ""}>${escapeHtml(t("sbCreditAutoSelect"))}</option>
               ${availCards
-                .map((c, idx) => `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`)}</option>`)
+                .map((c, idx) => {
+                  const base = c.title || `${c.reset_type} #${idx + 1} (${c.id.slice(0, 8)})`;
+                  const exp =
+                    typeof c.expires_at === "number" && Number.isFinite(c.expires_at) && c.expires_at > 0
+                      ? ` · ${t("quotaCreditExpiresShort", { at: formatCompactMonthDayTime(c.expires_at) })}`
+                      : "";
+                  return `<option value="${escapeHtml(c.id)}" ${selectedCreditId === c.id ? "selected" : ""}>${escapeHtml(base + exp)}</option>`;
+                })
                 .join("")}
             </select>
           </div>`
@@ -2235,7 +2321,8 @@ function renderDrawer(): void {
         <div class="sb-credit-row">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             ${planBadge}
-            <span class="sb-chip ${credits > 0 ? "is-warn" : "is-muted"} mono tabular">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+            <span class="sb-chip ${credits > 0 ? "is-warn" : "is-mode-manual"} mono tabular">${escapeHtml(t("quotaCredits", { n: credits }))}</span>
+            ${creditExpiryChip}
           </div>
           <button type="button" class="btn btn-subtle" id="sb-open-redeem" ${(credits <= 0 && !pendingRedeemKey) || redeemingCredit ? "disabled" : ""}>
             <span>${escapeHtml(redeemingCredit ? t("sbUsingCredit") : t("sbUseResetCredit"))}</span>
@@ -2296,7 +2383,7 @@ function renderDrawer(): void {
           <div class="agy-auto-head">
             <div class="agy-auto-head-left">
               <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("tiboMonitorTitle"))}</span></span>
-              ${tiboOn ? renderTiboSaysBadge(tiboData) : `<span class="agy-pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
+              ${tiboOn ? `${renderTiboSaysBadge(tiboData)}${renderTiboLastResetBadge(tiboData)}` : `<span class="agy-pill">${escapeHtml(t("codexWarmupOff"))}</span>`}
               ${tiboDirty ? pendingTagHtml : ""}
             </div>
             <div class="agy-auto-head-right">
@@ -2359,268 +2446,59 @@ function renderDrawer(): void {
     return;
   }
 
-  // Model & orchestration drawer
+  // Model & orchestration drawer (unified Day-1 cockpit)
   const opts = getModelOptions();
-  const renderModelSelectOptions = (selected: string, includeFollowPrimary = false): string => {
-    const items: string[] = [];
-    if (includeFollowPrimary) {
-      items.push(`<option value="" ${!selected ? "selected" : ""}>${escapeHtml(t("sbFollowPrimary"))}</option>`);
-    }
-    for (const o of opts) {
-      items.push(`<option value="${escapeHtml(o.id)}" ${o.id === selected ? "selected" : ""}>${escapeHtml(o.label)}</option>`);
-    }
-    return items.join("");
-  };
-  const renderEffortOptions = (efforts: string[], selected: string): string => {
-    const list = selected && !efforts.includes(selected) ? [selected, ...efforts] : efforts;
-    return list
-      .map((e) => `<option value="${escapeHtml(e)}" ${e === selected ? "selected" : ""}>${escapeHtml(e)}</option>`)
-      .join("");
-  };
-
-  const isManual = draftPrefs.mode === "manual";
-  const manualEfforts = getSupportedEfforts(draftPrefs.manual_model);
-  const autoEfforts = getSupportedEfforts(draftPrefs.auto_primary_model);
-  const reviewEfforts = getSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
-
-  const modeFieldsHtml = isManual
-    ? `
-      <div class="sb-desc">${escapeHtml(t("sbModeManualDesc"))}</div>
-      <div class="sb-form-grid">
-        <div class="sb-field">
-          <label for="sb-manual-model">${escapeHtml(t("sbFieldManualModel"))}</label>
-          <select id="sb-manual-model" class="sb-select mono">${renderModelSelectOptions(draftPrefs.manual_model || "gpt-6.2-sol")}</select>
-        </div>
-        <div class="sb-field">
-          <label for="sb-manual-effort">${escapeHtml(t("sbFieldManualEffort"))}</label>
-          <select id="sb-manual-effort" class="sb-select mono">${renderEffortOptions(manualEfforts, draftPrefs.manual_reasoning_effort || "medium")}</select>
-        </div>
-      </div>
-    `
-    : `
-      <div class="sb-desc">${escapeHtml(t("sbModeAutoDesc"))}</div>
-      <div class="sb-form-grid">
-        <div class="sb-field">
-          <label for="sb-auto-primary">${escapeHtml(t("sbFieldAutoPrimary"))}</label>
-          <select id="sb-auto-primary" class="sb-select mono">${renderModelSelectOptions(draftPrefs.auto_primary_model)}</select>
-        </div>
-        <div class="sb-field">
-          <label for="sb-auto-review">${escapeHtml(t("sbFieldAutoReview"))}</label>
-          <select id="sb-auto-review" class="sb-select mono">${renderModelSelectOptions(draftPrefs.auto_review_model, true)}</select>
-        </div>
-      </div>
-      <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbSectionStageEfforts"))}</div>
-      <div class="sb-form-grid-3">
-        <div class="sb-field">
-          <label for="sb-stage-plan">${escapeHtml(t("sbFieldStagePlan"))}</label>
-          <select id="sb-stage-plan" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_stage.plan)}</select>
-        </div>
-        <div class="sb-field">
-          <label for="sb-stage-execute">${escapeHtml(t("sbFieldStageExecute"))}</label>
-          <select id="sb-stage-execute" class="sb-select mono">${renderEffortOptions(autoEfforts, draftPrefs.auto_effort_by_stage.execute)}</select>
-        </div>
-        <div class="sb-field">
-          <label for="sb-stage-review">${escapeHtml(t("sbFieldStageReview"))}</label>
-          <select id="sb-stage-review" class="sb-select mono">${renderEffortOptions(reviewEfforts, draftPrefs.auto_effort_by_stage.review)}</select>
-        </div>
-      </div>
-      <label class="sb-check">
-        <input type="checkbox" id="sb-block-high-cost" ${draftPrefs.block_high_cost_models ? "checked" : ""} />
-        <span>${escapeHtml(t("sbFieldBlockHighCost"))}</span>
-      </label>
-      <div class="sb-field">
-        <label for="sb-orch-note">${escapeHtml(t("sbFieldOrchNote"))}</label>
-        <input id="sb-orch-note" class="sb-input" type="text" maxlength="200" placeholder="${escapeHtml(t("sbFieldOrchNotePh"))}" value="${escapeHtml(draftPrefs.orchestration_note)}" />
-      </div>
-    `;
-
-  const biasVal = normalizeExecutionBias(draftPrefs.execution_bias);
-  const savedBiasVal = normalizeExecutionBias(prefsData.execution_bias);
-  const autonomyVal = normalizeAutonomyLevel(draftPrefs.default_autonomy);
-  const savedAutonomyVal = normalizeAutonomyLevel(prefsData.default_autonomy);
-  const profileVal = normalizeDefaultProfile(draftPrefs.default_profile);
-  const savedProfileVal = normalizeDefaultProfile(prefsData.default_profile);
-  const elasticVal = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-  const savedElasticVal = normalizeQuotaElasticity(prefsData.quota_elasticity);
-  const exhaustedVal = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
-  const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
-  const wrapupReservePct = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
-  const savedEnabled = prefsData.codex_enabled === true;
-  const savedExhaustedVal = normalizeExhaustedBehavior(prefsData.quota_exhausted_behavior);
-  const savedWrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
-  const savedWrapupReservePct = normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent);
-  const savedManual = prefsData.mode === "manual";
-  const liveTag = (isLive: boolean, isSelected: boolean): string =>
-    isLive && !isSelected ? `<span class="sb-seg-live">${escapeHtml(t("sbEffectiveTag"))}</span>` : "";
-  const activeMark = (selected: boolean): string => (selected ? `<span aria-hidden="true">✓</span>` : "");
   const isCustomSession = Boolean(prefsData.has_session_override);
-  const scopeHint = isCustomSession ? t("sbSessionCustomHint") : t("sbSessionGlobalHint");
-
-  const stratDirty =
-    prefsLoaded &&
-    (profileVal !== savedProfileVal ||
-      biasVal !== savedBiasVal ||
-      autonomyVal !== savedAutonomyVal ||
-      elasticVal.enabled !== savedElasticVal.enabled ||
-      elasticVal.mode !== savedElasticVal.mode);
-  const biasDesc =
-    biasVal === "codex_heavy"
-      ? t("sbBiasCodexHeavyDesc")
-      : biasVal === "agy_heavy"
-        ? t("sbBiasAgyHeavyDesc")
-        : t("sbBiasNativeDesc");
-  const sbProfileList = [
-    { id: "auto", label: t("sbProfileAuto") },
-    ...(sidebarDomainProfiles.length
-      ? sidebarDomainProfiles.map((p) => ({
-          id: p.id,
-          label: `${p.name_zh || p.name} (${p.id})${p.builtin ? "" : " ★"}`,
-        }))
-      : (draftPrefs.routing_policy?.builtin_profiles || [
-          "software_engineering",
-          "deep_debugging",
-          "research_writing",
-          "data_ai_automation",
-          "security_audit",
-          "general_auto",
-        ]).map((id) => ({ id, label: id }))),
-  ];
-  if (!sbProfileList.some((p) => p.id === profileVal)) {
-    sbProfileList.push({ id: profileVal, label: profileVal });
-  }
-  const sbProfileOptsHtml = sbProfileList
-    .map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === profileVal ? "selected" : ""}>${escapeHtml(p.label)}</option>`)
-    .join("");
-  const exhaustedDirty =
-    prefsLoaded &&
-    (exhaustedVal !== savedExhaustedVal ||
-      wrapupOwner !== savedWrapupOwner ||
-      (wrapupOwner === "codex" && wrapupReservePct !== savedWrapupReservePct));
-  const exhaustedMismatch =
-    isCustomSession &&
-    prefsData.global_quota_exhausted_behavior === "ask_user" &&
-    savedExhaustedVal === "auto_handback" &&
-    exhaustedVal === "auto_handback";
-  const exhaustedDesc =
-    exhaustedVal === "ask_user"
-      ? t("sbExhaustedAskUserDesc")
-      : exhaustedVal === "wait_for_reset"
-        ? t("sbExhaustedWaitResetDesc")
-        : t("sbExhaustedAutoHandbackDesc");
-  const modelBlockDirty =
-    prefsLoaded &&
-    (isManual !== savedManual ||
-      (isManual
-        ? (draftPrefs.manual_model || "gpt-6.2-sol") !== (prefsData.manual_model || "gpt-6.2-sol") ||
-          (draftPrefs.manual_reasoning_effort || "medium") !== (prefsData.manual_reasoning_effort || "medium")
-        : draftPrefs.auto_primary_model !== prefsData.auto_primary_model ||
-          (draftPrefs.auto_review_model || "") !== (prefsData.auto_review_model || "") ||
-          draftPrefs.auto_effort_by_stage.plan !== prefsData.auto_effort_by_stage.plan ||
-          draftPrefs.auto_effort_by_stage.execute !== prefsData.auto_effort_by_stage.execute ||
-          draftPrefs.auto_effort_by_stage.review !== prefsData.auto_effort_by_stage.review ||
-          Boolean(draftPrefs.block_high_cost_models) !== Boolean(prefsData.block_high_cost_models) ||
-          (draftPrefs.orchestration_note || "").trim() !== (prefsData.orchestration_note || "").trim()));
+  const savedEnabled = prefsData.codex_enabled === true;
   const modelDirty = hasUnsavedModelChanges();
-  const pendingTagHtml = `<span class="sb-pending-tag">${escapeHtml(t("orchPendingTag"))}</span>`;
+  const pendingCount = 0;
 
-  const strategyAndModelHtml = `
-      <div class="sb-setting-block ${stratDirty ? "is-dirty" : ""}">
-        <div class="sb-setting-head">
-          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbProfileTitle"))}</div>
-          ${stratDirty ? pendingTagHtml : ""}
+  const cockpitHtml = renderOrchestrationCockpit({
+    scope: "sidebar",
+    prefs: draftPrefs,
+    savedPrefs: prefsData,
+    quota: quotaData,
+    modelOptions: opts,
+    getSupportedEfforts,
+    domainProfiles: sidebarDomainProfiles,
+    inspectedProfileId: sbInspectedProfileId,
+    snapshot,
+    accordions: sbAccOpen,
+    globalRules: sbGlobalRulesData,
+    globalRulesLoading: sbGlobalRulesLoading,
+    globalRulesBusy: sbGlobalRulesBusy,
+    globalRulesError: sbGlobalRulesError,
+    piAgent: sbPiAgentData,
+    piAgentLoading: sbPiAgentLoading,
+    piAgentBusy: sbPiAgentBusy,
+    piAgentError: sbPiAgentError,
+  });
+
+  const stickySaveHtml = modelDirty
+    ? `<div class="fg-sticky-bar" role="region" aria-label="${escapeHtml(t("orchUnsavedBadge"))}">
+        <span class="fg-sticky-label"><span class="dot dot-pulse"></span>${escapeHtml(t("intelStickyUnsaved", { n: pendingCount }))}</span>
+        <div class="fg-sticky-actions">
+          <button type="button" class="btn btn-subtle" id="sb-discard-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("orchDiscardBtn"))}</button>
+          <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) || prefsLoading || Boolean(hostBoundSessionKey && draftSessionKey !== hostBoundSessionKey) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
         </div>
-        <div class="sb-field">
-          <select id="sb-default-profile" class="sb-select mono">${sbProfileOptsHtml}</select>
-        </div>
-        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbBiasTitle"))}</div>
-        <div class="sb-seg is-3col">
-          <button type="button" class="sb-seg-btn ${biasVal === "capability_native" ? "is-active" : ""}" data-set-bias="capability_native">${activeMark(biasVal === "capability_native")}<span>${escapeHtml(t("sbBiasNative"))}</span>${liveTag(savedBiasVal === "capability_native", biasVal === "capability_native")}</button>
-          <button type="button" class="sb-seg-btn ${biasVal === "codex_heavy" ? "is-active" : ""}" data-set-bias="codex_heavy">${activeMark(biasVal === "codex_heavy")}<span>${escapeHtml(t("sbBiasCodexHeavy"))}</span>${liveTag(savedBiasVal === "codex_heavy", biasVal === "codex_heavy")}</button>
-          <button type="button" class="sb-seg-btn ${biasVal === "agy_heavy" ? "is-active" : ""}" data-set-bias="agy_heavy">${activeMark(biasVal === "agy_heavy")}<span>${escapeHtml(t("sbBiasAgyHeavy"))}</span>${liveTag(savedBiasVal === "agy_heavy", biasVal === "agy_heavy")}</button>
-        </div>
-        <div class="sb-desc">${escapeHtml(biasDesc)}</div>
-        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbAutonomyTitle"))}</div>
-        <div class="sb-seg is-3col">
-          <button type="button" class="sb-seg-btn ${autonomyVal === "autopilot" ? "is-active" : ""}" data-set-autonomy="autopilot">${activeMark(autonomyVal === "autopilot")}<span>${escapeHtml(t("sbAutonomyAutopilot"))}</span>${liveTag(savedAutonomyVal === "autopilot", autonomyVal === "autopilot")}</button>
-          <button type="button" class="sb-seg-btn ${autonomyVal === "checkpoint" ? "is-active" : ""}" data-set-autonomy="checkpoint">${activeMark(autonomyVal === "checkpoint")}<span>${escapeHtml(t("sbAutonomyCheckpoint"))}</span>${liveTag(savedAutonomyVal === "checkpoint", autonomyVal === "checkpoint")}</button>
-          <button type="button" class="sb-seg-btn ${autonomyVal === "copilot" ? "is-active" : ""}" data-set-autonomy="copilot">${activeMark(autonomyVal === "copilot")}<span>${escapeHtml(t("sbAutonomyCopilot"))}</span>${liveTag(savedAutonomyVal === "copilot", autonomyVal === "copilot")}</button>
-        </div>
-        <label class="sb-check" style="margin-top:4px;">
-          <input type="checkbox" id="sb-elastic-enabled" ${elasticVal.enabled ? "checked" : ""} />
-          <span>${escapeHtml(t("sbElasticityEnable"))}</span>
-        </label>
-        <div class="sb-seg is-3col">
-          <button type="button" class="sb-seg-btn ${elasticVal.mode === "balanced" ? "is-active" : ""}" data-set-elastic="balanced">${activeMark(elasticVal.mode === "balanced")}<span>${escapeHtml(t("sbElasticityBalanced"))}</span></button>
-          <button type="button" class="sb-seg-btn ${elasticVal.mode === "conservative" ? "is-active" : ""}" data-set-elastic="conservative">${activeMark(elasticVal.mode === "conservative")}<span>${escapeHtml(t("sbElasticityConservative"))}</span></button>
-          <button type="button" class="sb-seg-btn ${elasticVal.mode === "aggressive" ? "is-active" : ""}" data-set-elastic="aggressive">${activeMark(elasticVal.mode === "aggressive")}<span>${escapeHtml(t("sbElasticityAggressive"))}</span></button>
-        </div>
-      </div>
-      <div class="sb-setting-block ${exhaustedDirty ? "is-dirty" : ""}">
-        <div class="sb-setting-head">
-          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbExhaustedBehaviorTitle"))}</div>
-          ${exhaustedDirty ? pendingTagHtml : ""}
-        </div>
-        ${
-          exhaustedMismatch
-            ? `<div class="agy-inline-warn" role="status">
-                <span>${escapeHtml(t("sbExhaustedMismatchNotice"))}</span>
-                <button type="button" class="btn btn-primary agy-mini-btn" data-codex-exhausted-fix="sb" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbExhaustedSwitchToAskBtn"))}</button>
-              </div>`
-            : ""
-        }
-        <div class="sb-seg is-3col" role="group" aria-label="${escapeHtml(t("sbExhaustedBehaviorTitle"))}">
-          <button type="button" class="sb-seg-btn ${exhaustedVal === "auto_handback" ? "is-active" : ""}" data-set-exhausted="auto_handback">${activeMark(exhaustedVal === "auto_handback")}<span>${escapeHtml(t("sbExhaustedAutoHandback"))}</span>${liveTag(savedExhaustedVal === "auto_handback", exhaustedVal === "auto_handback")}</button>
-          <button type="button" class="sb-seg-btn ${exhaustedVal === "wait_for_reset" ? "is-active" : ""}" data-set-exhausted="wait_for_reset">${activeMark(exhaustedVal === "wait_for_reset")}<span>${escapeHtml(t("sbExhaustedWaitReset"))}</span>${liveTag(savedExhaustedVal === "wait_for_reset", exhaustedVal === "wait_for_reset")}</button>
-          <button type="button" class="sb-seg-btn ${exhaustedVal === "ask_user" ? "is-active" : ""}" data-set-exhausted="ask_user">${activeMark(exhaustedVal === "ask_user")}<span>${escapeHtml(t("sbExhaustedAskUser"))}</span>${liveTag(savedExhaustedVal === "ask_user", exhaustedVal === "ask_user")}</button>
-        </div>
-        <div class="sb-desc">${escapeHtml(exhaustedDesc)}</div>
-        <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);margin-top:4px;">${escapeHtml(t("sbWrapupSectionTitle"))}</div>
-        <div class="sb-seg" role="group" aria-label="${escapeHtml(t("sbWrapupSectionTitle"))}">
-          <button type="button" class="sb-seg-btn ${wrapupOwner === "antigravity" ? "is-active" : ""}" data-set-wrapup="antigravity">${activeMark(wrapupOwner === "antigravity")}<span>${escapeHtml(t("sbWrapupOwnerAgy"))}</span>${liveTag(savedWrapupOwner === "antigravity", wrapupOwner === "antigravity")}</button>
-          <button type="button" class="sb-seg-btn ${wrapupOwner === "codex" ? "is-active" : ""}" data-set-wrapup="codex">${activeMark(wrapupOwner === "codex")}<span>${escapeHtml(t("sbWrapupOwnerCodex"))}</span>${liveTag(savedWrapupOwner === "codex", wrapupOwner === "codex")}</button>
-        </div>
-        ${
-          wrapupOwner === "codex"
-            ? `<div class="sb-field" style="margin-top:2px;">
-                <label for="sb-wrapup-reserve">${escapeHtml(t("sbWrapupReserveLabel"))}</label>
-                <input id="sb-wrapup-reserve" class="sb-input mono tabular" type="number" min="0" max="20" step="1" value="${escapeHtml(String(wrapupReservePct))}" style="max-width:96px;" />
-              </div>`
-            : ""
-        }
-        <div class="sb-desc">${escapeHtml(wrapupOwner === "codex" ? t("sbWrapupOwnerCodexDesc", { pct: wrapupReservePct }) : t("sbWrapupOwnerAgyDesc"))}</div>
-      </div>
-      <div class="sb-setting-block ${modelBlockDirty ? "is-dirty" : ""}">
-        <div class="sb-setting-head">
-          <div class="sb-desc" style="font-weight:600;color:var(--fg-muted);">${escapeHtml(t("sbModelControlTitle"))}</div>
-          ${modelBlockDirty ? pendingTagHtml : ""}
-        </div>
-        <div class="sb-seg">
-          <button type="button" class="sb-seg-btn ${!isManual ? "is-active" : ""}" data-set-mode="auto">${activeMark(!isManual)}<span>${escapeHtml(t("sbModeAuto"))}</span>${liveTag(!savedManual, !isManual)}</button>
-          <button type="button" class="sb-seg-btn ${isManual ? "is-active" : ""}" data-set-mode="manual">${activeMark(isManual)}<span>${escapeHtml(t("sbModeManual"))}</span>${liveTag(savedManual, isManual)}</button>
-        </div>
-        ${modeFieldsHtml}
-      </div>`;
+      </div>`
+    : "";
 
   host.innerHTML = `<div class="sb-drawer">
     <div class="sb-drawer-fixed">
       <div class="sb-drawer-head">
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <span class="sb-drawer-title">${escapeHtml(t("sbModelDrawerTitle"))}</span>
-          ${isCustomSession ? `<span class="sb-chip is-custom" style="font-size:var(--fg-fs-xs);padding:1px 7px;">${escapeHtml(t("sbSessionScopeCustom"))}</span>` : ""}
-          ${modelDirty ? `<span class="sb-pending-tag">${escapeHtml(t("orchUnsavedBadge"))}</span>` : ""}
+        </div>
+        <div class="sb-drawer-actions">
+          ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
         </div>
       </div>
     </div>
     <div class="sb-drawer-scroll" data-drawer-scroll="model">
-      <div class="sb-desc">${escapeHtml(scopeHint)}</div>
-      ${!savedEnabled ? `<div class="sb-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexOffDrawerHint"))}</div>` : ""}
-      ${strategyAndModelHtml}
-      <div class="sb-form-foot" style="gap:6px;flex-wrap:wrap;">
-        ${modelDirty ? `<div class="sb-unsaved-hint">${escapeHtml(t("sbUnsavedSaveHint"))}</div>` : ""}
-        ${modelDirty ? `<button type="button" class="btn btn-subtle" id="sb-discard-model-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("orchDiscardBtn"))}</button>` : ""}
-        ${isCustomSession || contextClearPending ? `<button type="button" class="btn btn-subtle" id="sb-reset-session-prefs" ${Boolean(inFlightSessionSave) ? "disabled" : ""}>${escapeHtml(t("sbResetSessionPrefs"))}</button>` : ""}
-        <button type="button" class="btn btn-primary" id="sb-save-model-prefs" ${Boolean(inFlightSessionSave) || prefsLoading || Boolean(hostBoundSessionKey && draftSessionKey !== hostBoundSessionKey) ? "disabled" : ""}>${escapeHtml(t("sbSaveSessionPolicy"))}</button>
-      </div>
+      ${!savedEnabled ? `<div class="cockpit-micro-desc" style="color:var(--fg-warn);">${escapeHtml(t("sbCodexOffDrawerHint"))}</div>` : ""}
+      ${cockpitHtml}
+      ${stickySaveHtml}
     </div>
   </div>`;
   restoreScroll("model");
@@ -2636,6 +2514,7 @@ function mountShell(): void {
     <section class="fg-shell sb-card ${activeDrawer ? "is-drawer-open" : ""}" id="sb-card">
       <div class="sb-head">
         <div class="sb-head-left">
+          ${ICONS.codexMark}
           <span class="sb-head-title">${escapeHtml(t("sbConsoleTitle"))}</span>
           <div id="sb-codex-toggle-host"></div>
         </div>
@@ -2725,15 +2604,6 @@ const RUNNING_TIP_KEYS = [
   "sbRunningTip9",
 ] as const;
 
-function formatStepPreview(raw: string): string {
-  const cleaned = String(raw || "")
-    .replace(/^```[a-zA-Z0-9_-]*\s*/gm, "")
-    .replace(/```\s*$/gm, "")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned || String(raw || "").trim();
-}
-
 function renderStatusBanner(isRunning: boolean): void {
   const bannerHost = document.getElementById("sb-view-banner-host");
   if (!bannerHost) return;
@@ -2809,6 +2679,8 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   const activeOrdered = (snapshot?.active_calls || []).slice().sort((a, b) => a.call_id.localeCompare(b.call_id));
   const activeCycleIdx = rec ? activeOrdered.findIndex((c) => c.call_id === rec.call_id) : -1;
   const recSessionTitle = rec?.session_key ? snapshot?.session_titles?.[rec.session_key] || "" : "";
+  const planExpanded = rec ? expandedPlanCallIds.has(rec.call_id) : false;
+  const stepsExpanded = rec ? expandedStepsCallIds.has(rec.call_id) : false;
   const sig = rec
     ? JSON.stringify([
         telemetryViewMode,
@@ -2818,6 +2690,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         isOwnedByCurrentSession,
         isRunning,
         rec.call_id,
+        rec.tool || "",
+        rec.profile_id || "",
+        rec.review_round ?? "",
         activeOrdered.length,
         activeCycleIdx,
         rec.status,
@@ -2829,8 +2704,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.wrapup_summary || "",
         rec.wrapup_owner || "",
         rec.resets_at || "",
-        rec.steps?.length || 0,
-        rec.steps?.[rec.steps.length - 1]?.label || "",
+        computeProgressSignature(rec),
+        planExpanded,
+        stepsExpanded,
         rec.changed_files?.length || 0,
       ])
     : JSON.stringify([
@@ -2839,6 +2715,12 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         currentSessionKey || "",
         currentSessionTitle || "",
         Boolean(prefsData.codex_enabled),
+        prefsData.default_profile || "auto",
+        prefsData.collaboration_intensity || "standard",
+        prefsData.default_autonomy || "checkpoint",
+        Boolean(prefsData.quota_elasticity?.enabled),
+        prefsData.quota_elasticity?.mode || "balanced",
+        Boolean(inFlightSessionSave),
         canMessage,
         recoveredQuota ? (quotaData?.primary?.remaining_percent ?? "r") : "",
       ]);
@@ -2931,7 +2813,17 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     }
     setElementHtmlIfChanged(tagsEl, renderSourceTagChip(null, false));
     setElementHtmlIfChanged(progEl, "");
-    setElementHtmlIfChanged(stepsEl, "");
+    setElementHtmlIfChanged(
+      stepsEl,
+      renderSidebarReadyCard({
+        codexEnabled: prefsData.codex_enabled === true,
+        quotaUnavailable: isSidebarCodexQuotaUnavailable(),
+        prefs: prefsData,
+        quota: quotaData,
+        domainProfiles: sidebarDomainProfiles,
+        busy: Boolean(inFlightSessionSave),
+      }),
+    );
     setElementHtmlIfChanged(filesEl, "");
     setElementHtmlIfChanged(errEl, "");
     setElementHtmlIfChanged(
@@ -2949,7 +2841,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   if (copyBtn) copyBtn.hidden = !currentThreadId;
 
   const steps = rec.steps || [];
-  const phase = resolveOrbPhase(isRunning, rec.status, steps);
+  const phase = resolveOrbPhase(isRunning, rec.status, steps, rec.current_stage);
   const tone = phaseColor(phase);
   livePhase = phase;
   orb?.setState(phase);
@@ -2957,9 +2849,9 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   cardEl?.classList.remove("is-unbound");
 
   if (countEl) {
-    const stepCount = typeof rec.step_count === "number" && rec.step_count > 0 ? rec.step_count : (steps.length || 1);
-    countEl.hidden = !isRunning;
-    countEl.textContent = isRunning ? t("sbStepsCount", { n: stepCount }) : "";
+    const stepCount = resolveHonestActionCount(rec);
+    countEl.hidden = !isRunning || stepCount <= 0;
+    countEl.textContent = isRunning && stepCount > 0 ? t("sbStepsCount", { n: stepCount }) : "";
   }
   if (phaseEl) {
     phaseEl.hidden = false;
@@ -2970,6 +2862,11 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
 
   if (tagsEl) {
     const tagParts: string[] = [];
+    const roleChip = renderTaskRoleChip(rec);
+    if (roleChip) tagParts.push(roleChip);
+    if (rec.engine === "pi") {
+      tagParts.push(`<span class="sb-chip is-mode-auto mono">Pi</span>`);
+    }
     const sourceChip = renderSourceTagChip(rec, isOwnedByCurrentSession);
     if (sourceChip) tagParts.push(sourceChip);
     if (rec.model) {
@@ -2998,94 +2895,45 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     liveCallId = rec.call_id;
     liveStartMono = performance.now() - (rec.elapsed_ms || 0);
     const elapsed = formatDuration(rec.elapsed_ms || 0);
-    const ticks = 12;
-    const rawPct = Math.min(92, 16 + steps.length * 14);
-    const done = Math.max(1, Math.min(ticks - 1, Math.round((rawPct / 100) * ticks)));
-    const pct = Math.round((done / ticks) * 100);
     if (titleEl) titleEl.textContent = phaseTitle(phase, elapsed);
     if (metaEl) metaEl.textContent = "";
-    setElementHtmlIfChanged(
-      progEl,
-      `<div class="dot-progress">
-        <div class="dot-pill shimmer-bar" style="width:${Math.max(16, Math.round(pct * 0.45))}%;background:${tone};opacity:0.94;"></div>
-        <div class="dot-ticks">${Array.from(
-          { length: ticks },
-          (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tone};opacity:0.78;` : ""}"></span>`,
-        ).join("")}</div>
-        <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
-      </div>`,
-    );
   } else {
     liveStartMono = null;
     liveCallId = null;
-    const ticks = 12;
-    const isDone = phase === "completed";
-    const isHandback = phase === "handed_back";
-    const isWaitingReset = phase === "waiting_reset";
-    const done = isDone ? ticks : Math.max(1, Math.min(ticks - 1, steps.length));
-    const pct = isDone ? 100 : Math.round((done / ticks) * 100);
-    const pillToneCls = isDone
-      ? "is-done"
-      : isHandback
-        ? "is-handback"
-        : isWaitingReset
-          ? "is-waiting"
-          : "is-failed";
-    const tickTone = isHandback
-      ? "var(--fg-info)"
-      : isWaitingReset
-        ? "var(--fg-warn)"
-        : "var(--fg-err)";
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
     if (metaEl) metaEl.textContent = formatDuration(rec.duration_ms);
-    setElementHtmlIfChanged(
-      progEl,
-      `<div class="dot-progress">
-        <div class="dot-pill ${pillToneCls}" style="width:${isDone ? 100 : Math.max(18, pct)}%"></div>
-        ${
-          isDone
-            ? ""
-            : `<div class="dot-ticks">${Array.from(
-                { length: ticks },
-                (_, i) => `<span class="dot-tick" style="${i < done ? `background:${tickTone};opacity:0.65;` : ""}"></span>`,
-              ).join("")}</div>`
-        }
-        <span class="dot-progress-num mono tabular">${done}/${ticks} · ${pct}%</span>
-      </div>`,
-    );
   }
+
+  setElementHtmlIfChanged(
+    progEl,
+    renderCallProgressBlock(rec, {
+      isRunning,
+      tone,
+      planExpanded,
+    }),
+  );
 
   if (promptEl) {
-    promptEl.textContent = rec.prompt_preview || rec.progress_note || shortCwd(rec.cwd);
-    promptEl.title = rec.prompt_preview || rec.cwd || "";
+    const promptDisp = formatDisplayPrompt(rec);
+    promptEl.textContent = promptDisp.text || shortCwd(rec.cwd);
+    promptEl.title = promptDisp.tooltip || rec.cwd || "";
   }
 
-  if (stepsEl) {
-    const shown = steps.slice(-6);
-    setElementHtmlIfChanged(
-      stepsEl,
-      shown.length
-        ? `<div class="step-list">${shown
-            .map((step, i) => {
-              const active = isRunning && i === shown.length - 1;
-              const iconHtml = active ? stepKindIcon(step.kind) : ICONS.check;
-              const iconColor = active ? tone : "var(--fg-ok)";
-              const preview = formatStepPreview(step.label);
-              return `<div class="step-item ${active ? "is-active" : ""}">
-              <span class="step-icon ${active ? "is-pulse" : ""}" style="color:${iconColor};">${iconHtml}</span>
-              <span class="step-label" title="${escapeHtml(step.label)}">${escapeHtml(preview)}</span>
-              <span class="mono subtle step-time">${escapeHtml(formatClockTime(step.ts))}</span>
-            </div>`;
-            })
-            .join("")}</div>`
-        : "",
-    );
-  }
+  setElementHtmlIfChanged(
+    stepsEl,
+    renderCallStepsBlock(rec, {
+      isRunning,
+      tone,
+      defaultVisible: isRunning ? 4 : 3,
+      expanded: stepsExpanded,
+      allowToggle: true,
+    }),
+  );
 
   setElementHtmlIfChanged(
     filesEl,
     !isRunning && rec.changed_files?.length
-      ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files)}</div>`
+      ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files, rec.changed_files_total)}</div>`
       : "",
   );
 
@@ -3114,7 +2962,8 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   setElementHtmlIfChanged(errEl, statusNoteHtml);
 
   if (footEl) {
-    const left = [rec.sandbox, rec.token_usage ? `${formatTokens(rec.token_usage.total_tokens)} tok` : ""]
+    const tokText = formatTokensWithScope(rec.token_usage, rec.token_usage_scope);
+    const left = [rec.sandbox, tokText]
       .filter(Boolean)
       .join(" · ");
     const cycleBtn =
@@ -3233,11 +3082,13 @@ function scheduleSidebarTelemetryPoll(fastRetry = false): void {
     telemetryPollTimer = null;
   }
   if (document.hidden || lifecycleAbort.signal.aborted) return;
-  const delayMs = liveCallId || fastRetry ? 1000 : 2500;
+  // Keep 1s real-time polling while a task is running even when the iframe loses focus
+  // (e.g., user typing in the Antigravity chat composer). Slow down only when idle.
+  const delayMs = liveCallId || fastRetry ? 1000 : sbWindowFocused ? 3500 : 8000;
   telemetryPollTimer = window.setTimeout(() => {
     telemetryPollTimer = null;
     if (!document.hidden && !lifecycleAbort.signal.aborted) {
-      void fetchTelemetry();
+      void fetchTelemetry(false);
     }
   }, delayMs);
 }
@@ -3284,45 +3135,60 @@ function reconcileSidebarActivation(rawActivation: unknown): boolean {
   return true;
 }
 
-function reconcileSidebarInvocation(rawInvocation: unknown): boolean {
-  const normalized = normalizeSidebarInvocation(rawInvocation);
+function reconcileSidebarForeground(rawInvocation: unknown, rawView: unknown): boolean {
+  const normInv = normalizeSidebarInvocation(rawInvocation);
+  const normView = normalizeSidebarView(rawView);
   if (inFlightSessionSave) {
-    if (normalized && normalized.seq > lastSeenInvocationSeq) {
-      pendingInvocationWhileSaving = normalized;
+    if (normInv && normInv.seq > lastSeenInvocationSeq) {
+      pendingInvocationWhileSaving = normInv;
+    }
+    if (normView && normView.mtime_us > lastSeenViewMtimeUs) {
+      pendingViewWhileSaving = normView;
     }
     return false;
   }
   const effectiveBoundKey = hostBoundSessionKey ?? currentSessionKey ?? null;
-  const decision = decideSidebarInvocationSync({
-    invocation: normalized,
-    lastSeenSeq: lastSeenInvocationSeq,
-    initialized: invocationSyncInitialized,
+  const arb = arbitrateSidebarForegroundEvents({
+    invocation: normInv,
+    view: normView,
+    lastSeenInvocationSeq,
+    invocationInitialized: invocationSyncInitialized,
+    lastSeenViewKey,
+    lastSeenViewMtimeUs,
+    viewInitialized: viewSyncInitialized,
+    lastInvocationStartedAtMs: lastAppliedInvocationMs,
     hostContextSessionKey,
     hostBoundSessionKey: effectiveBoundKey,
     pageBootMs,
   });
-  invocationSyncInitialized = true;
-  lastSeenInvocationSeq = decision.nextSeenSeq;
-  if (decision.kind === "ignore") {
+  invocationSyncInitialized = arb.nextInvocationInitialized;
+  lastSeenInvocationSeq = arb.nextSeenInvocationSeq;
+  viewSyncInitialized = arb.nextViewInitialized;
+  lastSeenViewKey = arb.nextSeenViewKey;
+  lastSeenViewMtimeUs = arb.nextSeenViewMtimeUs;
+  lastAppliedInvocationMs = arb.nextLastInvocationStartedAtMs;
+
+  if (arb.action.kind === "none") {
     return false;
   }
-  if (decision.kind === "refresh") {
-    if (!hostBoundSessionKey && currentSessionKey === decision.sessionKey) {
-      commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+  if (arb.action.kind === "invocation_refresh") {
+    if (!hostBoundSessionKey && currentSessionKey === arb.action.sessionKey) {
+      commitSessionKey(arb.action.sessionKey, "explicit", { isHostConfirmed: true });
     }
     void fetchPrefs(false, { force: true });
     refreshQuotaDecisionsScoped(true);
     return false;
   }
+  const targetKey = arb.action.sessionKey;
   const prevBoundKey = hostBoundSessionKey;
-  const switchedSession = prevBoundKey !== decision.sessionKey;
-  const changed = commitSessionKey(decision.sessionKey, "explicit", { isHostConfirmed: true });
+  const switchedSession = prevBoundKey !== targetKey;
+  const changed = commitSessionKey(targetKey, "explicit", { isHostConfirmed: true });
   bumpBindingGeneration(telemetryViewMode === "session" && (changed || switchedSession));
   prefsReqSeq += 1;
-  suppressTempReplayForKey = decision.sessionKey;
+  suppressTempReplayForKey = targetKey;
   if (switchedSession) {
     draftSessionKey = null;
-    if (pendingConfigSync && pendingConfigSync.sessionKey !== decision.sessionKey) {
+    if (pendingConfigSync && pendingConfigSync.sessionKey !== targetKey) {
       pendingConfigSync = null;
     }
   }
@@ -3334,10 +3200,14 @@ function reconcileSidebarInvocation(rawInvocation: unknown): boolean {
 }
 
 function flushPendingInvocationAfterSave(): void {
-  if (inFlightSessionSave || !pendingInvocationWhileSaving) return;
-  const queued = pendingInvocationWhileSaving;
+  if (inFlightSessionSave) return;
+  const queuedInv = pendingInvocationWhileSaving;
+  const queuedView = pendingViewWhileSaving;
   pendingInvocationWhileSaving = null;
-  reconcileSidebarInvocation(queued);
+  pendingViewWhileSaving = null;
+  if (queuedInv || queuedView) {
+    reconcileSidebarForeground(queuedInv, queuedView);
+  }
 }
 
 function reconcileSidebarStatusSync(rawSync: unknown): boolean {
@@ -3404,6 +3274,9 @@ async function fetchTelemetry(force = true): Promise<void> {
   telemetryInFlightKey = reqKey;
   let loadedOk = false;
   try {
+    if (force) {
+      lastTelemetryRevision = null;
+    }
     const args: Record<string, unknown> =
       mode === "all"
         ? { limit: 10, session_only: false }
@@ -3414,6 +3287,9 @@ async function fetchTelemetry(force = true): Promise<void> {
               session_key: boundKey,
               session_only: true,
             };
+    if (!force && !activationProbeOnly && lastTelemetryRevision && snapshot) {
+      args.revision = lastTelemetryRevision;
+    }
     const res = await app.callServerTool({
       name: MCP_TOOLS.APP_GET_TELEMETRY,
       arguments: args,
@@ -3423,7 +3299,15 @@ async function fetchTelemetry(force = true): Promise<void> {
     if (!res?.isError) {
       const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
       if (rawData) {
+        if (rawData.unchanged === true) {
+          if (typeof rawData.revision === "string" && rawData.revision) {
+            lastTelemetryRevision = rawData.revision;
+          }
+          loadedOk = true;
+          return;
+        }
         const data = normalizeTelemetrySnapshot(rawData);
+        lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
         if (reconcileSidebarActivation(data.last_activation)) {
           const inv = normalizeSidebarInvocation(data.last_invocation);
           if (
@@ -3440,7 +3324,7 @@ async function fetchTelemetry(force = true): Promise<void> {
           loadedOk = true;
           return;
         }
-        if (reconcileSidebarInvocation(data.last_invocation)) {
+        if (reconcileSidebarForeground(data.last_invocation, data.last_view)) {
           if (!statusSyncInitialized) {
             reconcileSidebarStatusSync(data.last_sync);
           }
@@ -3480,12 +3364,13 @@ async function fetchTelemetry(force = true): Promise<void> {
 async function fetchSidebarProfiles(): Promise<void> {
   try {
     const res = await app.callServerTool({
-      name: MCP_TOOLS.APP_PROFILES,
+      name: MCP_TOOLS.PROFILES,
       arguments: { action: "list" },
     });
     const data = extractStructuredPayload<{ profiles?: DomainProfilePayload[] }>(res);
     if (Array.isArray(data?.profiles) && !res?.isError) {
       sidebarDomainProfiles = data.profiles;
+      renderEffectiveStatusBar();
       if (activeDrawer === "model") renderDrawer();
     }
   } catch {
@@ -3519,31 +3404,6 @@ function syncDraftFromDom(): void {
     if (profSel) draftPrefs.default_profile = normalizeDefaultProfile(profSel.value);
     const elChk = document.getElementById("sb-elastic-enabled") as HTMLInputElement | null;
     if (elChk) draftPrefs.quota_elasticity = { ...normalizeQuotaElasticity(draftPrefs.quota_elasticity), enabled: elChk.checked };
-    const wr = (document.getElementById("sb-wrapup-reserve") as HTMLInputElement | null)?.value;
-    if (wr !== undefined && wr !== "" && Number.isFinite(Number(wr))) {
-      draftPrefs.codex_wrapup_reserve_percent = normalizeWrapupReservePct(wr);
-    }
-    if (draftPrefs.mode === "manual") {
-      const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value;
-      const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value;
-      if (m) draftPrefs.manual_model = m;
-      if (e) draftPrefs.manual_reasoning_effort = e;
-    } else {
-      const p = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value;
-      const r = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value;
-      const pl = (document.getElementById("sb-stage-plan") as HTMLSelectElement | null)?.value;
-      const ex = (document.getElementById("sb-stage-execute") as HTMLSelectElement | null)?.value;
-      const rv = (document.getElementById("sb-stage-review") as HTMLSelectElement | null)?.value;
-      const bh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked;
-      const nt = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value;
-      if (p) draftPrefs.auto_primary_model = p;
-      if (r !== undefined) draftPrefs.auto_review_model = r;
-      if (pl) draftPrefs.auto_effort_by_stage.plan = pl;
-      if (ex) draftPrefs.auto_effort_by_stage.execute = ex;
-      if (rv) draftPrefs.auto_effort_by_stage.review = rv;
-      if (bh !== undefined) draftPrefs.block_high_cost_models = bh;
-      if (nt !== undefined) draftPrefs.orchestration_note = nt;
-    }
   }
 }
 
@@ -3771,8 +3631,18 @@ async function fetchAccountPool(): Promise<boolean> {
     } else {
       const data = extractStructuredPayload<AccountPoolPayload>(res);
       if (data) {
+        const prevPoolSig = (accountPoolData?.accounts || [])
+          .map((a) => `${a.id}:${a.codex_home || ""}:${a.enabled ? 1 : 0}`)
+          .join("|");
+        const nextPoolSig = (data.accounts || [])
+          .map((a) => `${a.id}:${a.codex_home || ""}:${a.enabled ? 1 : 0}`)
+          .join("|");
         const activeChanged = applyCommittedCodexAccountChange(data.active_account_id, data);
         accountPoolError = null;
+        if (activeChanged || (prevPoolSig && prevPoolSig !== nextPoolSig)) {
+          void fetchSidebarGlobalRules();
+          void fetchSidebarPiAgentStatus();
+        }
         syncLoginPollingFromPool(data);
         syncCodexQuotaUnavailableBoundary();
         if (activeChanged && prefsData.codex_enabled) {
@@ -3800,6 +3670,186 @@ async function fetchAccountPool(): Promise<boolean> {
   });
   accountPoolInFlightPromise = tracked;
   return tracked;
+}
+
+async function fetchSidebarGlobalRules(): Promise<void> {
+  if (sbGlobalRulesBusy) return;
+  const reqSeq = ++sbGlobalRulesReqSeq;
+  sbGlobalRulesLoading = true;
+  if (activeDrawer === "model") renderDrawer();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_GLOBAL_RULES,
+      arguments: { action: "status", scope: "all" },
+    });
+    if (reqSeq !== sbGlobalRulesReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      sbGlobalRulesError = toolErr;
+    } else {
+      const data = extractStructuredPayload<GlobalRulesPayload>(res);
+      if (data) {
+        sbGlobalRulesData = data;
+        sbGlobalRulesError = null;
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== sbGlobalRulesReqSeq) return;
+    sbGlobalRulesError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    if (reqSeq === sbGlobalRulesReqSeq) {
+      sbGlobalRulesLoading = false;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  }
+}
+
+async function runSidebarGlobalRulesAction(action: "apply" | "adopt_manual" | "remove"): Promise<void> {
+  if (sbGlobalRulesBusy) return;
+  const reqSeq = ++sbGlobalRulesReqSeq;
+  sbGlobalRulesBusy = true;
+  sbGlobalRulesError = null;
+  if (activeDrawer === "model") renderDrawer();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_GLOBAL_RULES,
+      arguments: { action, scope: "all" },
+    });
+    if (reqSeq !== sbGlobalRulesReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      sbGlobalRulesError = toolErr;
+      showToast(t("antiDefToastFailed", { msg: toolErr }), true);
+    } else {
+      const data = extractStructuredPayload<GlobalRulesPayload>(res);
+      if (data) {
+        sbGlobalRulesData = data;
+        sbGlobalRulesError = null;
+        const toast = formatGlobalRulesActionToast(action, data);
+        showToast(toast.text, toast.isError);
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== sbGlobalRulesReqSeq) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    sbGlobalRulesError = msg;
+    showToast(t("antiDefToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === sbGlobalRulesReqSeq) {
+      sbGlobalRulesBusy = false;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  }
+}
+
+async function fetchSidebarPiAgentStatus(): Promise<void> {
+  if (sbPiAgentBusy) return;
+  const reqSeq = ++sbPiAgentReqSeq;
+  sbPiAgentLoading = true;
+  if (activeDrawer === "model") renderDrawer();
+  try {
+    const args: Record<string, unknown> = { action: "status" };
+    if (currentSessionKey) args.session_key = currentSessionKey;
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: args,
+    });
+    if (reqSeq !== sbPiAgentReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      sbPiAgentError = toolErr;
+    } else {
+      const data = extractStructuredPayload<PiAgentStatusPayload>(res);
+      if (data) {
+        sbPiAgentData = data;
+        sbPiAgentError = null;
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== sbPiAgentReqSeq) return;
+    sbPiAgentError = extractToolError(null, err) || "Unavailable";
+  } finally {
+    if (reqSeq === sbPiAgentReqSeq) {
+      sbPiAgentLoading = false;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  }
+}
+
+async function runSidebarPiAgentAction(
+  kind: "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed",
+): Promise<void> {
+  if (sbPiAgentBusy) return;
+  const reqSeq = ++sbPiAgentReqSeq;
+  const reqGen = bindingGeneration;
+  sbPiAgentBusy = true;
+  sbPiAgentError = null;
+  sbAccOpen.pi = true;
+  if (activeDrawer === "model") renderDrawer();
+  const sk = currentSessionKey || ensureSessionKeyForWrite();
+  const toolArgs =
+    kind === "setup_and_use"
+      ? { action: "setup", switch_to_pi: true, session_key: sk }
+      : kind === "reinstall"
+        ? { action: "setup", force_reinstall: true, session_key: sk }
+        : { action: kind, session_key: sk };
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: toolArgs,
+    });
+    if (reqSeq !== sbPiAgentReqSeq) return;
+    const isSameSession = reqGen === bindingGeneration && (!currentSessionKey || currentSessionKey === sk);
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      sbPiAgentError = toolErr;
+      showToast(t("piToastFailed", { msg: toolErr }), true);
+    } else {
+      const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+      if (payload?.status) {
+        sbPiAgentData = payload.status;
+      }
+      if (payload && !payload.ok) {
+        const msg = payload.error || payload.message || "error";
+        sbPiAgentError = msg;
+        showToast(t("piToastFailed", { msg }), true);
+      } else if (payload) {
+        sbPiAgentError = null;
+        if (payload.switched_to_pi) {
+          if (isSameSession) {
+            prefsData.execution_engine = "pi";
+            draftPrefs.execution_engine = "pi";
+            renderEffectiveStatusBar();
+            renderState(true);
+            void syncConversationContext(prefsData);
+          }
+          showToast(t("piToastSetupAndSwitched"));
+        } else if (kind === "remove_managed") {
+          if (isSameSession && payload.status?.execution_engine === "codex") {
+            prefsData.execution_engine = "codex";
+            draftPrefs.execution_engine = "codex";
+            renderEffectiveStatusBar();
+            renderState(true);
+          }
+          showToast(t("piToastRemoved"));
+        } else if (kind === "sync_auth") {
+          showToast(t("piToastSyncOk"));
+        } else {
+          showToast(t("piToastSetupOk"));
+        }
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== sbPiAgentReqSeq) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    sbPiAgentError = msg;
+    showToast(t("piToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === sbPiAgentReqSeq) {
+      sbPiAgentBusy = false;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  }
 }
 
 async function fetchTiboStatus(force = false): Promise<void> {
@@ -4008,26 +4058,24 @@ async function savePrefs(
         saveRecord &&
         saveRecord.saveId === latestSessionSaveId &&
         !saveRecord.payload.reset_session_override &&
-        hostBoundSessionKey &&
-        !hostBoundSessionKey.startsWith("conv-") &&
-        hostBoundSessionKey !== suppressTempReplayForKey &&
         targetKey &&
-        targetKey !== hostBoundSessionKey &&
         targetKey.startsWith("conv-")
       ) {
-        // First-bind arrived while the latest temporary conv-* save was in flight:
-        // replay onto the host-confirmed permanent key first, and only remove the temp key after permanent write succeeds.
-        const replayedOk = await savePrefs({ ...saveRecord.payload, session_key: hostBoundSessionKey }, options);
-        if (replayedOk) {
-          await app
-            .callServerTool({
-              name: MCP_TOOLS.APP_SET_PREFS,
-              arguments: { session_key: targetKey, reset_session_override: true },
-            })
-            .catch(() => {});
+        const boundTarget = pendingTempAdoptTargetByTempKey.get(targetKey);
+        pendingTempAdoptTargetByTempKey.delete(targetKey);
+        if (
+          boundTarget &&
+          boundTarget.gen === bindingGeneration &&
+          hostBoundSessionKey === boundTarget.permanentKey &&
+          boundTarget.permanentKey !== suppressTempReplayForKey &&
+          (!res?.isError || prefsData.has_session_override)
+        ) {
+          // First-bind arrived while this temporary conv-* save was in flight:
+          // adopt the ENTIRE accumulated temp override atomically onto the exact bound permanent key!
+          const adoptedOk = await adoptTempOverrideOntoPermanent(targetKey, boundTarget.permanentKey);
+          flushPendingInvocationAfterSave();
+          return adoptedOk && !res?.isError;
         }
-        flushPendingInvocationAfterSave();
-        return replayedOk;
       }
       if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
       flushPendingInvocationAfterSave();
@@ -4064,7 +4112,7 @@ async function savePrefs(
           }
         }
         if (options.strategyOnly) {
-          draftPrefs.execution_bias = normalized.execution_bias;
+          draftPrefs.collaboration_intensity = normalized.collaboration_intensity;
           draftSessionKey = hostBoundSessionKey || null;
         }
         if (options.exhaustedOnly) {
@@ -4256,10 +4304,28 @@ async function redeemResetCredit(): Promise<void> {
   }
 }
 
-root.addEventListener("input", () => {
-  if (activeDrawer) {
-    syncDraftFromDom();
-    if (activeDrawer === "model") renderEffectiveStatusBar();
+root.addEventListener("input", (event) => {
+  if (!activeDrawer) return;
+  const target = event.target as HTMLInputElement | null;
+  syncDraftFromDom();
+  if (activeDrawer === "model") {
+    renderEffectiveStatusBar();
+    const hadBar = Boolean(document.querySelector(".fg-sticky-bar"));
+    const needsBar = hasUnsavedModelChanges();
+    if (hadBar !== needsBar) {
+      const selStart = target?.selectionStart ?? null;
+      const selId = target?.id || "";
+      renderDrawer();
+      if (selId) {
+        const restored = document.getElementById(selId) as HTMLInputElement | null;
+        if (restored) {
+          restored.focus();
+          if (selStart !== null && restored.type === "text") {
+            restored.setSelectionRange(selStart, selStart);
+          }
+        }
+      }
+    }
   }
 }, { signal: lifecycleAbort.signal });
 
@@ -4332,26 +4398,62 @@ root.addEventListener("change", (event) => {
     }
     return;
   }
-  if (target.id === "sb-manual-model") {
-    const supported = getSupportedEfforts(target.value);
-    if (draftPrefs.manual_reasoning_effort && !supported.includes(draftPrefs.manual_reasoning_effort)) {
-      draftPrefs.manual_reasoning_effort = supported[0] || "medium";
-    }
+  if (target.id === "sb-default-profile") {
+    const nextProf = normalizeDefaultProfile(target.value);
+    draftPrefs.default_profile = nextProf;
+    if (nextProf !== "auto") sbInspectedProfileId = nextProf;
     renderDrawer();
-  } else if (target.id === "sb-auto-primary" || target.id === "sb-auto-review") {
-    const primaryEfforts = getSupportedEfforts(draftPrefs.auto_primary_model);
-    const revEfforts = getSupportedEfforts(draftPrefs.auto_review_model || draftPrefs.auto_primary_model);
-    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_stage.plan)) {
-      draftPrefs.auto_effort_by_stage.plan = primaryEfforts[0] || "medium";
+    renderEffectiveStatusBar();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, default_profile: nextProf }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.dataset.profOvPid && target.dataset.profOvKey) {
+    const pid = target.dataset.profOvPid.trim();
+    const key = target.dataset.profOvKey.trim() as keyof ProfileModelOverrideEntry;
+    const val = target.value.trim();
+    const profObj = sidebarDomainProfiles.find((p) => p.id === pid);
+    const baseWf = resolveEffectiveTwoStage(profObj, null);
+    const nextMap = { ...normalizeProfileModelOverrides(draftPrefs.profile_model_overrides) };
+    const entry: ProfileModelOverrideEntry = { ...(nextMap[pid] || {}) };
+    const defaultValMap: Record<keyof ProfileModelOverrideEntry, string> = {
+      design_agy_model: baseWf.design.agy_model,
+      design_codex_model: baseWf.design.codex_model,
+      design_codex_effort: baseWf.design.codex_effort,
+      execute_codex_model: baseWf.delivery.codex_model,
+      execute_codex_effort: baseWf.delivery.codex_effort,
+      review_agy_model: baseWf.delivery.review_agy_model,
+      review_codex_model: baseWf.delivery.review_codex_model,
+      review_codex_effort: baseWf.delivery.review_codex_effort,
+    };
+    const patchEntry: Record<string, string> = { [key]: val };
+    entry[key] = val;
+    const effortPairMap: Partial<Record<keyof ProfileModelOverrideEntry, keyof ProfileModelOverrideEntry>> = {
+      design_codex_model: "design_codex_effort",
+      execute_codex_model: "execute_codex_effort",
+      review_codex_model: "review_codex_effort",
+    };
+    const pairedEffKey = effortPairMap[key];
+    if (pairedEffKey) {
+      const sup = getSupportedEfforts(val);
+      const curEff = entry[pairedEffKey] || defaultValMap[pairedEffKey];
+      if (!sup.includes(curEff)) {
+        const nextEff = sup[0] || "high";
+        entry[pairedEffKey] = nextEff;
+        patchEntry[pairedEffKey] = nextEff;
+      }
     }
-    if (!primaryEfforts.includes(draftPrefs.auto_effort_by_stage.execute)) {
-      draftPrefs.auto_effort_by_stage.execute = primaryEfforts[0] || "high";
-    }
-    if (!revEfforts.includes(draftPrefs.auto_effort_by_stage.review)) {
-      draftPrefs.auto_effort_by_stage.review = revEfforts[0] || "medium";
-    }
+    nextMap[pid] = entry;
+    draftPrefs.profile_model_overrides = nextMap;
     renderDrawer();
-  } else if (activeDrawer === "model" || activeDrawer === "quota") {
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs(
+      { session_key: sk, profile_model_overrides: { [pid]: patchEntry } },
+      { toastOnSuccess: t("twoStageSavedToast", { name: profileShortLabel(pid, profObj) }) },
+    );
+    return;
+  }
+  if (activeDrawer === "model" || activeDrawer === "quota") {
     renderDrawer();
     renderEffectiveStatusBar();
   }
@@ -4381,8 +4483,18 @@ root.addEventListener("click", async (event) => {
   }
   if (button.hasAttribute("data-sb-auto-credit-toggle")) {
     syncDraftFromDom();
-    draftPrefs.reset_credit_policy.allow_model_auto_use = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    const nextAllow = !draftPrefs.reset_credit_policy.allow_model_auto_use;
+    draftPrefs.reset_credit_policy.allow_model_auto_use = nextAllow;
     renderDrawer();
+    void savePrefs(
+      {
+        reset_credit_policy: {
+          ...draftPrefs.reset_credit_policy,
+          allow_model_auto_use: nextAllow,
+        },
+      },
+      { accountOnly: true, toastOnSuccess: t("intelInstantSaved") },
+    );
     return;
   }
   if (button.hasAttribute("data-sb-tibo-details")) {
@@ -4393,8 +4505,90 @@ root.addEventListener("click", async (event) => {
   }
   if (button.hasAttribute("data-sb-tibo-toggle")) {
     syncDraftFromDom();
-    draftPrefs.tibo_monitor_enabled = !(draftPrefs.tibo_monitor_enabled !== false);
+    const nextTibo = !(draftPrefs.tibo_monitor_enabled !== false);
+    draftPrefs.tibo_monitor_enabled = nextTibo;
     renderDrawer();
+    void savePrefs(
+      { tibo_monitor_enabled: nextTibo },
+      { accountOnly: true, toastOnSuccess: t("intelInstantSaved") },
+    );
+    return;
+  }
+  if (button.dataset.accToggle) {
+    const k = button.dataset.accToggle as "model" | "exhausted" | "profiles" | "rules" | "pi";
+    syncDraftFromDom();
+    if (k === "model" || k === "exhausted" || k === "profiles" || k === "rules" || k === "pi") {
+      sbAccOpen[k] = !sbAccOpen[k];
+      renderDrawer();
+      if (k === "pi" && sbAccOpen.pi && !sbPiAgentData && !sbPiAgentLoading) {
+        void fetchSidebarPiAgentStatus();
+      }
+      if (k === "rules" && sbAccOpen.rules && !sbGlobalRulesData && !sbGlobalRulesLoading) {
+        void fetchSidebarGlobalRules();
+      }
+    }
+    return;
+  }
+  if (button.dataset.codexRuntimeAction === "open_accounts") {
+    activeDrawer = "accounts";
+    renderHeaderPills();
+    renderDrawer();
+    void fetchAccountPool();
+    return;
+  }
+  if (button.dataset.piAction) {
+    const act = button.dataset.piAction as "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed" | "refresh";
+    if (act === "refresh") {
+      void fetchSidebarPiAgentStatus();
+      void fetchSidebarGlobalRules();
+    } else {
+      void runSidebarPiAgentAction(act);
+    }
+    return;
+  }
+  if (button.dataset.globalRulesAction) {
+    const act = button.dataset.globalRulesAction as "apply" | "adopt_manual" | "remove" | "refresh";
+    if (act === "refresh") {
+      void fetchSidebarGlobalRules();
+    } else if (act === "apply" || act === "adopt_manual" || act === "remove") {
+      void runSidebarGlobalRulesAction(act);
+    }
+    return;
+  }
+  if (button.dataset.profOvReset) {
+    const pid = button.dataset.profOvReset.trim();
+    if (pid && !inFlightSessionSave) {
+      const nextMap = { ...normalizeProfileModelOverrides(draftPrefs.profile_model_overrides) };
+      delete nextMap[pid];
+      draftPrefs.profile_model_overrides = nextMap;
+      const profObj = sidebarDomainProfiles.find((p) => p.id === pid);
+      renderDrawer();
+      const sk = hostBoundSessionKey || generateSessionKey();
+      void savePrefs(
+        { session_key: sk, profile_model_overrides: { [pid]: null } },
+        { toastOnSuccess: t("twoStageResetToast", { name: profileShortLabel(pid, profObj) }) },
+      );
+    }
+    return;
+  }
+  if (button.dataset.profOpenCreator === "sidebar") {
+    const caps = app.getHostCapabilities();
+    if (caps?.message) {
+      try {
+        const res = await app.sendMessage({
+          role: "user",
+          content: [{ type: "text", text: "/codex-profile" }],
+        });
+        if (!res?.isError) {
+          showToast(t("profSentCurrentToast"));
+          return;
+        }
+      } catch {
+        // Fall through to clipboard copy.
+      }
+    }
+    await copyWithFeedback("/codex-profile", "/codex-profile");
+    showToast(t("profCopiedToast"));
     return;
   }
   if (button.dataset.codexAutoDetails === "sb") {
@@ -4583,15 +4777,6 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
-  if (button.dataset.codexExhaustedFix === "sb") {
-    if (inFlightSessionSave) return;
-    const sessionKey = hostBoundSessionKey || generateSessionKey();
-    await savePrefs(
-      { session_key: sessionKey, quota_exhausted_behavior: "ask_user" },
-      { exhaustedOnly: true, toastOnSuccess: t("sbExhaustedSwitchedToAskToast") },
-    );
-    return;
-  }
   if (button.id === "sb-reload-panel") {
     triggerButtonSpin(button);
     let uiReloadStatus: "hot" | "up_to_date" | "unsupported" = "unsupported";
@@ -4644,6 +4829,8 @@ root.addEventListener("click", async (event) => {
             activeDrawer,
             telemetryViewMode,
             hasUserToggledView,
+            piAgentData: sbPiAgentData,
+            globalRulesData: sbGlobalRulesData,
             reloaded: true,
           };
           document.querySelectorAll('script[data-sb-hot="1"]').forEach((el) => el.remove());
@@ -4667,7 +4854,7 @@ root.addEventListener("click", async (event) => {
       fetchTiboStatus(true),
     ];
     if (activeDrawer === "model") {
-      reloadTasks.push(fetchModels(false));
+      reloadTasks.push(fetchModels(false), fetchSidebarPiAgentStatus(), fetchSidebarGlobalRules());
     }
     await Promise.allSettled(reloadTasks);
     renderHeaderPills();
@@ -5032,6 +5219,8 @@ root.addEventListener("click", async (event) => {
     }
     if (activeDrawer === "model") {
       void fetchSidebarProfiles();
+      void fetchSidebarPiAgentStatus();
+      void fetchSidebarGlobalRules();
       void fetchPrefs(false).then(() => {
         const activeAcc = currentActiveCodexAccountId();
         const activeSession = currentSessionKey || "";
@@ -5048,26 +5237,19 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
-  if (button.id === "sb-codex-toggle") {
+  if (button.id === "sb-codex-toggle" || button.id === "sb-quick-enable-codex") {
     if (inFlightSessionSave) return;
     const quotaUnavailable = isSidebarCodexQuotaUnavailable();
-    const nextEnabled = prefsData.codex_enabled !== true;
+    const nextEnabled = button.id === "sb-quick-enable-codex" ? true : prefsData.codex_enabled !== true;
     if (quotaUnavailable && nextEnabled) {
       showToast(t("sbCodexQuotaUnavailableToast"), true);
       activeDrawer = "accounts";
       renderHeaderPills();
       renderDrawer();
+      void fetchSidebarGlobalRules();
       return;
     }
-    const globalEnabled = prefsData.global_codex_enabled === true;
-    if (hostBoundSessionKey?.startsWith("conv-") && nextEnabled === globalEnabled) {
-      await savePrefs(
-        { session_key: hostBoundSessionKey, reset_session_override: true },
-        { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
-      );
-      return;
-    }
-    const sessionKey = hostBoundSessionKey || generateSessionKey();
+    const sessionKey = ensureSessionKeyForWrite();
     const saved = await savePrefs(
       { session_key: sessionKey, codex_enabled: nextEnabled },
       { toastOnSuccess: nextEnabled ? t("sbCodexSwitchedOnToast") : t("sbCodexSwitchedOffToast") },
@@ -5081,15 +5263,14 @@ root.addEventListener("click", async (event) => {
   if (button.id === "sb-discard-model-prefs") {
     draftPrefs.codex_enabled = prefsData.codex_enabled;
     draftPrefs.default_profile = prefsData.default_profile;
-    draftPrefs.execution_bias = prefsData.execution_bias;
+    draftPrefs.collaboration_intensity = prefsData.collaboration_intensity;
     draftPrefs.default_autonomy = prefsData.default_autonomy;
     draftPrefs.quota_elasticity = structuredClone(prefsData.quota_elasticity);
+    draftPrefs.profile_model_overrides = structuredClone(prefsData.profile_model_overrides);
     draftPrefs.quota_exhausted_behavior = prefsData.quota_exhausted_behavior;
     draftPrefs.handback_wrapup_owner = prefsData.handback_wrapup_owner;
     draftPrefs.codex_wrapup_reserve_percent = prefsData.codex_wrapup_reserve_percent;
     draftPrefs.mode = prefsData.mode;
-    draftPrefs.manual_model = prefsData.manual_model;
-    draftPrefs.manual_reasoning_effort = prefsData.manual_reasoning_effort;
     draftPrefs.auto_primary_model = prefsData.auto_primary_model;
     draftPrefs.auto_review_model = prefsData.auto_review_model;
     draftPrefs.auto_effort_by_stage = structuredClone(prefsData.auto_effort_by_stage);
@@ -5115,41 +5296,69 @@ root.addEventListener("click", async (event) => {
     renderDrawer();
     return;
   }
-  if (button.dataset.setBias) {
+  if (button.dataset.setIntensity) {
     syncDraftFromDom();
-    draftPrefs.execution_bias = normalizeExecutionBias(button.dataset.setBias);
+    const nextIntensity = normalizeCollaborationIntensity(button.dataset.setIntensity);
+    draftPrefs.collaboration_intensity = nextIntensity;
     renderDrawer();
+    renderEffectiveStatusBar();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, collaboration_intensity: nextIntensity }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (button.dataset.setEngine) {
+    syncDraftFromDom();
+    const nextEngine = normalizeExecutionEngine(button.dataset.setEngine);
+    if (nextEngine === "pi" && !sbPiAgentData?.ready) {
+      sbAccOpen.pi = true;
+      renderDrawer();
+      if (!sbPiAgentData && !sbPiAgentLoading) void fetchSidebarPiAgentStatus();
+      showToast(t("piToastNotReady"));
+      return;
+    }
+    draftPrefs.execution_engine = nextEngine;
+    renderDrawer();
+    renderEffectiveStatusBar();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, execution_engine: nextEngine }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.setAutonomy) {
     syncDraftFromDom();
-    draftPrefs.default_autonomy = normalizeAutonomyLevel(button.dataset.setAutonomy);
+    const nextAutonomy = normalizeAutonomyLevel(button.dataset.setAutonomy);
+    draftPrefs.default_autonomy = nextAutonomy;
     renderDrawer();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, default_autonomy: nextAutonomy }, { toastOnSuccess: t("intelInstantSaved") });
+    return;
+  }
+  if (button.hasAttribute("data-set-elastic-toggle")) {
+    syncDraftFromDom();
+    const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
+    const nextEnabled = !cur.enabled;
+    draftPrefs.quota_elasticity = normalizeQuotaElasticity({ enabled: nextEnabled, mode: cur.mode });
+    renderDrawer();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, quota_elasticity: { enabled: nextEnabled } }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.setElastic) {
     syncDraftFromDom();
     const cur = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
-    draftPrefs.quota_elasticity = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.setElastic });
+    const nextEl = normalizeQuotaElasticity({ enabled: cur.enabled, mode: button.dataset.setElastic });
+    draftPrefs.quota_elasticity = nextEl;
     renderDrawer();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, quota_elasticity: { mode: nextEl.mode } }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.dataset.setExhausted) {
     syncDraftFromDom();
-    draftPrefs.quota_exhausted_behavior = normalizeExhaustedBehavior(button.dataset.setExhausted);
+    const nextEx = normalizeExhaustedBehavior(button.dataset.setExhausted);
+    draftPrefs.quota_exhausted_behavior = nextEx;
     renderDrawer();
-    return;
-  }
-  if (button.dataset.setWrapup) {
-    syncDraftFromDom();
-    draftPrefs.handback_wrapup_owner = normalizeWrapupOwner(button.dataset.setWrapup);
-    renderDrawer();
-    return;
-  }
-  if (button.dataset.setMode) {
-    syncDraftFromDom();
-    draftPrefs.mode = button.dataset.setMode === "manual" ? "manual" : "auto";
-    renderDrawer();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs({ session_key: sk, quota_exhausted_behavior: nextEx }, { toastOnSuccess: t("intelInstantSaved") });
     return;
   }
   if (button.id === "sb-refresh-quota") {
@@ -5252,59 +5461,24 @@ root.addEventListener("click", async (event) => {
     syncDraftFromDom();
     const effectiveEnabled = prefsData.codex_enabled === true;
     const defaultProfile = normalizeDefaultProfile(draftPrefs.default_profile);
-    const executionBias = normalizeExecutionBias(draftPrefs.execution_bias);
+    const collaborationIntensity = normalizeCollaborationIntensity(draftPrefs.collaboration_intensity);
     const defaultAutonomy = normalizeAutonomyLevel(draftPrefs.default_autonomy);
     const quotaElasticity = normalizeQuotaElasticity(draftPrefs.quota_elasticity);
     const exhaustedBehavior = normalizeExhaustedBehavior(draftPrefs.quota_exhausted_behavior);
     const wrapupOwner = normalizeWrapupOwner(draftPrefs.handback_wrapup_owner);
     const wrapupReserve = normalizeWrapupReservePct(draftPrefs.codex_wrapup_reserve_percent);
-    if (draftPrefs.mode === "manual") {
-      const m = (document.getElementById("sb-manual-model") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
-      const e = (document.getElementById("sb-manual-effort") as HTMLSelectElement | null)?.value || "medium";
-      await savePrefs({
-        session_key: sessionKey,
-        codex_enabled: effectiveEnabled,
-        default_profile: defaultProfile,
-        execution_bias: executionBias,
-        default_autonomy: defaultAutonomy,
-        quota_elasticity: quotaElasticity,
-        quota_exhausted_behavior: exhaustedBehavior,
-        handback_wrapup_owner: wrapupOwner,
-        codex_wrapup_reserve_percent: wrapupReserve,
-        mode: "manual",
-        manual_model: m,
-        manual_reasoning_effort: e,
-      });
-    } else {
-      const primary = (document.getElementById("sb-auto-primary") as HTMLSelectElement | null)?.value || "gpt-6.2-sol";
-      const review = (document.getElementById("sb-auto-review") as HTMLSelectElement | null)?.value ?? "";
-      const plan = (document.getElementById("sb-stage-plan") as HTMLSelectElement | null)?.value || "medium";
-      const execute = (document.getElementById("sb-stage-execute") as HTMLSelectElement | null)?.value || "high";
-      const reviewEffort = (document.getElementById("sb-stage-review") as HTMLSelectElement | null)?.value || "medium";
-      const blockHigh = (document.getElementById("sb-block-high-cost") as HTMLInputElement | null)?.checked ?? true;
-      const note = (document.getElementById("sb-orch-note") as HTMLInputElement | null)?.value?.trim() || "";
-      await savePrefs({
-        session_key: sessionKey,
-        codex_enabled: effectiveEnabled,
-        default_profile: defaultProfile,
-        execution_bias: executionBias,
-        default_autonomy: defaultAutonomy,
-        quota_elasticity: quotaElasticity,
-        quota_exhausted_behavior: exhaustedBehavior,
-        handback_wrapup_owner: wrapupOwner,
-        codex_wrapup_reserve_percent: wrapupReserve,
-        mode: "auto",
-        auto_primary_model: primary,
-        auto_review_model: review,
-        auto_effort_by_stage: {
-          plan,
-          execute,
-          review: reviewEffort,
-        },
-        block_high_cost_models: blockHigh,
-        orchestration_note: note,
-      });
-    }
+    await savePrefs({
+      session_key: sessionKey,
+      codex_enabled: effectiveEnabled,
+      default_profile: defaultProfile,
+      collaboration_intensity: collaborationIntensity,
+      default_autonomy: defaultAutonomy,
+      quota_elasticity: quotaElasticity,
+      quota_exhausted_behavior: exhaustedBehavior,
+      handback_wrapup_owner: wrapupOwner,
+      codex_wrapup_reserve_percent: wrapupReserve,
+      mode: "auto",
+    });
     return;
   }
   if (button.id === "sb-copy-thread" && currentThreadId) {
@@ -5348,6 +5522,20 @@ root.addEventListener("click", async (event) => {
   if (button.dataset.dismissRecord) {
     dismissedRecordId = button.dataset.dismissRecord;
     saveSessionStorageKey("codex_mcp_dismissed_record_id", dismissedRecordId);
+    renderState(true);
+    return;
+  }
+  if (button.dataset.togglePlanExpand) {
+    const cid = button.dataset.togglePlanExpand;
+    if (expandedPlanCallIds.has(cid)) expandedPlanCallIds.delete(cid);
+    else expandedPlanCallIds.add(cid);
+    renderState(true);
+    return;
+  }
+  if (button.dataset.toggleStepsExpand) {
+    const cid = button.dataset.toggleStepsExpand;
+    if (expandedStepsCallIds.has(cid)) expandedStepsCallIds.delete(cid);
+    else expandedStepsCallIds.add(cid);
     renderState(true);
     return;
   }
@@ -5434,9 +5622,15 @@ lifecycleTimers.push(
   }, 15000),
 );
 
+window.addEventListener("blur", () => {
+  sbWindowFocused = false;
+  scheduleSidebarTelemetryPoll();
+}, { signal: lifecycleAbort.signal });
+
 window.addEventListener("focus", () => {
+  sbWindowFocused = true;
   if (!document.hidden) {
-    if ((hasAppliedDefaultView || prefsLoaded) && telemetryViewMode === "all" && !snapshot) {
+    if (hasAppliedDefaultView || prefsLoaded) {
       void fetchTelemetry(false);
     }
     if (shouldAutoRefreshQuota(quotaData)) {
@@ -5476,14 +5670,18 @@ lifecycleAbort.signal.addEventListener("abort", () => {
   }
 });
 
-async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: string): Promise<void> {
+async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: string): Promise<boolean> {
   const seq = ++prefsReqSeq;
+  const gen = bindingGeneration;
   try {
     const res = await app.callServerTool({
       name: MCP_TOOLS.APP_ADOPT_SESSION,
       arguments: { session_key: permanentKey, adopt_session_key: tempKey },
     });
-    if (seq !== prefsReqSeq) return;
+    if (seq !== prefsReqSeq || gen !== bindingGeneration) return false;
+    if (hostBoundSessionKey && !hostBoundSessionKey.startsWith("conv-") && hostBoundSessionKey !== permanentKey) {
+      return false;
+    }
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     if (data && !res?.isError) {
       if (activeDrawer) {
@@ -5506,10 +5704,11 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
             sessionKey: permanentKey,
             baseline: {
               codex_enabled: false,
+              execution_engine: "codex",
               default_profile: "auto",
-              execution_bias: "capability_native",
+              collaboration_intensity: "standard",
               default_autonomy: "checkpoint",
-              quota_elasticity_key: "on:balanced",
+              quota_elasticity_key: "off:balanced",
               orchestration_note: "",
             },
           }
@@ -5520,9 +5719,13 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
       renderDrawer();
       renderState(true);
       showToast(t("sbSessionAdoptedToast"));
+      return true;
     }
+    pendingTempAdoptionByKey.set(permanentKey, tempKey);
+    return false;
   } catch {
-    // Fall back to keeping local state visible until next save.
+    pendingTempAdoptionByKey.set(permanentKey, tempKey);
+    return false;
   }
 }
 
@@ -5544,7 +5747,7 @@ app.ontoolinput = (params) => {
       !args?.adopt_session_key &&
       currentSessionKey &&
       currentSessionKey.startsWith("conv-") &&
-      Boolean(prefsData.has_session_override)
+      Boolean(prefsData.has_session_override || inFlightSessionSave?.targetKey === currentSessionKey)
         ? currentSessionKey
         : null;
     const keyChanged = commitSessionKey(rawKey, "explicit", { isHostConfirmed: true });
@@ -5755,29 +5958,41 @@ app.ontoolresult = (result) => {
     snapshot = data;
   }
 
-  // Self-heal Bug 3: if an EXPLICIT permanent conversation key arrives with no override yet, while this sidebar
-  // holds a pending temporary `conv-*` override (e.g. codex_enabled=false), adopt it atomically instead
-  // of overwriting the UI with global defaults! Never adopt onto an auto-restored session.
+  // Self-heal adoption: if an EXPLICIT permanent conversation key arrives while this sidebar holds a
+  // pending temporary `conv-*` override created in this chat, merge it atomically onto the permanent key
+  // (even if the permanent key previously existed, e.g., with codex_enabled=false) so the user's explicit
+  // latest toggle always takes effect! Never adopt onto an auto-restored session or conflicting host chat.
   if (
     incomingBindingMode === "explicit" &&
     incomingKey &&
     !incomingKey.startsWith("conv-") &&
     !data.codex_activated &&
     incomingKey !== suppressTempReplayForKey &&
+    (!hostContextSessionKey || hostContextSessionKey === incomingKey) &&
     candidateTempKey &&
     candidateTempKey !== incomingKey &&
-    data.prefs &&
-    data.prefs.has_session_override === false &&
-    !inFlightSessionSave
+    data.prefs
   ) {
-    void adoptTempOverrideOntoPermanent(candidateTempKey, incomingKey);
-    renderState(true);
-    if (shouldRepollAll) {
-      void fetchTelemetry();
-    } else if (telemetryViewMode === "all" || currentSessionKey) {
-      scheduleSidebarTelemetryPoll();
+    if (inFlightSessionSave && inFlightSessionSave.targetKey === candidateTempKey) {
+      pendingTempAdoptTargetByTempKey.set(candidateTempKey, { permanentKey: incomingKey, gen: bindingGeneration });
+      renderState(true);
+      if (shouldRepollAll) {
+        void fetchTelemetry();
+      } else if (telemetryViewMode === "all" || currentSessionKey) {
+        scheduleSidebarTelemetryPoll();
+      }
+      return;
     }
-    return;
+    if (!inFlightSessionSave) {
+      void adoptTempOverrideOntoPermanent(candidateTempKey, incomingKey);
+      renderState(true);
+      if (shouldRepollAll) {
+        void fetchTelemetry();
+      } else if (telemetryViewMode === "all" || currentSessionKey) {
+        scheduleSidebarTelemetryPoll();
+      }
+      return;
+    }
   }
 
   if ("session_key" in data || data.prefs) {
@@ -5826,9 +6041,40 @@ app.ontoolresult = (result) => {
 function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
   const hostKey = extractHostConversationKey(ctx);
   if (!hostKey) return;
+  const prevTemp =
+    hostBoundSessionKey && hostBoundSessionKey.startsWith("conv-")
+      ? hostBoundSessionKey
+      : currentSessionKey && currentSessionKey.startsWith("conv-")
+        ? currentSessionKey
+        : null;
+  const prevTempHasWork = Boolean(
+    prevTemp &&
+      (prefsData.has_session_override || inFlightSessionSave?.targetKey === prevTemp),
+  );
   hostContextSessionKey = hostKey;
   if (!commitSessionKey(hostKey, "explicit", { isHostConfirmed: true })) return;
   bumpBindingGeneration(telemetryViewMode === "session");
+  if (prevTemp && prevTempHasWork && !hostKey.startsWith("conv-")) {
+    if (inFlightSessionSave?.targetKey === prevTemp) {
+      pendingTempAdoptTargetByTempKey.set(prevTemp, { permanentKey: hostKey, gen: bindingGeneration });
+      if (!deferFetch && (hasAppliedDefaultView || prefsLoaded)) {
+        void fetchTelemetry();
+        refreshQuotaDecisionsScoped(true);
+      }
+      renderState(true);
+      return;
+    }
+    if (!deferFetch) {
+      void adoptTempOverrideOntoPermanent(prevTemp, hostKey);
+      if (hasAppliedDefaultView || prefsLoaded) {
+        void fetchTelemetry();
+        refreshQuotaDecisionsScoped(true);
+      }
+      renderState(true);
+      return;
+    }
+    pendingTempAdoptionByKey.set(hostKey, prevTemp);
+  }
   if (deferFetch) return;
   void fetchPrefs(false);
   if (hasAppliedDefaultView || prefsLoaded) {
@@ -5855,6 +6101,9 @@ orb?.redraw();
 renderState(true);
 void agyCtrl.fetchOverview(true);
 void fetchPrefs().then(() => {
+  void fetchSidebarProfiles();
+  void fetchSidebarPiAgentStatus();
+  void fetchSidebarGlobalRules();
   if ((hasAppliedDefaultView || prefsLoaded) && !snapshot) {
     void fetchTelemetry(true);
   }

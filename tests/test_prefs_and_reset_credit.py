@@ -84,15 +84,17 @@ class TestPreferences(ClientTestCase):
             "global_quota_exhausted_behavior": "auto_handback",
             "prefs_scope": "global", "session_key": None,
             "has_session_override": False, "session_override_count": 0,
+            "session_override_keys": [], "has_policy_override": False,
         }
         self.assertEqual(self.client.get_prefs(), defaults)
         self.assertEqual(read_prefs(self.prefs_path), {
-            key: value for key, value in defaults.items() if key not in {"primary_model", "effective_mode"}
+            key: value for key, value in defaults.items()
+            if key not in {"primary_model", "effective_mode"}
         })
         self.assertFalse(self.prefs_path.exists())
 
         self.client.set_prefs({
-            "execution_bias": "codex_heavy",
+            "collaboration_intensity": "strict",
             "default_profile": "research_writing",
             "default_autonomy": "autopilot",
             "mode": "manual",
@@ -104,7 +106,7 @@ class TestPreferences(ClientTestCase):
             "auto_effort_by_stage": {"review": "ultra"},
             "reset_credit_policy": {"min_5h_remaining_percent": 100, "max_hours_to_weekly_reset": 0},
         })
-        self.assertEqual(updated["execution_bias"], "codex_heavy")
+        self.assertEqual(updated["collaboration_intensity"], "strict")
         self.assertEqual(updated["default_profile"], "research_writing")
         self.assertEqual(updated["default_autonomy"], "autopilot")
         self.assertEqual(updated["auto_effort_by_stage"], {"plan": "medium", "execute": "max", "review": "ultra"})
@@ -235,7 +237,7 @@ class TestPreferences(ClientTestCase):
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["schema_version"], 4)
         self.assertEqual(saved["project_overrides"], legacy_projects)
-        self.assertEqual(saved["session_overrides"]["legacy-session"]["mode"], "auto")
+        self.assertEqual(saved["session_overrides"]["legacy-session"], {"codex_enabled": False})
         self.assertNotIn("project_overrides", self.client.get_prefs("legacy-session"))
 
     def test_invalid_disk_schemas_fail_closed(self) -> None:
@@ -337,7 +339,41 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(list(lock_dir.iterdir()), [lock_dir / f"codex-mcp-prefs-{digest}.lock"])
         self.assertEqual(list(repo.rglob("*.lock")), [])
 
-    def test_session_follows_global_until_first_write_and_after_reset(self) -> None:
+    def test_dashboard_edits_thaw_full_snapshots_and_preserve_sparse_writes(self) -> None:
+        snapshot = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS}
+        self.assertEqual(len(snapshot), 18)
+        snapshot["auto_effort_by_stage"] = {**snapshot["auto_effort_by_stage"], "review": "max"}
+        snapshot["quota_elasticity"] = {"enabled": True, "mode": "balanced"}
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 4, "session_overrides": {"chat:legacy": snapshot},
+        }), encoding="utf-8")
+        self.client.set_prefs({"codex_enabled": False}, session_key="chat:legacy")
+        toggle = self.client.set_prefs({"codex_enabled": True}, session_key="chat:toggle")
+        self.assertEqual(toggle["session_override_keys"], ["codex_enabled"])
+        self.assertFalse(toggle["has_policy_override"])
+        self.client.set_prefs({"default_profile": "auto"}, session_key="chat:pinned")
+
+        self.client.set_prefs({
+            "codex_enabled": True, "default_profile": "research_writing",
+            "auto_effort_by_stage": {"plan": "high"}, "quota_elasticity": {"mode": "aggressive"},
+            "quota_exhausted_behavior": "ask_user",
+        })
+        for key in ("chat:toggle", "chat:legacy"):
+            prefs = self.client.get_prefs(key)
+            self.assertIs(prefs["codex_enabled"], key == "chat:toggle")
+            self.assertEqual(prefs["default_profile"], "research_writing")
+            self.assertEqual(prefs["quota_exhausted_behavior"], "ask_user")
+            self.assertEqual(prefs["auto_effort_by_stage"]["plan"], "high")
+            self.assertEqual(prefs["quota_elasticity"]["mode"], "aggressive")
+        self.assertEqual(self.client.get_prefs("chat:pinned")["default_profile"], "auto")
+        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["session_overrides"]["chat:toggle"], {"codex_enabled": True})
+        self.assertEqual(saved["session_overrides"]["chat:legacy"], {
+            "codex_enabled": False, "auto_effort_by_stage": {"review": "max"},
+            "quota_elasticity": {"enabled": True},
+        })
+
+    def test_session_follows_global_except_explicit_fields_until_reset(self) -> None:
         key, other = "chat:one", "chat:two"
         initial = self.client.get_prefs(f" {key} ")
         self.assertIs(initial["codex_enabled"], False)
@@ -348,7 +384,7 @@ class TestPreferences(ClientTestCase):
 
         global_updates = {
             "codex_enabled": False,
-            "execution_bias": "codex_heavy",
+            "collaboration_intensity": "strict",
             "auto_primary_model": "global-sol",
             "auto_review_model": "global-review",
             "auto_effort_by_stage": {"plan": "high", "execute": "max"},
@@ -366,7 +402,7 @@ class TestPreferences(ClientTestCase):
         self.client.set_prefs({"mode": "manual"}, session_key=other)
         patch = {
             "codex_enabled": True,
-            "execution_bias": "capability_native",
+            "collaboration_intensity": "standard",
             "auto_effort_by_stage": {"plan": "low"},
             "auto_review_model": "",
             "block_high_cost_models": False,
@@ -378,8 +414,10 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(effective["prefs_scope"], "session")
         self.assertEqual(effective["session_key"], key)
         self.assertTrue(effective["has_session_override"])
+        self.assertTrue(effective["has_policy_override"])
+        self.assertEqual(effective["session_override_keys"], sorted(patch))
         self.assertEqual(effective["session_override_count"], 2)
-        self.assertEqual(effective["execution_bias"], "capability_native")
+        self.assertEqual(effective["collaboration_intensity"], "standard")
         self.assertEqual(effective["auto_primary_model"], "global-sol")
         self.assertEqual(effective["auto_review_model"], "")
         self.assertFalse(effective["block_high_cost_models"])
@@ -389,8 +427,8 @@ class TestPreferences(ClientTestCase):
         self.assertTrue(effective["auto_check_update"])
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["session_overrides"], {
-            key: {field: effective[field] for field in SESSION_PREF_FIELDS},
-            other: {field: global_prefs[field] for field in SESSION_PREF_FIELDS} | {"mode": "manual"},
+            key: {**patch, "auto_effort_by_stage": {"plan": "low", "review": "xhigh"}},
+            other: {"mode": "manual"},
         })
 
         self.client.set_prefs({
@@ -400,13 +438,15 @@ class TestPreferences(ClientTestCase):
         changed_global = self.client.get_prefs("chat:new")
         self.assertIs(changed_global["codex_enabled"], False)
         self.assertEqual(changed_global["auto_primary_model"], "later-sol")
-        unchanged_session = self.client.get_prefs(key)
+        session = self.client.get_prefs(key)
+        expected = {**effective, "auto_primary_model": "later-sol",
+                    "auto_effort_by_stage": {"plan": "low", "execute": "high", "review": "xhigh"}}
         for field in SESSION_PREF_FIELDS:
-            self.assertEqual(unchanged_session[field], effective[field], field)
-        self.assertFalse(unchanged_session["auto_check_update"])
-        self.assertEqual(unchanged_session["reset_credit_policy"]["min_reset_credits_reserve"], 3)
+            self.assertEqual(session[field], expected[field], field)
+        self.assertFalse(session["auto_check_update"])
+        self.assertEqual(session["reset_credit_policy"]["min_reset_credits_reserve"], 3)
         self.client.set_prefs({"codex_enabled": True})
-        self.assertIs(self.client.get_prefs(other)["codex_enabled"], False)
+        self.assertIs(self.client.get_prefs(other)["codex_enabled"], True)
         self.client.set_prefs({"codex_enabled": False})
         reset = self.client.set_prefs({}, session_key=key, reset_session_override=True)
         self.assertEqual(reset, self.client.set_prefs({}, session_key=key, reset_session_override=True))
@@ -439,7 +479,99 @@ class TestPreferences(ClientTestCase):
                     self.client.set_prefs(updates, **controls)
                 self.assertEqual(self.prefs_path.read_bytes(), original)
 
-    def test_adopt_session_override_moves_temp_source_and_preserves_existing_target(self) -> None:
+    def test_adopt_toggle_wins_and_preserves_permanent_policy(self) -> None:
+        self.client.set_prefs({"codex_enabled": False, "orchestration_note": "KeepMe"}, session_key="chat:existing")
+        self.client.set_prefs({"codex_enabled": True}, session_key="conv-toggle")
+        result = self.client.adopt_session_override("conv-toggle", "chat:existing")
+        self.assertTrue(result["codex_enabled"])
+        self.assertEqual(result["orchestration_note"], "KeepMe")
+        self.assertFalse(self.client.get_prefs("conv-toggle")["has_session_override"])
+
+    def test_adopt_legacy_snapshot_merges_only_differences_and_toggle(self) -> None:
+        snapshot = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS}
+        snapshot["auto_effort_by_stage"] = {**snapshot["auto_effort_by_stage"], "review": "max"}
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 4,
+            "session_overrides": {
+                "conv-old": snapshot,
+                "chat:target": {"codex_enabled": True, "orchestration_note": "KeepMe",
+                                "auto_effort_by_stage": {"plan": "high"}},
+            },
+        }), encoding="utf-8")
+        result = adopt_session_override(self.prefs_path, source_key="conv-old", target_key="chat:target")
+        self.assertFalse(result["codex_enabled"])
+        self.assertEqual(result["orchestration_note"], "KeepMe")
+        self.assertEqual(result["auto_effort_by_stage"], {"plan": "high", "execute": "high", "review": "max"})
+
+    def test_legacy_16_field_snapshot_and_nested_profile_overrides_thaw_cleanly(self) -> None:
+        legacy_16 = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS if k != "profile_model_overrides"}
+        legacy_16["codex_enabled"] = True
+        nested_17 = {
+            **{k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS},
+            "codex_enabled": True,
+            "profile_model_overrides": {
+                "software_engineering": {"execute_codex_effort": "medium", "review_codex_effort": "max"},
+            },
+        }
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 4,
+            "profile_model_overrides": {"software_engineering": {"execute_codex_effort": "medium"}},
+            "session_overrides": {
+                "chat:legacy16": legacy_16,
+                "chat:nested17": nested_17,
+                "conv-legacy16": {**legacy_16, "codex_enabled": True},
+                "chat:perm": {"codex_enabled": False, "default_autonomy": "copilot"},
+            },
+        }), encoding="utf-8")
+
+        # Dashboard updates global autonomy + software_engineering execute effort -> both legacy snapshots thaw cleanly.
+        self.client.set_prefs({
+            "default_autonomy": "autopilot",
+            "profile_model_overrides": {"software_engineering": {"execute_codex_effort": "xhigh"}},
+        })
+        eff16 = self.client.get_prefs("chat:legacy16")
+        self.assertTrue(eff16["codex_enabled"])
+        self.assertEqual(eff16["default_autonomy"], "autopilot")
+        eff17 = self.client.get_prefs("chat:nested17")
+        self.assertEqual(eff17["profile_model_overrides"]["software_engineering"]["execute_codex_effort"], "xhigh")
+        self.assertEqual(eff17["profile_model_overrides"]["software_engineering"]["review_codex_effort"], "max")
+
+        # Adopting a 16-field legacy conv-* onto chat:perm merges codex_enabled=True without clobbering copilot!
+        adopted = adopt_session_override(self.prefs_path, source_key="conv-legacy16", target_key="chat:perm")
+        self.assertTrue(adopted["codex_enabled"])
+        self.assertEqual(adopted["default_autonomy"], "copilot")
+
+    def test_adopt_16_field_legacy_snapshot_to_fresh_target_thaws_and_enforces_32_profile_limit(self) -> None:
+        legacy_16 = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS if k != "profile_model_overrides"}
+        legacy_16["codex_enabled"] = True
+        self.prefs_path.write_text(json.dumps({
+            "schema_version": 4,
+            "session_overrides": {
+                "conv-fresh16": legacy_16,
+                "chat:full32": {
+                    "codex_enabled": True,
+                    "profile_model_overrides": {f"p_{i:02d}": {"execute_codex_effort": "high"} for i in range(32)},
+                },
+                "conv-extra1": {
+                    "profile_model_overrides": {"p_extra": {"execute_codex_effort": "max"}},
+                },
+            },
+        }), encoding="utf-8")
+
+        # Direct adoption onto brand-new permanent target (no prior global write) must thaw to toggle-only!
+        fresh = adopt_session_override(self.prefs_path, source_key="conv-fresh16", target_key="chat:brandnew")
+        self.assertTrue(fresh["codex_enabled"])
+        self.assertFalse(fresh["has_policy_override"])
+        self.assertEqual(fresh["session_override_keys"], ["codex_enabled"])
+
+        # Merging >32 distinct profile overrides must raise rather than silently dropping existing target profiles!
+        with self.assertRaisesRegex(ValueError, "at most 32"):
+            adopt_session_override(self.prefs_path, source_key="conv-extra1", target_key="chat:full32")
+        preserved = read_prefs(self.prefs_path, session_key="chat:full32")
+        self.assertEqual(len(preserved["profile_model_overrides"]), 32)
+        self.assertNotIn("p_extra", preserved["profile_model_overrides"])
+
+    def test_adopt_session_override_moves_temp_source_and_can_preserve_existing_target(self) -> None:
         source_new = "conv-new"
         target_new = "chat:fresh"
         source_prefs = write_prefs(self.prefs_path, {
@@ -462,7 +594,9 @@ class TestPreferences(ClientTestCase):
             self.prefs_path, {"orchestration_note": "KeepMe", "codex_enabled": True}, session_key=target_existing
         )
         write_prefs(self.prefs_path, {"orchestration_note": "Temp", "codex_enabled": False}, session_key=source_stale)
-        preserved = adopt_session_override(self.prefs_path, source_key=source_stale, target_key=target_existing)
+        preserved = adopt_session_override(
+            self.prefs_path, source_key=source_stale, target_key=target_existing, merge_into_existing=False,
+        )
         self.assertEqual(preserved["orchestration_note"], existing_prefs["orchestration_note"])
         self.assertIs(preserved["codex_enabled"], True)
         saved_after = json.loads(self.prefs_path.read_text(encoding="utf-8"))
@@ -556,7 +690,7 @@ class TestPreferences(ClientTestCase):
         with self.assertRaisesRegex(ValueError, "must be a directory"):
             normalize_project_key(str(file_path))
 
-    def test_concurrent_process_saves_keep_both_session_snapshots(self) -> None:
+    def test_concurrent_process_saves_keep_both_sparse_overrides(self) -> None:
         script = """
 from pathlib import Path
 import sys
@@ -588,8 +722,7 @@ prefs.write_prefs(Path(sys.argv[1]), {"orchestration_note": sys.argv[2]}, sessio
             list(pool.map(save, sessions))
         saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
         self.assertEqual(saved["session_overrides"], {
-            key: {field: DEFAULT_PREFS[field] for field in SESSION_PREF_FIELDS} | {"orchestration_note": key}
-            for key in sessions
+            key: {"orchestration_note": key} for key in sessions
         })
 
     def test_list_models_exposes_current_preferences(self) -> None:
@@ -803,8 +936,8 @@ class TestPreferenceResolution(ClientTestCase):
             self.assertEqual((payload["model"], payload["reasoning_effort"]), ("submit-sol", "xhigh"))
 
     def test_execution_in_same_workspace_uses_independent_session_preferences(self) -> None:
-        self.client.set_prefs({"auto_primary_model": "first-sol"}, session_key="chat:one")
-        self.client.set_prefs({"auto_primary_model": "second-sol"}, session_key="chat:two")
+        self.client.set_prefs({"auto_primary_model": "first-sol", "codex_enabled": True}, session_key="chat:one")
+        self.client.set_prefs({"auto_primary_model": "second-sol", "codex_enabled": True}, session_key="chat:two")
         self.client.set_prefs({"codex_enabled": False})
 
         for key, model in (("chat:one", "first-sol"), ("chat:two", "second-sol")):
@@ -821,9 +954,16 @@ class TestPreferenceResolution(ClientTestCase):
         self.assertEqual(self.client.ask(cwd=self.cwd, prompt="Check")["model"], "gpt-6.2-sol")
 
         ask = {"cwd": self.cwd, "prompt": "Check", "model": "primary-astra"}
-        with self.assertRaisesRegex(ValueError, "high-cost model"):
-            self.client.ask(**ask)
-        self.assertEqual(self.client.ask(**ask, allow_high_cost_model=True)["model"], "primary-astra")
+        # Astra is usable by default without needing allow_high_cost_model
+        self.assertEqual(self.client.ask(**ask)["model"], "primary-astra")
+
+        # Optional env-configured high-cost guard still enforces when explicitly enabled
+        self.client.set_prefs({"block_high_cost_models": True})
+        with mock.patch.dict(os.environ, {"CODEX_HIGH_COST_MODELS": "legacy-expensive"}):
+            exp_ask = {"cwd": self.cwd, "prompt": "Check", "model": "legacy-expensive"}
+            with self.assertRaisesRegex(ValueError, "high-cost model"):
+                self.client.ask(**exp_ask)
+            self.assertEqual(self.client.ask(**exp_ask, allow_high_cost_model=True)["model"], "legacy-expensive")
 
         self.client.set_prefs({"auto_primary_model": "primary-astra", "auto_review_model": "review-astra"})
         self.assertEqual(self.client.ask(**ask)["model"], "primary-astra")

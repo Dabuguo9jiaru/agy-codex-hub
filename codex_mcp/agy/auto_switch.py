@@ -876,6 +876,8 @@ class AutoSwitchController:
         return _finite(weekly.get("remainingPct")) is not None and _finite(five_hour.get("remainingPct")) is not None
 
     def _buffer_breached(self, view: dict[str, Any], now_ms: float) -> bool:
+        if self._config["lowQuotaThresholdPct"] <= 0:
+            return False
         active = self._active_account(view)
         if not self._active_quota_fresh_and_readable(active, now_ms):
             return False
@@ -919,6 +921,7 @@ class AutoSwitchController:
         active = self._active_account(view)
         if (
             not self._config["enabled"]
+            or self._config["lowQuotaThresholdPct"] <= 0
             or self._config.get("proactiveEarliestReset") is not True
             or self._is_active_manually_pinned(view)
             or not is_fresh_account(active, now_ms, self._max_candidate_age_ms)

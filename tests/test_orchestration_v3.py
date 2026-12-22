@@ -24,6 +24,8 @@ from codex_mcp.playbook import PlaybookStore
 from codex_mcp.prefs import DEFAULT_PREFS, read_prefs, write_prefs
 from codex_mcp.profiles import BUILTIN_PROFILE_IDS, ProfileStore, validate_profile
 from codex_mcp.routing import compute_elastic_effort, decide_route, get_routing_policy
+from codex_mcp.sidebar_state import get_last_sidebar_invocation, record_sidebar_invocation
+from codex_mcp.telemetry import TelemetryStore
 from codex_mcp.waves import WaveManager, plan_wave_layers
 import run_server
 
@@ -99,6 +101,13 @@ class TestL1DomainProfiles(unittest.TestCase):
 
 
 class TestL1PrefsV4AndRoutingV3(unittest.TestCase):
+    def test_sidebar_invocation_preserves_milliseconds_within_boot_second(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "sidebar.json"
+            with mock.patch("codex_mcp.sidebar_state.time.time", return_value=1_700_000_000.875):
+                record_sidebar_invocation(path, "chat:active")
+            self.assertEqual(get_last_sidebar_invocation(path)["started_at_ms"], 1_700_000_000_875)
+
     def test_v4_migration_from_v3_preserves_sessions_and_maps_strategy(self) -> None:
         with TemporaryDirectory() as tmp:
             path = Path(tmp) / "prefs.json"
@@ -115,14 +124,14 @@ class TestL1PrefsV4AndRoutingV3(unittest.TestCase):
                 encoding="utf-8",
             )
             global_p = read_prefs(path)
-            self.assertEqual(global_p["execution_bias"], "codex_heavy")
+            self.assertEqual(global_p["collaboration_intensity"], "strict")
             self.assertEqual(global_p["default_profile"], "auto")
             self.assertEqual(global_p["default_autonomy"], "checkpoint")
-            self.assertEqual(global_p["quota_elasticity"], {"enabled": True, "mode": "balanced"})
+            self.assertEqual(global_p["quota_elasticity"], {"enabled": False, "mode": "balanced"})
             self.assertNotIn("delegation_strategy", global_p)
 
-            self.assertEqual(read_prefs(path, session_key="chat:bal")["execution_bias"], "capability_native")
-            self.assertEqual(read_prefs(path, session_key="chat:cf")["execution_bias"], "codex_heavy")
+            self.assertEqual(read_prefs(path, session_key="chat:bal")["collaboration_intensity"], "standard")
+            self.assertEqual(read_prefs(path, session_key="chat:cf")["collaboration_intensity"], "strict")
 
             # Writing persists clean Schema v4 with zero legacy delegation_strategy
             write_prefs(path, {"default_autonomy": "autopilot"})
@@ -361,6 +370,36 @@ class TestL2ContextPackWavesAndSmartReview(unittest.TestCase):
 
 
 class TestL3DecisionCardsPlaybookAndMcpTools(unittest.TestCase):
+    def test_first_pass_rate_only_counts_scored_first_rounds(self) -> None:
+        with TemporaryDirectory() as tmp:
+            playbook = PlaybookStore(Path(tmp) / "playbook.json")
+            telemetry = TelemetryStore(Path(tmp) / "telemetry.jsonl")
+            profile = "software_engineering"
+            review = {"tool": "codex_review", "status": "completed", "profile_id": profile}
+            legacy = [{**review, "blocker_count": 1, "cross_model_verified": True}] * 21
+            scored = [
+                {**review, "review_verdict": "pass"},
+                {**review, "review_verdict": "pass", "review_round": None},
+                {**review, "review_verdict": "fail", "review_round": 1},
+                *[{**review, "review_verdict": "fail", "review_round": r} for r in (0, 2, "bad")],
+                {**review, "review_verdict": "unknown"},
+                {**review, "review_verdict": "fail", "status": "failed"},
+            ]
+            for records, count, rate in ((legacy, 0, None), (scored + legacy, 3, 0.667)):
+                hints = playbook.compute_closed_loop_hints(cwd=None, profile_id=profile, telemetry_records=records)
+                self.assertEqual(hints["round1_reviews"], count)
+                self.assertEqual(hints["first_pass_rate"], rate)
+                self.assertFalse(hints["elevate_review_effort"])
+                telemetry.path.write_text("\n".join(map(json.dumps, records)), encoding="utf-8")
+                stats = telemetry.get_snapshot()["stats"]
+                summary = stats["quality_summary"]
+                self.assertEqual(summary["total_reviews"], 21 if not count else 28)
+                self.assertEqual(summary["total_blockers"], 21)
+                self.assertEqual(summary["cross_model_reviews"], 21)
+                for bucket in (summary, stats["by_profile"][0]):
+                    self.assertEqual(bucket["round1_reviews"], count)
+                    self.assertEqual(bucket["first_pass_rate"], 66.7 if count else None)
+
     def test_decision_card_folds_consensus_and_sorts_irreversible_first(self) -> None:
         card = build_decision_card(
             goal="Upgrade scheduling kernel",
@@ -448,12 +487,14 @@ class TestL3DecisionCardsPlaybookAndMcpTools(unittest.TestCase):
                 self.assertEqual(sc["profile"]["id"], "software_engineering")
                 self.assertTrue(sc["playbook_hints"]["elevate_review_effort"])
                 self.assertTrue(sc["require_verifier_tests"])
-                self.assertEqual(sc["effort_budget"]["efforts"]["review"], "high")  # elevated from medium -> high!
+                self.assertEqual(sc["effort_budget"]["efforts"]["review"], "max")  # elevated from xhigh -> max!
+                self.assertEqual(sc["three_stage_plan"]["verify"]["codex_effort"], "max")
+                self.assertIn("reasoning_effort='max'", sc["next_steps"][-1])
 
-                # Test agy-codex-app-profiles + agy-codex-app-playbook + agy-codex-build-decision-card
+                # Test agy-codex-profiles + agy-codex-app-playbook + agy-codex-build-decision-card
                 prof_res = run_server.handle_message(client, {
                     "method": "tools/call",
-                    "params": {"name": "agy-codex-app-profiles", "arguments": {"action": "list"}},
+                    "params": {"name": "agy-codex-profiles", "arguments": {"action": "list"}},
                 })
                 self.assertEqual(prof_res["structuredContent"]["builtin_count"], 6)
 
@@ -502,6 +543,74 @@ class TestL3DecisionCardsPlaybookAndMcpTools(unittest.TestCase):
                 self.assertEqual(rev["review_mode"], "artifact_rubric")
                 self.assertEqual(rev["reviewer_role"], "peer_reviewer")
                 self.assertTrue(rev["cross_model_verified"])
+
+    def test_resolve_execution_options_applies_live_quota_elasticity(self) -> None:
+        with TemporaryDirectory() as tmp:
+            env = {
+                "CODEX_TELEMETRY_FILE": str(Path(tmp) / "telemetry.jsonl"),
+                "CODEX_QUOTA_DECISIONS_DB": str(Path(tmp) / "decisions.db"),
+            }
+            with mock.patch.dict(os.environ, env):
+                client = CodexAppServerClient()
+                self.addCleanup(client.shutdown)
+                prefs = {
+                    "mode": "auto",
+                    "primary_model": "gpt-6.2-sol",
+                    "auto_primary_model": "gpt-6.2-sol",
+                    "auto_review_model": "",
+                    "manual_reasoning_effort": "medium",
+                    "block_high_cost_models": True,
+                    "auto_effort_by_stage": {"plan": "xhigh", "execute": "high", "review": "high"},
+                    "quota_elasticity": {"enabled": True, "mode": "balanced"},
+                }
+                # Green zone -> keeps configured stage baselines intact
+                with mock.patch.object(
+                    client,
+                    "get_cached_rate_limits",
+                    return_value={"available": True, "primary": {"remaining_percent": 90}, "secondary": {"remaining_percent": 80}},
+                ):
+                    _, eff_plan = client._resolve_execution_options(None, None, stage="plan", prefs=prefs)
+                    _, eff_exec = client._resolve_execution_options(None, None, stage="execute", prefs=prefs)
+                self.assertEqual(eff_plan, "xhigh")
+                self.assertEqual(eff_exec, "high")
+
+                # Amber zone (balanced) -> trims plan & review by -1, keeps execute
+                with mock.patch.object(
+                    client,
+                    "get_cached_rate_limits",
+                    return_value={"available": True, "primary": {"remaining_percent": 35}, "secondary": {"remaining_percent": 60}},
+                ):
+                    _, eff_plan = client._resolve_execution_options(None, None, stage="plan", prefs=prefs)
+                    _, eff_exec = client._resolve_execution_options(None, None, stage="execute", prefs=prefs)
+                    _, eff_rev = client._resolve_execution_options(None, None, stage="review", prefs=prefs)
+                    # Explicit override still wins
+                    _, eff_explicit = client._resolve_execution_options(None, "xhigh", stage="plan", prefs=prefs)
+                self.assertEqual(eff_plan, "high")
+                self.assertEqual(eff_exec, "high")
+                self.assertEqual(eff_rev, "medium")
+                self.assertEqual(eff_explicit, "xhigh")
+
+                # Red zone (conservative) -> trims by -2
+                prefs_cons = {**prefs, "quota_elasticity": {"enabled": True, "mode": "conservative"}}
+                with mock.patch.object(
+                    client,
+                    "get_cached_rate_limits",
+                    return_value={"available": True, "primary": {"remaining_percent": 10}, "secondary": {"remaining_percent": 20}},
+                ):
+                    _, eff_plan = client._resolve_execution_options(None, None, stage="plan", prefs=prefs_cons)
+                    _, eff_exec = client._resolve_execution_options(None, None, stage="execute", prefs=prefs_cons)
+                self.assertEqual(eff_plan, "medium")
+                self.assertEqual(eff_exec, "low")
+
+                # Disabled elasticity -> keeps exact baseline even in red zone
+                prefs_off = {**prefs, "quota_elasticity": {"enabled": False, "mode": "conservative"}}
+                with mock.patch.object(
+                    client,
+                    "get_cached_rate_limits",
+                    return_value={"available": True, "primary": {"remaining_percent": 10}, "secondary": {"remaining_percent": 10}},
+                ):
+                    _, eff_plan = client._resolve_execution_options(None, None, stage="plan", prefs=prefs_off)
+                self.assertEqual(eff_plan, "xhigh")
 
 
 if __name__ == "__main__":

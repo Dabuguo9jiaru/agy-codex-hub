@@ -33,7 +33,7 @@ _MAX_PREVIEW_CHARS = 240
 _SAFE_RESUME_ARG_KEYS = frozenset({
     "cwd", "prompt", "acceptance_criteria", "thread_id",
     "allowed_paths", "forbidden_paths", "sandbox", "execution_track",
-    "session_key", "model", "reasoning_effort", "review_round",
+    "session_key", "model", "reasoning_effort", "execution_engine", "review_round",
     "allow_high_cost_model", "timeout_sec", "output_dir", "variants", "purpose",
     "paths", "base_ref", "blind_plan", "user_request", "context_paths", "constraints",
 })

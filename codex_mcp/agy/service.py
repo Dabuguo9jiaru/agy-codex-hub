@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 import math
 from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -23,8 +24,15 @@ from .auto_switch import (
 )
 from .credentials import normalize_email
 from .host_api import connect_local_host, probe_language_server
-from .launcher import relaunch_desktop_host, resolve_desktop_executable, resolve_desktop_host_pid
+from .launcher import (
+    capture_supervised_language_servers,
+    relaunch_desktop_host,
+    reload_desktop_service,
+    resolve_desktop_executable,
+    resolve_desktop_host_pid,
+)
 from .oauth_login import AgyOAuthLoginManager
+from .warmup import AgyWarmupManager
 
 _CONFIRMATION_TTL_MS = 120_000
 _MAX_EPOCH_MS = 8_640_000_000_000_000
@@ -218,14 +226,20 @@ def _project_active(detected: dict[str, Any], state: dict[str, Any]) -> dict[str
 def _project_switch_state(state: dict[str, Any]) -> dict[str, Any]:
     last = (state.get("switchStatus") or {}).get("lastResult")
     target = normalize_email(state.get("pendingRestartTargetEmail")) or normalize_email(last.get("toEmail") if isinstance(last, dict) else "")
+    mode_extra: dict[str, Any] = {}
+    if isinstance(last, dict):
+        if last.get("switchMode") in {"service_reload", "full_restart"}:
+            mode_extra["switchMode"] = last["switchMode"]
+        if "fallbackReason" in last:
+            mode_extra["fallbackReason"] = last.get("fallbackReason")
     if state.get("pendingRestartTargetEmail") or (isinstance(last, dict) and last.get("restartPending")):
-        return {"status": "restart_pending", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None}
+        return {"status": "restart_pending", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None, **mode_extra}
     if isinstance(last, dict) and last.get("ok") is True and last.get("verifiedEffective") is True:
-        return {"status": "verified", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None}
+        return {"status": "verified", "targetEmail": target or None, "rollback": "not_needed", "messageCode": None, **mode_extra}
     if isinstance(last, dict) and last.get("ok") is False:
         rb = "reported_restored" if last.get("rolledBack") is True else ("unconfirmed" if last.get("rolledBack") is False else "not_needed")
         code = last.get("reason") or "switch_failed"
-        return {"status": "failed", "targetEmail": target or None, "rollback": rb, "messageCode": code}
+        return {"status": "failed", "targetEmail": target or None, "rollback": rb, "messageCode": code, **mode_extra}
     return {"status": "idle", "targetEmail": None, "rollback": "not_needed", "messageCode": None}
 
 
@@ -348,9 +362,12 @@ class AgyService:
         resolve_executable_fn: Callable[[], str] | None = None,
         get_host_pid_fn: Callable[[str | None], int | None] | None = None,
         relaunch_fn: Callable[..., dict[str, Any]] | None = None,
+        capture_services_fn: Callable[..., dict[str, Any] | None] | None = None,
+        reload_service_fn: Callable[..., dict[str, Any]] | None = None,
         now_ms_fn: Callable[[], int] | None = None,
         max_candidate_age_ms: float = 300_000,
         oauth_login_manager: AgyOAuthLoginManager | None = None,
+        warmup_manager: AgyWarmupManager | None = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
         self._is_codex_busy = is_codex_busy
@@ -360,6 +377,8 @@ class AgyService:
         self._resolve_executable = resolve_executable_fn or resolve_desktop_executable
         self._get_host_pid = get_host_pid_fn or resolve_desktop_host_pid
         self._relaunch = relaunch_fn or relaunch_desktop_host
+        self._capture_services = capture_services_fn or capture_supervised_language_servers
+        self._reload_service = reload_service_fn or reload_desktop_service
         self._now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
         self._max_candidate_age_ms = max_candidate_age_ms
 
@@ -391,12 +410,18 @@ class AgyService:
             now_ms_fn=self._now_ms,
             max_candidate_age_ms=self._max_candidate_age_ms,
         )
+        self.warmup = warmup_manager or AgyWarmupManager(
+            data_dir=self.data_dir,
+            connect_host_fn=self._connect_host,
+        )
 
     def start_background(self) -> None:
         self.auto_switch.start()
+        self.warmup.start_scheduler()
 
     def close(self) -> None:
         self.oauth_login_manager.close()
+        self.warmup.stop_scheduler()
         self.auto_switch.close()
         with self._op_lock:
             for release_id in list(self._staged_restarts):
@@ -523,6 +548,26 @@ class AgyService:
 
         host_pid = self._get_host_pid(executable)
         release_id = str(uuid4())
+        tx_id = uuid4().hex[:12]
+
+        desired_mode = "full_restart"
+        fallback_reason: str | None = None
+        host_snapshot: dict[str, Any] | None = None
+        if not self.manager.get_seamless_reload_enabled():
+            fallback_reason = "disabled"
+        elif sys.platform != "win32" and self._reload_service is reload_desktop_service:
+            fallback_reason = "unsupported_platform"
+        elif self.manager.is_seamless_reload_in_cooldown():
+            fallback_reason = "cooldown"
+        else:
+            host_snapshot = self._capture_services(host_pid=host_pid, known_executable=executable)
+            if isinstance(host_snapshot, dict) and host_snapshot.get("services"):
+                desired_mode = "service_reload"
+                snap_host_pid = host_snapshot.get("hostPid")
+                if isinstance(snap_host_pid, int) and snap_host_pid > 0:
+                    host_pid = snap_host_pid
+            else:
+                fallback_reason = "no_supervised_service" if host_pid else "host_pid_unavailable"
 
         def _pre_check_wrapper(phase: str) -> dict[str, Any] | None:
             if pre_commit_check is None:
@@ -539,9 +584,13 @@ class AgyService:
             staged_called = True
             self._staged_restarts[release_id] = {
                 "execPath": executable,
-                "delayMs": 0 if trigger == "auto" else 600,
+                "delayMs": 0 if trigger == "auto" else (450 if desired_mode == "service_reload" else 600),
                 "targetEmail": target_email,
                 "trigger": trigger,
+                "switchMode": desired_mode,
+                "fallbackReason": fallback_reason,
+                "txId": tx_id,
+                "hostSnapshot": host_snapshot,
             }
             return {"ok": True}
 
@@ -553,6 +602,10 @@ class AgyService:
             pre_commit_check=_pre_check_wrapper,
             restart_client=_stage_restart,
             host_pid=host_pid,
+            switch_mode=desired_mode,
+            fallback_reason=fallback_reason,
+            service_pids=[int(s["pid"]) for s in (host_snapshot.get("services") or ())] if host_snapshot else None,
+            tx_id=tx_id,
         )
 
         if switch_res.get("requiresConfirm"):
@@ -569,9 +622,13 @@ class AgyService:
             ), None
 
         if switch_res.get("ok") and switch_res.get("restartPending") and staged_called:
+            effective_mode = switch_res.get("switchMode") or desired_mode
+            effective_fallback = switch_res.get("fallbackReason", fallback_reason)
             prev_pin = self.auto_switch.current_manual_pin()
             expected_pin = normalize_email(target_email) if (on_commit is None and trigger == "manual") else None
             if release_id in self._staged_restarts:
+                self._staged_restarts[release_id]["switchMode"] = effective_mode
+                self._staged_restarts[release_id]["fallbackReason"] = effective_fallback
                 self._staged_restarts[release_id]["fromEmail"] = switch_res.get("fromEmail") or active_email or ""
                 self._staged_restarts[release_id]["preSnapshot"] = switch_res.get("preSnapshot")
                 self._staged_restarts[release_id]["prevManualPinnedEmail"] = prev_pin
@@ -585,6 +642,8 @@ class AgyService:
                 None,
                 targetEmail=target_email,
                 handoffUrl=_handoff_url(target_email),
+                switchMode=effective_mode,
+                fallbackReason=effective_fallback,
             ), release_id
 
         self._staged_restarts.pop(release_id, None)
@@ -633,7 +692,7 @@ class AgyService:
             staged.get("trigger") or "manual", reason, rolled_back,
         )
 
-    def finish_restart(self, release_id: str, *, go: bool) -> bool:
+    def finish_restart(self, release_id: str, *, go: bool = True) -> bool:
         # Only the caller consuming this release may launch or compensate it.
         with self._op_lock:
             staged = self._staged_restarts.pop(release_id, None)
@@ -643,6 +702,23 @@ class AgyService:
                 self._compensate_restart(staged, "switch_aborted")
                 return True
             try:
+                if staged.get("switchMode") == "service_reload" and isinstance(staged.get("hostSnapshot"), dict):
+                    reload_res = self._reload_service(
+                        state_dir=self.data_dir,
+                        host_snapshot=staged["hostSnapshot"],
+                        tx_id=str(staged.get("txId") or release_id),
+                        exec_path=staged["execPath"],
+                        delay_ms=staged["delayMs"],
+                    )
+                    if reload_res.get("ok"):
+                        self.manager.record_seamless_reload_attempt()
+                        return True
+                    if reload_res.get("fallbackToFullRestart"):
+                        fb_reason = reload_res.get("reason") or "breakaway_unavailable"
+                        self.manager.update_pending_switch_mode("full_restart", fb_reason)
+                    else:
+                        self._compensate_restart(staged, reload_res.get("reason") or "worker_stage_failed")
+                        return False
                 res = self._relaunch(
                     state_dir=self.data_dir,
                     exec_path=staged["execPath"],
@@ -714,10 +790,12 @@ class AgyService:
                 "viewerError": None,
                 "viewerVersion": None,
                 "directBackupQueryEnabled": direct_enabled,
+                "seamlessReloadEnabled": state.get("seamlessReloadEnabled") is not False,
                 "active": active,
                 "accounts": accounts,
                 "switchState": _project_switch_state(state),
                 "offloadAdvice": offload,
+                "warmup": self.warmup.get_status(),
             }
             if include_auto_switch:
                 payload["autoSwitch"] = auto_state
@@ -781,9 +859,18 @@ class AgyService:
     def set_auto_switch(self, args: dict[str, Any]) -> dict[str, Any]:
         with self._op_lock:
             direct_saved: bool | None = None
+            seamless_saved: bool | None = None
+            settings_patch: dict[str, Any] = {}
             if isinstance(args.get("directBackupQueryEnabled"), bool):
-                res = self.manager.save_settings({"directBackupQueryEnabled": args["directBackupQueryEnabled"]})
-                direct_saved = res.get("directBackupQueryEnabled") is True
+                settings_patch["directBackupQueryEnabled"] = args["directBackupQueryEnabled"]
+            if isinstance(args.get("seamlessReloadEnabled"), bool):
+                settings_patch["seamlessReloadEnabled"] = args["seamlessReloadEnabled"]
+            if settings_patch:
+                res = self.manager.save_settings(settings_patch)
+                if "directBackupQueryEnabled" in settings_patch:
+                    direct_saved = res.get("directBackupQueryEnabled") is True
+                if "seamlessReloadEnabled" in settings_patch:
+                    seamless_saved = res.get("seamlessReloadEnabled") is not False
             if args.get("dismissSwitchNotice") is True:
                 self.manager.dismiss_switch_notice()
             patch: dict[str, Any] = {}
@@ -797,6 +884,8 @@ class AgyService:
             out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
             if direct_saved is not None:
                 out["directBackupQueryEnabled"] = direct_saved
+            if seamless_saved is not None:
+                out["seamlessReloadEnabled"] = seamless_saved
             return out
 
     def remove_account(self, *, account_id: str) -> dict[str, Any]:
@@ -826,6 +915,28 @@ class AgyService:
             return self.oauth_login_manager.status()
         raise ValueError(f"Unknown AGY oauth_login action: {action}")
 
+    def warmup_action(self, args: dict[str, Any]) -> dict[str, Any]:
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            return {"schemaVersion": 1, "ok": True, "warmup": self.warmup.get_status(refresh_external=True)}
+        if action == "configure":
+            cur = self.warmup.get_status().get("config") or {}
+            patch = {
+                "enabled": args["enabled"] if "enabled" in args else bool(cur.get("enabled")),
+                "times": args["times"] if "times" in args else list(cur.get("times") or ["08:00"]),
+            }
+            status = self.warmup.configure(patch)
+            return {"schemaVersion": 1, "ok": True, "warmup": status}
+        if action == "run_now":
+            run_res = self.warmup.run_warmup(slot=args.get("slot"), manual=True)
+            return {
+                "schemaVersion": 1,
+                "ok": bool(run_res.get("ok")),
+                "warmup": self.warmup.get_status(refresh_external=True),
+                "run": run_res.get("run"),
+            }
+        raise ValueError(f"Unknown AGY warmup action: {action}")
+
     def call(self, method: str, args: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         if method == "get_overview":
             return self.get_overview(include_auto_switch=args.get("includeAutoSwitch") is True), None
@@ -842,4 +953,6 @@ class AgyService:
             return self.remove_account(account_id=str(args.get("accountId") or "")), None
         if method == "oauth_login":
             return self.oauth_login(action=str(args.get("action") or "status")), None
+        if method == "warmup":
+            return self.warmup_action(args), None
         raise ValueError(f"Unknown AGY method: {method}")

@@ -14,6 +14,7 @@ from typing import Any
 
 from codex_mcp.prefs import REASONING_EFFORTS, normalize_project_key
 from codex_mcp.profiles import PROFILE_ID_PATTERN
+from codex_mcp.telemetry import is_first_review_round
 
 
 _MAX_PLAYBOOKS = 256
@@ -172,12 +173,13 @@ class PlaybookStore:
             rec for rec in telemetry_records
             if rec.get("tool") == "codex_review"
             and rec.get("status") == "completed"
+            and rec.get("review_verdict") in ("pass", "fail")
             and (rec.get("profile_id") or "software_engineering") == profile_id
         ]
         scoped_reviews = [rec for rec in profile_reviews if _matches_project(str(rec.get("cwd") or ""))]
         sample = (scoped_reviews if len(scoped_reviews) >= 2 else profile_reviews)[-20:]
 
-        round1 = [r for r in sample if int(r.get("review_round") or 1) == 1]
+        round1 = [r for r in sample if is_first_review_round(r.get("review_round"))]
         round1_passes = sum(1 for r in round1 if r.get("review_verdict") == "pass")
         first_pass_rate = round(round1_passes / len(round1), 3) if round1 else None
         total_blockers = sum(int(r.get("blocker_count") or 0) for r in sample)

@@ -28,6 +28,7 @@ SESSION_TOOLS = (
     "agy-codex-open-status",
     "agy-codex-resolve-quota-decision",
     "agy-codex-build-decision-card",
+    "agy-codex-profiles",
 )
 REJECTING_TOOLS = (
     "codex-task-status",
@@ -590,6 +591,118 @@ print(sorted(set(sys.modules) & {"codex_mcp.client", "codex_mcp.discovery", "cod
 
         # Minimal payload without transcriptPath still rejects explicit blank lastUserInput.
         self.assertIsNone(extract({"conversationId": "chat:x", "invocationNum": 0, "lastUserInput": "   "}))
+
+    def test_scheduled_automation_filtered_and_last_view_detects_active_tab(self):
+        import sqlite3
+        from codex_mcp import agy_sessions
+
+        cron_id = "a24e1276-0094-4658-b406-0e5fa798985f"
+        chat_a = "cf7cf63a-b516-4c60-a7aa-a53469db578a"
+        chat_b = "3fcb64aa-1829-4c2c-b0bf-a3554fce58ea"
+        archived_id = "ddeec8b2-615b-429e-9f52-0aa7ed93628f"
+
+        with tempfile.TemporaryDirectory() as app_tmp:
+            app_root = Path(app_tmp)
+            ann_dir = app_root / "annotations"
+            ann_dir.mkdir(parents=True)
+            db_path = app_root / "conversation_summaries.db"
+            conn = sqlite3.connect(db_path)
+            try:
+                conn.execute("CREATE TABLE conversation_summaries (conversation_id TEXT, title TEXT, raw_summary BLOB)")
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                    (cron_id, "发送每日鼓励与回复", b"\x00daily-morning-greeting CRON_TZ=Asia/Shanghai 0 8 * * * agentapi new-conversation"),
+                )
+                conn.execute(
+                    "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+                    (chat_b, "Model Scheduling", b"\x00normal interactive conversation"),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            # Cron annotation has NO last_user_view_time; chat_a and chat_b share the same
+            # second/nanos timestamp, with chat_b written later (higher mtime_ns).
+            (ann_dir / f"{cron_id}.pbtxt").write_text('title:"发送每日鼓励与回复"', encoding="utf-8")
+            p_a = ann_dir / f"{chat_a}.pbtxt"
+            p_b = ann_dir / f"{chat_b}.pbtxt"
+            p_arch = ann_dir / f"{archived_id}.pbtxt"
+            p_a.write_text('title:"Chat A" last_user_view_time:{seconds:1797904450 nanos:218000000}', encoding="utf-8")
+            p_b.write_text('title:"Chat B" last_user_view_time:{seconds:1797904450 nanos:218000000}', encoding="utf-8")
+            p_arch.write_text('title:"Old" archived:true last_user_view_time:{seconds:1797909999 nanos:0}', encoding="utf-8")
+            os.utime(p_a, ns=(1797904450_221_000_000, 1797904450_221_000_000))
+            os.utime(p_b, ns=(1797904450_227_000_000, 1797904450_227_000_000))
+            os.utime(p_arch, ns=(1797909999_000_000_000, 1797909999_000_000_000))
+
+            t_cron = self._write_transcript("cron_turn0.jsonl", [
+                {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT"},
+            ])
+            with mock.patch.dict(os.environ, {"AGY_APP_DATA_DIR": str(app_root)}):
+                # 1. Background cron automation is detected & rejected by PreInvocation hook
+                self.assertTrue(agy_sessions.is_scheduled_automation_conversation(cron_id))
+                self.assertFalse(agy_sessions.is_scheduled_automation_conversation(chat_b))
+                self.assertIsNone(
+                    sidebar_state.extract_user_invocation_session_key({
+                        "conversationId": cron_id,
+                        "invocationNum": 0,
+                        "initialNumSteps": 1,
+                        "transcriptPath": str(t_cron),
+                        "lastUserInput": "向用户发送每日鼓励",
+                    }, flush_retry_delays=()),
+                )
+
+                # 2. Normal foreground conversation passes hook extraction
+                self.assertEqual(
+                    sidebar_state.extract_user_invocation_session_key({
+                        "conversationId": chat_b,
+                        "invocationNum": 0,
+                        "initialNumSteps": 1,
+                        "transcriptPath": str(t_cron),
+                        "lastUserInput": "hello",
+                    }, flush_retry_delays=()),
+                    chat_b,
+                )
+
+                # 3. detect_latest_viewed_conversation ignores archived & picks chat_b via mtime_ns tiebreak
+                latest = agy_sessions.detect_latest_viewed_conversation()
+                self.assertIsNotNone(latest)
+                self.assertEqual(latest["session_key"], chat_b)
+                self.assertEqual(latest["viewed_at_ms"], 1797904450218)
+                self.assertEqual(latest["mtime_us"], 1797904450227000)
+
+                # 4. Switching back to chat_a updates latest immediately (cache invalidates on mtime change)
+                p_a.write_text('title:"Chat A" last_user_view_time:{seconds:1797904500 nanos:500000000}', encoding="utf-8")
+                os.utime(p_a, ns=(1797904500_505_000_000, 1797904500_505_000_000))
+                after_switch = agy_sessions.detect_latest_viewed_conversation()
+                self.assertEqual(after_switch["session_key"], chat_a)
+                self.assertEqual(after_switch["viewed_at_ms"], 1797904500500)
+
+                # 5. Once user explicitly opens cron_id in UI, it gets last_user_view_time and is no longer blocked
+                (ann_dir / f"{cron_id}.pbtxt").write_text(
+                    'title:"发送每日鼓励与回复" last_user_view_time:{seconds:1797904600 nanos:0}', encoding="utf-8",
+                )
+                self.assertFalse(agy_sessions.is_scheduled_automation_conversation(cron_id))
+
+                # 6. >12 newer background/archived annotations must NOT evict the real foreground viewed session
+                for idx in range(15):
+                    bg_id = f"11111111-2222-3333-4444-{idx:012d}"
+                    bg_p = ann_dir / f"{bg_id}.pbtxt"
+                    bg_p.write_text('title:"archived:true fake" archived:true last_user_view_time:{seconds:1797999999 nanos:0}', encoding="utf-8")
+                    os.utime(bg_p, ns=(1797999999_000_000_000 + idx, 1797999999_000_000_000 + idx))
+                still_latest = agy_sessions.detect_latest_viewed_conversation()
+                self.assertIsNotNone(still_latest)
+                self.assertEqual(still_latest["session_key"], cron_id)
+
+                # 7. Quoted title mentioning archived:true must NOT falsely mark conversation archived
+                quoted_id = "22222222-3333-4444-5555-666666666666"
+                qp = ann_dir / f"{quoted_id}.pbtxt"
+                qp.write_text('title:"Fix archived:true bug" last_user_view_time:{seconds:1797904700 nanos:0}', encoding="utf-8")
+                self.assertEqual(agy_sessions.detect_latest_viewed_conversation()["session_key"], quoted_id)
+
+                # 8. PermissionError on conversation_summaries.db stat must fail open (return False)
+                other_id = "33333333-4444-5555-6666-777777777777"
+                with mock.patch.object(agy_sessions, "_stat", side_effect=PermissionError("denied")):
+                    self.assertFalse(agy_sessions.is_scheduled_automation_conversation(other_id))
 
 
 class SessionHookTemplateTests(unittest.TestCase):

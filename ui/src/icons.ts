@@ -3,9 +3,29 @@
  */
 
 export const ICONS = {
-  codexMark: `<svg class="brand-logo" viewBox="0 0 24 24" fill="none" aria-hidden="true">
-    <rect x="2.5" y="2.5" width="19" height="19" rx="6" fill="currentColor" fill-opacity="0.1" stroke="currentColor" stroke-opacity="0.32" stroke-width="1.35"/>
-    <path d="M8.5 9.2 11.8 12l-3.3 2.8M12.8 14.8h3.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+  codexMark: `<svg class="brand-logo" viewBox="0 0 128 128" fill="none" aria-hidden="true">
+    <defs>
+      <linearGradient id="ach-bg" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#2563EB" stop-opacity="0.16"/>
+        <stop offset="100%" stop-color="#7C3AED" stop-opacity="0.18"/>
+      </linearGradient>
+      <linearGradient id="ach-border" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#2563EB"/>
+        <stop offset="100%" stop-color="#7C3AED"/>
+      </linearGradient>
+      <linearGradient id="ach-spark" x1="32" y1="45" x2="64" y2="83" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#3B82F6"/>
+        <stop offset="100%" stop-color="#2563EB"/>
+      </linearGradient>
+      <linearGradient id="ach-code" x1="72" y1="46" x2="94" y2="82" gradientUnits="userSpaceOnUse">
+        <stop offset="0%" stop-color="#8B5CF6"/>
+        <stop offset="100%" stop-color="#6D28D9"/>
+      </linearGradient>
+    </defs>
+    <rect x="14" y="14" width="100" height="100" rx="26" fill="url(#ach-bg)" stroke="url(#ach-border)" stroke-width="6"/>
+    <path d="M48 44C50.2 55.2 54.4 59.8 64.5 64C54.4 68.2 50.2 72.8 48 84C45.8 72.8 41.6 68.2 31.5 64C41.6 59.8 45.8 55.2 48 44Z" fill="url(#ach-spark)"/>
+    <path d="M73 47L91 64L73 81" stroke="url(#ach-code)" stroke-width="9.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="96" cy="34" r="9.5" fill="#10B981" stroke="#FFFFFF" stroke-width="3.2"/>
   </svg>`,
   shield: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
     <path d="M8 1.6 13 3.7v3.8c0 3.2-2.1 5.6-5 6.9-2.9-1.3-5-3.7-5-6.9V3.7L8 1.6Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
@@ -100,20 +120,74 @@ export const ICONS = {
     <path d="M2.5 3.6A1.8 1.8 0 0 1 4.3 1.8h7.4a1.8 1.8 0 0 1 1.8 1.8v5.2a1.8 1.8 0 0 1-1.8 1.8H7.2L4.1 13.4v-2.8H4.3a1.8 1.8 0 0 1-1.8-1.8V3.6Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
     <path d="M8.5 3.8 6.4 6.6h1.7l-.5 2.2 2.2-2.9H8.1l.4-2.1Z" fill="currentColor"/>
   </svg>`,
+  list: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M6 4h7.5M6 8h7.5M6 12h7.5" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/>
+    <circle cx="3" cy="4" r="1" fill="currentColor"/>
+    <circle cx="3" cy="8" r="1" fill="currentColor"/>
+    <circle cx="3" cy="12" r="1" fill="currentColor"/>
+  </svg>`,
+  edit: `<svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M11.3 2.4a1.6 1.6 0 0 1 2.3 2.3l-7.2 7.2-3 .7.7-3 7.2-7.2Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+  </svg>`,
+  plug: `<svg class="icon-sm" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M6 2.2v3.2M10 2.2v3.2M4.4 5.4h7.2v2.4a3.6 3.6 0 0 1-7.2 0V5.4ZM8 11.4v2.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`,
+  xCircle: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.45"/>
+    <path d="m5.8 5.8 4.4 4.4m0-4.4-4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+  </svg>`,
 } as const;
 
-export function stepKindIcon(kind?: string): string {
+export function stepKindIcon(kind?: string, action?: string): string {
+  switch (action) {
+    case "read_file":
+    case "list_files":
+    case "view_image":
+      return ICONS.file;
+    case "search_code":
+    case "web_search":
+      return ICONS.search;
+    case "edit_file":
+    case "create_file":
+    case "delete_file":
+      return ICONS.edit;
+    case "run_tests":
+    case "run_build":
+    case "git_op":
+    case "run_command":
+      return ICONS.terminal;
+    case "mcp_tool":
+    case "dynamic_tool":
+    case "subagent":
+      return ICONS.plug;
+    case "plan":
+      return ICONS.list;
+    case "commentary":
+    case "final_answer":
+      return ICONS.message;
+    case "reasoning":
+    case "review_mode":
+    case "compact":
+      return ICONS.spark;
+    default:
+      break;
+  }
   switch (kind) {
     case "fileChange":
-      return ICONS.file;
+      return ICONS.edit;
     case "commandExecution":
       return ICONS.terminal;
     case "webSearch":
       return ICONS.search;
+    case "mcpToolCall":
+    case "dynamicToolCall":
+    case "collabAgentToolCall":
+      return ICONS.plug;
     case "agentMessage":
       return ICONS.message;
-    case "reasoning":
     case "plan":
+      return ICONS.list;
+    case "reasoning":
     default:
       return ICONS.spark;
   }

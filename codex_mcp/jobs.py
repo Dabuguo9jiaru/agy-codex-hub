@@ -10,6 +10,8 @@ import time
 from typing import Any
 import uuid
 
+from codex_mcp.progress import PROGRESS_FIELDS, copy_progress, initial_progress, sanitize
+
 
 def execution_stage(tool: str) -> str:
     return {
@@ -27,13 +29,14 @@ class ExecutionJob(dict):
             claimed=False, turn_started=False, cancel_requested=False,
             handed_off=False, handback_to_antigravity=False,
             cwd=None, sandbox=None, model=None, reasoning_effort=None,
-            thread_id=None, turn_id=None, session_key=None, account_id=None,
+            engine=None, thread_id=None, turn_id=None, session_key=None, account_id=None,
             prompt=None, allowed_paths=[], forbidden_paths=[],
             started_at=time.monotonic(), completed_at=None,
-            progress_note="starting", steps=[], result=None, error=None,
+            result=None, error=None, **initial_progress(),
         )
+        self["progress_note"] = "starting"
         for key in (
-            "cwd", "sandbox", "model", "reasoning_effort", "thread_id",
+            "cwd", "sandbox", "model", "reasoning_effort", "engine", "thread_id",
             "session_key", "account_id", "prompt", "started_at",
         ):
             if key in metadata:
@@ -172,11 +175,17 @@ class JobManager:
             job.update({
                 key: value for key, value in fields.items()
                 if key in {
-                    "thread_id", "turn_id", "model", "reasoning_effort", "progress_note",
+                    "thread_id", "turn_id", "model", "reasoning_effort", "engine", "progress_note",
                     "cwd", "sandbox", "session_key", "allowed_paths", "forbidden_paths",
                 } and value is not None
             })
             return bool(new_turn and job.get("cancel_requested"))
+
+    def apply_progress_snapshot(self, job_id: str | ExecutionJob, snap: dict[str, Any]) -> None:
+        with self._lock:
+            job = self._get(job_id)
+            if job["status"] == "running":
+                job.update(copy_progress(snap))
 
     def append_step(self, job_id: str | ExecutionJob, kind: str, label: str) -> None:
         with self._lock:
@@ -186,9 +195,10 @@ class JobManager:
                 steps.append({
                     "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
                     "kind": kind,
-                    "label": label[:200],
+                    "label": sanitize(label, 200),
                 })
-                del steps[:-12]
+                del steps[:-20]
+                job["progress_revision"] = job.get("progress_revision", 0) + 1
                 job["step_count"] = int(job.get("step_count") or 0) + 1
 
     def request_cancel(self, job_id: str) -> tuple[str | None, str | None, bool]:
@@ -265,6 +275,8 @@ class JobManager:
         return withdrawn
 
     def _finish(self, job: dict[str, Any], status: str, **fields: Any) -> None:
+        if fields.get("error"):
+            fields["error"] = sanitize(fields["error"], 600)
         job.update(status=status, completed_at=time.monotonic(), **fields)
         self._event(job).set()
 
@@ -276,7 +288,7 @@ class JobManager:
             if job.get("cancel_requested"):
                 self._finish(job, "cancelled")
                 return
-            for key in ("model", "reasoning_effort", "thread_id", "turn_id", "cwd", "sandbox"):
+            for key in ("model", "reasoning_effort", "engine", "thread_id", "turn_id", "cwd", "sandbox"):
                 if result.get(key) is not None:
                     job[key] = result[key]
             self._finish(job, "completed", result=result)
@@ -308,13 +320,13 @@ class JobManager:
 
     @staticmethod
     def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
-        snapshot = {key: value for key, value in job.items() if key not in {"started_at", "done_event"}}
-        for key in ("allowed_paths", "forbidden_paths"):
-            if key in snapshot:
-                snapshot[key] = list(snapshot[key])
-        snapshot["steps"] = [dict(step) for step in job.get("steps") or []]
-        if "quota_disposition" in snapshot:
-            snapshot["quota_disposition"] = deepcopy(snapshot["quota_disposition"])
+        public = (
+            "job_id", "tool", "status", "claimed", "account_id", "turn_started", "cancel_requested", "handed_off",
+            "handback_to_antigravity", "cwd", "sandbox", "model", "reasoning_effort", "engine",
+            "thread_id", "turn_id", "allowed_paths", "forbidden_paths", "result", "error",
+            "quota_disposition", "resets_at", "resets_at_iso", *PROGRESS_FIELDS,
+        )
+        snapshot = deepcopy({key: job[key] for key in public if key in job})
         end = job.get("completed_at")
         if end is None:
             end = time.monotonic()

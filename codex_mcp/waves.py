@@ -184,6 +184,7 @@ class WaveManager:
         allow_high_cost_model: bool = False,
         timeout_sec: float | None = None,
         poll_interval_sec: float = 0.25,
+        execution_engine: str | None = None,
     ) -> dict[str, Any]:
         if not isinstance(contract_lock, str) or not contract_lock.strip():
             raise ValueError("WAVE_INVALID: contract_lock must be a non-empty string.")
@@ -219,6 +220,7 @@ class WaveManager:
                     "thread_id": None,
                     "model": st["model"],
                     "reasoning_effort": st["reasoning_effort"],
+                    "engine": execution_engine or "codex",
                     "elapsed_ms": 0,
                     "changed_files": [],
                     "total_changed_lines": 0,
@@ -355,6 +357,7 @@ class WaveManager:
                                     execution_track="wave",
                                     profile_id=profile_id,
                                     wave_id=wave_id,
+                                    _execution_engine=execution_engine,
                                 )
                                 jid = started["job_id"]
                                 with self._lock:
@@ -363,6 +366,8 @@ class WaveManager:
                                     state["job_id"] = jid
                                     state["model"] = started.get("model") or state["model"]
                                     state["reasoning_effort"] = started.get("reasoning_effort") or state["reasoning_effort"]
+                                    if started.get("engine"):
+                                        state["engine"] = started["engine"]
                                 running[sid] = jid
                             except Exception as exc:
                                 with self._lock:

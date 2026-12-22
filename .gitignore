@@ -23,6 +23,8 @@ codex-mcp-sidebar-state.json
 codex-mcp-warmup-state.json
 codex-mcp-warmup-launch.pyw
 codex-mcp-playbooks.json
+profiles/
+custom_modes/
 
 # Local dev backups & acceptance sandboxes
 .backup-global-config/

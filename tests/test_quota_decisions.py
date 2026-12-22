@@ -133,9 +133,9 @@ class TestQuotaDecisions(unittest.TestCase):
             self.assertEqual(len(set(keys)), len(keys))
             reordered = submit(allowed_paths=["a.py", "b.py"])
             self.assertEqual(reordered, submit(allowed_paths=["b.py", "a.py"], forbidden_paths=["cache", "private"]))
-        self.assertEqual(store.get_resume_spec(first)["args"], baseline)
+        self.assertEqual(store.get_resume_spec(first)["args"], {**baseline, "execution_engine": "codex"})
         self.assertEqual(store.get_resume_spec(second)["args"], {
-            **baseline, "sandbox": "workspace-write", "allowed_paths": ["b.py"],
+            **baseline, "execution_engine": "codex", "sandbox": "workspace-write", "allowed_paths": ["b.py"],
         })
 
     def test_agy_zero_creates_persistent_decision_while_low_10pct_does_not(self) -> None:
