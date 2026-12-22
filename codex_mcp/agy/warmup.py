@@ -21,7 +21,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -129,7 +128,8 @@ def _resolve_background_python() -> str:
 
 
 def _write_agy_launcher_script(data_dir: Path, repo_root: Path) -> Path:
-    data_dir.mkdir(parents=True, exist_ok=True)
+    from ..fs_utils import atomic_write_text
+
     launcher = data_dir / AGY_WARMUP_LAUNCHER_FILENAME
     content = (
         "import sys\n"
@@ -137,16 +137,7 @@ def _write_agy_launcher_script(data_dir: Path, repo_root: Path) -> Path:
         "from codex_mcp.agy.warmup import main\n"
         f"raise SystemExit(main(['--run', '--data-dir', {str(data_dir)!r}, *sys.argv[1:]]))\n"
     )
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=data_dir, prefix=launcher.name + ".", delete=False,
-    )
-    tmp_path = Path(tmp.name)
-    try:
-        with tmp:
-            tmp.write(content)
-        os.replace(tmp_path, launcher)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    atomic_write_text(launcher, content)
     return launcher
 
 
@@ -246,44 +237,16 @@ def sync_agy_os_schedule(
 
 @contextmanager
 def _locked_file(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
-    with _LOCK:
-        with lock_path.open("a+b") as lock_file:
-            if os.name == "nt":
-                import msvcrt
-                lock_file.seek(0)
-                if lock_file.tell() == 0 and lock_file.seek(0, os.SEEK_END) == 0:
-                    lock_file.write(b"0")
-                    lock_file.flush()
-                lock_file.seek(0)
-                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    lock_file.seek(0)
-                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+    from ..fs_utils import interprocess_lock
+
+    with interprocess_lock(path, thread_lock=_LOCK, ensure_nonempty=True):
+        yield
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False,
-    )
-    tmp_path = Path(tmp.name)
-    try:
-        with tmp:
-            json.dump(data, tmp, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    from ..fs_utils import atomic_write_json
+
+    atomic_write_json(path, data, indent=2, ensure_ascii=False, trailing_newline=False)
 
 
 def run_agy_primary_warmup_ping(

@@ -28,6 +28,28 @@ export type ContextSyncDecision =
   | { kind: "empty" }
   | { kind: "attach"; reason: ContextAttachReason; key: string };
 
+export type ModelContextTextBlock = {
+  type: "text";
+  text: string;
+  _meta: { "com.google.antigravity/ui": { label: string } };
+};
+
+export type ProfileCreatorDraftState = {
+  sessionKey: string | null;
+} | null;
+
+export type ComposeModelContextInput = {
+  systemDecision: ContextSyncDecision;
+  systemBlock: { reason: ContextAttachReason; label: string; text: string } | null;
+  profileCreatorDraft: ProfileCreatorDraftState;
+  currentSessionKey: string | null;
+  profileCreatorBlock: { label: string; text: string } | null;
+};
+
+export type ComposedModelContextResult =
+  | { kind: "skip_stale" }
+  | { kind: "sync"; blocks: ModelContextTextBlock[]; sig: string; key: string };
+
 export type ContextSyncPrefsLike = {
   session_key?: string | null;
   has_session_override?: boolean;
@@ -282,6 +304,74 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
     return { kind: "attach", reason: "quota_alert", key: "" };
   }
   return { kind: "empty" };
+}
+
+export const PROFILE_CREATOR_SLASH_COMMAND = "/codex-profile";
+
+export function isProfileCreatorDraftActive(
+  draft: ProfileCreatorDraftState,
+  currentSessionKey: string | null,
+): boolean {
+  if (!draft) return false;
+  if (draft.sessionKey === null) {
+    return currentSessionKey === null;
+  }
+  return draft.sessionKey === currentSessionKey;
+}
+
+/**
+ * Pure single-source composer for Antigravity `app.updateModelContext` blocks.
+ *
+ * Combines the transient system pill (Session / Quota Alert) and the minimal
+ * `/codex-profile` draft pill into one ordered payload so background telemetry
+ * refreshes never clobber the user's attached pill and vice versa.
+ */
+export function composeModelContextBlocks(input: ComposeModelContextInput): ComposedModelContextResult {
+  const draftActive = Boolean(
+    isProfileCreatorDraftActive(input.profileCreatorDraft, input.currentSessionKey) &&
+      input.profileCreatorBlock &&
+      input.profileCreatorBlock.text.trim(),
+  );
+  if (input.systemDecision.kind === "skip_stale" && !draftActive) {
+    return { kind: "skip_stale" };
+  }
+
+  const blocks: ModelContextTextBlock[] = [];
+  const sigParts: string[] = [];
+  let key = "";
+
+  if (
+    input.systemDecision.kind === "attach" &&
+    input.systemBlock &&
+    input.systemBlock.text.trim()
+  ) {
+    blocks.push({
+      type: "text",
+      text: input.systemBlock.text,
+      _meta: { "com.google.antigravity/ui": { label: input.systemBlock.label } },
+    });
+    sigParts.push(`sys:${input.systemBlock.reason}:${input.systemBlock.label}:${input.systemBlock.text}`);
+    key = input.systemDecision.key;
+  }
+
+  if (draftActive && input.profileCreatorBlock) {
+    blocks.push({
+      type: "text",
+      text: input.profileCreatorBlock.text,
+      _meta: { "com.google.antigravity/ui": { label: input.profileCreatorBlock.label } },
+    });
+    sigParts.push(`prof:${input.profileCreatorBlock.label}:${input.profileCreatorBlock.text}`);
+    if (!key && input.currentSessionKey) {
+      key = input.currentSessionKey;
+    }
+  }
+
+  return {
+    kind: "sync",
+    blocks,
+    sig: sigParts.length > 0 ? sigParts.join("\n---\n") : "empty",
+    key,
+  };
 }
 
 export type SidebarActivationEvent = {

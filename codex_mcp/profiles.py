@@ -9,7 +9,6 @@ import logging
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 from typing import Any
 
@@ -1026,21 +1025,9 @@ class ProfileStore:
         target = self.user_dir / f"{profile['id']}.json"
         to_write = {k: v for k, v in profile.items() if k not in {"builtin", "source"}}
         with self._lock:
-            self.user_dir.mkdir(parents=True, exist_ok=True)
-            temp_path: Path | None = None
-            try:
-                with tempfile.NamedTemporaryFile(
-                    mode="w", encoding="utf-8", dir=self.user_dir, prefix=target.name + ".", delete=False
-                ) as fh:
-                    temp_path = Path(fh.name)
-                    json.dump(to_write, fh, ensure_ascii=False, indent=2)
-                    fh.write("\n")
-                    fh.flush()
-                    os.fsync(fh.fileno())
-                os.replace(temp_path, target)
-            finally:
-                if temp_path is not None:
-                    temp_path.unlink(missing_ok=True)
+            from .fs_utils import atomic_write_json
+
+            atomic_write_json(target, to_write, indent=2, ensure_ascii=False, trailing_newline=True, fsync=True)
         return profile
 
     def delete_profile(self, profile_id: str) -> dict[str, Any]:

@@ -18,7 +18,6 @@ import shutil
 import threading
 import time
 from typing import Any
-import uuid
 
 
 DEFAULT_ACCOUNT_ID = "default"
@@ -219,6 +218,7 @@ class AccountPoolStore:
             "active_account_id": DEFAULT_ACCOUNT_ID, "runtime": {},
             "last_auto_rotated_at": 0, "last_auto_switch_event": None,
             "manual_pin_until": 0,
+            "retired_account_ids": [],
         }
         try:
             if not self._path.is_file():
@@ -226,31 +226,37 @@ class AccountPoolStore:
             data = json.loads(self._path.read_text(encoding="utf-8"))
             if not isinstance(data, dict):
                 return default
+            raw_retired = data.get("retired_account_ids")
+            retired_ids = (
+                [str(x) for x in raw_retired if isinstance(x, str) and x.strip()][-256:]
+                if isinstance(raw_retired, list)
+                else []
+            )
             return {
                 "active_account_id": str(data.get("active_account_id") or DEFAULT_ACCOUNT_ID),
                 "runtime": data.get("runtime") if isinstance(data.get("runtime"), dict) else {},
                 "last_auto_rotated_at": int(data.get("last_auto_rotated_at") or 0),
                 "last_auto_switch_event": data.get("last_auto_switch_event"),
                 "manual_pin_until": int(data.get("manual_pin_until") or 0),
+                "retired_account_ids": retired_ids,
             }
         except (OSError, ValueError):
             return default
 
     def _save_locked(self, *, strict: bool = False) -> None:
-        tmp_path: Path | None = None
+        from .fs_utils import atomic_write_json
+
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
-            payload = json.dumps(self._state, ensure_ascii=False, indent=2)
-            tmp_path = self._path.with_name(f".{self._path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, self._path)
-            tmp_path = None
+            atomic_write_json(
+                self._path,
+                self._state,
+                indent=2,
+                ensure_ascii=False,
+                trailing_newline=False,
+                prefix=f".{self._path.name}.{os.getpid()}.",
+                respect_umask=True,
+            )
         except OSError:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
             if strict:
                 raise
 
@@ -822,6 +828,25 @@ class AccountPoolStore:
             },
         }
 
+    def retire_account_id(self, account_id: str) -> None:
+        """Record a deleted account id so future imports never silently reuse it and inherit old session pins."""
+        clean = str(account_id or "").strip()
+        if not clean:
+            return
+        with self._lock:
+            retired = self._state.get("retired_account_ids")
+            if not isinstance(retired, list):
+                retired = []
+            if clean not in retired:
+                retired.append(clean)
+                self._state["retired_account_ids"] = retired[-256:]
+                self._save_locked()
+
+    def _retired_account_ids(self) -> set[str]:
+        with self._lock:
+            retired = self._state.get("retired_account_ids")
+            return {str(x) for x in retired if isinstance(x, str) and x} if isinstance(retired, list) else set()
+
     def prepare_imported_profile(
         self,
         *,
@@ -836,7 +861,7 @@ class AccountPoolStore:
         if not clean_label:
             raise ValueError("label is required.")
         accounts = self.normalize_accounts(configured)
-        existing_ids = {a["id"] for a in accounts}
+        existing_ids = {a["id"] for a in accounts} | self._retired_account_ids()
         new_id = slugify_account_id(clean_label, existing_ids)
 
         if codex_home and codex_home.strip():
@@ -944,7 +969,7 @@ class AccountPoolStore:
                     return dict(acc), True, ident
 
         clean_label = (label or "").strip()[:64] or (email or f"ChatGPT #{len(accounts) + 1}")
-        existing_ids = {a["id"] for a in accounts}
+        existing_ids = {a["id"] for a in accounts} | self._retired_account_ids()
         new_id = slugify_account_id(clean_label, existing_ids)
         final_dir = (self._profiles_root / new_id).resolve()
         if final_dir.exists():

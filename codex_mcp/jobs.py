@@ -29,7 +29,7 @@ class ExecutionJob(dict):
             claimed=False, turn_started=False, cancel_requested=False,
             handed_off=False, handback_to_antigravity=False,
             cwd=None, sandbox=None, model=None, reasoning_effort=None,
-            engine=None, thread_id=None, turn_id=None, session_key=None, account_id=None,
+            engine=None, thread_id=None, turn_id=None, session_key=None, account_id=None, binding_mode=None,
             prompt=None, allowed_paths=[], forbidden_paths=[],
             started_at=time.monotonic(), completed_at=None,
             result=None, error=None, **initial_progress(),
@@ -37,7 +37,7 @@ class ExecutionJob(dict):
         self["progress_note"] = "starting"
         for key in (
             "cwd", "sandbox", "model", "reasoning_effort", "engine", "thread_id",
-            "session_key", "account_id", "prompt", "started_at",
+            "session_key", "account_id", "binding_mode", "prompt", "started_at",
         ):
             if key in metadata:
                 self[key] = metadata[key]
@@ -141,7 +141,13 @@ class JobManager:
             job["done_event"] = threading.Event()
         return job["done_event"]
 
-    def claim(self, job_id: str | ExecutionJob, *, account_id: str | None = None) -> bool:
+    def claim(
+        self,
+        job_id: str | ExecutionJob,
+        *,
+        account_id: str | None = None,
+        binding_mode: str | None = None,
+    ) -> bool:
         with self._lock:
             job = self._get(job_id)
             if (
@@ -149,7 +155,11 @@ class JobManager:
                 or job.get("turn_started") or job.get("cancel_requested")
             ):
                 return False
-            job.update(claimed=True, account_id=account_id or job.get("account_id"))
+            job.update(
+                claimed=True,
+                account_id=account_id or job.get("account_id"),
+                binding_mode=binding_mode or job.get("binding_mode"),
+            )
             return True
 
     def begin_turn(self, job_id: str | ExecutionJob) -> bool:
@@ -176,7 +186,7 @@ class JobManager:
                 key: value for key, value in fields.items()
                 if key in {
                     "thread_id", "turn_id", "model", "reasoning_effort", "engine", "progress_note",
-                    "cwd", "sandbox", "session_key", "allowed_paths", "forbidden_paths",
+                    "cwd", "sandbox", "session_key", "account_id", "binding_mode", "allowed_paths", "forbidden_paths",
                 } and value is not None
             })
             return bool(new_turn and job.get("cancel_requested"))
@@ -236,8 +246,14 @@ class JobManager:
         withdrawn = []
         with self._lock:
             for job_id, job in self.jobs.items():
-                if job is exclude_job or (account_id is not None and job.get("account_id") not in (None, account_id)):
+                if job is exclude_job:
                     continue
+                if account_id is not None:
+                    job_acc = job.get("account_id")
+                    if job_acc is not None and job_acc != account_id:
+                        continue
+                    if job_acc is None and job.get("binding_mode") == "pinned":
+                        continue
                 if job["status"] != "running" or job.get("claimed") or job.get("turn_started"):
                     continue
                 details = {"resets_at": resets_at, "resets_at_iso": resets_at_iso}

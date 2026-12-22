@@ -180,7 +180,8 @@ def _resolve_background_python() -> str:
 
 def _write_launcher_script(state_dir: Path, repo_root: Path) -> Path:
     """Write a short `.pyw` launcher so Windows `schtasks /TR` stays well under 261 chars."""
-    state_dir.mkdir(parents=True, exist_ok=True)
+    from .fs_utils import atomic_write_text
+
     launcher = state_dir / WARMUP_LAUNCHER_FILENAME
     content = (
         "import sys\n"
@@ -188,16 +189,7 @@ def _write_launcher_script(state_dir: Path, repo_root: Path) -> Path:
         "from codex_mcp.warmup import main\n"
         f"raise SystemExit(main(['--run', '--state-dir', {str(state_dir)!r}, *sys.argv[1:]]))\n"
     )
-    tmp = tempfile.NamedTemporaryFile(
-        mode="w", encoding="utf-8", dir=state_dir, prefix=launcher.name + ".", delete=False,
-    )
-    tmp_path = Path(tmp.name)
-    try:
-        with tmp:
-            tmp.write(content)
-        os.replace(tmp_path, launcher)
-    finally:
-        tmp_path.unlink(missing_ok=True)
+    atomic_write_text(launcher, content)
     return launcher
 
 
@@ -519,27 +511,10 @@ def _format_oneshot_rate_limits(raw: dict[str, Any]) -> dict[str, Any]:
 
 @contextmanager
 def _locked_file(path: Path) -> Iterator[None]:
-    with _WARMUP_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_name(path.name + ".lock").open("a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
+    from .fs_utils import interprocess_lock
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+    with interprocess_lock(path, thread_lock=_WARMUP_LOCK):
+        yield
 
 
 class DailyWarmupManager:
@@ -607,17 +582,9 @@ class DailyWarmupManager:
         return state
 
     def _save_state_unlocked(self, state: dict[str, Any]) -> None:
-        self._state_dir.mkdir(parents=True, exist_ok=True)
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=self._state_dir, prefix=self._state_path.name + ".", delete=False,
-        )
-        tmp_path = Path(tmp.name)
-        try:
-            with tmp:
-                json.dump(state, tmp, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self._state_path)
-        finally:
-            tmp_path.unlink(missing_ok=True)
+        from .fs_utils import atomic_write_json
+
+        atomic_write_json(self._state_path, state, indent=2, ensure_ascii=False, trailing_newline=False)
 
     @staticmethod
     def _prune_old_runs(runs: dict[str, Any], today_str: str) -> dict[str, Any]:

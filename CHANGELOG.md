@@ -4,6 +4,39 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.7.0] - 2026-12-22
+
+### 架构重构与核心新能力
+- **按对话绑定 Codex 账号 & 多账号双引擎真并行隔离**：
+  - 新增 `codex_mcp/account_routing.py` 与 `codex_mcp/account_runtime.py`，引入按账号懒初始化的 `AccountRuntime` 与有界 `AccountRuntimeRegistry`，同时支持 **Pi Agent** 与 **官方 Codex `app-server`** 多账号真并发执行。
+  - 每个对话可在侧边栏独立选择 `跟随全局（自动切号）` 或严格锁定特定 Codex 账号；锁定账号遵循严格 Fail-Loud 语义（`CODEX_PINNED_ACCOUNT_UNAVAILABLE`），绝不静默回退、绝不跨号误切、绝不泄露全局 API Key。
+  - 按账号与会话隔离线程归属（持久化 `codex-mcp-thread-owners.json`）、异步任务冻结、Wave DAG 准入、额度守卫、SQLite 额度决策、免费重置券兑换与遥测视图；同仓库写路径统一归一化至 Git 根目录互斥保护，账号删除支持在途任务防护与 ID 退休防复用。
+- **服务端模块化重构与性能加固**：
+  - 将巨型入口 `run_server.py` 拆分为 `codex_mcp/server/`（`schemas.py`、`dispatch.py`、`formatting.py`、`resources.py` 等），抽取 `codex_mcp/fs_utils.py`、`client_browser_login.py`、`client_orchestration.py`、`client_reset_credits.py`，完整保持 **50 个公开 MCP 工具**契约不变。
+  - 新增 `tests/test_per_session_codex_accounts.py`、`tests/test_public_contract_and_perf.py`、`tests/test_telemetry_performance.py`、`tests/test_server_resources.py`、`tests/test_fs_utils.py`，全量单元测试突破 660+ 项。
+- **Orchestration v3、Pi Agent 双引擎、插件封装与侧栏交互优化**：
+  - 完整打包 Antigravity 原生插件（`plugin.json`），集成 **Pi Agent** / **Codex** 双执行引擎切换、AGY OAuth 登录、双侧定时低耗预热（Daily Warmup）、`<5ms` `codex-route` 能力路由、6 大内置 + `/codex-profile` 自定义三阶段领域画像、Wave DAG、决策分歧卡与闭环 Playbook。
+  - 侧边栏 `+ 加画像` 优化为挂载极简 `/codex-profile` 对话草稿胶囊（表面仅显示 `/codex-profile`，正文单行中英技能触发指令），不自动发送、支持直接在输入框补充需求/贴图后再发、与系统胶囊共存且发送/切会话自动清理；任务进度动态条按最新步骤置顶展示。
+  - 前端构建器 `ui/build.mjs` 集成 Zod 63 套冗余语料裁剪、CSS 模板压缩、五向版本校验（含 `plugin.json`）与独立严格 `ui/csp-gate.mjs` 门禁，显著缩减单文件 Bundle 体积。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Architecture & Major New Features
+- **Per-Conversation Codex Account Binding & Isolated Parallel Multi-Account Execution**:
+  - Added `codex_mcp/account_routing.py` and `codex_mcp/account_runtime.py` (`AccountRuntime` + bounded lazy `AccountRuntimeRegistry`) enabling true concurrent multi-account execution for both **Pi Agent** and **Official Codex `app-server`**.
+  - Each conversation can follow the global smart-rotating pool or strictly pin a specific Codex account with fail-loud semantics (`CODEX_PINNED_ACCOUNT_UNAVAILABLE` — zero silent fallback, zero cross-account rotation, zero global API-key leakage).
+  - Isolated per-account/per-session thread ownership (`codex-mcp-thread-owners.json`), async job account freezing, Wave DAG admission, quota guard, SQLite quota decisions, reset-credit redemption, and telemetry; normalized concurrent write-scope locking to git repo root and added in-flight deletion guard + retired account ID tracking.
+- **Modular Server Refactor & Performance Hardening**:
+  - Decomposed `run_server.py` into `codex_mcp/server/`, plus `fs_utils.py`, `client_browser_login.py`, `client_orchestration.py`, and `client_reset_credits.py`, preserving the exact **50 public MCP tools** contract.
+  - Added comprehensive test suites (`test_per_session_codex_accounts.py`, `test_public_contract_and_perf.py`, `test_telemetry_performance.py`, `test_server_resources.py`, `test_fs_utils.py`) bringing coverage to 660+ tests.
+- **Orchestration v3, Dual Execution Engines, Plugin Packaging & UX Refinements**:
+  - Added native Antigravity plugin metadata (`plugin.json`), Pi Agent + Codex dual-engine support, AGY OAuth login, daily warmup, `<5ms` `codex-route`, 6 built-in + custom 3-stage `/codex-profile` Domain Profiles, Wave DAG, Decision Cards, and closed-loop Playbooks.
+  - Upgraded sidebar `+ Profile` to attach a minimal `/codex-profile` draft context pill (clean `/codex-profile` label + single-line localized skill directive) instead of auto-sending, coexisting with Session/Quota pills and auto-clearing on send/session switch; newest progress step now renders at top.
+  - Enhanced `ui/build.mjs` with Zod locale pruning, build-time CSS template minification, 5-way version sync verification, and standalone `ui/csp-gate.mjs` verification.
+
+</details>
+
 ## [2.6.0] - 2026-12-16
 
 ### 架构升级与新能力

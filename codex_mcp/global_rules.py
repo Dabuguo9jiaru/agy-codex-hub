@@ -4,7 +4,6 @@ from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -173,31 +172,21 @@ def _check_path(path: Path) -> bool:
 
 @contextmanager
 def _locked(path: Path) -> Iterator[None]:
-    canonical = os.path.normcase(str(path.resolve()))
-    digest = sha256(os.fsencode(canonical)).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"codex-global-rules-{digest}.lock"
-    with _LOCK, lock_path.open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
+    from .fs_utils import interprocess_lock
 
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with interprocess_lock(path, prefix="codex-global-rules", thread_lock=_LOCK):
+        yield
 
 
 def _replace(path: Path, original: bytes | None, updated: bytes, default: bool) -> None:
+    from .fs_utils import atomic_replace
+
+    def _verify_unchanged() -> None:
+        _check_path(path.parent)
+        current = path.read_bytes() if _check_path(path) else None
+        if current != original:
+            raise OSError("AGENTS.md changed concurrently. Refresh and retry.")
+
     with _locked(path):
         if not _check_path(path.parent) and default:
             path.parent.mkdir(exist_ok=True)
@@ -206,11 +195,7 @@ def _replace(path: Path, original: bytes | None, updated: bytes, default: bool) 
         try:
             with tmp:
                 tmp.write(updated)
-            _check_path(path.parent)
-            current = path.read_bytes() if _check_path(path) else None
-            if current != original:
-                raise OSError("AGENTS.md changed concurrently. Refresh and retry.")
-            os.replace(temp_path, path)
+            atomic_replace(temp_path, path, before_attempt=_verify_unchanged)
         except OSError:
             temp_path.unlink(missing_ok=True)
             raise

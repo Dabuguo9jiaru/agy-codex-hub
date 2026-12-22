@@ -2046,7 +2046,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "handback_wrapup_owner", "codex_wrapup_reserve_percent",
-                "codex_enabled", "session_key", "reset_session_override",
+                "codex_enabled", "codex_account_id", "session_key", "reset_session_override",
             },
         )
         set_prefs_schema = by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]

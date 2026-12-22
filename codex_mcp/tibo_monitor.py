@@ -15,7 +15,6 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 from typing import Any, Callable, Iterator
@@ -656,27 +655,10 @@ _CACHE_LOCK = threading.Lock()
 @contextmanager
 def _locked_cache(path: Path) -> Iterator[None]:
     """Lock a stable sibling across read/merge/replace, including across processes."""
-    with _CACHE_LOCK:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_name(path.name + ".lock").open("a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
+    from .fs_utils import interprocess_lock
 
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(lock, fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
+    with interprocess_lock(path, thread_lock=_CACHE_LOCK):
+        yield
 
 
 class TiboResetMonitor:
@@ -792,17 +774,9 @@ class TiboResetMonitor:
                 raise
 
     def _save_disk_cache(self, state: dict[str, Any]) -> None:
-        path = self._cache_path
-        tmp = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False,
-        )
-        temp_path = Path(tmp.name)
-        try:
-            with tmp:
-                json.dump(state, tmp, ensure_ascii=False, indent=2)
-            os.replace(temp_path, path)
-        finally:
-            temp_path.unlink(missing_ok=True)
+        from .fs_utils import atomic_write_json
+
+        atomic_write_json(self._cache_path, state, indent=2, ensure_ascii=False, trailing_newline=False)
 
     def clear_account_baseline(self, account_id: str) -> None:
         with self._transaction():

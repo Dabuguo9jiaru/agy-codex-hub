@@ -269,6 +269,33 @@ class TestPiRunner(unittest.TestCase):
             finally:
                 client.shutdown()
 
+    def test_pi_edit_and_write_events_compatible_with_progress_tracker(self) -> None:
+        from codex_mcp.progress import TurnProgressTracker
+
+        with tempfile.TemporaryDirectory() as td:
+            tracker = TurnProgressTracker(td)
+            edit_item = pi_runner._pi_tool_to_progress_item("tc-edit", "edit", {"path": "codex_mcp/foo.py"})
+            write_item = pi_runner._pi_tool_to_progress_item("tc-write", "write", {"path": "codex_mcp/new.py"})
+            self.assertEqual(edit_item["changes"][0]["kind"], {"type": "update"})
+            self.assertEqual(write_item["changes"][0]["kind"], {"type": "add"})
+
+            tracker.on_item_started(edit_item)
+            tracker.on_item_completed(edit_item)
+            tracker.on_item_started(write_item)
+            tracker.on_item_completed(write_item)
+            # Also verify TurnProgressTracker handles legacy string kind defensively
+            tracker.on_item_completed({
+                "id": "tc-legacy",
+                "type": "fileChange",
+                "status": "completed",
+                "changes": [{"path": "codex_mcp/bar.py", "kind": "update"}],
+            })
+            snap = tracker.snapshot()
+            actions = [s["action"] for s in snap["steps"]]
+            self.assertIn("edit_file", actions)
+            self.assertIn("create_file", actions)
+            self.assertEqual(snap["activity_stats"]["edits"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()

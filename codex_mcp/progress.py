@@ -360,8 +360,17 @@ class TurnProgressTracker:
             changes = item.get("changes") or []
             if changes or not old:
                 paths = [_relative(c["path"], self.cwd) for c in changes]
-                kinds = {c["kind"]["type"] for c in changes}
-                action = "create_file" if kinds == {"add"} else "delete_file" if kinds == {"delete"} else "edit_file"
+                kinds = {
+                    str(raw.get("type") or "") if isinstance((raw := c.get("kind")), dict) else str(raw or "")
+                    for c in changes
+                }
+                action = (
+                    "create_file"
+                    if kinds and kinds <= {"add", "create"}
+                    else "delete_file"
+                    if kinds == {"delete"}
+                    else "edit_file"
+                )
                 target = paths[0] if paths else None
                 added = removed = 0
                 for change in changes:

@@ -2,55 +2,36 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 import hashlib
 import json
 import logging
 import math
 import os
 from pathlib import Path
-import tempfile
 import threading
 import time
 from typing import Any
 import uuid
 
+from codex_mcp.fs_utils import atomic_write_text, interprocess_lock
 from codex_mcp.progress import _normalize_token_usage as _normalize_token_usage
 from codex_mcp.progress import copy_progress, initial_progress, sanitize
 
 
 _TELEMETRY_FILE_LOCK = threading.Lock()
+_MAX_STATS_CACHE_ENTRIES = 64
 
 
 @contextmanager
 def _locked_telemetry(path: Path) -> Iterator[None]:
     """Process- and instance-safe lock coordinating JSONL appends, status updates, and compaction."""
-    canonical_path = os.path.normcase(str(path.resolve()))
-    digest = hashlib.sha256(os.fsencode(canonical_path)).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"codex-mcp-telemetry-{digest}.lock"
-    with _TELEMETRY_FILE_LOCK:
-        with open(lock_path, "a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with interprocess_lock(path, prefix="codex-mcp-telemetry", thread_lock=_TELEMETRY_FILE_LOCK):
+        yield
 
 
 def is_first_review_round(value: Any) -> bool:
@@ -121,8 +102,14 @@ class TelemetryStore:
         self._lock = threading.Lock()
         self._active: dict[str, dict[str, Any]] = {}
         self._line_count: int | None = None
-        self._cached_sig: tuple[int, int] | None = None
+        self._cached_sig: tuple[int, int, int] | None = None
         self._cached_records: list[dict[str, Any]] = []
+        self._stats_cache: OrderedDict[
+            tuple[tuple[int, int, int] | None, str, str | None],
+            tuple[dict[str, Any], list[dict[str, Any]]],
+        ] = OrderedDict()
+        self._recent_sessions_cache: tuple[tuple[int, int, int] | None, list[tuple[str, str | None]]] | None = None
+        self._history_aggregation_count: int = 0
 
     def start_call(
         self,
@@ -143,6 +130,8 @@ class TelemetryStore:
         wave_id: str | None = None,
         review_round: int | None = None,
         engine: str | None = None,
+        account_id: str | None = None,
+        binding_mode: str | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -153,6 +142,8 @@ class TelemetryStore:
             "session_key": session_key,
             "tool": tool,
             "engine": engine or "codex",
+            **({"account_id": account_id} if account_id else {}),
+            **({"binding_mode": binding_mode} if binding_mode else {}),
             "execution_track": execution_track,
             "track_reasons": None,
             "profile_id": profile_id,
@@ -248,6 +239,8 @@ class TelemetryStore:
         review_round: int | None = None,
         cross_model_verified: bool | None = None,
         engine: str | None = None,
+        account_id: str | None = None,
+        binding_mode: str | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -297,6 +290,12 @@ class TelemetryStore:
             eff_wave = wave_id or active.get("wave_id")
             if eff_wave:
                 record["wave_id"] = eff_wave
+            eff_account = account_id or active.get("account_id")
+            if eff_account:
+                record["account_id"] = eff_account
+            eff_binding = binding_mode or active.get("binding_mode")
+            if eff_binding:
+                record["binding_mode"] = eff_binding
             if review_verdict:
                 record["review_verdict"] = review_verdict
             if isinstance(blocker_count, int):
@@ -409,6 +408,8 @@ class TelemetryStore:
     def _invalidate_cache_locked(self) -> None:
         self._cached_sig = None
         self._cached_records = []
+        self._stats_cache.clear()
+        self._recent_sessions_cache = None
 
     def _append_record_locked(self, record: dict[str, Any]) -> None:
         try:
@@ -439,21 +440,16 @@ class TelemetryStore:
         return deepcopy(records[-max(1, limit):])
 
     def _atomic_rewrite_locked(self, records: list[dict[str, Any]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
         serialized = "".join(json.dumps(item, ensure_ascii=False) + "\n" for item in records)
-        fd, tmp_name = tempfile.mkstemp(prefix=".telemetry-", suffix=".tmp", dir=str(self.path.parent))
-        tmp_path = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
-                fh.write(serialized)
-            os.replace(tmp_path, self.path)
-            self._line_count = len(records)
-        except Exception:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+        atomic_write_text(
+            self.path,
+            serialized,
+            encoding="utf-8",
+            newline="\n",
+            prefix=".telemetry-",
+            suffix=".tmp",
+        )
+        self._line_count = len(records)
 
     def _parse_lines_from_disk_locked(self) -> tuple[list[dict[str, Any]], bool, bool]:
         records: list[dict[str, Any]] = []
@@ -482,20 +478,27 @@ class TelemetryStore:
             needs_rewrite = True
         return records, needs_rewrite, True
 
-    def _read_records_locked(self) -> list[dict[str, Any]]:
+    @staticmethod
+    def _stat_sig(info: os.stat_result) -> tuple[int, int, int]:
+        return (info.st_mtime_ns, info.st_size, getattr(info, "st_ino", 0))
+
+    def _read_records_with_sig_locked(self) -> tuple[tuple[int, int, int] | None, list[dict[str, Any]], bool]:
         try:
             info = self.path.stat()
+        except FileNotFoundError:
+            self._invalidate_cache_locked()
+            return None, [], True
         except OSError:
             self._invalidate_cache_locked()
-            return []
+            return None, [], False
 
-        sig = (info.st_mtime_ns, info.st_size)
+        sig = self._stat_sig(info)
         if self._cached_sig == sig:
-            return list(self._cached_records)
+            return sig, list(self._cached_records), True
 
         records, needs_rewrite, read_ok = self._parse_lines_from_disk_locked()
         if not read_ok:
-            return []
+            return None, [], False
 
         if needs_rewrite:
             try:
@@ -508,13 +511,74 @@ class TelemetryStore:
                             self._atomic_rewrite_locked(fresh_records)
                         records = fresh_records
                         new_info = self.path.stat()
-                        sig = (new_info.st_mtime_ns, new_info.st_size)
+                        sig = self._stat_sig(new_info)
             except OSError as exc:
                 logging.warning("Could not compact telemetry file: %s", exc)
 
         self._cached_sig = sig
         self._cached_records = records
-        return list(records)
+        self._stats_cache.clear()
+        self._recent_sessions_cache = None
+        return sig, list(records), True
+
+    def _read_records_locked(self) -> list[dict[str, Any]]:
+        _, records, _ = self._read_records_with_sig_locked()
+        return records
+
+    def get_recent_session_activity(
+        self, *, limit: int = 200,
+    ) -> tuple[set[str], list[tuple[str, str | None]]]:
+        """Lightweight read-only index of active and recent session keys without full stats aggregation."""
+        max_records = max(1, int(limit))
+        with self._lock:
+            active_entries = sorted(
+                self._active.values(),
+                key=lambda entry: (entry["last_activity_mono"], entry["started_mono"]),
+                reverse=True,
+            )
+            active_keys: set[str] = set()
+            latest_ts_by_key: dict[str, str] = {}
+            ordered_keys: list[str] = []
+            seen: set[str] = set()
+            for entry in active_entries:
+                sk = entry.get("session_key")
+                if isinstance(sk, str) and sk:
+                    active_keys.add(sk)
+                    if sk not in seen:
+                        seen.add(sk)
+                        ordered_keys.append(sk)
+                    ts = entry.get("timestamp")
+                    if isinstance(ts, str) and ts > latest_ts_by_key.get(sk, ""):
+                        latest_ts_by_key[sk] = ts
+
+            file_sig, records, read_ok = self._read_records_with_sig_locked()
+            if read_ok and self._recent_sessions_cache is not None and self._recent_sessions_cache[0] == file_sig:
+                cached_recent = self._recent_sessions_cache[1]
+            else:
+                hist_ts: dict[str, str] = {}
+                hist_order: list[str] = []
+                hist_seen: set[str] = set()
+                for rec in reversed(records):
+                    sk = rec.get("session_key")
+                    if isinstance(sk, str) and sk:
+                        if sk not in hist_seen:
+                            hist_seen.add(sk)
+                            hist_order.append(sk)
+                        ts = rec.get("timestamp")
+                        if isinstance(ts, str) and ts > hist_ts.get(sk, ""):
+                            hist_ts[sk] = ts
+                cached_recent = [(k, hist_ts.get(k)) for k in hist_order]
+                if read_ok:
+                    self._recent_sessions_cache = (file_sig, cached_recent)
+
+        for sk, ts in cached_recent[:max_records]:
+            if sk not in seen:
+                seen.add(sk)
+                ordered_keys.append(sk)
+            if isinstance(ts, str) and ts > latest_ts_by_key.get(sk, ""):
+                latest_ts_by_key[sk] = ts
+
+        return active_keys, [(sk, latest_ts_by_key.get(sk)) for sk in ordered_keys]
 
     def compute_revision(
         self,
@@ -523,15 +587,19 @@ class TelemetryStore:
         defaults: dict[str, Any] | None = None,
         session_key: str | None = None,
         session_only: bool = False,
-    ) -> tuple[str, bool]:
+    ) -> tuple[str | None, bool]:
         """Compute a lightweight snapshot revision fingerprint without aggregating history."""
         today_str = datetime.now().astimezone().date().isoformat()
         with self._lock:
+            stat_failed = False
             try:
                 info = self.path.stat()
-                file_sig: tuple[int, int] | None = (info.st_mtime_ns, info.st_size)
+                file_sig: tuple[int, int, int] | None = self._stat_sig(info)
+            except FileNotFoundError:
+                file_sig = None
             except OSError:
                 file_sig = None
+                stat_failed = True
             active_fp = sorted(
                 (
                     str(entry.get("call_id") or ""),
@@ -543,6 +611,8 @@ class TelemetryStore:
                 if not session_only or (session_key and entry.get("session_key") == session_key)
             )
         has_active = bool(active_fp)
+        if stat_failed:
+            return None, has_active
         payload = json.dumps(
             {
                 "d": today_str,
@@ -559,44 +629,14 @@ class TelemetryStore:
         )
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16], has_active
 
-    def get_snapshot(
-        self, *, limit: int = 50, defaults: dict[str, Any] | None = None,
-        session_key: str | None = None, session_only: bool = False,
-        revision: str | None = None,
-    ) -> dict[str, Any]:
-        snap_rev, has_active = self.compute_revision(
-            limit=limit, defaults=defaults, session_key=session_key, session_only=session_only,
-        )
-        if revision and not has_active and revision == snap_rev:
-            return {"unchanged": True, "revision": snap_rev}
-        today = datetime.now().astimezone().date()
+    @staticmethod
+    def _aggregate_history_stats(records: list[dict[str, Any]], today: date) -> dict[str, Any]:
         today_str = today.isoformat()
         daily = {}
         for offset in range(6, -1, -1):
             day = today - timedelta(days=offset)
             day_str = day.isoformat()
             daily[day_str] = {"date": day_str, "label": day.strftime("%m-%d"), "calls": 0, "tokens": 0, "failed": 0}
-        with self._lock:
-            now_mono = time.monotonic()
-            active_calls: list[dict[str, Any]] = []
-            entries = (
-                entry for entry in self._active.values()
-                if not session_only or (session_key and entry.get("session_key") == session_key)
-            )
-            for entry in sorted(
-                entries,
-                key=lambda entry: (entry["last_activity_mono"], entry["started_mono"]),
-                reverse=True,
-            ):
-                snap = deepcopy(entry)
-                started = snap.pop("started_mono")
-                snap.pop("last_activity_mono")
-                snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
-                active_calls.append(snap)
-            records = [] if session_only and not session_key else self._read_records_locked()
-
-        if session_only:
-            records = [record for record in records if record.get("session_key") == session_key]
 
         total_calls = len(records)
         success_count = 0
@@ -743,33 +783,97 @@ class TelemetryStore:
         cache_hit_rate = round((cached_input_tokens / input_tokens) * 100, 1) if input_tokens > 0 else 0.0
         avg_duration_ms = int(total_duration_ms / total_calls) if total_calls else 0
         p95_duration_ms = sorted(durations)[math.ceil(0.95 * total_calls) - 1] if durations else 0
-        history_raw = list(reversed(records[-max(1, min(int(limit), 200)) :]))
+        return {
+            "today_calls": daily[today_str]["calls"],
+            "total_calls": total_calls,
+            "success_count": success_count,
+            "failed_count": failed_count,
+            "avg_duration_ms": avg_duration_ms,
+            "p95_duration_ms": p95_duration_ms,
+            "daily_7d": list(daily.values()),
+            "total_tokens": total_tokens,
+            "input_tokens": input_tokens,
+            "cached_input_tokens": cached_input_tokens,
+            "output_tokens": output_tokens,
+            "reasoning_output_tokens": reasoning_output_tokens,
+            "cache_hit_rate": cache_hit_rate,
+            "by_model": by_model,
+            "by_profile": by_profile,
+            "quality_summary": quality_summary,
+        }
+
+    def get_snapshot(
+        self, *, limit: int = 50, defaults: dict[str, Any] | None = None,
+        session_key: str | None = None, session_only: bool = False,
+        revision: str | None = None,
+    ) -> dict[str, Any]:
+        snap_rev, has_active = self.compute_revision(
+            limit=limit, defaults=defaults, session_key=session_key, session_only=session_only,
+        )
+        if revision and snap_rev is not None and not has_active and revision == snap_rev:
+            return {"unchanged": True, "revision": snap_rev}
+        today = datetime.now().astimezone().date()
+        today_str = today.isoformat()
+        scope_key = session_key if session_only else None
+        with self._lock:
+            now_mono = time.monotonic()
+            active_calls: list[dict[str, Any]] = []
+            entries = (
+                entry for entry in self._active.values()
+                if not session_only or (session_key and entry.get("session_key") == session_key)
+            )
+            for entry in sorted(
+                entries,
+                key=lambda entry: (entry["last_activity_mono"], entry["started_mono"]),
+                reverse=True,
+            ):
+                snap = deepcopy(entry)
+                started = snap.pop("started_mono")
+                snap.pop("last_activity_mono")
+                snap["elapsed_ms"] = max(0, int((now_mono - started) * 1000))
+                active_calls.append(snap)
+
+            if session_only and not session_key:
+                file_sig = None
+                all_records: list[dict[str, Any]] = []
+                read_ok = True
+            else:
+                file_sig, all_records, read_ok = self._read_records_with_sig_locked()
+
+            if not read_ok:
+                scoped_records = []
+                stats_copy = self._aggregate_history_stats([], today)
+            else:
+                cache_key = (file_sig, today_str, scope_key)
+                cached = self._stats_cache.get(cache_key)
+                if cached is not None:
+                    self._stats_cache.move_to_end(cache_key)
+                    stats_template, scoped_records = cached
+                else:
+                    scoped_records = (
+                        [record for record in all_records if record.get("session_key") == session_key]
+                        if session_only
+                        else all_records
+                    )
+                    self._history_aggregation_count += 1
+                    stats_template = self._aggregate_history_stats(scoped_records, today)
+                    self._stats_cache[cache_key] = (stats_template, scoped_records)
+                    while len(self._stats_cache) > _MAX_STATS_CACHE_ENTRIES:
+                        self._stats_cache.popitem(last=False)
+                stats_copy = deepcopy(stats_template)
+
+            clamped_limit = max(1, min(int(limit), 200))
+            history_raw = list(reversed(scoped_records[-clamped_limit:]))
+
         history = [
             self._compact_record(deepcopy(rec), max_files=self.MAX_SNAPSHOT_CHANGED_FILES)[0]
             for rec in history_raw
         ]
 
         return {
-            "revision": snap_rev,
+            "revision": snap_rev if read_ok else None,
             "active_calls": active_calls,
-            "stats": {
-                "today_calls": daily[today_str]["calls"],
-                "total_calls": total_calls,
-                "success_count": success_count,
-                "failed_count": failed_count,
-                "avg_duration_ms": avg_duration_ms,
-                "p95_duration_ms": p95_duration_ms,
-                "daily_7d": list(daily.values()),
-                "total_tokens": total_tokens,
-                "input_tokens": input_tokens,
-                "cached_input_tokens": cached_input_tokens,
-                "output_tokens": output_tokens,
-                "reasoning_output_tokens": reasoning_output_tokens,
-                "cache_hit_rate": cache_hit_rate,
-                "by_model": by_model,
-                "by_profile": by_profile,
-                "quality_summary": quality_summary,
-            },
+            "stats": stats_copy,
             "history": history,
             "defaults": defaults or {},
         }

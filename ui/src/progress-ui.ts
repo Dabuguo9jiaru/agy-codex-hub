@@ -852,15 +852,16 @@ export function renderCallStepsBlock(
   if (!steps.length) return "";
   const defaultVisible = opts.defaultVisible ?? (opts.isRunning ? 4 : 3);
   const expanded = Boolean(opts.expanded);
-  const shown = expanded ? steps : steps.slice(-defaultVisible);
-  const hiddenCount = Math.max(0, steps.length - defaultVisible);
+  const orderedSteps = steps.slice().reverse();
+  const shown = expanded ? orderedSteps : orderedSteps.slice(0, defaultVisible);
+  const hiddenCount = Math.max(0, orderedSteps.length - defaultVisible);
   const hasMore = Boolean(opts.allowToggle && hiddenCount > 0);
 
   const rowsHtml = shown
     .map((step, idx) => {
-      const isLast = idx === shown.length - 1;
+      const isLatest = idx === 0;
       const isLiveStep =
-        opts.isRunning && (step.status === "in_progress" || (!step.status && isLast));
+        opts.isRunning && (step.status === "in_progress" || (!step.status && isLatest));
       const d = formatStepDisplay(step, isLiveStep);
       const isFailed = d.status === "failed" || d.status === "declined";
       const iconHtml = isLiveStep

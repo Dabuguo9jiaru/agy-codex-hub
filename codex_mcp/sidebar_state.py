@@ -10,7 +10,6 @@ import math
 import os
 from pathlib import Path
 import re
-import tempfile
 import threading
 import time
 from typing import Any
@@ -341,20 +340,9 @@ def read_sidebar_state(path: Path) -> dict[str, Any] | None:
 
 
 def _write_atomic(path: Path, state: dict[str, Any]) -> None:
-    temp_path = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False,
-        ) as stream:
-            temp_path = Path(stream.name)
-            json.dump(state, stream, ensure_ascii=False, allow_nan=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_path, path)
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+    from .fs_utils import atomic_write_json
+
+    atomic_write_json(path, state, indent=2, ensure_ascii=False, allow_nan=False, trailing_newline=True, fsync=True)
 
 
 def _record(

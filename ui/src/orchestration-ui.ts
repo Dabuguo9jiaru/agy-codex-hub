@@ -405,6 +405,15 @@ export const ORCH_UI_CSS = `
   background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface));
   border-style: solid;
 }
+.prof-create-btn.is-attached {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--fg-ok) 55%, var(--fg-border-strong));
+  background: color-mix(in srgb, var(--fg-ok) 12%, var(--fg-surface));
+  color: var(--fg-ok);
+}
+.prof-create-btn.is-attached:hover {
+  background: color-mix(in srgb, var(--fg-ok) 18%, var(--fg-surface));
+}
 .prof-creator {
   display: grid; gap: 8px; padding: 11px 12px; border-radius: 11px;
   border: 1px solid color-mix(in srgb, var(--fg-accent) 34%, var(--fg-border));
@@ -961,6 +970,7 @@ export interface OrchestrationCockpitOpts {
   domainProfiles: DomainProfilePayload[];
   inspectedProfileId?: string;
   profileCreatorOpen?: boolean;
+  profileCreatorAttached?: boolean;
   profileCreatorTemplate?: ProfileCreatorTemplateStyle;
   profileCreatorBaseId?: string;
   profileCreatorNameDraft?: string;
@@ -1462,6 +1472,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     domainProfiles,
     inspectedProfileId = "",
     profileCreatorOpen = false,
+    profileCreatorAttached = false,
     profileCreatorTemplate = "template_edit",
     profileCreatorBaseId = "software_engineering",
     profileCreatorNameDraft = "",
@@ -1673,7 +1684,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     <div class="cockpit-row">
       <div class="cockpit-row-head">
         <span class="cockpit-row-title">${escapeHtml(t("sbProfileTitle"))}${helpTip(t("sbProfileDesc"))}</span>
-        <button type="button" class="prof-create-btn" data-prof-open-creator="${isDash ? "dashboard" : "sidebar"}" data-opt-tip="${escapeHtml(t("profCreateBtnTip"))}">${escapeHtml(isDash ? t("profCreateBtn") : t("profCreateBtnShort"))}</button>
+        <button type="button" class="prof-create-btn${!isDash && profileCreatorAttached ? " is-attached" : ""}" data-prof-open-creator="${isDash ? "dashboard" : "sidebar"}" aria-pressed="${!isDash ? String(profileCreatorAttached) : String(profileCreatorOpen)}" data-opt-tip="${escapeHtml(isDash ? t("profCreateBtnTip") : profileCreatorAttached ? t("profCreateBtnAttachedTip") : t("profCreateBtnSidebarTip"))}">${escapeHtml(isDash ? t("profCreateBtn") : profileCreatorAttached ? t("profCreateBtnAttached") : t("profCreateBtnShort"))}</button>
       </div>
       <select id="${idPrefix}-default-profile" class="${isDash ? "orch-select" : "sb-select"} fg-select-styled">${profileOptsHtml}</select>
       ${creatorPanelHtml}

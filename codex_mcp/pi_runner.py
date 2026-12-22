@@ -7,7 +7,6 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 import json
-import logging
 import os
 from pathlib import Path
 import queue
@@ -331,7 +330,7 @@ def _pi_tool_to_progress_item(
         return {
             **base,
             "type": "fileChange",
-            "changes": [{"path": path, "kind": "update" if name == "edit" else "create"}] if path else [],
+            "changes": [{"path": path, "kind": {"type": "update" if name == "edit" else "add"}}] if path else [],
         }
     if name in ("read", "grep", "find", "ls"):
         path = str(a.get("path") or a.get("pattern") or "")
@@ -410,6 +409,8 @@ def run_pi_turn(
     on_register_active: Callable[[str, PiActiveTurn], None] | None = None,
     on_unregister_active: Callable[[str], None] | None = None,
     home_dir: Path | None = None,
+    profile_fingerprint: str | None = None,
+    allow_api_key: bool = False,
 ) -> dict[str, Any]:
     if not os.path.isdir(cwd):
         raise ValueError(f"Working directory does not exist: {cwd}")
@@ -437,6 +438,19 @@ def run_pi_turn(
         existing_meta = thread_store.get(thread_id)
         if existing_meta is None:
             raise ValueError(f"Pi thread '{thread_id}' not found.")
+        owner_account = existing_meta.get("account_id")
+        resolved_owner = owner_account.strip() if isinstance(owner_account, str) and owner_account.strip() else "default"
+        if resolved_owner != account_id:
+            raise ValueError(
+                f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to Codex account '{resolved_owner}', "
+                f"not '{account_id}'. Switch back to '{resolved_owner}' or start a new thread."
+            )
+        owner_fp = existing_meta.get("profile_fingerprint")
+        if profile_fingerprint and isinstance(owner_fp, str) and owner_fp and owner_fp != profile_fingerprint:
+            raise ValueError(
+                f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to a different Codex login identity "
+                f"for account '{account_id}'. Start a new thread."
+            )
         session_file = thread_store.session_file_for(thread_id)
         if not session_file.is_file():
             raise RuntimeError(f"Pi session file missing for thread '{thread_id}': {session_file}")
@@ -457,7 +471,15 @@ def run_pi_turn(
         session_file=session_file,
         agent_dir=agent_dir,
     )
-    env = os.environ.copy()
+    if allow_api_key:
+        env = os.environ.copy()
+    else:
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
+        }
+    env["CODEX_HOME"] = str(codex_home)
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["PI_OFFLINE"] = "1"
 
@@ -721,6 +743,8 @@ def run_pi_turn(
             "thread_id": tid,
             "engine": "pi",
             "session_key": session_key,
+            "account_id": account_id,
+            **({"profile_fingerprint": profile_fingerprint} if profile_fingerprint else {}),
             "model": model,
             "reasoning_effort": thinking_level,
             "model_provider": provider,
@@ -736,6 +760,7 @@ def run_pi_turn(
         return {
             "status": "completed",
             "engine": "pi",
+            "account_id": account_id,
             "thread_id": tid,
             "turn_id": turn_id,
             "model": model,

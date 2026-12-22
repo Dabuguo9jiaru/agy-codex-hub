@@ -130,6 +130,9 @@ def _row_to_public(row: sqlite3.Row) -> dict[str, Any]:
         "revision": int(row["revision"]),
         "stage": row["stage"],
         "reason": row["reason"],
+        "account_id": row["account_id"] if "account_id" in row.keys() else None,
+        "binding_mode": row["binding_mode"] if "binding_mode" in row.keys() else None,
+        "engine": row["engine"] if "engine" in row.keys() else None,
         "tool": row["tool"],
         "job_id": row["job_id"],
         "thread_id": row["thread_id"],
@@ -191,6 +194,12 @@ class QuotaDecisionStore:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(quota_decisions)").fetchall()}
             if "resume_active" not in cols:
                 conn.execute("ALTER TABLE quota_decisions ADD COLUMN resume_active INTEGER NOT NULL DEFAULT 0")
+            if "account_id" not in cols:
+                conn.execute("ALTER TABLE quota_decisions ADD COLUMN account_id TEXT")
+            if "binding_mode" not in cols:
+                conn.execute("ALTER TABLE quota_decisions ADD COLUMN binding_mode TEXT")
+            if "engine" not in cols:
+                conn.execute("ALTER TABLE quota_decisions ADD COLUMN engine TEXT")
 
     def _prune_locked(self, conn: sqlite3.Connection, now: float) -> None:
         cutoff = now - _TERMINAL_TTL_SEC
@@ -238,6 +247,9 @@ class QuotaDecisionStore:
         secondary_pool_usable: bool = False,
         agy_exhausted: bool = False,
         resume_spec: dict[str, Any] | None = None,
+        account_id: str | None = None,
+        binding_mode: str | None = None,
+        engine: str | None = None,
     ) -> dict[str, Any]:
         if source not in VALID_SOURCES:
             raise ValueError(f"Unsupported quota decision source: {source!r}")
@@ -267,6 +279,9 @@ class QuotaDecisionStore:
                 next_thread = thread_id or existing["thread_id"]
                 next_cwd = cwd or existing["cwd"]
                 next_tool = tool or existing["tool"]
+                next_account = account_id or (existing["account_id"] if "account_id" in existing.keys() else None)
+                next_binding = binding_mode or (existing["binding_mode"] if "binding_mode" in existing.keys() else None)
+                next_engine = engine or (existing["engine"] if "engine" in existing.keys() else None)
                 conn.execute(
                     """
                     UPDATE quota_decisions
@@ -275,6 +290,7 @@ class QuotaDecisionStore:
                         secondary_pool_usable = ?, agy_exhausted = ?,
                         resume_spec_json = ?, prompt_preview = ?,
                         job_id = ?, thread_id = ?, cwd = ?, tool = ?,
+                        account_id = ?, binding_mode = ?, engine = ?,
                         updated_at = ?
                     WHERE id = ?
                     """,
@@ -284,6 +300,7 @@ class QuotaDecisionStore:
                         1 if secondary_pool_usable else 0, 1 if agy_exhausted else 0,
                         next_spec, next_preview,
                         next_job, next_thread, next_cwd, next_tool,
+                        next_account, next_binding, next_engine,
                         now, existing["id"],
                     ),
                 )
@@ -299,8 +316,9 @@ class QuotaDecisionStore:
                     resets_at, resets_at_iso, resume_wait_sec,
                     available_choices_json, recommended_choice,
                     secondary_pool_usable, agy_exhausted, resume_spec_json,
+                    account_id, binding_mode, engine,
                     auto_resume, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                ) VALUES (?, ?, ?, ?, 'pending', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
                 """,
                 (
                     decision_id, dedupe_key, session_key, source,
@@ -308,6 +326,7 @@ class QuotaDecisionStore:
                     resets_at, resets_at_iso, resume_wait_sec,
                     choices_json, recommended_choice,
                     1 if secondary_pool_usable else 0, 1 if agy_exhausted else 0, spec_json,
+                    account_id, binding_mode, engine,
                     now, now,
                 ),
             )
@@ -377,6 +396,23 @@ class QuotaDecisionStore:
         with self._lock, self._connect() as conn:
             rows = conn.execute(sql, params).fetchall()
             return [_row_to_public(row) for row in rows]
+
+    def has_open_decision_for_account(self, account_id: str, *, source: str = "codex") -> bool:
+        """Return True if any non-terminal decision references this account_id (unbounded by display LIMIT)."""
+        clean = str(account_id or "").strip()
+        if not clean:
+            return False
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM quota_decisions
+                WHERE source = ? AND account_id = ?
+                  AND state IN ('pending', 'waiting_reset', 'resuming', 'ready_to_resume', 'action_failed')
+                LIMIT 1
+                """,
+                (source, clean),
+            ).fetchone()
+            return row is not None
 
     def list_due_waiting_decisions(self, now_ts: float) -> list[dict[str, Any]]:
         with self._lock, self._connect() as conn:
@@ -639,30 +675,33 @@ class QuotaDecisionStore:
             return _row_to_public(row) if row is not None else None
 
     def supersede_pending(
-        self, source: str, *, session_key: str | None = None, note: str | None = None,
+        self,
+        source: str,
+        *,
+        session_key: str | None = None,
+        account_id: str | None = None,
+        note: str | None = None,
     ) -> int:
         now = time.time()
+        clauses = ["source = ?", "state = 'pending'"]
+        params: list[Any] = [note, now, source]
+        if session_key is not None:
+            clauses.append("(session_key = ? OR session_key IS NULL)")
+            params.append(session_key)
+        if account_id is not None:
+            clauses.append("(account_id = ? OR account_id IS NULL)")
+            params.append(account_id)
+        where_sql = " AND ".join(clauses)
         with self._lock, self._connect(immediate=True) as conn:
-            if session_key is not None:
-                cur = conn.execute(
-                    """
-                    UPDATE quota_decisions
-                    SET state = 'superseded', resolution_note = COALESCE(?, resolution_note),
-                        updated_at = ?, revision = revision + 1
-                    WHERE source = ? AND state = 'pending' AND (session_key = ? OR session_key IS NULL)
-                    """,
-                    (note, now, source, session_key),
-                )
-            else:
-                cur = conn.execute(
-                    """
-                    UPDATE quota_decisions
-                    SET state = 'superseded', resolution_note = COALESCE(?, resolution_note),
-                        updated_at = ?, revision = revision + 1
-                    WHERE source = ? AND state = 'pending'
-                    """,
-                    (note, now, source),
-                )
+            cur = conn.execute(
+                f"""
+                UPDATE quota_decisions
+                SET state = 'superseded', resolution_note = COALESCE(?, resolution_note),
+                    updated_at = ?, revision = revision + 1
+                WHERE {where_sql}
+                """,
+                tuple(params),
+            )
             return int(cur.rowcount or 0)
 
     def reconcile_orphaned_resuming(

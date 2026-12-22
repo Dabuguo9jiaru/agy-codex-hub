@@ -1387,6 +1387,144 @@ console.log(JSON.stringify({ ok: true }));
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
+    def test_minimal_profile_creator_pill_composes_without_auto_sending(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is not installed")
+        if not (UI_DIR / "node_modules" / "esbuild").exists():
+            self.skipTest("ui/node_modules/esbuild is not installed")
+
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const srcPath = process.env.CONTEXT_SYNC_SRC;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+const built = await esbuild.build({
+  entryPoints: [srcPath],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const mod = await import(
+  `data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`
+);
+
+const {
+  PROFILE_CREATOR_SLASH_COMMAND,
+  composeModelContextBlocks,
+  decideModelContextAction,
+  isProfileCreatorDraftActive,
+} = mod;
+
+assert.equal(PROFILE_CREATOR_SLASH_COMMAND, "/codex-profile");
+
+const sessionKey = "a2db80b1-850d-4389-b698-d0890d4a0d2a";
+const otherSessionKey = "11111111-2222-3333-4444-555555555555";
+const oneLinePrompt = "/codex-profile — 请读取并执行 codex-profile 技能，结合用户本条消息补充的需求创建或微调领域画像。";
+const profBlock = { label: PROFILE_CREATOR_SLASH_COMMAND, text: oneLinePrompt };
+
+// 1. Minimal pill keeps "/codex-profile" label + single-line skill directive, and survives empty background polls.
+const onlyProfile = composeModelContextBlocks({
+  systemDecision: { kind: "empty" },
+  systemBlock: null,
+  profileCreatorDraft: { sessionKey },
+  currentSessionKey: sessionKey,
+  profileCreatorBlock: profBlock,
+});
+assert.equal(onlyProfile.kind, "sync");
+assert.equal(onlyProfile.blocks.length, 1);
+assert.equal(onlyProfile.blocks[0]._meta["com.google.antigravity/ui"].label, "/codex-profile");
+assert.equal(onlyProfile.blocks[0].text, oneLinePrompt);
+assert.equal(onlyProfile.blocks[0].text.includes("\n"), false);
+assert.equal(onlyProfile.key, sessionKey);
+
+// 2. Coexists cleanly with active system pill (Session / Quota Alert) without clobbering either.
+const bothPills = composeModelContextBlocks({
+  systemDecision: { kind: "attach", reason: "quota_alert", key: sessionKey },
+  systemBlock: { reason: "quota_alert", label: "AGY-Codex 配额提醒", text: "[Codex Quota Alert]" },
+  profileCreatorDraft: { sessionKey },
+  currentSessionKey: sessionKey,
+  profileCreatorBlock: profBlock,
+});
+assert.equal(bothPills.kind, "sync");
+assert.equal(bothPills.blocks.length, 2);
+assert.equal(bothPills.blocks[0]._meta["com.google.antigravity/ui"].label, "AGY-Codex 配额提醒");
+assert.equal(bothPills.blocks[1]._meta["com.google.antigravity/ui"].label, "/codex-profile");
+
+// 3. Stale system decision WITHOUT draft stays skip_stale; WITH active draft still attaches "/codex-profile".
+assert.deepEqual(
+  composeModelContextBlocks({
+    systemDecision: { kind: "skip_stale" },
+    systemBlock: null,
+    profileCreatorDraft: null,
+    currentSessionKey: sessionKey,
+    profileCreatorBlock: profBlock,
+  }),
+  { kind: "skip_stale" },
+);
+const staleWithDraft = composeModelContextBlocks({
+  systemDecision: { kind: "skip_stale" },
+  systemBlock: null,
+  profileCreatorDraft: { sessionKey },
+  currentSessionKey: sessionKey,
+  profileCreatorBlock: profBlock,
+});
+assert.equal(staleWithDraft.kind, "sync");
+assert.equal(staleWithDraft.blocks.length, 1);
+assert.equal(staleWithDraft.blocks[0].text, oneLinePrompt);
+
+// 4. Session isolation & codexQuotaUnavailable still allows attaching "/codex-profile".
+assert.equal(isProfileCreatorDraftActive({ sessionKey }, otherSessionKey), false);
+assert.equal(isProfileCreatorDraftActive({ sessionKey: null }, null), true);
+const unavailableSys = decideModelContextAction({
+  hostBoundSessionKey: sessionKey,
+  prefs: { session_key: sessionKey, has_session_override: true, codex_enabled: true },
+  pendingConfigSync: null,
+  hasAgyAlert: false,
+  hasCodexGuardPaused: true,
+  hasQuotaDecisions: false,
+  codexQuotaUnavailable: true,
+});
+assert.deepEqual(unavailableSys, { kind: "empty" });
+const quotaUnavailableWithDraft = composeModelContextBlocks({
+  systemDecision: unavailableSys,
+  systemBlock: null,
+  profileCreatorDraft: { sessionKey },
+  currentSessionKey: sessionKey,
+  profileCreatorBlock: profBlock,
+});
+assert.equal(quotaUnavailableWithDraft.kind, "sync");
+assert.equal(quotaUnavailableWithDraft.blocks.length, 1);
+assert.equal(quotaUnavailableWithDraft.blocks[0].text, oneLinePrompt);
+
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR), "CONTEXT_SYNC_SRC": str(CONTEXT_SYNC_SRC)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+        sidebar_src = (UI_DIR / "src" / "sidebar.ts").read_text(encoding="utf-8")
+        marker = 'if (button.dataset.profOpenCreator === "sidebar") {'
+        idx = sidebar_src.find(marker)
+        self.assertNotEqual(idx, -1, "sidebar profile creator handler missing")
+        block = sidebar_src[idx : idx + 1100]
+        self.assertIn("caps?.updateModelContext", block)
+        self.assertIn("syncConversationContext", block)
+        self.assertNotIn("app.sendMessage", block)
+        self.assertIn('t("profContextPrompt")', sidebar_src)
+
 
 if __name__ == "__main__":
     unittest.main()

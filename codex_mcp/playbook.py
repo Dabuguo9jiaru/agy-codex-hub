@@ -8,7 +8,6 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import tempfile
 import threading
 from typing import Any
 
@@ -42,22 +41,10 @@ class PlaybookStore:
         return deepcopy(projects) if isinstance(projects, dict) else {}
 
     def _save_locked(self, projects: dict[str, dict[str, Any]]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        from .fs_utils import atomic_write_json
+
         payload = {"schema_version": 1, "projects": projects}
-        temp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w", encoding="utf-8", dir=self.path.parent, prefix=self.path.name + ".", delete=False
-            ) as fh:
-                temp_path = Path(fh.name)
-                json.dump(payload, fh, ensure_ascii=False, indent=2)
-                fh.write("\n")
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.replace(temp_path, self.path)
-        finally:
-            if temp_path is not None:
-                temp_path.unlink(missing_ok=True)
+        atomic_write_json(self.path, payload, indent=2, ensure_ascii=False, trailing_newline=True, fsync=True)
 
     @staticmethod
     def _empty_entry(project_key: str) -> dict[str, Any]:

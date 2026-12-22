@@ -8,7 +8,7 @@ import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
 
-export const APP_VERSION = "2.6.0";
+export const APP_VERSION = "2.7.0";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",
@@ -145,6 +145,8 @@ export interface TelemetryRecord {
   date: string;
   tool: string;
   engine?: ExecutionEngine | null;
+  account_id?: string | null;
+  binding_mode?: "pinned" | "follow_global" | string | null;
   status: string;
   model: string;
   reasoning_effort: string;
@@ -525,6 +527,8 @@ export interface ThreadListPayload {
   archived_count?: number;
   threads: {
     thread_id: string;
+    engine?: ExecutionEngine | null;
+    account_id?: string | null;
     model?: string | null;
     reasoning_effort?: string | null;
     cwd: string;
@@ -618,6 +622,18 @@ export interface CodexAccountEntry {
   seconds_until_reset?: number | null;
   reason?: string | null;
   last_checked_at?: number | null;
+  in_flight_turns?: number;
+  pinned_session_count?: number;
+}
+
+export interface CodexAccountBinding {
+  mode: "pinned" | "follow_global";
+  pinned_account_id?: string | null;
+  effective_account_id?: string | null;
+  effective_account_label?: string | null;
+  global_active_account_id?: string | null;
+  global_active_account_label?: string | null;
+  status: "ready" | "disabled" | "missing" | "no_auth" | string;
 }
 
 export interface PendingBrowserLoginPayload {
@@ -765,6 +781,8 @@ export interface AccountPoolPayload {
   enabled_accounts: number;
   healthy_accounts: number;
   in_flight_turns: number;
+  total_in_flight_turns?: number;
+  account_binding?: CodexAccountBinding | null;
   earliest_resets_at?: number | null;
   earliest_resets_at_iso?: string | null;
   earliest_reset_account_id?: string | null;
@@ -1083,6 +1101,7 @@ export interface UserPrefsPayload {
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
   codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
+  codex_account_id?: string | null;
   daily_warmup?: DailyWarmupConfig;
   orchestration_note: string;
   reset_credit_policy: ResetCreditPolicy;
@@ -2230,6 +2249,14 @@ function formatCodexResetLine(
   return t("codexResetAtWithCountdown", { at, eta: compact });
 }
 
+export function renderCodexAccountBadge(accountId?: string | null, bindingMode?: string | null): string {
+  const id = typeof accountId === "string" ? accountId.trim() : "";
+  if (!id) return "";
+  const isPinned = bindingMode === "pinned";
+  const cls = isPinned ? "pill pill-info mono" : "pill mono";
+  return `<span class="${cls}" title="${escapeHtml(isPinned ? `${t("accSessionPinnedBadge")}: ${id}` : id)}">@${escapeHtml(id)}</span>`;
+}
+
 export function renderAccountPoolPanel(
   pool: AccountPoolPayload | null,
   rotationEnabled: boolean,
@@ -2247,6 +2274,14 @@ export function renderAccountPoolPanel(
     warmupRunning?: boolean;
     error?: string | null;
     loading?: boolean;
+    sessionBinding?: {
+      sessionKey?: string | null;
+      mode: "pinned" | "follow_global";
+      pinnedAccountId?: string | null;
+      effectiveAccountId?: string | null;
+      status?: string;
+      canBind?: boolean;
+    } | null;
   } = {},
 ): string {
   const isWide = prefix === "d";
@@ -2510,11 +2545,48 @@ export function renderAccountPoolPanel(
     return normalizePriority(a.priority ?? 1) - normalizePriority(b.priority ?? 1);
   });
 
+  const sessionBinding = opts.sessionBinding ?? null;
+  const pinnedAccountId =
+    sessionBinding?.mode === "pinned" && typeof sessionBinding.pinnedAccountId === "string" && sessionBinding.pinnedAccountId.trim()
+      ? sessionBinding.pinnedAccountId.trim()
+      : null;
+  const canBindSession = Boolean(!isWide && sessionBinding?.canBind);
+  const pinnedAccObj = pinnedAccountId ? accounts.find((a) => a.id === pinnedAccountId) || null : null;
+  const pinnedAccLabel = pinnedAccObj
+    ? (pinnedAccObj.id === "default" && pinnedAccObj.email ? pinnedAccObj.email : pinnedAccObj.email || pinnedAccObj.label || pinnedAccObj.id)
+    : pinnedAccountId || "";
+  const sessionBroken = Boolean(pinnedAccountId && sessionBinding?.status && sessionBinding.status !== "ready");
+  const sessionScopeCardHtml = !isWide && sessionBinding
+    ? `<section class="agy-auto-card" data-codex-session-scope="sb">
+        <div class="agy-auto-head">
+          <div class="agy-auto-head-left">
+            <span class="agy-auto-title">${escapeHtml(t("accSessionScopeTitle"))}</span>
+            ${
+              pinnedAccountId
+                ? `<span class="agy-pill ${sessionBroken ? "is-err" : "is-accent"}">${escapeHtml(sessionBroken ? t("accSessionUnavailableChip") : `${t("accSessionPinnedBadge")} · ${pinnedAccLabel}`)}</span>`
+                : `<span class="agy-pill is-ok">${escapeHtml(`${t("accSessionFollowGlobal")} · ${activeHeaderLabel}`)}</span>`
+            }
+          </div>
+          <div class="agy-auto-head-right">
+            ${
+              pinnedAccountId && canBindSession
+                ? `<button type="button" class="btn btn-subtle" style="height:24px;padding:0 8px;font-size:11px;" data-acc-unpin="sb" ${busy ? "disabled" : ""}>${escapeHtml(t("accSessionUnpinBtn"))}</button>`
+                : ""
+            }
+          </div>
+        </div>
+        <div class="agy-toggle-desc" style="margin-top:4px;">${escapeHtml(canBindSession ? t("accSessionRunningHint") : t("accSessionUnboundHint"))}</div>
+      </section>`
+    : "";
+
   let codexStandbySeq = 0;
   const cards = orderedCodexAccounts
     .map((acc) => {
       const pri = normalizePriority(acc.priority ?? 1);
       const isActive = acc.is_active;
+      const isSessionPinned = Boolean(pinnedAccountId && acc.id === pinnedAccountId);
+      const inFlightCnt = typeof acc.in_flight_turns === "number" ? acc.in_flight_turns : 0;
+      const pinnedSessionCnt = typeof acc.pinned_session_count === "number" ? acc.pinned_session_count : 0;
       const isCodexUnavail = !isActive && (!acc.enabled || !acc.has_auth);
       const codexOrder = !multi || isActive || isCodexUnavail ? null : ++codexStandbySeq;
       const isCodexNext = !isActive && Boolean(nextCodexId && acc.id === nextCodexId);
@@ -2532,7 +2604,7 @@ export function renderAccountPoolPanel(
             : isCodexFallback
               ? `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderFallbackTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderFallback", { n: codexOrder }))}</span>`
               : `<span class="agy-pill ${!acc.paused && !acc.weekly_exhausted ? "is-accent" : ""} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: codexOrder }))}</span>`;
-      const liveQ = isActive && rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
+      const liveQ = rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
       const pRem = liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
       const pResets = liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
       const sRem = liveQ?.secondary ? liveQ.secondary.remaining_percent : acc.secondary_remaining_percent;
@@ -2619,13 +2691,16 @@ export function renderAccountPoolPanel(
         </div>
       </div>`;
 
-      return `<article class="agy-card ${isActive ? "is-active" : ""}" data-codex-account="${escapeHtml(acc.id)}">
+      return `<article class="agy-card ${isActive || isSessionPinned ? "is-active" : ""}" data-codex-account="${escapeHtml(acc.id)}">
         <div class="agy-card-head">
           <div class="agy-avatar" aria-hidden="true">${escapeHtml(initial)}</div>
           <div class="agy-card-ident">
             <div class="agy-card-name-row">
               <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
-              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
+              ${isSessionPinned ? `<span class="agy-pill is-accent">${escapeHtml(t("accSessionPinnedBadge"))}</span>` : ""}
+              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(multi && !isWide ? t("accGlobalActiveBadge") : t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
+              ${inFlightCnt > 0 ? `<span class="agy-pill is-info mono tabular">${escapeHtml(t("accInFlightBadge", { n: inFlightCnt }))}</span>` : ""}
+              ${pinnedSessionCnt > 0 ? `<span class="agy-pill mono tabular">${escapeHtml(t("accPinnedSessionsBadge", { n: pinnedSessionCnt }))}</span>` : ""}
               ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}
               ${typeof credits === "number" ? `<span class="agy-pill ${credits > 0 ? "is-warn" : ""} tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
               ${warmupAccountBadge}
@@ -2646,11 +2721,18 @@ export function renderAccountPoolPanel(
                 : ""
             }
             ${
+              !isWide && canBindSession && multi
+                ? isSessionPinned
+                  ? `<button type="button" class="btn btn-subtle" data-acc-unpin="sb" ${busy ? "disabled" : ""}>${escapeHtml(t("accSessionUnpinBtn"))}</button>`
+                  : `<button type="button" class="btn btn-primary" data-acc-pin="sb" data-acc-id="${escapeHtml(acc.id)}" ${busy || !acc.enabled || !acc.has_auth ? "disabled" : ""}>${escapeHtml(t("accSessionPinBtn"))}</button>`
+                : ""
+            }
+            ${
               isActive
                 ? !isWide
                   ? `<button type="button" class="btn btn-subtle codex-quota-jump" data-codex-tab="quota">${escapeHtml(t("accViewQuotaBtn"))}</button>`
                   : ""
-                : `<button type="button" class="btn btn-primary" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accSwitchBtn"))}</button>`
+                : `<button type="button" class="btn ${!isWide && canBindSession && multi ? "btn-subtle" : "btn-primary"}" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(!isWide && multi ? t("accGlobalSwitchBtn") : t("accSwitchBtn"))}</button>`
             }
             ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
           </div>
@@ -2702,6 +2784,7 @@ export function renderAccountPoolPanel(
       </div>
     </div>
     ${loginBannerHtml}
+    ${sessionScopeCardHtml}
     ${autoCardHtml}
     ${warmupCardHtml}
     ${listBodyHtml}
@@ -3422,10 +3505,10 @@ async function copyText(text: string): Promise<void> {
   }
 }
 
-export async function copyWithFeedback(text: string, label: string): Promise<void> {
+export async function copyWithFeedback(text: string, label: string, successToast?: string): Promise<void> {
   try {
     await copyText(text);
-    showToast(t("copied", { label }));
+    showToast(successToast || t("copied", { label }));
   } catch {
     showToast(t("clipboardUnavailable", { label, value: text }), true);
   }
@@ -3616,6 +3699,10 @@ export function normalizeSharedUserPrefs(
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
     codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
+    codex_account_id:
+      typeof src.codex_account_id === "string" && src.codex_account_id.trim()
+        ? src.codex_account_id.trim()
+        : null,
     daily_warmup: src.daily_warmup,
     orchestration_note: src.orchestration_note ?? "",
     reset_credit_policy: normalizeResetCreditPolicy(src.reset_credit_policy),
@@ -3627,7 +3714,7 @@ export function normalizeSharedUserPrefs(
       src.has_policy_override !== undefined
         ? Boolean(src.has_policy_override)
         : Array.isArray(src.session_override_keys)
-          ? src.session_override_keys.some((k) => k !== "codex_enabled")
+          ? src.session_override_keys.some((k) => k !== "codex_enabled" && k !== "codex_account_id")
           : Boolean(src.has_session_override),
     session_override_keys: Array.isArray(src.session_override_keys)
       ? src.session_override_keys.filter((k): k is string => typeof k === "string" && k.trim().length > 0)

@@ -310,6 +310,11 @@ assert.equal((collapsedHtml.match(/class="prog-step-item /g) || []).length, 3);
 assert.equal((expandedHtml.match(/class="prog-step-item /g) || []).length, 4);
 assert.ok(collapsedHtml.includes("展开其余 1 条动态（共 4 条）"));
 assert.ok(expandedHtml.includes("收起动态（仅看最近 3 条）"));
+// Newest step renders at top in both collapsed and expanded views
+assert.ok(collapsedHtml.indexOf("Final verdict ready") >= 0);
+assert.ok(collapsedHtml.indexOf("Final verdict ready") < collapsedHtml.indexOf("Checked MCP profile rules"));
+assert.ok(expandedHtml.indexOf("Final verdict ready") < expandedHtml.indexOf("Checked MCP profile rules"));
+assert.ok(expandedHtml.indexOf("Checked MCP profile rules") > expandedHtml.indexOf("05:17:22"));
 
 console.log("ALL_PROGRESS_UI_TESTS_OK");
 """

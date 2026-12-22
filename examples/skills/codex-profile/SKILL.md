@@ -32,7 +32,8 @@ description: >-
   - 当参数很短且不包含创建/方法论描述时，先调用 `agy-codex-profiles(action="list", session_key="<conversation-id>")` 检查是否命中已有画像。
   - 若命中：调用 `agy-codex-open-status(session_key="<conversation-id>", enable_codex=true)` + `agy-codex-profiles(action="activate", query="<名称或ID>", scope="session", enable_codex=true, session_key="<conversation-id>")`；若附带任务则立即调用 `codex-route` 按该画像两阶段推进。
 - **分支 C · 创建新自定义领域画像（默认分支）**：
-  - 当用户发送空 `/codex-profile`（或从面板点击「+ 自定义画像」触发），或粘贴了场景描述、方法论、规范时，执行下方 **第 1 节「两选一创建流程」**。
+  - 当用户发送空 `/codex-profile`、通过侧边栏「+ 加画像」在消息上下文中附带了 `/codex-profile` 胶囊，或粘贴了场景描述、方法论、规范时，执行下方 **第 1 节「两选一创建流程」**。
+  - 若用户在 `/codex-profile` 后（或随侧边栏 `/codex-profile` 胶囊一起）直接附带了目标领域、参考蓝本、方法论、截图或定制要求，**直接吸收用户补充内容**，调用 `agy-codex-profiles(action="list", session_key="<conversation-id>")` 后跳过多余的 2 选 1 追问，直接生成对齐三阶段契约的画像草案供用户一次性确认保存；仅当用户未提供具体方向时，再弹出 2 选 1 引导。
 
 ---
 

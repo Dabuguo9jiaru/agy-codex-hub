@@ -3,7 +3,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
-from hashlib import sha256
 import json
 import math
 import os
@@ -13,6 +12,7 @@ import tempfile
 import threading
 from typing import Any
 
+from codex_mcp.fs_utils import atomic_write_json, interprocess_lock
 from codex_mcp.git_audit import _git_root
 
 
@@ -23,6 +23,8 @@ AUTONOMY_LEVELS = ("autopilot", "checkpoint", "copilot")
 ELASTICITY_MODES = ("balanced", "conservative", "aggressive")
 _PROFILE_PREF_PATTERN = re.compile(r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$")
 _PROFILE_OVERRIDE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+_CODEX_ACCOUNT_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+SESSION_ONLY_PREF_FIELDS = frozenset({"codex_account_id"})
 
 DEFAULT_PREFS = {
     "schema_version": 4,
@@ -261,8 +263,11 @@ PREFS_UPDATE_SCHEMA = {
 _SESSION_PREFS_SCHEMA = {
     **PREFS_UPDATE_SCHEMA,
     "properties": {
-        key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
-        if key in SESSION_PREF_FIELDS
+        **{
+            key: value for key, value in PREFS_UPDATE_SCHEMA["properties"].items()
+            if key in SESSION_PREF_FIELDS
+        },
+        "codex_account_id": {"type": ["string", "null"]},
     },
 }
 _LEGACY_STRATEGY_SCHEMA = {"type": "string", "enum": ["balanced", "codex_first"]}
@@ -271,7 +276,7 @@ _LEGACY_PROJECT_PREFS_SCHEMA = {
     "properties": {
         **{
             key: value for key, value in _SESSION_PREFS_SCHEMA["properties"].items()
-            if key != "codex_enabled"
+            if key not in {"codex_enabled", "codex_account_id"}
         },
         "delegation_strategy": _LEGACY_STRATEGY_SCHEMA,
     },
@@ -373,6 +378,20 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
         for key, value in updates.items():
             if key not in properties:
                 raise ValueError(f"Unknown preference: {field}.{key}")
+            if key == "codex_account_id":
+                if value is None:
+                    current.pop(key, None)
+                    continue
+                if not isinstance(value, str):
+                    raise ValueError(f"{field}.{key} must be of type string or null.")
+                cleaned_acc = value.strip()
+                if not cleaned_acc:
+                    current.pop(key, None)
+                    continue
+                if cleaned_acc == "__next__" or not _CODEX_ACCOUNT_ID_PATTERN.fullmatch(cleaned_acc):
+                    raise ValueError(f"{field}.{key} has invalid account id: {value!r}.")
+                current[key] = cleaned_acc
+                continue
             current[key] = _merge(current.get(key), value, properties[key], f"{field}.{key}")
         return current
     if kind == "array":
@@ -465,29 +484,8 @@ def validate_session_key(session_key: str) -> str:
 @contextmanager
 def _locked_prefs(path: Path) -> Iterator[None]:
     # Keep the lock stable across replacements of the data file.
-    canonical_path = os.path.normcase(str(path.resolve()))
-    digest = sha256(os.fsencode(canonical_path)).hexdigest()[:16]
-    lock_path = Path(tempfile.gettempdir()) / f"codex-mcp-prefs-{digest}.lock"
-    with _PREFS_LOCK:
-        with lock_path.open("a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-
-                lock.seek(0)
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-                try:
-                    yield
-                finally:
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-                try:
-                    yield
-                finally:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    with interprocess_lock(path, prefix="codex-mcp-prefs", thread_lock=_PREFS_LOCK):
+        yield
 
 
 def _load_prefs(path: Path) -> dict[str, Any]:
@@ -631,7 +629,9 @@ def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str
         "session_key": session_key,
         "has_session_override": override is not None,
         "session_override_keys": sorted(override) if override is not None else [],
-        "has_policy_override": override is not None and any(k != "codex_enabled" for k in override),
+        "has_policy_override": override is not None and any(
+            k not in {"codex_enabled", "codex_account_id"} for k in override
+        ),
         "session_override_count": len(overrides),
     }
 
@@ -647,21 +647,24 @@ def read_prefs(path: Path, *, session_key: str | None = None) -> dict[str, Any]:
 
 
 def _write_prefs_atomic(path: Path, prefs: dict[str, Any]) -> None:
-    temp_path = None
+    atomic_write_json(path, prefs, indent=2, ensure_ascii=False, trailing_newline=True, fsync=True)
+
+
+def count_pinned_sessions_by_account(path: Path) -> dict[str, int]:
+    """Count how many conversations pin each Codex account id without mutating prefs."""
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=path.parent, prefix=path.name + ".", delete=False
-        ) as stream:
-            temp_path = Path(stream.name)
-            json.dump(prefs, stream, ensure_ascii=False, indent=2)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temp_path, path)
-    finally:
-        if temp_path is not None:
-            temp_path.unlink(missing_ok=True)
+        path.stat()
+    except FileNotFoundError:
+        return {}
+    counts: dict[str, int] = {}
+    with _locked_prefs(path):
+        prefs = _load_prefs(path)
+        for override in prefs.get("session_overrides", {}).values():
+            if isinstance(override, dict):
+                acc_id = override.get("codex_account_id")
+                if isinstance(acc_id, str) and acc_id.strip():
+                    counts[acc_id.strip()] = counts.get(acc_id.strip(), 0) + 1
+    return counts
 
 
 def adopt_session_override(
@@ -686,6 +689,13 @@ def adopt_session_override(
                 overrides[target_key] = migrated
             elif merge_into_existing:
                 merged_target = deepcopy(overrides[target_key])
+                src_acc = migrated.get("codex_account_id")
+                dst_acc = merged_target.get("codex_account_id")
+                if src_acc and dst_acc and src_acc != dst_acc:
+                    raise ValueError(
+                        f"CODEX_ACCOUNT_BINDING_CONFLICT: Permanent session {target_key!r} is already pinned to "
+                        f"{dst_acc!r}, conflicting with temporary session binding {src_acc!r}."
+                    )
                 _overlay_session(merged_target, migrated, enforce_limit=True)
                 overrides.pop(source_key)
                 overrides[target_key] = merged_target
@@ -709,6 +719,8 @@ def write_prefs(
     if reset_session_override and (session_key is None or updates):
         raise ValueError("reset_session_override requires session_key and no preference updates.")
     key = validate_session_key(session_key) if session_key is not None else None
+    if key is None and SESSION_ONLY_PREF_FIELDS.intersection(updates):
+        raise ValueError("codex_account_id can only be set per conversation (session_key is required).")
     if key is not None and ACCOUNT_PREF_FIELDS.intersection(updates):
         raise ValueError("Account preferences can only be updated globally.")
 
@@ -728,6 +740,27 @@ def write_prefs(
         else:
             if not updates:
                 return _effective_prefs(prefs, key)
+            if "codex_account_id" in updates:
+                raw_acc = updates["codex_account_id"]
+                if raw_acc is not None and not isinstance(raw_acc, str):
+                    raise ValueError("prefs.codex_account_id must be of type string or null.")
+                cleaned_acc = raw_acc.strip() if isinstance(raw_acc, str) else ""
+                if cleaned_acc:
+                    if cleaned_acc == "__next__" or not _CODEX_ACCOUNT_ID_PATTERN.fullmatch(cleaned_acc):
+                        raise ValueError(f"prefs.codex_account_id has invalid account id: {raw_acc!r}.")
+                    configured_accounts = prefs.get("codex_accounts") or []
+                    if configured_accounts:
+                        acc_match = next(
+                            (a for a in configured_accounts if isinstance(a, dict) and a.get("id") == cleaned_acc),
+                            None,
+                        )
+                        if acc_match is None:
+                            raise ValueError(f"Unknown Codex account id: {cleaned_acc!r}")
+                        if acc_match.get("enabled", True) is False:
+                            label = acc_match.get("label") or cleaned_acc
+                            raise ValueError(f"Codex account '{label}' is disabled. Enable it before pinning.")
+                    elif cleaned_acc != "default":
+                        raise ValueError(f"Unknown Codex account id: {cleaned_acc!r}")
             if key not in overrides:
                 if len(overrides) >= _MAX_SESSION_OVERRIDES:
                     raise ValueError(f"session_overrides is limited to {_MAX_SESSION_OVERRIDES} entries.")

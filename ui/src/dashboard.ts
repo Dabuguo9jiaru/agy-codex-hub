@@ -75,6 +75,7 @@ import {
   openFileInAuxPane,
   pulseReloaded,
   renderAccountPoolPanel,
+  renderCodexAccountBadge,
   renderColorizedDiff,
   renderEffortPips,
   renderFileChips,
@@ -94,6 +95,7 @@ import {
   resolvePhaseTitle,
   resolveQuotaTone,
   saveScopedPendingRedeemKey,
+  setElementHtmlIfChanged,
   SHIELD_SVG,
   shortCwd,
   showToast,
@@ -621,6 +623,8 @@ const cancellingJobIds = new Set<string>();
 let dashTelemetryPollTimer: number | null = null;
 let dashTornDown = false;
 let lastTelemetryRevision: string | null = null;
+let telemetryReqSeq = 0;
+let telemetryInFlight: Promise<void> | null = null;
 let dashWindowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
 let overviewSessionFilter = "";
 let stickyOverviewPrimaryCallId: string | null = null;
@@ -1207,7 +1211,7 @@ function renderDashboardCodexAccounts(): void {
   const host = document.getElementById("dash-codex-accounts-host");
   if (!host) return;
   const codexBufferPct = Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
-  host.innerHTML = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
+  const nextHtml = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
     activeQuota: quotaData,
     proactiveEarliestReset: prefsData.account_rotation_enabled !== false && codexBufferPct > 0,
     bufferPct: codexBufferPct,
@@ -1219,6 +1223,7 @@ function renderDashboardCodexAccounts(): void {
     error: accountPoolError,
     loading: accountPoolLoading,
   });
+  setElementHtmlIfChanged(host, nextHtml);
 }
 
 function isOrchLeftDirty(): boolean {
@@ -1777,7 +1782,10 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
         return `<button type="button" class="orb-scope-chip ${overviewSessionFilter === s.key ? "is-active" : ""}" data-orb-session="${escapeHtml(s.key)}" title="${escapeHtml(title)}">${s.running ? '<span class="orb-scope-dot"></span>' : ""}<span class="orb-scope-label">${escapeHtml(label)}</span></button>`;
       }),
     ].join("");
-    scopeBarEl.innerHTML = `<div class="orb-scope-chips">${chipsHtml}</div><span class="orb-scope-hint mono">${escapeHtml(t("orbScopeZeroToken"))}</span>`;
+    setElementHtmlIfChanged(
+      scopeBarEl,
+      `<div class="orb-scope-chips">${chipsHtml}</div><span class="orb-scope-hint mono">${escapeHtml(t("orbScopeZeroToken"))}</span>`,
+    );
   }
 
   const scopedTotal = scopedActive.length + scopedHistory.length;
@@ -1822,9 +1830,12 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   const footEl = document.getElementById("orb-foot");
 
   if (actionsEl) {
-    actionsEl.innerHTML = primary && primaryJobId
-      ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(primaryJobId)}" ${primaryCancelling ? "disabled" : ""} style="height:22px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(primaryCancelling ? t("cancelling") : t("cancel"))}</button>`
-      : "";
+    setElementHtmlIfChanged(
+      actionsEl,
+      primary && primaryJobId
+        ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(primaryJobId)}" ${primaryCancelling ? "disabled" : ""} style="height:22px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(primaryCancelling ? t("cancelling") : t("cancel"))}</button>`
+        : "",
+    );
   }
 
   if (chipEl) {
@@ -1847,7 +1858,10 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
   if (primary) {
     const elapsed = formatDuration(primary.elapsed_ms);
     if (titleEl) {
-      titleEl.innerHTML = `<span data-orb-clock="${escapeHtml(primary.call_id)}">${escapeHtml(phaseTitle(phase, elapsed))}</span>`;
+      setElementHtmlIfChanged(
+        titleEl,
+        `<span data-orb-clock="${escapeHtml(primary.call_id)}">${escapeHtml(phaseTitle(phase, elapsed))}</span>`,
+      );
     }
     const planTotal = typeof primary.plan_total === "number" ? primary.plan_total : (primary.plan?.length || 0);
     const planDone = typeof primary.plan_done === "number" ? primary.plan_done : 0;
@@ -1868,22 +1882,28 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
 
     if (progEl) {
-      progEl.innerHTML = renderCallProgressBlock(primary, {
-        isRunning: true,
-        tone,
-        planExpanded: primaryPlanExpanded,
-        showTokensInline: true,
-      });
+      setElementHtmlIfChanged(
+        progEl,
+        renderCallProgressBlock(primary, {
+          isRunning: true,
+          tone,
+          planExpanded: primaryPlanExpanded,
+          showTokensInline: true,
+        }),
+      );
     }
 
     if (stepsEl) {
-      stepsEl.innerHTML = renderCallStepsBlock(primary, {
-        isRunning: true,
-        tone,
-        defaultVisible: 5,
-        expanded: primaryStepsExpanded,
-        allowToggle: true,
-      });
+      setElementHtmlIfChanged(
+        stepsEl,
+        renderCallStepsBlock(primary, {
+          isRunning: true,
+          tone,
+          defaultVisible: 5,
+          expanded: primaryStepsExpanded,
+          allowToggle: true,
+        }),
+      );
     }
   } else {
     if (titleEl) titleEl.textContent = phaseTitle(phase, "");
@@ -1895,18 +1915,24 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
     }
     if (progEl) {
       const tickCount = 14;
-      progEl.innerHTML = `<div class="dot-progress">
+      setElementHtmlIfChanged(
+        progEl,
+        `<div class="dot-progress">
         <div class="dot-pill" style="width:${hasAnyCalls ? Math.max(14, Math.round(successRate * 0.36)) : 14}%;background:${tone};"></div>
         <div class="dot-ticks">${Array.from({ length: tickCount }, () => '<span class="dot-tick"></span>').join("")}</div>
-      </div>`;
+      </div>`,
+      );
     }
-    if (stepsEl) stepsEl.innerHTML = "";
+    if (stepsEl) setElementHtmlIfChanged(stepsEl, "");
   }
 
   if (footEl) {
-    footEl.innerHTML = overviewSessionFilter
-      ? `<span>${escapeHtml(t("orbSessionFooterCalls", { total: scopedTotal, today: scopedToday }))}</span><span>${escapeHtml(t("orbSessionFooterTokens", { tokens: formatTokens(scopedTokens) }))}</span>`
-      : `<span>${escapeHtml(t("orbCallsFooter", { total: stats.total_calls, today: stats.today_calls }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`;
+    setElementHtmlIfChanged(
+      footEl,
+      overviewSessionFilter
+        ? `<span>${escapeHtml(t("orbSessionFooterCalls", { total: scopedTotal, today: scopedToday }))}</span><span>${escapeHtml(t("orbSessionFooterTokens", { tokens: formatTokens(scopedTokens) }))}</span>`
+        : `<span>${escapeHtml(t("orbCallsFooter", { total: stats.total_calls, today: stats.today_calls }))}</span><span>${escapeHtml(t("orbDurationFooter", { avg: formatDuration(stats.avg_duration_ms) }))}</span>`,
+    );
   }
 }
 
@@ -2225,6 +2251,7 @@ function renderTimeline(): void {
               <div class="controls">
                 <span class="pill ${pillCls}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
                 ${renderPiEngineBadge(rec.engine)}
+                ${renderCodexAccountBadge(rec.account_id, rec.binding_mode)}
                 ${stateTag}
                 ${renderCompactPlanBadge(rec)}
                 ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
@@ -2425,6 +2452,7 @@ function renderSystem(): void {
           <div class="call-head">
             <div class="controls">
               <span class="mono" style="font-size:12px;">${escapeHtml(th.thread_id)}</span>
+              ${renderCodexAccountBadge(th.account_id)}
               ${renderModelBadge(th.model)}
               ${renderEffortPips(th.reasoning_effort)}
               ${th.conversation_state === "archived" ? `<span class="pill" style="color:var(--fg-warn);border-color:color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border));">${escapeHtml(t("threadArchivedBadge"))}</span>` : ""}
@@ -2464,35 +2492,52 @@ function setError(message: string): void {
 }
 
 async function fetchTelemetry(force = false): Promise<void> {
-  try {
-    const prevActiveCount = snapshot?.active_calls?.length ?? 0;
-    const args: Record<string, unknown> = { limit: 120 };
-    if (!force && lastTelemetryRevision && snapshot) {
-      args.revision = lastTelemetryRevision;
-    }
-    const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: args });
-    const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
-    if (rawData) {
-      if (rawData.unchanged === true) {
-        if (typeof rawData.revision === "string" && rawData.revision) {
-          lastTelemetryRevision = rawData.revision;
+  if (!force && telemetryInFlight) {
+    return telemetryInFlight;
+  }
+  const reqSeq = ++telemetryReqSeq;
+  const task = (async () => {
+    try {
+      const prevActiveCount = snapshot?.active_calls?.length ?? 0;
+      const args: Record<string, unknown> = { limit: 120 };
+      if (!force && lastTelemetryRevision && snapshot) {
+        args.revision = lastTelemetryRevision;
+      }
+      const res = await app.callServerTool({ name: MCP_TOOLS.APP_GET_TELEMETRY, arguments: args });
+      if (dashTornDown || reqSeq !== telemetryReqSeq) return;
+      const rawData = extractStructuredPayload<TelemetrySnapshot>(res);
+      if (rawData) {
+        if (rawData.unchanged === true) {
+          if (typeof rawData.revision === "string" && rawData.revision) {
+            lastTelemetryRevision = rawData.revision;
+          }
+          setError("");
+          return;
         }
+        const data = normalizeTelemetrySnapshot(rawData);
+        lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
+        snapshot = data;
         setError("");
-        return;
+        renderOverview();
+        renderTimeline();
+        const nextActiveCount = data.active_calls?.length ?? 0;
+        if (prevActiveCount > 0 && nextActiveCount < prevActiveCount) {
+          void fetchQuota(true);
+        }
       }
-      const data = normalizeTelemetrySnapshot(rawData);
-      lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
-      snapshot = data;
-      setError("");
-      renderOverview();
-      renderTimeline();
-      const nextActiveCount = data.active_calls?.length ?? 0;
-      if (prevActiveCount > 0 && nextActiveCount < prevActiveCount) {
-        void fetchQuota(true);
+    } catch (err) {
+      if (!dashTornDown && reqSeq === telemetryReqSeq) {
+        setError(String(err));
       }
     }
-  } catch (err) {
-    setError(String(err));
+  })();
+  telemetryInFlight = task;
+  try {
+    await task;
+  } finally {
+    if (telemetryInFlight === task) {
+      telemetryInFlight = null;
+    }
   }
 }
 
@@ -3705,7 +3750,7 @@ root.addEventListener("click", async (event) => {
               : ["tab-system"];
     void runRefreshAction("refresh", t("refreshing"), t("refresh"), targets, true, async () => {
       await Promise.all([
-        fetchTelemetry(),
+        fetchTelemetry(true),
         fetchQuota(true).then(() => fetchDashboardAccountPool()),
         activeTab === "accounts" ? agyCtrl.fetchOverview(true) : Promise.resolve(),
         activeTab === "system" ? fetchSystem() : Promise.resolve(),
@@ -3766,7 +3811,10 @@ root.addEventListener("click", async (event) => {
         return;
       }
       showToast(t("clearedToast"));
-      await fetchTelemetry();
+      telemetryReqSeq += 1;
+      telemetryInFlight = null;
+      lastTelemetryRevision = null;
+      await fetchTelemetry(true);
     } catch (caught) {
       showToast(extractToolError(null, caught) || t("refreshFailed"));
     } finally {
@@ -3842,7 +3890,7 @@ root.addEventListener("click", async (event) => {
           showToast(t("cancelledToast"));
         }
       }
-      await fetchTelemetry();
+      await fetchTelemetry(true);
     } catch (caught) {
       showToast(extractToolError(null, caught) || t("refreshFailed"));
     } finally {
@@ -3996,6 +4044,8 @@ document.addEventListener("visibilitychange", () => {
 app.ontoolresult = (result) => {
   const rawData = extractStructuredPayload<TelemetrySnapshot & { account_pool?: AccountPoolPayload | null }>(result);
   if (rawData) {
+    telemetryReqSeq += 1;
+    telemetryInFlight = null;
     const data = normalizeTelemetrySnapshot(rawData);
     lastTelemetryRevision = typeof data.revision === "string" && data.revision ? data.revision : null;
     snapshot = data;
