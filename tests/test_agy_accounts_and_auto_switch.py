@@ -21,6 +21,7 @@ from codex_mcp.agy.auto_switch import (
     rank_auto_switch_candidates,
     select_auto_switch_candidate,
     sort_accounts_by_switch_order,
+    upcoming_weekly_reset,
 )
 from codex_mcp.agy.cloudcode import CloudCodeError
 from codex_mcp.agy.credentials import SystemCredentialStore
@@ -1432,3 +1433,103 @@ class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
 
         missing = mgr2.set_account_auto_switch_enabled("nonexistent@example.test", False)
         self.assertEqual(missing, {"ok": False, "reason": "account_not_found"})
+
+    def test_agy_manual_only_excluded_from_candidates_ordering_and_upcoming_reset(self) -> None:
+        now_ms = 1_700_000_000_000.0
+        active = _acct("a", "active@example.test", is_active=True, w_pct=60.0, w_reset=now_ms + 72 * 3600_000, h_pct=50.0, updated_at=now_ms)
+        excluded_ready = _acct("m1", "manual@example.test", w_pct=100.0, w_reset=now_ms + 12 * 3600_000, h_pct=100.0, updated_at=now_ms)
+        excluded_ready["autoSwitchEnabled"] = False
+        excluded_tail = _acct("m2", "manual-tail@example.test", w_pct=3.0, w_reset=now_ms + 10 * 3600_000, h_pct=100.0, updated_at=now_ms)
+        excluded_tail["autoSwitchEnabled"] = False
+        excluded_exhausted = _acct("m3", "manual-empty@example.test", w_pct=0.0, w_reset=now_ms + 2 * 3600_000, h_pct=0.0, updated_at=now_ms)
+        excluded_exhausted["autoSwitchEnabled"] = False
+        queued_ready = _acct("q1", "queued@example.test", w_pct=80.0, w_reset=now_ms + 48 * 3600_000, h_pct=80.0, updated_at=now_ms)
+        accounts = [active, excluded_ready, excluded_tail, excluded_exhausted, queued_ready]
+
+        ranked = rank_auto_switch_candidates(accounts, "active@example.test", now_ms)
+        self.assertEqual([c["email"] for c in ranked], ["queued@example.test"])
+
+        tail_ranked = rank_auto_switch_candidates(accounts, "active@example.test", now_ms, tail_only=True)
+        self.assertEqual(tail_ranked, [])
+
+        self.assertIsNone(upcoming_weekly_reset(accounts, "active@example.test", now_ms))
+
+        ordered = sort_accounts_by_switch_order(accounts, "active@example.test", now_ms)
+        groups = {a["email"]: a["switchGroup"] for a in ordered}
+        self.assertEqual(groups["active@example.test"], "active")
+        self.assertEqual(groups["queued@example.test"], "ready")
+        self.assertEqual(groups["manual@example.test"], "manual_only")
+        self.assertEqual(groups["manual-tail@example.test"], "manual_only")
+        self.assertEqual(groups["manual-empty@example.test"], "manual_only")
+        self.assertEqual([a["email"] for a in ordered[:2]], ["active@example.test", "queued@example.test"])
+
+    def test_agy_active_manual_only_suppresses_proactive_but_auto_exits_on_exhaustion(self) -> None:
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        commits: list[dict] = []
+        active_state = {"h_pct": 80.0, "w_pct": 90.0}
+
+        def view_fn():
+            a = self._acc("m", "manual@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=160.0, now=clock[0], base_now=base_now)
+            a["autoSwitchEnabled"] = False
+            q = self._acc("q", "queued@example.test", active=False, h_pct=90.0, w_pct=90.0, w_reset_offset_h=24.0, now=clock[0], base_now=base_now)
+            return {
+                "active": {"email": "manual@example.test", "source": "host_live"},
+                "accounts": [a, q],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        def commit_fn(req):
+            err = req["check"](view_fn, "before_credential_write")
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=commit_fn)
+        ctrl.configure({"enabled": True, "proactiveEarliestReset": True, "lowQuotaThresholdPct": 10})
+
+        # Even though queued@ resets much earlier, active manual-only account must NOT be preempted proactively.
+        for _ in range(5):
+            ctrl.evaluate_once()
+            clock[0] += 10_000
+        self.assertEqual(commits, [])
+
+        # Once active manual-only account exhausts quota, auto-switch MUST exit to queued@ after 2-tick confirmation.
+        active_state["h_pct"] = 0.0
+        clock[0] += 5_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+        clock[0] += 5_000
+        ctrl.evaluate_once()
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "queued@example.test")
+
+    def test_agy_all_standbys_excluded_reports_blocked_no_candidates(self) -> None:
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        commits: list[dict] = []
+
+        def view_fn():
+            a = self._acc("a", "active@example.test", active=True, h_pct=0.0, w_pct=50.0, w_reset_offset_h=96.0, now=clock[0], base_now=base_now)
+            m = self._acc("m", "manual@example.test", active=False, h_pct=100.0, w_pct=100.0, w_reset_offset_h=12.0, now=clock[0], base_now=base_now)
+            m["autoSwitchEnabled"] = False
+            return {
+                "active": {"email": "active@example.test", "source": "host_live"},
+                "accounts": [a, m],
+                "directBackupQueryEnabled": False,
+                "switchPending": False,
+            }
+
+        ctrl = self._make_controller(clock=clock, view_fn=view_fn, commit_fn=lambda req: commits.append(req) or {"status": "restart_scheduled"})
+        ctrl.configure({"enabled": True, "proactiveEarliestReset": True, "lowQuotaThresholdPct": 10})
+        ctrl.evaluate_once()
+        clock[0] += 5_000
+        ctrl.evaluate_once()
+        self.assertEqual(commits, [])
+        st = ctrl.state(view_fn())
+        self.assertEqual(st["status"], "blocked_no_candidates")
+        self.assertEqual(st["reasonCode"], "no_eligible_candidates")
+        self.assertIsNone(st["nextCandidate"])

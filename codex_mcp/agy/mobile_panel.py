@@ -500,6 +500,8 @@ button.pill:active {{ transform: scale(0.96); }}
       const mobileBadge = acc.remoteSupported === false
         ? `<span class="pill is-err">Enterprise · 不支持手机</span>`
         : `<button type="button" class="pill ${{acc.mobileReady ? "is-accent" : ""}}" data-act="toggle-mobile-ready" data-id="${{esc(acc.accountId)}}" ${{state.busy ? "disabled" : ""}}>${{acc.mobileReady ? "✓ 手机可用" : "+ 手机可用"}}</button>`;
+      const autoIn = acc.autoSwitchEnabled !== false;
+      const queueBadge = `<button type="button" class="pill ${{autoIn ? "is-accent" : "is-warn"}}" data-act="toggle-auto-switch" data-id="${{esc(acc.accountId)}}" ${{state.busy ? "disabled" : ""}}>${{autoIn ? "✓ 自动切号" : "仅手动"}}</button>`;
 
       const secHtml = sec ? `<div class="sec-strip">
         <span>CLAUDE / GPT</span>
@@ -523,6 +525,7 @@ button.pill:active {{ transform: scale(0.96); }}
               ${{acc.isActive ? `<span class="pill is-ok">当前在线</span>` : ""}}
               ${{isNext ? `<span class="pill is-accent">下次优先</span>` : ""}}
               ${{acc.tierLabel ? `<span class="pill">${{esc(acc.tierLabel)}}</span>` : ""}}
+              ${{queueBadge}}
               ${{mobileBadge}}
             </div>
           </div>
@@ -547,7 +550,7 @@ button.pill:active {{ transform: scale(0.96); }}
         </div>
         ${{secHtml}}
         <div class="acc-foot">
-          <span class="acc-meta">${{acc.isActive ? "桌面端正在运行" : (acc.switchGroup === "tail_fallback" ? "尾量兜底号 (<5%)" : "待命")}}</span>
+          <span class="acc-meta">${{acc.isActive ? "桌面端正在运行" : (acc.switchGroup === "manual_only" ? "仅手动切入" : (acc.switchGroup === "tail_fallback" ? "尾量兜底号 (<5%)" : "待命"))}}</span>
           <div class="acc-btns">
             <button type="button" class="btn btn-sm" data-act="refresh-one" data-id="${{esc(acc.accountId)}}" ${{state.busy ? "disabled" : ""}}>刷新</button>
             ${{actionBtn}}
@@ -684,6 +687,10 @@ button.pill:active {{ transform: scale(0.96); }}
     else if (act === "toggle-mobile-ready") {{
       const acc = (state.ov?.accounts || []).find((a) => a.accountId === btn.dataset.id);
       if (acc) await updateSettings({{ mobileReadyAccountId: acc.accountId, mobileReady: !acc.mobileReady }});
+    }}
+    else if (act === "toggle-auto-switch") {{
+      const acc = (state.ov?.accounts || []).find((a) => a.accountId === btn.dataset.id);
+      if (acc) await updateSettings({{ autoSwitchAccountId: acc.accountId, autoSwitchEnabled: acc.autoSwitchEnabled === false }});
     }}
     else if (act === "refresh-one") {{
       if (state.busy) return;
@@ -874,6 +881,8 @@ class MobilePanelServer:
                             "remotePreferFullRestart",
                             "mobileReadyAccountId",
                             "mobileReady",
+                            "autoSwitchAccountId",
+                            "autoSwitchEnabled",
                             "dismissSwitchNotice",
                         }
                         clean = {k: v for k, v in body.items() if k in allowed}

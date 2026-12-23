@@ -177,7 +177,11 @@ def sort_accounts_by_switch_order(
             continue
 
         if acc.get("switchable") is not True:
-            annotated.append(((6, acc_id), "unavailable", acc))
+            annotated.append(((7, acc_id), "unavailable", acc))
+            continue
+
+        if not _is_auto_switch_included(acc):
+            annotated.append(((6, normalize_email(acc.get("email")), acc_id), "manual_only", acc))
             continue
 
         pool = _gemini_pool(acc)
@@ -203,7 +207,7 @@ def sort_accounts_by_switch_order(
             continue
 
         if w_pct is None or (h_pct is None and not five_hour_passed):
-            annotated.append(((6, acc_id), "unavailable", acc))
+            annotated.append(((7, acc_id), "unavailable", acc))
             continue
 
         w_reset = _future_reset(weekly, now_ms)
@@ -249,6 +253,10 @@ def _is_standby(account: dict[str, Any], active_email: str | None) -> bool:
     )
 
 
+def _is_auto_switch_included(account: dict[str, Any] | None) -> bool:
+    return isinstance(account, dict) and account.get("autoSwitchEnabled", True) is not False
+
+
 def evaluate_gemini_eligibility(account: dict[str, Any] | None, now_ms: float) -> dict[str, Any]:
     pool = _gemini_pool(account) or {}
     weekly = pool.get("weekly") or {}
@@ -272,7 +280,7 @@ def evaluate_gemini_eligibility(account: dict[str, Any] | None, now_ms: float) -
 def upcoming_weekly_reset(accounts: list[dict[str, Any]], active_email: str | None, now_ms: float) -> dict[str, Any] | None:
     upcoming: dict[str, Any] | None = None
     for account in accounts:
-        if not _is_standby(account, active_email):
+        if not _is_standby(account, active_email) or not _is_auto_switch_included(account):
             continue
         weekly = (_gemini_pool(account) or {}).get("weekly")
         w_pct = _finite(weekly.get("remainingPct") if isinstance(weekly, dict) else None)
@@ -315,7 +323,7 @@ def rank_auto_switch_candidates(
     """
     eligible: list[dict[str, Any]] = []
     for account in accounts:
-        if not _is_standby(account, active_email):
+        if not _is_standby(account, active_email) or not _is_auto_switch_included(account):
             continue
         if require_mobile_ready and not _is_mobile_eligible(account):
             continue
@@ -936,6 +944,7 @@ class AutoSwitchController:
             or self._config["lowQuotaThresholdPct"] <= 0
             or self._config.get("proactiveEarliestReset") is not True
             or self._is_active_manually_pinned(view)
+            or not _is_auto_switch_included(active)
             or not is_fresh_account(active, now_ms, self._max_candidate_age_ms)
         ):
             return False

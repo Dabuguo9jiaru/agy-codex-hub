@@ -373,6 +373,44 @@ class TestAgyMobileRemote(unittest.TestCase):
         finally:
             conn.close()
 
+        # 5. Mobile panel HTML renders queue toggle and /api/settings accepts autoSwitchAccountId
+        self.assertIn("toggle-auto-switch", html)
+        us_acc = next(a for a in ov_data["accounts"] if a["email"] == "us-mobile@example.test")
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            patch_body = json.dumps({
+                "autoSwitchAccountId": us_acc["accountId"],
+                "autoSwitchEnabled": False,
+            }).encode("utf-8")
+            conn.request(
+                "POST",
+                "/api/settings",
+                body=patch_body,
+                headers={
+                    "Host": f"localhost:{port}",
+                    "X-AGY-Token": token,
+                    "Content-Type": "application/json",
+                },
+            )
+            resp = conn.getresponse()
+            data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertEqual(data["updatedAccountAutoSwitch"]["email"], "us-mobile@example.test")
+            self.assertFalse(data["updatedAccountAutoSwitch"]["autoSwitchEnabled"])
+        finally:
+            conn.close()
+
+        # Explicit remote_switch into manual-only account is allowed, while implicit 'best' excludes it
+        status_after, _ = agy_tools.call_tool("agy-remote-status", {"mobileOnly": True}, busy=False, bridge=proxy)
+        self.assertIsNone(status_after["structuredContent"]["recommendedTarget"])
+        explicit_res, explicit_rel = agy_tools.call_tool(
+            "agy-remote-switch", {"accountId": "us-mobile@example.test", "confirm": True}, busy=False, bridge=proxy,
+        )
+        self.assertEqual(explicit_res["structuredContent"]["status"], "restart_scheduled")
+        self.assertEqual(explicit_res["structuredContent"]["targetEmail"], "us-mobile@example.test")
+        if explicit_rel:
+            proxy.finish_restart(explicit_rel, go=False)
+
 
 if __name__ == "__main__":
     unittest.main()
