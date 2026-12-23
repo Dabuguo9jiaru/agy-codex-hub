@@ -397,7 +397,7 @@ def _handle_accounts_switch(client: Any, _name: str, args: dict[str, Any], _req_
 
 
 def _handle_accounts_remove(client: Any, _name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:
-    unknown = args.keys() - {"account_id", "enabled", "priority"}
+    unknown = args.keys() - {"account_id", "enabled", "priority", "auto_switch_enabled"}
     if unknown:
         raise ValueError(f"Unknown account parameters: {', '.join(sorted(unknown))}")
     acc_id = _require_str(args, "account_id")
@@ -407,7 +407,10 @@ def _handle_accounts_remove(client: Any, _name: str, args: dict[str, Any], _req_
     priority = args.get("priority")
     if "priority" in args and (type(priority) is not int or not 1 <= priority <= 99):
         raise ValueError("priority must be an integer between 1 and 99.")
-    return client.update_account_config(acc_id, enabled=enabled, priority=priority)
+    kwargs: dict[str, Any] = {"enabled": enabled, "priority": priority}
+    if "auto_switch_enabled" in args:
+        kwargs["auto_switch_enabled"] = _optional_bool(args, "auto_switch_enabled")
+    return client.update_account_config(acc_id, **kwargs)
 
 
 def _handle_global_rules(client: Any, name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:

@@ -279,6 +279,7 @@ class AccountPoolStore:
                     "label": str(item.get("label") or aid).strip()[:64] or aid,
                     "codex_home": str(item.get("codex_home") or "").strip(),
                     "enabled": item.get("enabled", True) is not False,
+                    "auto_switch_enabled": item.get("auto_switch_enabled", True) is not False,
                     "priority": pri,
                 }
             )
@@ -289,6 +290,7 @@ class AccountPoolStore:
                     "label": DEFAULT_ACCOUNT_LABEL,
                     "codex_home": "",
                     "enabled": True,
+                    "auto_switch_enabled": True,
                     "priority": 1,
                 }
             )
@@ -557,7 +559,7 @@ class AccountPoolStore:
             normal, tail = [], []
             upcoming = None
             for acc in ordered:
-                if acc["id"] in excluded or not acc["enabled"]:
+                if acc["id"] in excluded or not acc["enabled"] or not acc["auto_switch_enabled"]:
                     continue
                 rt = self._state["runtime"].get(acc["id"]) or {}
                 weekly_reset = rt.get("secondary_resets_at")
@@ -671,10 +673,11 @@ class AccountPoolStore:
         """Return (earliest_resets_at, account_id) among currently paused enabled accounts."""
         now = time.time() if now_ts is None else now_ts
         accounts = self.normalize_accounts(configured)
+        active_id = self.get_active_account(accounts, persist=False)["id"]
         earliest: tuple[int, str] | None = None
         with self._lock:
             for acc in accounts:
-                if not acc["enabled"]:
+                if not acc["enabled"] or (not acc["auto_switch_enabled"] and acc["id"] != active_id):
                     continue
                 rt = self._state["runtime"].get(acc["id"]) or {}
                 if not rt.get("paused"):
@@ -727,7 +730,13 @@ class AccountPoolStore:
                 if paused and isinstance(resets_at, (int, float)) and now >= float(resets_at) and not view["weekly_exhausted"]:
                     paused = False
                 has_auth = _has_auth_file(acc["codex_home"])
-                if acc["enabled"] and has_auth and not paused and _quota_tier(view, min_remaining_percent) == "normal":
+                if (
+                    acc["enabled"]
+                    and (acc["auto_switch_enabled"] or acc["id"] == active["id"])
+                    and has_auth
+                    and not paused
+                    and _quota_tier(view, min_remaining_percent) == "normal"
+                ):
                     healthy_count += 1
                 items.append(
                     {
@@ -736,6 +745,7 @@ class AccountPoolStore:
                         "email": ident["email"],
                         "codex_home": acc["codex_home"],
                         "enabled": acc["enabled"],
+                        "auto_switch_enabled": acc["auto_switch_enabled"],
                         "priority": int(acc.get("priority", 1)),
                         "is_active": acc["id"] == active["id"],
                         "has_auth": has_auth,
@@ -807,6 +817,7 @@ class AccountPoolStore:
             "best_account_label": candidate["label"] if candidate else None,
             "total_accounts": len(items),
             "enabled_accounts": sum(1 for i in items if i["enabled"]),
+            "auto_switch_accounts": sum(1 for i in items if i["enabled"] and i["auto_switch_enabled"]),
             "healthy_accounts": healthy_count,
             "in_flight_turns": in_flight_turns,
             "earliest_resets_at": earliest_ts,
@@ -868,7 +879,7 @@ class AccountPoolStore:
             home_dir = Path(codex_home.strip()).expanduser().resolve()
             if not home_dir.is_dir():
                 raise ValueError(f"CODEX_HOME directory does not exist: {home_dir}")
-            return {"id": new_id, "label": clean_label, "codex_home": str(home_dir), "enabled": True}
+            return {"id": new_id, "label": clean_label, "codex_home": str(home_dir), "enabled": True, "auto_switch_enabled": True}
 
         src_auth: Path | None = None
         if capture_current:
@@ -906,7 +917,7 @@ class AccountPoolStore:
             except OSError:
                 pass
 
-        return {"id": new_id, "label": clean_label, "codex_home": str(profile_dir), "enabled": True}
+        return {"id": new_id, "label": clean_label, "codex_home": str(profile_dir), "enabled": True, "auto_switch_enabled": True}
 
     def create_login_staging_dir(self, token: str) -> Path:
         """Create an isolated staging CODEX_HOME directory for official `codex login` OAuth flow."""
@@ -989,6 +1000,7 @@ class AccountPoolStore:
             "label": clean_label,
             "codex_home": str(final_dir),
             "enabled": True,
+            "auto_switch_enabled": True,
             "priority": 1,
         }
         return entry, False, ident

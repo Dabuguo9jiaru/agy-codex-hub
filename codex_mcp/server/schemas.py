@@ -740,12 +740,13 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "annotations": {"readOnlyHint": False, "destructiveHint": False},
     },
     "codex_app_accounts_remove": {
-        "description": "App-only tool: remove, enable/disable, or update priority of a Codex account profile in the rotation pool.",
+        "description": "App-only tool: remove, enable/disable, toggle smart-switch queue membership, or update priority of a Codex account profile in the rotation pool.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "account_id": {"type": "string"},
                 "enabled": {"type": "boolean"},
+                "auto_switch_enabled": {"type": "boolean"},
                 "priority": {"type": "integer", "minimum": 1, "maximum": 99},
             },
             "required": ["account_id"],

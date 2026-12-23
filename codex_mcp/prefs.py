@@ -162,6 +162,7 @@ _CODEX_ACCOUNT_SCHEMA = {
         "label": {"type": "string"},
         "codex_home": {"type": "string"},
         "enabled": {"type": "boolean"},
+        "auto_switch_enabled": {"type": "boolean"},
         "priority": _PRIORITY_SCHEMA,
     },
 }

@@ -5809,6 +5809,7 @@ class CodexAppServerClient:
                 pool_state.get("healthy_accounts"),
                 pool_state.get("total_accounts"),
                 (pool_state.get("pending_login") or {}).get("active"),
+                tuple((a.get("id"), a.get("auto_switch_enabled", True)) for a in pool_state.get("accounts") or ()),
             )
             ab = pool_state.get("account_binding")
             if isinstance(ab, dict):
@@ -6392,7 +6393,7 @@ class CodexAppServerClient:
             active_rt = self._runtime_for(active["id"])
             snap_identity = (active["id"], active_rt.connection_generation)
             snapshot = self._fresh_active_quota_snapshot_locked(snap_identity, runtime=active_rt)
-            if snapshot is None or not active["enabled"]:
+            if snapshot is None or not active["enabled"] or not active.get("auto_switch_enabled", True):
                 return None
             now = time.time()
             threshold, _, _ = effective_codex_guard_threshold(prefs)
@@ -6635,6 +6636,7 @@ class CodexAppServerClient:
         *,
         enabled: bool | None = None,
         priority: int | None = None,
+        auto_switch_enabled: bool | None = None,
     ) -> dict[str, Any]:
         with self._lifecycle_lock:
             prefs = self.get_prefs()
@@ -6653,6 +6655,10 @@ class CodexAppServerClient:
                         if type(priority) is not int or not 1 <= priority <= 99:
                             raise ValueError("priority must be an integer between 1 and 99.")
                         next_acc["priority"] = priority
+                    if auto_switch_enabled is not None:
+                        if not isinstance(auto_switch_enabled, bool):
+                            raise ValueError("auto_switch_enabled must be a boolean.")
+                        next_acc["auto_switch_enabled"] = auto_switch_enabled
                     updated.append(next_acc)
                 else:
                     updated.append(acc)

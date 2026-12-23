@@ -705,6 +705,104 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
         self.assertTrue(res_zero["quota_guard"]["paused"])
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
 
+    def test_codex_auto_switch_enabled_queue_exclusion_manual_entry_and_exhaustion_exit(self):
+        import run_server
+
+        now = time.time()
+        # Ensure existing account C has valid auth.json so we have: A (active, queued), B (excluded), C (queued).
+        cur_accounts = list(self.client.get_prefs()["codex_accounts"])
+        acc_c = next(a for a in cur_accounts if a["id"] == "c")
+        home_c = Path(acc_c["codex_home"])
+        home_c.mkdir(parents=True, exist_ok=True)
+        (home_c / "auth.json").write_text('{"tokens":{}}', encoding="utf-8")
+        self.client.set_prefs({"quota_guard_5h_min_remaining_percent": 5})
+
+        # Toggle B out of the smart-switch queue via MCP app tool.
+        upd = run_server._call_tool(
+            self.client,
+            "codex-app-accounts-remove",
+            {"account_id": "b", "auto_switch_enabled": False},
+        )
+        self.assertTrue(upd["ok"])
+        by_id = {x["id"]: x for x in upd["pool"]["accounts"]}
+        self.assertTrue(by_id["a"]["auto_switch_enabled"])
+        self.assertFalse(by_id["b"]["auto_switch_enabled"])
+        self.assertTrue(by_id["c"]["auto_switch_enabled"])
+        self.assertEqual(upd["pool"]["auto_switch_accounts"], 2)
+
+        # B resets much earlier and has higher quota than C, yet pickers MUST skip B and select C.
+        self.client.account_pool.update_runtime(
+            "a",
+            {"primary_remaining_percent": 60.0, "secondary_remaining_percent": 70.0, "secondary_resets_at": int(now) + 96 * 3600, "last_checked_at": now},
+        )
+        self.client.account_pool.update_runtime(
+            "b",
+            {"primary_remaining_percent": 100.0, "secondary_remaining_percent": 100.0, "secondary_resets_at": int(now) + 12 * 3600, "last_checked_at": now},
+        )
+        self.client.account_pool.update_runtime(
+            "c",
+            {"primary_remaining_percent": 80.0, "secondary_remaining_percent": 80.0, "secondary_resets_at": int(now) + 48 * 3600, "last_checked_at": now},
+        )
+        st = self.client.get_accounts_status()
+        self.assertEqual(st["best_account_id"], "c")
+        self.assertEqual(st["auto_switch"]["next_candidate"]["account_id"], "c")
+
+        # Paused excluded standby B must NOT drive earliest_reset_timestamp.
+        self.client.account_pool.update_runtime(
+            "b", {"primary_remaining_percent": 0.0, "resets_at": int(now) + 600, "secondary_remaining_percent": 50.0, "paused": True, "last_checked_at": now},
+        )
+        self.client.account_pool.update_runtime(
+            "c", {"primary_remaining_percent": 0.0, "resets_at": int(now) + 1800, "secondary_remaining_percent": 50.0, "paused": True, "last_checked_at": now},
+        )
+        ts, aid = self.client.account_pool.earliest_reset_timestamp(self.client.get_prefs()["codex_accounts"], now_ts=now)
+        self.assertEqual((ts, aid), (int(now) + 1800, "c"))
+
+        # Restore C healthy & B healthy.
+        self.client.account_pool.update_runtime(
+            "b", {"primary_remaining_percent": 100.0, "resets_at": None, "secondary_remaining_percent": 100.0, "secondary_resets_at": int(now) + 72 * 3600, "paused": False, "last_checked_at": now},
+        )
+        self.client.account_pool.update_runtime(
+            "c", {"primary_remaining_percent": 80.0, "resets_at": None, "secondary_remaining_percent": 80.0, "secondary_resets_at": int(now) + 24 * 3600, "paused": False, "last_checked_at": now},
+        )
+
+        # Manual switch & per-session pin into excluded B MUST succeed.
+        self.client.set_prefs({"codex_account_id": "b"}, session_key="chat:manual-pin")
+        self.assertEqual(self.client.get_account_binding("chat:manual-pin")["status"], "ready")
+        switched = self.client.switch_account("b", require_auth=True, manual_pin=True)
+        self.assertEqual(switched["active_account"]["id"], "b")
+
+        # Even after manual_pin_until expires, proactive earliest-reset must NOT preempt active excluded B.
+        with self.client.account_pool._lock:
+            self.client.account_pool._state["manual_pin_until"] = 0
+            self.client.account_pool._state["last_auto_rotated_at"] = 0
+        self.client._account = {"type": "chatgpt"}
+        self.client._proc = mock.Mock(poll=mock.Mock(return_value=None))
+        raw_b_healthy = {
+            "rateLimits": {
+                "primary": {"usedPercent": 20, "resetsAt": int(now) + 3600},
+                "secondary": {"usedPercent": 10, "resetsAt": int(now) + 72 * 3600},
+            }
+        }
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(
+            self.client, "_request", return_value=raw_b_healthy
+        ):
+            self.client.get_rate_limits(force=True)
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+        # When active excluded B exhausts quota, auto-rotation MUST exit to queued C.
+        raw_b_zero = {
+            "rateLimits": {
+                "primary": {"usedPercent": 100, "resetsAt": int(now) + 3600},
+                "secondary": {"usedPercent": 10, "resetsAt": int(now) + 72 * 3600},
+            }
+        }
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(
+            self.client, "_request", return_value=raw_b_zero
+        ):
+            res_zero = self.client.get_rate_limits(force=True)
+        self.assertTrue(res_zero["quota_guard"]["paused"])
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "c")
+
 
 if __name__ == "__main__":
     unittest.main()
