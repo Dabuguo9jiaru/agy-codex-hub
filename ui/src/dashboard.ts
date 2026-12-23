@@ -8,15 +8,43 @@ import {
   ORCH_UI_CSS,
   profileShortLabel,
   formatGlobalRulesActionToast,
+  renderCodexRuntimeDetailsPanel,
   renderElasticityControl,
   renderExhaustedAccordion,
   renderLiveIntelStrip,
   renderOrchestrationCockpit,
   renderOverviewIntelligenceCard,
+  renderPiAgentDetailsPanel,
   renderPiEngineBadge,
   resolveEffectiveTwoStage,
   type ProfileCreatorTemplateStyle,
 } from "./orchestration-ui.js";
+import {
+  createEmptyAgentsImportState,
+  createEmptyAgentsModelDraft,
+  createEmptyAgentsQuickAddState,
+  getDraftCandidateModels,
+  getEffectiveDraftSelectedModels,
+  invalidateAgentsImportPreview,
+  modelDraftFromEngine,
+  renderAgentsHubPage,
+  type AgentsFilterMode,
+  type AgentsImportState,
+  type AgentsModelCatalogDraft,
+  type AgentsPanelMode,
+  type AgentsQuickAddState,
+} from "./agents-ui.js";
+import {
+  applyCustomEnginePreset,
+  createEmptyCustomEngineDraft,
+  customEngineDraftFromSummary,
+  draftToCustomEnginePayload,
+  isEngineVisibleInSidebar,
+  parseModelListInput,
+  readCustomEngineDraftFromDom,
+  resolveEngineCatalog,
+  type CustomEngineDraftState,
+} from "./engine-ui.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
 import {
   PROGRESS_UI_CSS,
@@ -40,6 +68,7 @@ import {
   copyWithFeedback,
   DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
+  engineDisplayLabel,
   escapeHtml,
   extractStructuredPayload,
   extractToolError,
@@ -55,6 +84,7 @@ import {
   formatWindowLastResetLabel,
   FROSTED_BASE_CSS,
   installInFlightToolQueue,
+  isIndependentEngine,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
   loadScopedPendingRedeemKey,
@@ -70,6 +100,8 @@ import {
   normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
   normalizeSharedUserPrefs,
+  normalizeSidebarEngineVisibility,
+  normalizeStageBindings,
   normalizeTelemetrySnapshot,
   openExternalLink,
   openFileInAuxPane,
@@ -107,6 +139,9 @@ import {
   type ConsumeResetCreditPayload,
   type DailyWarmupConfig,
   type DomainProfilePayload,
+  type EngineSummaryPayload,
+  type EngineTestResultPayload,
+  type StageKey,
   type GlobalRulesPayload,
   type PiAgentActionPayload,
   type PiAgentStatusPayload,
@@ -530,7 +565,7 @@ body.is-timeline-view #history-pager { margin-top: auto; }
 .btn.btn-primary:hover { background: color-mix(in srgb, var(--fg-accent, #2563eb) 90%, #000); color: var(--fg-accent-ink, #ffffff); border-color: transparent; }
 `;
 
-type Tab = "overview" | "accounts" | "orchestration" | "timeline" | "system";
+type Tab = "overview" | "accounts" | "agents" | "orchestration" | "timeline" | "system";
 type TypeFilter = "all" | "task" | "ask" | "failed" | "files";
 type ChartMetric = "calls" | "tokens";
 
@@ -682,6 +717,24 @@ let piAgentLoading = false;
 let piAgentBusy = false;
 let piAgentError: string | null = null;
 let piAgentReqSeq = 0;
+let codexInstallBusy = false;
+let codexInstallError: string | null = null;
+let codexInstallReqSeq = 0;
+let dEnginesData: EngineSummaryPayload[] = [];
+let dEnginesRevision: number | null = null;
+let dEngineTesting = false;
+let dEngineTestResult: EngineTestResultPayload | null = null;
+let dCustomEngineDraft: CustomEngineDraftState = createEmptyCustomEngineDraft();
+let dSelectedAgentId = "codex";
+let dAgentsFilter: AgentsFilterMode = "all";
+let dAgentsPanel: AgentsPanelMode = "none";
+let dAgentsEnvOpen = false;
+let dAgentTestModel = "";
+let dAgentModelDraft: AgentsModelCatalogDraft = createEmptyAgentsModelDraft();
+let dAgentModelSaveTimer: number | null = null;
+let dAgentSavedPulseTimer: number | null = null;
+let dAgentQuickAdd: AgentsQuickAddState = createEmptyAgentsQuickAddState();
+let dAgentsImport: AgentsImportState = createEmptyAgentsImportState();
 let updateStatus: UpdateStatusPayload | null = null;
 let checkingUpdate = false;
 let applyingUpdate = false;
@@ -783,6 +836,7 @@ function renderShell(): void {
   const tabs: [Tab, string, string][] = [
     ["overview", t("tabOverview"), ICONS.overview],
     ["accounts", t("tabAccounts"), ICONS.spark],
+    ["agents", t("tabAgents"), ICONS.chip],
     ["orchestration", t("tabOrchestration"), ICONS.layers],
     ["timeline", t("tabTimeline"), ICONS.history],
     ["system", t("tabSystem"), ICONS.sliders],
@@ -878,6 +932,8 @@ function renderShell(): void {
             <div id="dash-codex-accounts-host"></div>
           </section>
         </div>
+
+        <div class="dashboard-tab" id="tab-agents" ${activeTab !== "agents" ? "hidden" : ""}></div>
 
         <div class="dashboard-tab" id="tab-orchestration" ${activeTab !== "orchestration" ? "hidden" : ""}></div>
 
@@ -1192,6 +1248,9 @@ function getOrchSupportedEfforts(modelId?: string | null): string[] {
 function syncOrchDraftFromDom(): void {
   const host = document.getElementById("tab-orchestration");
   if (!host || host.hidden) return;
+  if (dCustomEngineDraft.open) {
+    dCustomEngineDraft = readCustomEngineDraftFromDom("d", dCustomEngineDraft);
+  }
   const profSel = document.getElementById("d-default-profile") as HTMLSelectElement | null;
   if (profSel) draftPrefs.default_profile = normalizeDefaultProfile(profSel.value);
   const elChk = document.getElementById("d-elastic-enabled") as HTMLInputElement | null;
@@ -1233,6 +1292,139 @@ function isOrchLeftDirty(): boolean {
 function isOrchRightDirty(): boolean {
   if (!prefsLoaded) return false;
   return JSON.stringify(draftPrefs.reset_credit_policy) !== JSON.stringify(prefsData.reset_credit_policy);
+}
+
+function setAgentsPanelMode(next: AgentsPanelMode): void {
+  dAgentsPanel = next;
+  dAgentQuickAdd.open = next === "add_ai";
+  dAgentsImport.open = next === "import_export";
+  if (next !== "import_export") {
+    dAgentsImport.error = null;
+    invalidateAgentsImportPreview(dAgentsImport);
+  }
+  if (next === "add_manual") {
+    if (!dCustomEngineDraft.open) {
+      dCustomEngineDraft = { ...createEmptyCustomEngineDraft(dEnginesRevision), open: true };
+    }
+  } else {
+    dCustomEngineDraft = createEmptyCustomEngineDraft();
+  }
+}
+
+function flushPendingDashboardModelSave(): void {
+  if (dAgentModelSaveTimer !== null) {
+    window.clearTimeout(dAgentModelSaveTimer);
+    dAgentModelSaveTimer = null;
+  }
+  if (dAgentModelDraft.engineId && dAgentModelDraft.dirty && !dAgentModelDraft.saving) {
+    const snap: AgentsModelCatalogDraft = {
+      ...dAgentModelDraft,
+      configuredModels: [...dAgentModelDraft.configuredModels],
+      discoveredModels: [...dAgentModelDraft.discoveredModels],
+      presetModels: [...dAgentModelDraft.presetModels],
+      selectedModels: [...dAgentModelDraft.selectedModels],
+    };
+    void saveDashboardEngineModels(snap.engineId!, snap);
+  }
+}
+
+function scheduleDashboardEngineModelsSave(engineId: string): void {
+  dAgentModelDraft.dirty = true;
+  dAgentModelDraft.saveError = null;
+  dAgentModelDraft.savedPulse = false;
+  if (dAgentSavedPulseTimer !== null) {
+    window.clearTimeout(dAgentSavedPulseTimer);
+    dAgentSavedPulseTimer = null;
+  }
+  if (dAgentModelSaveTimer !== null) {
+    window.clearTimeout(dAgentModelSaveTimer);
+  }
+  dAgentModelSaveTimer = window.setTimeout(() => {
+    dAgentModelSaveTimer = null;
+    if (dAgentModelDraft.engineId === engineId && dAgentModelDraft.dirty) {
+      void saveDashboardEngineModels(engineId);
+    }
+  }, 350);
+}
+
+function addManualModelsToDraft(engineId: string): boolean {
+  const inp = document.getElementById("d-agent-model-manual-input") as HTMLInputElement | null;
+  const raw = (inp ? inp.value : dAgentModelDraft.manualInput).trim();
+  const added = parseModelListInput(raw);
+  if (!added.length) return false;
+  const prevSelected = getEffectiveDraftSelectedModels(dAgentModelDraft);
+  dAgentModelDraft.configuredModels = Array.from(
+    new Set([...dAgentModelDraft.configuredModels, ...added]),
+  ).slice(0, 120);
+  dAgentModelDraft.selectedModels = Array.from(
+    new Set([...prevSelected, ...added]),
+  ).slice(0, 120);
+  dAgentModelDraft.manualInput = "";
+  scheduleDashboardEngineModelsSave(engineId);
+  renderAgentsTab();
+  return true;
+}
+
+function renderAgentsTab(): void {
+  const host = document.getElementById("tab-agents");
+  if (!host) return;
+  const activeEngine = normalizeExecutionEngine(prefsData.execution_engine);
+  const selectedObj = dEnginesData.find((e) => e.id === dSelectedAgentId) || null;
+  if (selectedObj && dAgentModelDraft.engineId !== selectedObj.id) {
+    dAgentModelDraft = modelDraftFromEngine(selectedObj, dEnginesRevision);
+  }
+  const hubHtml = renderAgentsHubPage({
+    scope: "dashboard",
+    idPrefix: "d",
+    engines: dEnginesData,
+    activeEngineId: activeEngine,
+    selectedEngineId: dSelectedAgentId,
+    filter: dAgentsFilter,
+    panelMode: dAgentsPanel,
+    envAccordionOpen: dAgentsEnvOpen,
+    statusKnown: Boolean(piAgentData || dEnginesData.length > 0),
+    sidebarVisibility: normalizeSidebarEngineVisibility(prefsData.sidebar_engine_visibility),
+    codexModelOptions: getOrchModelOptions(),
+    piAgent: piAgentData,
+    piAgentLoading,
+    piAgentBusy,
+    piAgentError,
+    globalRules: globalRulesData,
+    globalRulesLoading,
+    globalRulesBusy,
+    globalRulesError,
+    engineTesting: dEngineTesting,
+    engineTestResult: dEngineTestResult,
+    testModelDraft: dAgentTestModel,
+    modelDraft: dAgentModelDraft,
+    quickAddState: dAgentQuickAdd,
+    customEngineDraft: dCustomEngineDraft,
+    importState: dAgentsImport,
+    renderCodexRuntimeDetails: () =>
+      renderCodexRuntimeDetailsPanel({
+        data: piAgentData?.codex_runtime,
+        loading: piAgentLoading,
+        busy: codexInstallBusy,
+        error: codexInstallError,
+        globalRules: globalRulesData,
+        globalRulesLoading,
+        globalRulesBusy,
+        globalRulesError,
+      }),
+    renderPiDetails: () =>
+      renderPiAgentDetailsPanel({
+        data: piAgentData,
+        loading: piAgentLoading,
+        busy: piAgentBusy,
+        error: piAgentError,
+      }),
+  });
+  host.innerHTML = `<section class="fg-shell section">${hubHtml}</section>`;
+}
+
+function renderActiveAgentsOrOrch(): void {
+  if (activeTab === "agents") renderAgentsTab();
+  if (activeTab === "orchestration") renderOrchestration();
 }
 
 function renderOrchestration(): void {
@@ -1278,6 +1470,10 @@ function renderOrchestration(): void {
     piAgentLoading,
     piAgentBusy,
     piAgentError,
+    engines: dEnginesData,
+    engineTesting: dEngineTesting,
+    engineTestResult: dEngineTestResult,
+    customEngineDraft: dCustomEngineDraft,
   });
 
   const rightElasticityHtml = renderElasticityControl("dashboard", draftPrefs);
@@ -2481,6 +2677,7 @@ function renderAllData(): void {
   if (activeTab === "accounts") {
     renderDashboardCodexAccounts();
   }
+  if (activeTab === "agents") renderAgentsTab();
   if (activeTab === "orchestration") renderOrchestration();
   renderTimeline();
   renderSystem();
@@ -2807,6 +3004,26 @@ root.addEventListener("click", async (event) => {
     void fetchDashboardAccountPool();
     return;
   }
+  if (button.dataset.codexRuntimeAction === "install") {
+    void runDashboardCodexRuntimeAction("setup_codex");
+    return;
+  }
+  if (button.dataset.codexRuntimeAction === "remove_managed") {
+    const ok = await confirmDialog({
+      title: t("codexRtRemoveConfirmTitle"),
+      message: t("codexRtRemoveConfirmMsg"),
+      confirmLabel: t("codexRtBtnRemoveManaged"),
+      cancelLabel: t("engBtnCancel"),
+      tone: "danger",
+    });
+    if (ok) void runDashboardCodexRuntimeAction("remove_managed_codex");
+    return;
+  }
+  if (button.dataset.codexRuntimeAction === "copy_install") {
+    const cmd = piAgentData?.codex_runtime?.install_command || "npm install -g @openai/codex";
+    await copyWithFeedback(cmd, cmd, t("codexRtToastCopiedCmd"));
+    return;
+  }
   if (button.dataset.piAction) {
     const act = button.dataset.piAction as "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed" | "refresh";
     if (act === "refresh") {
@@ -2815,6 +3032,398 @@ root.addEventListener("click", async (event) => {
     } else {
       void runDashboardPiAgentAction(act);
     }
+    return;
+  }
+  if (button.hasAttribute("data-open-agents-page")) {
+    flushPendingDashboardModelSave();
+    activeTab = "agents";
+    dSelectedAgentId = normalizeExecutionEngine(draftPrefs.execution_engine);
+    const found = dEnginesData.find((e) => e.id === dSelectedAgentId);
+    dAgentModelDraft = found ? modelDraftFromEngine(found, dEnginesRevision) : createEmptyAgentsModelDraft();
+    dAgentTestModel = "";
+    dAgentsEnvOpen = false;
+    renderShell();
+    if (!modelsData) void fetchSystem().then(() => renderActiveAgentsOrOrch());
+    void fetchDashboardPiAgentStatus();
+    void fetchDashboardGlobalRules();
+    return;
+  }
+  if (button.dataset.agentSelect) {
+    flushPendingDashboardModelSave();
+    dSelectedAgentId = button.dataset.agentSelect;
+    const found = dEnginesData.find((e) => e.id === dSelectedAgentId);
+    dAgentModelDraft = found ? modelDraftFromEngine(found, dEnginesRevision) : createEmptyAgentsModelDraft();
+    dAgentTestModel = "";
+    dAgentsEnvOpen = false;
+    renderAgentsTab();
+    return;
+  }
+  if (button.dataset.agentsFilter) {
+    const f = button.dataset.agentsFilter;
+    if (f === "all" || f === "ready" || f === "custom") {
+      dAgentsFilter = f;
+      renderAgentsTab();
+    }
+    return;
+  }
+  if (button.dataset.agentsPanelOpen) {
+    const mode = button.dataset.agentsPanelOpen as AgentsPanelMode;
+    const insideSheet = Boolean(button.closest(".agents-sheet"));
+    if (mode === "add_ai" || mode === "add_manual" || mode === "import_export") {
+      if (!insideSheet && dAgentsPanel === mode) {
+        setAgentsPanelMode("none");
+      } else {
+        setAgentsPanelMode(mode);
+      }
+      renderAgentsTab();
+    }
+    return;
+  }
+  if (button.hasAttribute("data-agents-panel-close")) {
+    setAgentsPanelMode("none");
+    renderAgentsTab();
+    return;
+  }
+  if (button.hasAttribute("data-agents-env-toggle")) {
+    dAgentsEnvOpen = !dAgentsEnvOpen;
+    renderAgentsTab();
+    return;
+  }
+  if (button.dataset.agentSetDefault) {
+    const nextEngine = normalizeExecutionEngine(button.dataset.agentSetDefault);
+    const targetEng = dEnginesData.find((e) => e.id === nextEngine);
+    if (targetEng && !targetEng.enabled) return;
+    if (nextEngine === "pi" && !piAgentData?.ready) {
+      showToast(t("piToastNotReady"));
+      return;
+    }
+    if (nextEngine !== "codex" && nextEngine !== "pi" && targetEng && !targetEng.ready) {
+      showToast(t("engToastNotReady", { name: engineDisplayLabel(nextEngine, dEnginesData) }));
+      return;
+    }
+    const prevEngine = normalizeExecutionEngine(prefsData.execution_engine);
+    const patch: Record<string, unknown> = { execution_engine: nextEngine };
+    if (nextEngine !== prevEngine) {
+      const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+      const clearPatch: Record<string, null> = {};
+      for (const stg of ["plan", "execute", "review"] as const) {
+        if (curMap[stg] && !curMap[stg]?.engine_id) {
+          delete curMap[stg];
+          clearPatch[stg] = null;
+        }
+      }
+      if (Object.keys(clearPatch).length > 0) {
+        draftPrefs.stage_bindings = curMap;
+        prefsData.stage_bindings = curMap;
+        patch.stage_bindings = clearPatch;
+      }
+    }
+    prefsData.execution_engine = nextEngine;
+    draftPrefs.execution_engine = nextEngine;
+    renderAgentsTab();
+    void saveDashboardPrefs(patch, {
+      toastOnSuccess: t("engToastSwitched", { name: engineDisplayLabel(nextEngine, dEnginesData) }),
+    });
+    return;
+  }
+  if (button.dataset.agentSidebarToggle) {
+    const eid = button.dataset.agentSidebarToggle.trim().toLowerCase();
+    const catalog = resolveEngineCatalog(dEnginesData, normalizeExecutionEngine(prefsData.execution_engine));
+    const curVis = normalizeSidebarEngineVisibility(prefsData.sidebar_engine_visibility);
+    const currentVisibleIds = catalog
+      .filter((e) => isEngineVisibleInSidebar(e.id, curVis))
+      .map((e) => e.id);
+    const nextSet = new Set(currentVisibleIds);
+    if (nextSet.has(eid)) nextSet.delete(eid);
+    else nextSet.add(eid);
+    const orderedIds = catalog.map((e) => e.id).filter((id) => nextSet.has(id));
+    const nextVis = { mode: "selected" as const, ids: orderedIds };
+    prefsData.sidebar_engine_visibility = nextVis;
+    draftPrefs.sidebar_engine_visibility = nextVis;
+    renderAgentsTab();
+    void saveDashboardPrefs(
+      { sidebar_engine_visibility: nextVis },
+      { toastOnSuccess: t("agentsSidebarVisSavedToast") },
+    );
+    return;
+  }
+  if (button.dataset.agentQuickChip) {
+    const chip = button.dataset.agentQuickChip;
+    const text =
+      chip === "aider"
+        ? t("agentQuickChipAiderPrompt")
+        : chip === "scan"
+          ? t("agentQuickChipScanPrompt")
+          : t("agentQuickChipCustomPrompt");
+    dAgentQuickAdd.desc = text;
+    renderAgentsTab();
+    const ta = document.getElementById("d-agent-quick-desc") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.focus();
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+    return;
+  }
+  if (button.dataset.agentModelToggle) {
+    const modelId = button.dataset.agentModelToggle;
+    const prevSelected = getEffectiveDraftSelectedModels(dAgentModelDraft);
+    const nextSet = new Set(prevSelected);
+    if (nextSet.has(modelId)) nextSet.delete(modelId);
+    else nextSet.add(modelId);
+    const candidates = getDraftCandidateModels(dAgentModelDraft);
+    dAgentModelDraft.mode = "selected";
+    dAgentModelDraft.selectedModels = candidates.filter((m) => nextSet.has(m));
+    if (!nextSet.has(modelId) && dAgentModelDraft.defaultModel === modelId) {
+      dAgentModelDraft.defaultModel = "";
+    }
+    scheduleDashboardEngineModelsSave(dSelectedAgentId);
+    renderAgentsTab();
+    return;
+  }
+  if (button.dataset.agentModelDefault) {
+    const modelId = button.dataset.agentModelDefault;
+    if (dAgentModelDraft.defaultModel === modelId) {
+      dAgentModelDraft.defaultModel = "";
+    } else {
+      dAgentModelDraft.defaultModel = modelId;
+      const eff = getEffectiveDraftSelectedModels(dAgentModelDraft);
+      if (!eff.includes(modelId)) {
+        dAgentModelDraft.mode = "selected";
+        dAgentModelDraft.selectedModels = Array.from(new Set([...eff, modelId])).slice(0, 120);
+      }
+    }
+    scheduleDashboardEngineModelsSave(dSelectedAgentId);
+    renderAgentsTab();
+    return;
+  }
+  if (button.hasAttribute("data-agent-models-auto-toggle")) {
+    if (dAgentModelDraft.mode === "auto") {
+      dAgentModelDraft.mode = "selected";
+      dAgentModelDraft.selectedModels = getEffectiveDraftSelectedModels(dAgentModelDraft);
+    } else {
+      dAgentModelDraft.mode = "auto";
+      dAgentModelDraft.selectedModels = getDraftCandidateModels(dAgentModelDraft);
+    }
+    scheduleDashboardEngineModelsSave(dSelectedAgentId);
+    renderAgentsTab();
+    return;
+  }
+  if (button.hasAttribute("data-agent-model-search-clear")) {
+    dAgentModelDraft.searchQuery = "";
+    renderAgentsTab();
+    const inp = document.getElementById("d-agent-model-search") as HTMLInputElement | null;
+    inp?.focus();
+    return;
+  }
+  if (button.dataset.stageModelClear) {
+    const stage = button.dataset.stageModelClear as StageKey;
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    const existing = curMap[stage];
+    if (existing) {
+      const nextEntry = { ...existing };
+      delete nextEntry.model;
+      const isEmpty = !nextEntry.engine_id && !nextEntry.model && !nextEntry.reasoning_effort;
+      if (isEmpty) delete curMap[stage];
+      else curMap[stage] = nextEntry;
+      draftPrefs.stage_bindings = curMap;
+      renderOrchestration();
+      void saveDashboardPrefs(
+        { stage_bindings: { [stage]: isEmpty ? null : nextEntry } },
+        { toastOnSuccess: t("stageModelClearedToast") },
+      );
+    }
+    return;
+  }
+  if (button.hasAttribute("data-agents-import-toggle")) {
+    setAgentsPanelMode(dAgentsPanel === "import_export" ? "none" : "import_export");
+    renderAgentsTab();
+    return;
+  }
+  if (button.hasAttribute("data-agents-import-pick-file")) {
+    const fileEl = document.getElementById("d-agents-import-file") as HTMLInputElement | null;
+    fileEl?.click();
+    return;
+  }
+  if (button.dataset.agentsImportConflict) {
+    const pol = button.dataset.agentsImportConflict;
+    if (pol === "skip" || pol === "overwrite") {
+      dAgentsImport.conflictPolicy = pol;
+      invalidateAgentsImportPreview(dAgentsImport);
+      renderAgentsTab();
+    }
+    return;
+  }
+  if (button.hasAttribute("data-agents-import-preview")) {
+    void runDashboardAgentsImport(true);
+    return;
+  }
+  if (button.hasAttribute("data-agents-import-apply")) {
+    void runDashboardAgentsImport(false);
+    return;
+  }
+  if (button.hasAttribute("data-agents-export")) {
+    void exportDashboardAgents();
+    return;
+  }
+  if (button.hasAttribute("data-agents-export-copy") && dAgentsImport.exportJson) {
+    await copyWithFeedback(dAgentsImport.exportJson, "agents-export.json");
+    showToast(t("agentsExportCopiedToast"));
+    return;
+  }
+  if (button.hasAttribute("data-agents-export-download") && dAgentsImport.exportJson) {
+    const blob = new Blob([dAgentsImport.exportJson], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "agy-codex-agents.json";
+    a.click();
+    URL.revokeObjectURL(url);
+    return;
+  }
+  if (button.dataset.agentDiscoverModels) {
+    void discoverDashboardEngineModels(button.dataset.agentDiscoverModels);
+    return;
+  }
+  if (button.dataset.agentSaveModels) {
+    void saveDashboardEngineModels(button.dataset.agentSaveModels);
+    return;
+  }
+  if (button.dataset.engineToggleEnabled) {
+    void toggleDashboardCustomEngineEnabled(button.dataset.engineToggleEnabled);
+    return;
+  }
+  if (button.hasAttribute("data-stage-bindings-reset")) {
+    draftPrefs.stage_bindings = {};
+    renderOrchestration();
+    void saveDashboardPrefs(
+      { stage_bindings: {} },
+      { toastOnSuccess: t("stageResetToast") },
+    );
+    return;
+  }
+  if (button.hasAttribute("data-agents-quick-add-toggle")) {
+    setAgentsPanelMode(dAgentsPanel === "add_ai" ? "none" : "add_ai");
+    renderAgentsTab();
+    return;
+  }
+  if (button.hasAttribute("data-agents-quick-copy")) {
+    const descEl = document.getElementById("d-agent-quick-desc") as HTMLTextAreaElement | null;
+    dAgentQuickAdd.desc = (descEl ? descEl.value : dAgentQuickAdd.desc).trim();
+    const prompt = buildAgentQuickAddPrompt(dAgentQuickAdd.name, dAgentQuickAdd.desc);
+    await copyWithFeedback(prompt, "/codex-agent");
+    showToast(t("agentQuickAddCopiedToast"));
+    return;
+  }
+  if (button.hasAttribute("data-agents-quick-clear")) {
+    dAgentQuickAdd.desc = "";
+    const ta = document.getElementById("d-agent-quick-desc") as HTMLTextAreaElement | null;
+    if (ta) {
+      ta.value = "";
+      ta.focus();
+    }
+    const clr = document.getElementById("d-agent-quick-clear") as HTMLButtonElement | null;
+    if (clr) clr.hidden = true;
+    return;
+  }
+  if (button.hasAttribute("data-agents-quick-scan")) {
+    dAgentQuickAdd.name = "";
+    const scanPrompt = t("agentQuickChipScanPrompt");
+    dAgentQuickAdd.desc = scanPrompt;
+    void launchDashboardAgentSkill(scanPrompt);
+    return;
+  }
+  if (button.hasAttribute("data-agents-quick-launch")) {
+    void launchDashboardAgentSkill();
+    return;
+  }
+  if (button.hasAttribute("data-agents-vis-all")) {
+    const nextVis = { mode: "all" as const, ids: [] as string[] };
+    prefsData.sidebar_engine_visibility = nextVis;
+    draftPrefs.sidebar_engine_visibility = nextVis;
+    renderAgentsTab();
+    void saveDashboardPrefs(
+      { sidebar_engine_visibility: nextVis },
+      { toastOnSuccess: t("agentsSidebarVisSavedToast") },
+    );
+    return;
+  }
+  if (button.hasAttribute("data-agents-vis-ready")) {
+    const catalog = resolveEngineCatalog(dEnginesData, normalizeExecutionEngine(prefsData.execution_engine));
+    const readyIds = catalog.filter((e) => e.ready && e.enabled).map((e) => e.id);
+    const nextVis = { mode: "selected" as const, ids: readyIds };
+    prefsData.sidebar_engine_visibility = nextVis;
+    draftPrefs.sidebar_engine_visibility = nextVis;
+    renderAgentsTab();
+    void saveDashboardPrefs(
+      { sidebar_engine_visibility: nextVis },
+      { toastOnSuccess: t("agentsSidebarVisSavedToast") },
+    );
+    return;
+  }
+  if (button.dataset.agentModelsSelect) {
+    const modeAction = button.dataset.agentModelsSelect;
+    const candidates = getDraftCandidateModels(dAgentModelDraft);
+    let nextSelected: string[] = [];
+    if (modeAction === "all") {
+      nextSelected = [...candidates];
+    } else if (modeAction === "discovered") {
+      nextSelected = [...dAgentModelDraft.discoveredModels];
+    }
+    dAgentModelDraft.mode = "selected";
+    dAgentModelDraft.selectedModels = nextSelected;
+    if (dAgentModelDraft.defaultModel && !nextSelected.includes(dAgentModelDraft.defaultModel)) {
+      dAgentModelDraft.defaultModel = "";
+    }
+    scheduleDashboardEngineModelsSave(dSelectedAgentId);
+    renderAgentsTab();
+    return;
+  }
+  if (button.dataset.agentModelAdd) {
+    addManualModelsToDraft(button.dataset.agentModelAdd);
+    return;
+  }
+  if (button.hasAttribute("data-engine-open-creator")) {
+    setAgentsPanelMode(dAgentsPanel === "add_manual" ? "none" : "add_manual");
+    renderActiveAgentsOrOrch();
+    return;
+  }
+  if (button.hasAttribute("data-engine-creator-close")) {
+    setAgentsPanelMode("none");
+    renderActiveAgentsOrOrch();
+    return;
+  }
+  if (button.hasAttribute("data-engine-creator-adv")) {
+    dCustomEngineDraft = readCustomEngineDraftFromDom("d", dCustomEngineDraft);
+    dCustomEngineDraft.advancedOpen = !dCustomEngineDraft.advancedOpen;
+    renderActiveAgentsOrOrch();
+    return;
+  }
+  if (button.dataset.enginePreset) {
+    const preset = button.dataset.enginePreset as "oneshot" | "jsonl" | "aider";
+    dCustomEngineDraft = applyCustomEnginePreset(preset, readCustomEngineDraftFromDom("d", dCustomEngineDraft));
+    renderActiveAgentsOrOrch();
+    return;
+  }
+  if (button.hasAttribute("data-engine-creator-save")) {
+    void saveDashboardCustomEngine();
+    return;
+  }
+  if (button.dataset.engineEdit) {
+    const target = dEnginesData.find((e) => e.id === button.dataset.engineEdit);
+    if (target) {
+      dCustomEngineDraft = customEngineDraftFromSummary(target, dEnginesRevision);
+      setAgentsPanelMode("add_manual");
+      renderActiveAgentsOrOrch();
+    }
+    return;
+  }
+  if (button.dataset.engineDelete) {
+    void deleteDashboardCustomEngine(button.dataset.engineDelete);
+    return;
+  }
+  if (button.dataset.engineAction && button.dataset.engineId) {
+    const act = button.dataset.engineAction as "probe" | "test_probe" | "test_smoke";
+    void runDashboardEngineProbeOrTest(act, button.dataset.engineId);
     return;
   }
   if (button.dataset.globalRulesAction) {
@@ -3482,6 +4091,9 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.tab) {
     const nextTab = button.dataset.tab as Tab;
+    if (activeTab === "agents" && nextTab !== "agents") {
+      flushPendingDashboardModelSave();
+    }
     if (activeTab === "orchestration" && nextTab !== "orchestration") {
       syncOrchDraftFromDom();
       if (isOrchLeftDirty() || isOrchRightDirty()) {
@@ -3513,6 +4125,12 @@ root.addEventListener("click", async (event) => {
       }
     }
     if (activeTab === "system" && !systemLoaded) void fetchSystem();
+    if (activeTab === "agents") {
+      renderAgentsTab();
+      if (!modelsData) void fetchSystem().then(() => renderActiveAgentsOrOrch());
+      void fetchDashboardPiAgentStatus();
+      void fetchDashboardGlobalRules();
+    }
     if (activeTab === "orchestration") {
       draftPrefs = structuredClone(prefsData);
       renderOrchestration();
@@ -3600,9 +4218,35 @@ root.addEventListener("click", async (event) => {
       showToast(t("piToastNotReady"));
       return;
     }
+    const targetEng = dEnginesData.find((e) => e.id === nextEngine);
+    const prevEngine = normalizeExecutionEngine(draftPrefs.execution_engine);
     draftPrefs.execution_engine = nextEngine;
+    if (nextEngine !== "codex" && nextEngine !== "pi" && targetEng && !targetEng.ready) {
+      dAccOpen.pi = true;
+      renderOrchestration();
+      showToast(t("engToastNotReady", { name: engineDisplayLabel(nextEngine, dEnginesData) }));
+      return;
+    }
+    const patch: Record<string, unknown> = { execution_engine: nextEngine };
+    if (nextEngine !== prevEngine) {
+      const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+      const clearPatch: Record<string, null> = {};
+      for (const stg of ["plan", "execute", "review"] as const) {
+        if (curMap[stg] && !curMap[stg]?.engine_id) {
+          delete curMap[stg];
+          clearPatch[stg] = null;
+        }
+      }
+      if (Object.keys(clearPatch).length > 0) {
+        draftPrefs.stage_bindings = curMap;
+        patch.stage_bindings = clearPatch;
+      }
+    }
     renderOrchestration();
-    void saveDashboardPrefs({ execution_engine: nextEngine }, { toastOnSuccess: t("intelInstantSaved") });
+    void saveDashboardPrefs(
+      patch,
+      { toastOnSuccess: t("engToastSwitched", { name: engineDisplayLabel(nextEngine, dEnginesData) }) },
+    );
     return;
   }
   if (button.dataset.orchAutonomy) {
@@ -4479,6 +5123,12 @@ async function fetchDashboardPiAgentStatus(): Promise<void> {
       const data = extractStructuredPayload<PiAgentStatusPayload>(res);
       if (data) {
         piAgentData = data;
+        if (Array.isArray(data.engines)) dEnginesData = data.engines;
+        if (typeof data.engines_revision === "number") dEnginesRevision = data.engines_revision;
+        const selObj = dEnginesData.find((e) => e.id === dSelectedAgentId);
+        if (selObj && (!dAgentModelDraft.dirty || dAgentModelDraft.engineId !== selObj.id)) {
+          dAgentModelDraft = modelDraftFromEngine(selObj, dEnginesRevision);
+        }
         piAgentError = null;
       }
     }
@@ -4488,7 +5138,64 @@ async function fetchDashboardPiAgentStatus(): Promise<void> {
   } finally {
     if (reqSeq === piAgentReqSeq) {
       piAgentLoading = false;
-      if (activeTab === "orchestration") renderOrchestration();
+      renderActiveAgentsOrOrch();
+    }
+  }
+}
+
+async function runDashboardCodexRuntimeAction(
+  action: "setup_codex" | "remove_managed_codex",
+): Promise<void> {
+  if (codexInstallBusy) return;
+  const reqSeq = ++codexInstallReqSeq;
+  codexInstallBusy = true;
+  codexInstallError = null;
+  renderActiveAgentsOrOrch();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: { action },
+    });
+    if (reqSeq !== codexInstallReqSeq) return;
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      codexInstallError = toolErr;
+      showToast(t("codexRtToastFailed", { msg: toolErr }), true);
+    } else {
+      const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+      if (payload?.status) {
+        piAgentData = payload.status;
+        if (Array.isArray(payload.status.engines)) dEnginesData = payload.status.engines;
+        if (typeof payload.status.engines_revision === "number") dEnginesRevision = payload.status.engines_revision;
+      }
+      if (payload?.codex_runtime && piAgentData) {
+        piAgentData = { ...piAgentData, codex_runtime: payload.codex_runtime };
+      }
+      if (Array.isArray(payload?.engines)) dEnginesData = payload.engines;
+      if (typeof payload?.engines_revision === "number") dEnginesRevision = payload.engines_revision;
+      if (!payload?.ok) {
+        const msg = payload?.error || payload?.message || "Invalid response";
+        codexInstallError = msg;
+        showToast(t("codexRtToastFailed", { msg }), true);
+      } else {
+        codexInstallError = null;
+        if (action === "remove_managed_codex") {
+          showToast(t("codexRtToastRemoved"));
+        } else {
+          const authReady = Boolean(payload?.codex_runtime?.auth_ready ?? payload?.status?.codex_runtime?.auth_ready);
+          showToast(authReady ? t("codexRtToastInstalled") : t("codexRtToastInstalledNeedAuth"));
+        }
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== codexInstallReqSeq) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    codexInstallError = msg;
+    showToast(t("codexRtToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === codexInstallReqSeq) {
+      codexInstallBusy = false;
+      renderActiveAgentsOrOrch();
     }
   }
 }
@@ -4501,7 +5208,7 @@ async function runDashboardPiAgentAction(
   piAgentBusy = true;
   piAgentError = null;
   dAccOpen.pi = true;
-  if (activeTab === "orchestration") renderOrchestration();
+  renderActiveAgentsOrOrch();
   const toolArgs =
     kind === "setup_and_use"
       ? { action: "setup", switch_to_pi: true }
@@ -4522,7 +5229,11 @@ async function runDashboardPiAgentAction(
       const payload = extractStructuredPayload<PiAgentActionPayload>(res);
       if (payload?.status) {
         piAgentData = payload.status;
+        if (Array.isArray(payload.status.engines)) dEnginesData = payload.status.engines;
+        if (typeof payload.status.engines_revision === "number") dEnginesRevision = payload.status.engines_revision;
       }
+      if (Array.isArray(payload?.engines)) dEnginesData = payload.engines;
+      if (typeof payload?.revision === "number") dEnginesRevision = payload.revision;
       if (payload && !payload.ok) {
         const msg = payload.error || payload.message || "error";
         piAgentError = msg;
@@ -4554,8 +5265,545 @@ async function runDashboardPiAgentAction(
   } finally {
     if (reqSeq === piAgentReqSeq) {
       piAgentBusy = false;
-      if (activeTab === "orchestration") renderOrchestration();
+      renderActiveAgentsOrOrch();
     }
+  }
+}
+
+async function runDashboardEngineProbeOrTest(
+  kind: "probe" | "test_probe" | "test_smoke",
+  engineId: string,
+): Promise<void> {
+  if (dEngineTesting) return;
+  dEngineTesting = true;
+  piAgentError = null;
+  renderActiveAgentsOrOrch();
+  try {
+    const testModelSel = document.getElementById("d-agent-test-model") as HTMLSelectElement | null;
+    const chosenTestModel = (testModelSel ? testModelSel.value : dAgentTestModel).trim();
+    const args: Record<string, unknown> =
+      kind === "probe"
+        ? { action: "engine_probe", engine_id: engineId, force_probe: true }
+        : {
+            action: "engine_test",
+            engine_id: engineId,
+            run_smoke_prompt: kind === "test_smoke",
+            ...(kind === "test_smoke" && chosenTestModel ? { test_model: chosenTestModel } : {}),
+          };
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      piAgentError = toolErr;
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (Array.isArray(payload?.engines)) {
+      dEnginesData = payload.engines;
+      if (typeof payload?.revision === "number") dEnginesRevision = payload.revision;
+    }
+    if (payload?.engine) {
+      const idx = dEnginesData.findIndex((e) => e.id === payload.engine!.id);
+      if (idx >= 0) dEnginesData[idx] = payload.engine;
+      else dEnginesData = [...dEnginesData, payload.engine];
+    }
+    if (kind !== "probe" && payload) {
+      dEngineTestResult = {
+        ok: Boolean(payload.ok),
+        action: payload.action,
+        engine_id: payload.engine_id || engineId,
+        mode: payload.mode,
+        duration_ms: payload.duration_ms,
+        version: payload.version,
+        executable: payload.executable,
+        output_preview: payload.output_preview,
+        tested_model: payload.tested_model ?? (chosenTestModel || null),
+        confirmed_model: payload.confirmed_model ?? null,
+        error: payload.error || (!payload.ok ? payload.message : null),
+        engine: payload.engine,
+      };
+      showToast(
+        payload.ok
+          ? kind === "test_smoke"
+            ? t("engTestOkSmoke", { ms: payload.duration_ms ?? 0 })
+            : t("engTestOkProbe", { ms: payload.duration_ms ?? 0 })
+          : t("engTestFailed", { msg: payload.error || payload.message || "error" }),
+        !payload.ok,
+      );
+    } else {
+      showToast(t("updated"));
+    }
+  } catch (err) {
+    const msg = extractToolError(null, err) || "Unavailable";
+    piAgentError = msg;
+    showToast(t("engToastFailed", { msg }), true);
+  } finally {
+    dEngineTesting = false;
+    renderActiveAgentsOrOrch();
+  }
+}
+
+function buildAgentQuickAddPrompt(name: string, desc: string): string {
+  const parts = ["/codex-agent"];
+  if (name || desc) {
+    parts.push("请帮我接入或配置执行智能体，并自动识别已接入的模型：");
+    if (name) parts.push(`目标智能体：${name}`);
+    if (desc) parts.push(`\n补充描述与需求：\n${desc}`);
+  }
+  return parts.join("\n");
+}
+
+async function launchDashboardAgentSkill(overrideDesc?: string): Promise<void> {
+  if (dAgentQuickAdd.launching) return;
+  const descEl = document.getElementById("d-agent-quick-desc") as HTMLTextAreaElement | null;
+  const nameVal = dAgentQuickAdd.name.trim();
+  const descVal = (overrideDesc !== undefined ? overrideDesc : descEl ? descEl.value : dAgentQuickAdd.desc).trim();
+  dAgentQuickAdd.desc = descVal;
+  dAgentQuickAdd.launching = true;
+  renderAgentsTab();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_LAUNCH_SKILL,
+      arguments: {
+        name: nameVal || undefined,
+        source_text: descVal || undefined,
+        skill_command: "/codex-agent",
+      },
+    });
+    const data = extractStructuredPayload<{ launched?: boolean; prompt?: string }>(res);
+    if (!res?.isError && data?.launched) {
+      dAgentQuickAdd = createEmptyAgentsQuickAddState();
+      setAgentsPanelMode("none");
+      showToast(t("agentQuickAddLaunchedToast"));
+    } else {
+      const fallbackPrompt = data?.prompt || buildAgentQuickAddPrompt(nameVal, descVal);
+      await copyWithFeedback(fallbackPrompt, "/codex-agent");
+      showToast(t("agentQuickAddFallbackCopyToast"));
+    }
+  } catch {
+    const fallbackPrompt = buildAgentQuickAddPrompt(nameVal, descVal);
+    await copyWithFeedback(fallbackPrompt, "/codex-agent");
+    showToast(t("agentQuickAddFallbackCopyToast"));
+  } finally {
+    dAgentQuickAdd.launching = false;
+    renderAgentsTab();
+  }
+}
+
+async function discoverDashboardEngineModels(engineId: string): Promise<void> {
+  if (dAgentModelDraft.discovering) return;
+  flushPendingDashboardModelSave();
+  if (dSelectedAgentId === engineId) {
+    dAgentModelDraft.engineId = engineId;
+    dAgentModelDraft.discovering = true;
+  }
+  renderAgentsTab();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: { action: "engine_models", engine_id: engineId, refresh: true },
+    });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (payload?.engine) {
+      const idx = dEnginesData.findIndex((e) => e.id === payload.engine!.id);
+      if (idx >= 0) dEnginesData[idx] = payload.engine;
+      else dEnginesData = [...dEnginesData, payload.engine];
+    }
+    const discovered = Array.isArray(payload?.discovered_models)
+      ? payload.discovered_models
+      : Array.isArray(payload?.engine?.discovered_models)
+        ? payload.engine.discovered_models
+        : [];
+    const presets = Array.isArray(payload?.preset_models)
+      ? payload.preset_models
+      : Array.isArray(payload?.engine?.preset_models)
+        ? payload.engine.preset_models
+        : dAgentModelDraft.presetModels;
+    const name = engineDisplayLabel(engineId, dEnginesData);
+    if (dSelectedAgentId === engineId && dAgentModelDraft.engineId === engineId) {
+      dAgentModelDraft.discoveredModels = Array.from(new Set(discovered)).slice(0, 120);
+      dAgentModelDraft.presetModels = Array.from(new Set(presets)).slice(0, 120);
+      if (dAgentModelDraft.mode === "auto") {
+        dAgentModelDraft.selectedModels = getDraftCandidateModels(dAgentModelDraft);
+      }
+    }
+    if (discovered.length) {
+      showToast(t("agentsModelsDiscoveredToast", { name, n: discovered.length }));
+    } else {
+      showToast(t("agentsModelsDiscoveryEmpty", { name }));
+    }
+  } catch (err) {
+    showToast(t("engToastFailed", { msg: extractToolError(null, err) || "Unavailable" }), true);
+  } finally {
+    if (dAgentModelDraft.engineId === engineId) {
+      dAgentModelDraft.discovering = false;
+    }
+    renderAgentsTab();
+  }
+}
+
+async function saveDashboardEngineModels(
+  engineId: string,
+  explicitSnap?: AgentsModelCatalogDraft,
+): Promise<void> {
+  const isCurrent = !explicitSnap && dAgentModelDraft.engineId === engineId;
+  if (isCurrent && dAgentModelDraft.saving) {
+    // Another save is in flight; keep dirty=true so it flushes right after completion.
+    dAgentModelDraft.dirty = true;
+    return;
+  }
+  let srcDraft: AgentsModelCatalogDraft;
+  if (explicitSnap) {
+    srcDraft = explicitSnap;
+  } else if (dAgentModelDraft.engineId === engineId) {
+    srcDraft = dAgentModelDraft;
+  } else {
+    const targetEng = dEnginesData.find((e) => e.id === engineId);
+    if (!targetEng) return;
+    srcDraft = modelDraftFromEngine(targetEng, dEnginesRevision);
+  }
+  const defaultModel = srcDraft.defaultModel.trim();
+  const mode = srcDraft.mode;
+  const configuredModels = [...srcDraft.configuredModels];
+  const selectedModels = getEffectiveDraftSelectedModels(srcDraft);
+  if (mode === "selected" && defaultModel && !selectedModels.includes(defaultModel)) {
+    if (dSelectedAgentId === engineId && dAgentModelDraft.engineId === engineId) {
+      dAgentModelDraft.saveError = t("agentsModelDefaultNotSelectedErr");
+      renderAgentsTab();
+    }
+    showToast(t("agentsModelDefaultNotSelectedErr"), true);
+    return;
+  }
+  const expectedRev = srcDraft.baseRevision ?? dEnginesRevision;
+  if (!explicitSnap && dAgentModelDraft.engineId === engineId) {
+    dAgentModelDraft = {
+      ...dAgentModelDraft,
+      engineId,
+      defaultModel,
+      configuredModels,
+      selectedModels,
+      dirty: false,
+      saving: true,
+      savedPulse: false,
+      saveError: null,
+      discovering: false,
+    };
+    renderAgentsTab();
+  }
+  try {
+    const args: Record<string, unknown> = {
+      action: "engine_models",
+      engine_id: engineId,
+      default_model: defaultModel,
+      models: configuredModels,
+      model_selection_mode: mode,
+      ...(mode === "selected" ? { selected_models: selectedModels } : {}),
+    };
+    if (expectedRev !== null) args.expected_revision = expectedRev;
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      if (dSelectedAgentId === engineId && dAgentModelDraft.engineId === engineId) {
+        dAgentModelDraft.dirty = true;
+        dAgentModelDraft.saveError = toolErr;
+      }
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (Array.isArray(payload?.engines)) dEnginesData = payload.engines;
+    else if (payload?.engine) {
+      const idx = dEnginesData.findIndex((e) => e.id === payload.engine!.id);
+      if (idx >= 0) dEnginesData[idx] = payload.engine;
+    }
+    if (typeof payload?.revision === "number") dEnginesRevision = payload.revision;
+    else if (typeof payload?.engines_revision === "number") dEnginesRevision = payload.engines_revision;
+    const updated = dEnginesData.find((e) => e.id === engineId);
+    if (updated && dSelectedAgentId === engineId && dAgentModelDraft.engineId === engineId) {
+      if (dAgentModelDraft.dirty) {
+        // User made more edits while request was in flight; refresh revision and queue follow-up save.
+        dAgentModelDraft.baseRevision = dEnginesRevision;
+        scheduleDashboardEngineModelsSave(engineId);
+      } else {
+        const keepSearch = dAgentModelDraft.searchQuery;
+        const keepManual = dAgentModelDraft.manualInput;
+        dAgentModelDraft = {
+          ...modelDraftFromEngine(updated, dEnginesRevision),
+          searchQuery: keepSearch,
+          manualInput: keepManual,
+          savedPulse: true,
+        };
+        if (dAgentSavedPulseTimer !== null) window.clearTimeout(dAgentSavedPulseTimer);
+        dAgentSavedPulseTimer = window.setTimeout(() => {
+          dAgentSavedPulseTimer = null;
+          if (dAgentModelDraft.engineId === engineId && dAgentModelDraft.savedPulse) {
+            dAgentModelDraft.savedPulse = false;
+            if (activeTab === "agents") renderAgentsTab();
+          }
+        }, 2200);
+      }
+    }
+  } catch (err) {
+    const errMsg = extractToolError(null, err) || "Unavailable";
+    if (dSelectedAgentId === engineId && dAgentModelDraft.engineId === engineId) {
+      dAgentModelDraft.dirty = true;
+      dAgentModelDraft.saveError = errMsg;
+    }
+    showToast(t("engToastFailed", { msg: errMsg }), true);
+  } finally {
+    if (dAgentModelDraft.engineId === engineId) {
+      dAgentModelDraft.saving = false;
+    }
+    renderActiveAgentsOrOrch();
+  }
+}
+
+async function toggleDashboardCustomEngineEnabled(engineId: string): Promise<void> {
+  const target = dEnginesData.find((e) => e.id === engineId);
+  if (!target || target.builtin || !target.custom_config) return;
+  piAgentBusy = true;
+  renderAgentsTab();
+  try {
+    const nextCfg = { ...target.custom_config, id: target.id, enabled: !target.enabled };
+    const args: Record<string, unknown> = { action: "engine_save", engine: nextCfg, create_only: false };
+    if (dEnginesRevision !== null) args.expected_revision = dEnginesRevision;
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const data = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (Array.isArray(data?.engines)) dEnginesData = data.engines;
+    if (typeof data?.revision === "number") dEnginesRevision = data.revision;
+    showToast(t("updated"));
+  } catch (err) {
+    showToast(t("engToastFailed", { msg: extractToolError(null, err) || "Unavailable" }), true);
+  } finally {
+    piAgentBusy = false;
+    renderActiveAgentsOrOrch();
+  }
+}
+
+async function exportDashboardAgents(): Promise<void> {
+  setAgentsPanelMode("import_export");
+  dAgentsImport.busy = true;
+  dAgentsImport.error = null;
+  renderAgentsTab();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: { action: "engine_export" },
+    });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      dAgentsImport.error = toolErr;
+      return;
+    }
+    const data = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (data?.bundle) {
+      dAgentsImport.exportJson = JSON.stringify(data.bundle, null, 2);
+      showToast(t("agentsExportCopiedToast"));
+      await copyWithFeedback(dAgentsImport.exportJson, "agy-codex-agents.json");
+    }
+  } catch (err) {
+    dAgentsImport.error = extractToolError(null, err) || "Unavailable";
+  } finally {
+    dAgentsImport.busy = false;
+    renderAgentsTab();
+  }
+}
+
+async function runDashboardAgentsImport(dryRun: boolean): Promise<void> {
+  const ta = document.getElementById("d-agents-import-json") as HTMLTextAreaElement | null;
+  const raw = (ta ? ta.value : dAgentsImport.jsonText).trim();
+  dAgentsImport.jsonText = raw;
+  if (!raw) {
+    dAgentsImport.error = t("agentsImportEmptyErr");
+    renderAgentsTab();
+    return;
+  }
+  let bundle: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("JSON must be an object");
+    }
+    bundle = parsed as Record<string, unknown>;
+  } catch (err) {
+    dAgentsImport.error = err instanceof Error ? err.message : t("agentsImportEmptyErr");
+    renderAgentsTab();
+    return;
+  }
+  dAgentsImport.busy = true;
+  dAgentsImport.error = null;
+  const reqSeq = dryRun ? ++dAgentsImport.previewSeq : dAgentsImport.previewSeq;
+  const reqPolicy = dAgentsImport.conflictPolicy;
+  const reqJson = raw;
+  renderAgentsTab();
+  try {
+    if (
+      !dryRun &&
+      (dAgentsImport.previewRevision === null ||
+        dAgentsImport.previewPolicy !== reqPolicy ||
+        dAgentsImport.previewJson !== reqJson)
+    ) {
+      dAgentsImport.error = "Preview required before applying import.";
+      invalidateAgentsImportPreview(dAgentsImport);
+      return;
+    }
+    const args: Record<string, unknown> = {
+      action: "engine_import",
+      bundle,
+      conflict_policy: reqPolicy,
+      dry_run: dryRun,
+    };
+    if (!dryRun && dAgentsImport.previewRevision !== null) {
+      args.expected_revision = dAgentsImport.previewRevision;
+    }
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    if (dryRun && (reqSeq !== dAgentsImport.previewSeq || dAgentsImport.conflictPolicy !== reqPolicy || dAgentsImport.jsonText.trim() !== reqJson)) {
+      return;
+    }
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      dAgentsImport.error = toolErr;
+      if (!dryRun && /ENGINE_REVISION_CONFLICT/i.test(toolErr)) {
+        invalidateAgentsImportPreview(dAgentsImport);
+      }
+      return;
+    }
+    const data = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (dryRun) {
+      dAgentsImport.preview = data?.preview || null;
+      dAgentsImport.previewRevision =
+        typeof data?.engines_revision === "number"
+          ? data.engines_revision
+          : typeof data?.revision === "number"
+            ? data.revision
+            : null;
+      dAgentsImport.previewPolicy = reqPolicy;
+      dAgentsImport.previewJson = reqJson;
+    } else {
+      if (Array.isArray(data?.engines)) dEnginesData = data.engines;
+      if (typeof data?.revision === "number") dEnginesRevision = data.revision;
+      else if (typeof data?.engines_revision === "number") dEnginesRevision = data.engines_revision;
+      invalidateAgentsImportPreview(dAgentsImport);
+      dAgentsImport.jsonText = "";
+      showToast(
+        t("agentsImportDoneToast", {
+          create: data?.created?.length ?? 0,
+          overwrite: data?.overwritten?.length ?? 0,
+          skip: data?.skipped?.length ?? 0,
+        }),
+      );
+    }
+  } catch (err) {
+    dAgentsImport.error = extractToolError(null, err) || "Unavailable";
+  } finally {
+    dAgentsImport.busy = false;
+    renderActiveAgentsOrOrch();
+  }
+}
+
+async function saveDashboardCustomEngine(): Promise<void> {
+  if (dCustomEngineDraft.saving) return;
+  dCustomEngineDraft = readCustomEngineDraftFromDom("d", dCustomEngineDraft);
+  const { payload, error } = draftToCustomEnginePayload(dCustomEngineDraft);
+  if (error || !payload) {
+    dCustomEngineDraft.error = error || t("sbSaveFailed");
+    renderActiveAgentsOrOrch();
+    return;
+  }
+  dCustomEngineDraft.saving = true;
+  dCustomEngineDraft.error = null;
+  renderActiveAgentsOrOrch();
+  try {
+    const args: Record<string, unknown> = {
+      action: "engine_save",
+      engine: payload,
+      create_only: !dCustomEngineDraft.editingId,
+    };
+    if (dCustomEngineDraft.baseRevision !== null) {
+      args.expected_revision = dCustomEngineDraft.baseRevision;
+    }
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      dCustomEngineDraft.error = toolErr;
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const data = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (data && !data.ok) {
+      dCustomEngineDraft.error = data.error || data.message || "error";
+      showToast(t("engToastFailed", { msg: dCustomEngineDraft.error }), true);
+      return;
+    }
+    if (Array.isArray(data?.engines)) dEnginesData = data.engines;
+    if (typeof data?.revision === "number") dEnginesRevision = data.revision;
+    const savedEng = data?.engine;
+    setAgentsPanelMode("none");
+    if (savedEng) {
+      dSelectedAgentId = savedEng.id;
+      dAgentModelDraft = modelDraftFromEngine(savedEng, dEnginesRevision);
+    }
+    showToast(t("engToastSaved", { name: savedEng?.name || payload.name }));
+  } catch (err) {
+    const msg = extractToolError(null, err) || "Unavailable";
+    dCustomEngineDraft.error = msg;
+    showToast(t("engToastFailed", { msg }), true);
+  } finally {
+    dCustomEngineDraft.saving = false;
+    renderActiveAgentsOrOrch();
+  }
+}
+
+async function deleteDashboardCustomEngine(engineId: string): Promise<void> {
+  const expectedRev = dEnginesRevision;
+  const target = dEnginesData.find((e) => e.id === engineId);
+  const label = target ? engineDisplayLabel(target.id, dEnginesData) : engineId;
+  const ok = await confirmDialog({
+    title: t("engDeleteConfirmTitle"),
+    message: t("engDeleteConfirmMsg", { name: label }),
+    confirmLabel: t("engBtnDelete"),
+    cancelLabel: t("engBtnCancel"),
+    tone: "danger",
+  });
+  if (!ok) return;
+  piAgentBusy = true;
+  renderActiveAgentsOrOrch();
+  try {
+    const args: Record<string, unknown> = { action: "engine_delete", engine_id: engineId };
+    if (expectedRev !== null) args.expected_revision = expectedRev;
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_PI_AGENT, arguments: args });
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      showToast(t("engToastFailed", { msg: toolErr }), true);
+      return;
+    }
+    const data = extractStructuredPayload<PiAgentActionPayload>(res);
+    if (data && !data.ok) {
+      showToast(t("engToastFailed", { msg: data.error || data.message || "error" }), true);
+      return;
+    }
+    if (Array.isArray(data?.engines)) dEnginesData = data.engines;
+    if (typeof data?.revision === "number") dEnginesRevision = data.revision;
+    if (dSelectedAgentId === engineId) {
+      dSelectedAgentId = "codex";
+      dAgentModelDraft = createEmptyAgentsModelDraft();
+    }
+    showToast(t("engToastDeleted", { name: label }));
+  } catch (err) {
+    showToast(t("engToastFailed", { msg: extractToolError(null, err) || "Unavailable" }), true);
+  } finally {
+    piAgentBusy = false;
+    renderActiveAgentsOrOrch();
   }
 }
 
@@ -4712,7 +5960,7 @@ root.addEventListener("change", (event) => {
     }
     return;
   }
-  if (activeTab !== "orchestration") return;
+  if (activeTab !== "orchestration" && activeTab !== "agents") return;
   syncOrchDraftFromDom();
   if (target.id === "d-auto-credit-chk" || target.id === "d-tibo-enable-chk") {
     renderOrchestration();
@@ -4753,6 +6001,70 @@ root.addEventListener("change", (event) => {
     renderOrchestration();
     void saveDashboardPrefs({ default_profile: nextProf }, { toastOnSuccess: t("intelInstantSaved") });
     return;
+  }
+  if (target instanceof HTMLInputElement && target.id === "d-agents-import-file") {
+    const file = target.files?.[0];
+    if (file) {
+      void file.text().then((text) => {
+        dAgentsImport.jsonText = text;
+        invalidateAgentsImportPreview(dAgentsImport);
+        dAgentsImport.error = null;
+        renderAgentsTab();
+      });
+    }
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.id === "d-agent-test-model") {
+    dAgentTestModel = target.value;
+    return;
+  }
+  if (target.id === "d-agents-import-json") {
+    dAgentsImport.jsonText = (target as unknown as HTMLTextAreaElement).value;
+    invalidateAgentsImportPreview(dAgentsImport);
+    return;
+  }
+  if (target instanceof HTMLSelectElement && target.dataset.stageEngine) {
+    const stage = target.dataset.stageEngine as StageKey;
+    const nextEid = target.value.trim().toLowerCase();
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    if (nextEid) curMap[stage] = { engine_id: nextEid };
+    else delete curMap[stage];
+    draftPrefs.stage_bindings = curMap;
+    renderOrchestration();
+    void saveDashboardPrefs(
+      { stage_bindings: { [stage]: nextEid ? { engine_id: nextEid } : null } },
+      { toastOnSuccess: t("stageBindingSavedToast") },
+    );
+    return;
+  }
+  if (target instanceof HTMLSelectElement && (target.dataset.stageModel || target.dataset.stageEffort)) {
+    const stage = (target.dataset.stageModel || target.dataset.stageEffort) as StageKey;
+    const effEngine = target.dataset.stageEffEngine || normalizeExecutionEngine(draftPrefs.execution_engine);
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    const existing = curMap[stage];
+    const useStageBinding = isIndependentEngine(effEngine, dEnginesData) || Boolean(existing);
+    if (useStageBinding) {
+      const nextEntry = { ...(existing || {}) };
+      if (target.dataset.stageModel) {
+        const val = target.value.trim();
+        if (val) nextEntry.model = val;
+        else delete nextEntry.model;
+      } else {
+        const val = target.value.trim().toLowerCase();
+        if (val) nextEntry.reasoning_effort = val;
+        else delete nextEntry.reasoning_effort;
+      }
+      const isEmpty = !nextEntry.engine_id && !nextEntry.model && !nextEntry.reasoning_effort;
+      if (isEmpty) delete curMap[stage];
+      else curMap[stage] = nextEntry;
+      draftPrefs.stage_bindings = curMap;
+      renderOrchestration();
+      void saveDashboardPrefs(
+        { stage_bindings: { [stage]: isEmpty ? null : nextEntry } },
+        { toastOnSuccess: t("stageBindingSavedToast") },
+      );
+      return;
+    }
   }
   if (target instanceof HTMLSelectElement && target.dataset.profOvPid && target.dataset.profOvKey) {
     const pid = target.dataset.profOvPid.trim();
@@ -4810,12 +6122,49 @@ root.addEventListener("change", (event) => {
     );
     return;
   }
+  if (target.id.startsWith("d-eng-")) {
+    syncOrchDraftFromDom();
+    return;
+  }
+  if (activeTab === "agents") return;
   renderOrchestration();
 });
 
 root.addEventListener("input", (event) => {
   const target = event.target as HTMLElement | null;
-  if (!target || activeTab !== "orchestration") return;
+  if (!target) return;
+  if (target.id === "d-agent-model-search") {
+    const inp = target as HTMLInputElement;
+    const pos = inp.selectionStart;
+    dAgentModelDraft.searchQuery = inp.value;
+    renderAgentsTab();
+    const restored = document.getElementById("d-agent-model-search") as HTMLInputElement | null;
+    if (restored) {
+      restored.focus();
+      if (pos !== null) restored.setSelectionRange(pos, pos);
+    }
+    return;
+  }
+  if (target.id === "d-agent-model-manual-input") {
+    dAgentModelDraft.manualInput = (target as HTMLInputElement).value;
+    return;
+  }
+  if (target.id === "d-agent-quick-desc") {
+    dAgentQuickAdd.desc = (target as HTMLTextAreaElement).value;
+    const clr = document.getElementById("d-agent-quick-clear") as HTMLButtonElement | null;
+    if (clr) clr.hidden = !dAgentQuickAdd.desc.trim();
+    return;
+  }
+  if (target.id === "d-agents-import-json") {
+    dAgentsImport.jsonText = (target as HTMLTextAreaElement).value;
+    invalidateAgentsImportPreview(dAgentsImport);
+    return;
+  }
+  if (target.id.startsWith("d-eng-")) {
+    syncOrchDraftFromDom();
+    return;
+  }
+  if (activeTab !== "orchestration") return;
   if (
     target.id === "d-cond-reserve" ||
     target.closest(".rc-builder")
@@ -4837,5 +6186,28 @@ root.addEventListener("input", (event) => {
         }
       }
     }
+  }
+});
+
+document.addEventListener("keydown", (event) => {
+  if (activeTab !== "agents") return;
+  const target = event.target as HTMLElement | null;
+  if (event.key === "Enter" && target?.id === "d-agent-model-manual-input") {
+    event.preventDefault();
+    if (addManualModelsToDraft(dSelectedAgentId)) {
+      const restored = document.getElementById("d-agent-model-manual-input") as HTMLInputElement | null;
+      restored?.focus();
+    }
+    return;
+  }
+  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && target?.id === "d-agent-quick-desc") {
+    event.preventDefault();
+    void launchDashboardAgentSkill();
+    return;
+  }
+  if (event.key === "Escape" && dAgentsPanel !== "none") {
+    event.preventDefault();
+    setAgentsPanelMode("none");
+    renderAgentsTab();
   }
 });

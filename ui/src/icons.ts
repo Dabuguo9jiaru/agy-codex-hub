@@ -136,6 +136,19 @@ export const ICONS = {
     <circle cx="8" cy="8" r="5.8" stroke="currentColor" stroke-width="1.45"/>
     <path d="m5.8 5.8 4.4 4.4m0-4.4-4.4 4.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
   </svg>`,
+  star: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="m8 2.2 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.6L8 2.2Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+  </svg>`,
+  starFill: `<svg class="icon-xs" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+    <path d="m8 2.2 1.8 3.6 4 .6-2.9 2.8.7 4L8 11.3 4.4 13.2l.7-4L2.2 6.4l4-.6L8 2.2Z"/>
+  </svg>`,
+  eye: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M1.8 8s2.3-4.2 6.2-4.2S14.2 8 14.2 8s-2.3 4.2-6.2 4.2S1.8 8 1.8 8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+    <circle cx="8" cy="8" r="1.8" stroke="currentColor" stroke-width="1.35"/>
+  </svg>`,
+  eyeOff: `<svg class="icon-xs" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+    <path d="M2.2 2.2 13.8 13.8M6.5 4.1A6.5 6.5 0 0 1 8 3.8c3.9 0 6.2 4.2 6.2 4.2a10.6 10.6 0 0 1-2.2 2.7M9.6 11.8A6.3 6.3 0 0 1 8 12.2C4.1 12.2 1.8 8 1.8 8a11 11 0 0 1 2.4-2.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`,
 } as const;
 
 export function stepKindIcon(kind?: string, action?: string): string {

@@ -73,11 +73,15 @@ export interface AgyAccountItem {
   switchable: boolean;
   switchBlockReason: AgySwitchBlockReason;
   quotaUpdatedAtMs: number | null;
+  mobileReady?: boolean;
+  remoteSupported?: boolean;
   pools: AgyQuotaPool[];
   switchRank?: number;
   switchGroup?: AgySwitchGroup;
   directRefreshPolicy?: AgyDirectRefreshPolicy | null;
 }
+
+export type AgyRemoteClientMode = "desktop_only" | "web" | "mobile_app";
 
 export type AgySwitchMode = "service_reload" | "full_restart";
 
@@ -203,6 +207,9 @@ export interface AgyOverviewPayload {
   viewerVersion?: string | null;
   directBackupQueryEnabled: boolean;
   seamlessReloadEnabled?: boolean;
+  remoteClientMode?: AgyRemoteClientMode;
+  mobileRemoteGuardEnabled?: boolean;
+  remotePreferFullRestart?: boolean;
   codexBusy?: boolean;
   active: {
     email: string | null;
@@ -248,6 +255,14 @@ export interface AgySetAutoSwitchPayload {
   autoSwitch: AgyAutoSwitchState;
   directBackupQueryEnabled?: boolean;
   seamlessReloadEnabled?: boolean;
+  remoteClientMode?: AgyRemoteClientMode;
+  mobileRemoteGuardEnabled?: boolean;
+  remotePreferFullRestart?: boolean;
+  updatedAccountMobileReady?: {
+    accountId: string;
+    email: string;
+    mobileReady: boolean;
+  } | null;
 }
 
 export interface AgyOAuthLoginPayload {
@@ -353,6 +368,21 @@ export const AGY_ACCOUNTS_CSS = `
   display: grid; grid-template-columns: 1fr 1fr; gap: 3px; padding: 2px;
   border-radius: 8px; background: var(--fg-surface); border: 1px solid var(--fg-border);
 }
+.agy-seg.is-3col { grid-template-columns: 1fr 1fr 1fr; }
+.agy-mobile-tag {
+  display: inline-flex; align-items: center; gap: 3px;
+  height: 19px; padding: 0 7px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: 10.5px; font-weight: var(--fg-w-medium);
+  cursor: pointer; transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+}
+.agy-mobile-tag:hover { border-color: var(--fg-border-strong); color: var(--fg-text); }
+.agy-mobile-tag.is-on {
+  color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
+}
+.agy-mobile-tag:disabled { opacity: 0.55; cursor: not-allowed; }
 .agy-seg-btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 4px;
   border: 1px solid transparent; border-radius: 6px; padding: 4px 8px;
@@ -1293,6 +1323,39 @@ export class AgyAccountsController {
       await this.updateAutoSwitch({ seamlessReloadEnabled: !current });
       return true;
     }
+    if (action === "set-remote-client-mode") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      const mode = button.dataset.remoteMode as AgyRemoteClientMode | undefined;
+      if (mode === "desktop_only" || mode === "web" || mode === "mobile_app") {
+        if ((this.overview.remoteClientMode || "mobile_app") !== mode) {
+          await this.updateAutoSwitch({ remoteClientMode: mode });
+        }
+      }
+      return true;
+    }
+    if (action === "toggle-mobile-guard") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      const current = this.overview.mobileRemoteGuardEnabled === true;
+      await this.updateAutoSwitch({ mobileRemoteGuardEnabled: !current });
+      return true;
+    }
+    if (action === "toggle-remote-full-restart") {
+      if (!this.overview || this.autoSwitchSaving) return true;
+      const current = this.overview.remotePreferFullRestart !== false;
+      await this.updateAutoSwitch({ remotePreferFullRestart: !current });
+      return true;
+    }
+    if (action === "toggle-mobile-ready") {
+      const accountId = button.dataset.agyAccountId;
+      if (!accountId || !this.overview || this.autoSwitchSaving) return true;
+      const targetAcc = this.overview.accounts.find((a) => a.accountId === accountId);
+      if (!targetAcc || targetAcc.remoteSupported === false) return true;
+      await this.updateAutoSwitch({
+        mobileReadyAccountId: accountId,
+        mobileReady: targetAcc.mobileReady !== true,
+      });
+      return true;
+    }
     if (action === "enable-direct-query") {
       if (!this.overview || this.autoSwitchSaving) return true;
       await this.updateAutoSwitch({ directBackupQueryEnabled: true });
@@ -1750,6 +1813,11 @@ export class AgyAccountsController {
     lowQuotaThresholdPct?: number;
     directBackupQueryEnabled?: boolean;
     seamlessReloadEnabled?: boolean;
+    remoteClientMode?: AgyRemoteClientMode;
+    mobileRemoteGuardEnabled?: boolean;
+    remotePreferFullRestart?: boolean;
+    mobileReadyAccountId?: string;
+    mobileReady?: boolean;
   }): Promise<void> {
     if (this.autoSwitchSaving) return;
     this.autoSwitchSaving = true;
@@ -1773,6 +1841,19 @@ export class AgyAccountsController {
         const seamlessPersistedOk =
           patch.seamlessReloadEnabled === undefined ||
           data.seamlessReloadEnabled === patch.seamlessReloadEnabled;
+        const remoteModePersistedOk =
+          patch.remoteClientMode === undefined ||
+          data.remoteClientMode === patch.remoteClientMode;
+        const mobileGuardPersistedOk =
+          patch.mobileRemoteGuardEnabled === undefined ||
+          data.mobileRemoteGuardEnabled === patch.mobileRemoteGuardEnabled;
+        const remoteFullPersistedOk =
+          patch.remotePreferFullRestart === undefined ||
+          data.remotePreferFullRestart === patch.remotePreferFullRestart;
+        const mobileReadyPersistedOk =
+          patch.mobileReadyAccountId === undefined ||
+          (data.updatedAccountMobileReady?.accountId === patch.mobileReadyAccountId &&
+            data.updatedAccountMobileReady?.mobileReady === patch.mobileReady);
         const autoPersistedOk =
           !hasAutoFields ||
           (data.autoSwitch.status !== "error" &&
@@ -1782,11 +1863,27 @@ export class AgyAccountsController {
               data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset) &&
             (patch.lowQuotaThresholdPct === undefined ||
               data.autoSwitch.lowQuotaThresholdPct === patch.lowQuotaThresholdPct));
-        const persistedOk = directPersistedOk && seamlessPersistedOk && autoPersistedOk;
+        const persistedOk =
+          directPersistedOk &&
+          seamlessPersistedOk &&
+          remoteModePersistedOk &&
+          mobileGuardPersistedOk &&
+          remoteFullPersistedOk &&
+          mobileReadyPersistedOk &&
+          autoPersistedOk;
         if (persistedOk) {
           this.overviewReqSeq += 1;
+          const nextAccounts =
+            data.updatedAccountMobileReady
+              ? this.overview.accounts.map((acc) =>
+                  acc.accountId === data.updatedAccountMobileReady?.accountId
+                    ? { ...acc, mobileReady: data.updatedAccountMobileReady.mobileReady }
+                    : acc,
+                )
+              : this.overview.accounts;
           this.overview = {
             ...this.overview,
+            accounts: nextAccounts,
             autoSwitch: data.autoSwitch,
             ...(typeof data.directBackupQueryEnabled === "boolean"
               ? { directBackupQueryEnabled: data.directBackupQueryEnabled }
@@ -1794,12 +1891,26 @@ export class AgyAccountsController {
             ...(typeof data.seamlessReloadEnabled === "boolean"
               ? { seamlessReloadEnabled: data.seamlessReloadEnabled }
               : {}),
+            ...(data.remoteClientMode ? { remoteClientMode: data.remoteClientMode } : {}),
+            ...(typeof data.mobileRemoteGuardEnabled === "boolean"
+              ? { mobileRemoteGuardEnabled: data.mobileRemoteGuardEnabled }
+              : {}),
+            ...(typeof data.remotePreferFullRestart === "boolean"
+              ? { remotePreferFullRestart: data.remotePreferFullRestart }
+              : {}),
           };
           shouldRefreshOverview = patch.directBackupQueryEnabled === true;
         }
-        showToast(persistedOk ? t("agyToastAutoSaved") : t("agyToastAutoFailed"), !persistedOk);
+        const okMsg =
+          patch.mobileReadyAccountId !== undefined ? t("agyToastMobileReadySaved") : t("agyToastAutoSaved");
+        const errMsg =
+          patch.mobileReadyAccountId !== undefined ? t("agyToastMobileReadyFailed") : t("agyToastAutoFailed");
+        showToast(persistedOk ? okMsg : errMsg, !persistedOk);
       } else {
-        showToast(t("agyToastAutoFailed"), true);
+        showToast(
+          patch.mobileReadyAccountId !== undefined ? t("agyToastMobileReadyFailed") : t("agyToastAutoFailed"),
+          true,
+        );
       }
     } catch {
       if (!this.disposed) showToast(t("agyToastAutoFailed"), true);
@@ -1838,6 +1949,23 @@ export class AgyAccountsController {
         if (!proceed || this.disposed) return;
         busyAcked = true;
       }
+      const freshTarget = this.overview?.accounts.find((a) => a.accountId === accountId) || targetAcc;
+      if (
+        this.overview?.mobileRemoteGuardEnabled === true &&
+        freshTarget &&
+        (freshTarget.remoteSupported === false || freshTarget.mobileReady !== true)
+      ) {
+        const proceedMobile = await confirmDialog({
+          title: t("agyMobileGuardSwitchTitle"),
+          message:
+            freshTarget.remoteSupported === false
+              ? t("agyMobileGuardEnterpriseMsg", { email: targetEmail })
+              : t("agyMobileGuardSwitchMsg", { email: targetEmail }),
+          confirmLabel: t("agyConfirmSwitchBtn"),
+          tone: "danger",
+        });
+        if (!proceedMobile || this.disposed) return;
+      }
     }
 
     this.switchingAccountId = accountId;
@@ -1867,9 +1995,11 @@ export class AgyAccountsController {
         const toastMsg =
           data.switchMode === "service_reload"
             ? t("agyToastSwitchSeamless")
-            : data.fallbackReason === "cooldown"
-              ? t("agyToastSwitchFallbackCooldown")
-              : t("agyToastSwitchScheduled");
+            : data.fallbackReason === "remote_guard_full_restart"
+              ? t("agyToastSwitchRemoteFullRestart")
+              : data.fallbackReason === "cooldown"
+                ? t("agyToastSwitchFallbackCooldown")
+                : t("agyToastSwitchScheduled");
         showToast(toastMsg);
       } else if (data.status === "already_active") {
         showToast(t("agyToastSwitchAlready"));
@@ -2237,6 +2367,33 @@ export class AgyAccountsController {
       const targetEmail = sw.targetEmail || this.lastSwitchHandoff?.targetEmail || "";
       const chooserUrl = this.lastSwitchHandoff?.handoffUrl || buildFallbackChooserUrl(targetEmail);
       const isSeamless = (sw.switchMode || this.lastSwitchHandoff?.switchMode) === "service_reload";
+      const remoteMode: AgyRemoteClientMode = ov.remoteClientMode || "mobile_app";
+      const targetAcc = ov.accounts.find((a) => a.email.toLowerCase() === targetEmail.toLowerCase()) || null;
+      const targetNotRemoteSupported = targetAcc?.remoteSupported === false;
+      const targetNotMobileReady = Boolean(targetAcc && !targetNotRemoteSupported && targetAcc.mobileReady !== true);
+      if (remoteMode === "desktop_only") {
+        return `<div class="agy-banner is-info" role="status">
+          <div class="agy-banner-title">${escapeHtml(t("agyBannerRestartPendingTitle", { email: targetEmail }))}</div>
+          <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerSeamlessPendingDesc") : t("agyBannerRestartPendingDesktopDesc"))}</div>
+        </div>`;
+      }
+      if (remoteMode === "mobile_app") {
+        const warnLine = targetNotRemoteSupported
+          ? `<div class="agy-banner-desc" style="color:var(--fg-err);">${escapeHtml(t("agyBannerTargetEnterpriseWarn"))}</div>`
+          : targetNotMobileReady
+            ? `<div class="agy-banner-desc" style="color:var(--fg-warn);">${escapeHtml(t("agyBannerTargetNotMobileReadyWarn"))}</div>`
+            : "";
+        return `<div class="agy-banner is-info" role="status">
+          <div class="agy-banner-title">${escapeHtml(t("agyBannerRestartPendingTitle", { email: targetEmail }))}</div>
+          <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerSeamlessPendingMobileDesc") : t("agyBannerRestartPendingMobileDesc"))}</div>
+          ${warnLine}
+          <div class="agy-banner-actions">
+            ${targetEmail ? `<button type="button" class="btn btn-primary" data-agy-action="copy-email" data-agy-email="${escapeHtml(targetEmail)}">${ICONS.copy}<span>${escapeHtml(t("agyCopyEmail"))}</span></button>` : ""}
+            ${chooserUrl ? `<button type="button" class="btn btn-subtle" data-agy-action="open-chooser" data-agy-url="${escapeHtml(chooserUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("agyOpenWebChooserSubtle"))}</span></button>` : ""}
+          </div>
+          <div class="agy-banner-desc">${escapeHtml(t("agyMobileAppManualTip"))}</div>
+        </div>`;
+      }
       return `<div class="agy-banner is-info" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerRestartPendingTitle", { email: targetEmail }))}</div>
         <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerSeamlessPendingDesc") : t("agyBannerRestartPendingDesc"))}</div>
@@ -2292,6 +2449,8 @@ export class AgyAccountsController {
           return { tone: "info", text: t("agyAutoReasonUnconfirmed") };
         case "low_quota_buffer":
           return { tone: "info", text: t("agyAutoReasonBuffer") };
+        case "no_mobile_ready_candidates":
+          return { tone: "warn", text: t("agyAutoReasonNoMobileReady") };
         case "only_tail_fallback":
           return { tone: "warn", text: t("agyAutoReasonTailOnly") };
         case "auto_switch_persistence_failed":
@@ -2350,8 +2509,14 @@ export class AgyAccountsController {
       : `<span class="agy-pill is-info mono tabular">${escapeHtml(t("agyAutoBufferChip", { pct: bufferPct }))}</span>`;
     const shortCand = auto.nextCandidate?.email ? auto.nextCandidate.email.split("@")[0] || auto.nextCandidate.email : null;
     const seamlessEnabled = ov.seamlessReloadEnabled !== false;
+    const remoteClientMode: AgyRemoteClientMode = ov.remoteClientMode || "mobile_app";
+    const mobileGuardEnabled = ov.mobileRemoteGuardEnabled === true;
+    const remotePreferFullRestart = ov.remotePreferFullRestart !== false;
     const summaryChips: string[] = [bufferChipHtml];
-    if (seamlessEnabled) {
+    if (mobileGuardEnabled) {
+      summaryChips.push(`<span class="agy-pill is-info">${escapeHtml(t("agyMobileGuardChip"))}</span>`);
+    }
+    if (seamlessEnabled && !(mobileGuardEnabled && remotePreferFullRestart)) {
       summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadChip"))}</span>`);
     }
     if (auto.enabled && auto.proactiveEarliestReset && !drainMode) {
@@ -2403,6 +2568,38 @@ export class AgyAccountsController {
               <span class="agy-switch-thumb"></span>
             </button>
           </div>
+          <div class="agy-exhausted-row">
+            <div class="agy-toggle-text">
+              <span class="agy-toggle-label">${escapeHtml(t("agyRemoteModeLabel"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyRemoteModeDesc"))}</span>
+            </div>
+            <div class="agy-seg is-3col" role="group" aria-label="${escapeHtml(t("agyRemoteModeLabel"))}">
+              <button type="button" class="agy-seg-btn ${remoteClientMode === "desktop_only" ? "is-active" : ""}" data-agy-action="set-remote-client-mode" data-remote-mode="desktop_only" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyRemoteModeDesktop"))}</button>
+              <button type="button" class="agy-seg-btn ${remoteClientMode === "web" ? "is-active" : ""}" data-agy-action="set-remote-client-mode" data-remote-mode="web" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyRemoteModeWeb"))}</button>
+              <button type="button" class="agy-seg-btn ${remoteClientMode === "mobile_app" ? "is-active" : ""}" data-agy-action="set-remote-client-mode" data-remote-mode="mobile_app" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyRemoteModeMobileApp"))}</button>
+            </div>
+          </div>
+          <div class="agy-toggle-row">
+            <div class="agy-toggle-text">
+              <div class="agy-toggle-label-row">
+                <span class="agy-toggle-label">${escapeHtml(t("agyMobileGuardLabel"))}</span>
+                <span class="agy-pill is-info">${escapeHtml(t("agyMobileGuardBadge"))}</span>
+              </div>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyMobileGuardDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${mobileGuardEnabled}" aria-label="${escapeHtml(t("agyMobileGuardLabel"))}" data-agy-action="toggle-mobile-guard" ${this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
+          <div class="agy-toggle-row ${mobileGuardEnabled ? "" : "is-disabled"}">
+            <div class="agy-toggle-text">
+              <span class="agy-toggle-label">${escapeHtml(t("agyRemoteFullRestartLabel"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyRemoteFullRestartDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${remotePreferFullRestart}" aria-label="${escapeHtml(t("agyRemoteFullRestartLabel"))}" data-agy-action="toggle-remote-full-restart" ${!mobileGuardEnabled || this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
           <div class="agy-toggle-row">
             <div class="agy-toggle-text">
               <div class="agy-toggle-label-row">
@@ -2425,6 +2622,7 @@ export class AgyAccountsController {
         <div class="agy-auto-head-left">
           <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("agyAutoTitle"))}</span></span>
           <span class="agy-pill ${status.cls}">${escapeHtml(status.label)}</span>
+          ${mobileGuardEnabled ? `<span class="agy-pill is-info">${escapeHtml(t("agyMobileGuardChip"))}</span>` : ""}
           ${bufferChipHtml}
         </div>
         <div class="agy-auto-head-right">
@@ -2658,6 +2856,11 @@ export class AgyAccountsController {
             <span class="agy-card-name">${escapeHtml(displayName)}</span>
             ${acc.isActive ? `<span class="agy-pill is-ok">${escapeHtml(t("agyActiveBadge"))}</span>` : orderPillHtml}
             ${acc.tierLabel ? `<span class="agy-pill is-accent">${escapeHtml(acc.tierLabel)}</span>` : ""}
+            ${
+              acc.remoteSupported === false
+                ? `<span class="agy-pill is-err" title="${escapeHtml(t("agyEnterpriseNoMobileTip"))}">${escapeHtml(t("agyEnterpriseNoMobileBadge"))}</span>`
+                : `<button type="button" class="agy-mobile-tag ${acc.mobileReady ? "is-on" : ""}" data-agy-action="toggle-mobile-ready" data-agy-account-id="${escapeHtml(acc.accountId)}" title="${escapeHtml(acc.mobileReady ? t("agyMobileReadyTipOn") : t("agyMobileReadyTipOff"))}" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(acc.mobileReady ? t("agyMobileReadyBtnOn") : t("agyMobileReadyBtnOff"))}</button>`
+            }
             ${confidence ? `<span class="agy-pill ${confidence.cls}" title="${escapeHtml(confidence.tip)}">${escapeHtml(confidence.label)}</span>` : ""}
             ${!acc.isActive && exhausted ? `<span class="agy-pill is-err">${escapeHtml(t("agyWeeklyExhaustedBadge"))}</span>` : isTail ? `<span class="agy-pill is-warn">${escapeHtml(t("agyTailFallbackBadge"))}</span>` : ""}
           </div>

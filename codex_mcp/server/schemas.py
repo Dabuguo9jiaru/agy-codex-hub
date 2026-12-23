@@ -51,6 +51,19 @@ _CONTEXT_PACK_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_ENGINE_PROPERTIES = {
+    "engine_id": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,47}$"},
+    "engine": {"type": "object", "description": "Custom CLI configuration with name, executable and optional id, args, models_args and env_names. Never include credentials."},
+    "expected_revision": {"type": "integer", "minimum": 0},
+    "create_only": {"type": "boolean", "default": False},
+    "refresh": {"type": "boolean", "default": False},
+    "models": {"type": "array", "items": {"type": "string"}, "maxItems": 120},
+    "default_model": {"type": "string"},
+    "model_selection_mode": {"type": "string", "enum": ["auto", "selected"]},
+    "selected_models": {"type": "array", "items": {"type": "string"}, "maxItems": 120},
+    "cwd": {"type": "string"},
+}
+
 _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "codex_route": {
         "description": (
@@ -753,11 +766,21 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "annotations": {"readOnlyHint": False, "idempotentHint": True, "destructiveHint": True},
     },
     "codex_app_pi_agent": {
-        "description": "App-only tool to inspect, one-click install/configure, sync Codex OAuth auth, or uninstall managed Pi Agent runtime.",
+        "description": "App-only tool to inspect and manage execution engines, install or remove managed Codex CLI and Pi Agent runtimes, and sync Codex OAuth to Pi Agent. Codex CLI setup requires no account.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {"type": "string", "enum": ["status", "setup", "sync_auth", "remove_managed"], "default": "status"},
+                "action": {"type": "string", "enum": ["status", "setup", "sync_auth", "remove_managed",
+                    "setup_codex", "remove_managed_codex",
+                    "engine_list", "engine_probe", "engine_save", "engine_delete", "engine_test",
+                    "engine_select", "engine_reset", "engine_models", "engine_import", "engine_export"], "default": "status"},
+                **_ENGINE_PROPERTIES,
+                "run_smoke_prompt": {"type": "boolean", "default": False},
+                "test_model": {"type": "string"},
+                "bundle": {"type": "object"},
+                "conflict_policy": {"type": "string", "enum": ["skip", "overwrite"], "default": "skip"},
+                "dry_run": {"type": "boolean", "default": False},
+                "force_probe": {"type": "boolean", "default": False},
                 "force_reinstall": {"type": "boolean", "default": False},
                 "switch_to_pi": {"type": "boolean", "default": False},
                 "session_key": {"type": ["string", "null"]},
@@ -885,6 +908,26 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "annotations": {"readOnlyHint": True, "destructiveHint": False},
     },
+    "codex_agents": {
+        "description": (
+            "List execution agents, discover models on an enabled agent, save a custom CLI agent, set its model "
+            "catalog, or change global sidebar visibility. In selected mode only selected_models are recognized. "
+            "Codex and Pi always follow the live account pool. Used by /codex-agent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "default": "list", "enum": [
+                    "list", "discover_models", "save_agent", "set_models", "set_sidebar_visibility",
+                ]},
+                **_ENGINE_PROPERTIES,
+                "sidebar_engine_visibility": PREFS_UPDATE_SCHEMA["properties"]["sidebar_engine_visibility"],
+                "session_key": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+        "annotations": {"readOnlyHint": False, "destructiveHint": False},
+    },
     "codex_profiles": {
         "description": (
             "Manage built-in and custom Domain Profiles (two-stage Neon + Astra workflows, model presets, "
@@ -913,7 +956,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "codex_app_launch_skill": {
         "description": (
-            "App-only tool: launch a new Antigravity conversation pre-filled with the /codex-profile skill command "
+            "App-only tool: launch a new Antigravity conversation pre-filled with /codex-profile or /codex-agent "
             "(and optional name/template/reference text) via local ConversationService, returning fallback prompt text if offline."
         ),
         "inputSchema": {

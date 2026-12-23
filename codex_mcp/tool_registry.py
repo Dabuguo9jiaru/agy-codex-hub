@@ -26,6 +26,7 @@ TOOL_SPECS = (
     ToolSpec("codex_resolve_quota_decision", "agy-codex-resolve-quota-decision", inject_session=True, fast_lane=True),
     ToolSpec("codex_build_decision_card", "agy-codex-build-decision-card", inject_session=True, fast_lane=True),
     ToolSpec("codex_profiles", "agy-codex-profiles", inject_session=True, fast_lane=True),
+    ToolSpec("codex_agents", "agy-codex-agents", inject_session=True, fast_lane=True),
     ToolSpec("codex_app_launch_skill", "agy-codex-app-launch-skill", app_only=True, fast_lane=True),
     ToolSpec("codex_get_telemetry", "agy-codex-app-get-telemetry", app_only=True, fast_lane=True),
     ToolSpec("codex_clear_telemetry", "agy-codex-app-clear-telemetry", app_only=True, fast_lane=True),
@@ -73,12 +74,14 @@ TOOL_SPECS = (
     ToolSpec("codex_app_agy_remove_account", "agy-app-remove-account", app_only=True, agy_method="remove_account"),
     ToolSpec("codex_app_agy_oauth_login", "agy-app-oauth-login", app_only=True, agy_method="oauth_login"),
     ToolSpec("codex_app_agy_warmup", "agy-app-warmup", app_only=True, agy_method="warmup"),
+    ToolSpec("codex_agy_remote_status", "agy-remote-status", app_only=False, fast_lane=True, agy_method="remote_status"),
+    ToolSpec("codex_agy_remote_switch", "agy-remote-switch", app_only=False, agy_method="remote_switch"),
 )
 
 
 def _validate_specs() -> None:
-    if len(TOOL_SPECS) != 50:
-        raise ValueError("Expected exactly 50 MCP tools")
+    if len(TOOL_SPECS) != 53:
+        raise ValueError("Expected exactly 53 MCP tools")
     for field in ("internal_id", "public_name"):
         if len({getattr(spec, field) for spec in TOOL_SPECS}) != len(TOOL_SPECS):
             raise ValueError(f"Duplicate MCP tool {field}")

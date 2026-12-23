@@ -124,10 +124,20 @@ def find_codex_exe(
     elif sys.platform.startswith("linux"):
         candidates.extend((str(Path.home() / ".local" / "bin" / "codex"), "/usr/local/bin/codex"))
 
+    from .codex_runtime import _find_native_codex_exe, find_managed_codex_exe
+
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
+            if sys.platform == "win32" and Path(candidate).suffix.lower() in (".cmd", ".bat", ".ps1"):
+                native = _find_native_codex_exe(Path(candidate).parent)
+                if native:
+                    return native
+                continue
             return os.path.normpath(candidate)
 
+    managed = find_managed_codex_exe()
+    if managed:
+        return managed
     raise FileNotFoundError(
         "Unable to locate Codex. Set CODEX_BIN or install OpenAI Codex."
     )

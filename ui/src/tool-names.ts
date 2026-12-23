@@ -1,12 +1,13 @@
 /** Canonical public MCP tool names (single source of truth for UI bundles). */
 
 export const MCP_TOOLS = {
-  // Global / Hub tools (agy-codex-*, 17)
+  // Global / Hub tools (agy-codex-*, 18)
   OPEN_MONITOR: "agy-codex-open-monitor",
   OPEN_STATUS: "agy-codex-open-status",
   RESOLVE_QUOTA_DECISION: "agy-codex-resolve-quota-decision",
   BUILD_DECISION_CARD: "agy-codex-build-decision-card",
   PROFILES: "agy-codex-profiles",
+  AGENTS: "agy-codex-agents",
   APP_LAUNCH_SKILL: "agy-codex-app-launch-skill",
   APP_GET_TELEMETRY: "agy-codex-app-get-telemetry",
   APP_CLEAR_TELEMETRY: "agy-codex-app-clear-telemetry",
@@ -48,7 +49,7 @@ export const MCP_TOOLS = {
   CODEX_APP_GLOBAL_RULES: "codex-app-global-rules",
   CODEX_APP_PI_AGENT: "codex-app-pi-agent",
 
-  // Antigravity-specific tools (agy-*, 7)
+  // Antigravity-specific tools (agy-*, 9)
   AGY_APP_OVERVIEW: "agy-app-overview",
   AGY_APP_REFRESH_QUOTA: "agy-app-refresh-quota",
   AGY_APP_SWITCH_ACCOUNT: "agy-app-switch-account",
@@ -56,6 +57,8 @@ export const MCP_TOOLS = {
   AGY_APP_REMOVE_ACCOUNT: "agy-app-remove-account",
   AGY_APP_OAUTH_LOGIN: "agy-app-oauth-login",
   AGY_APP_WARMUP: "agy-app-warmup",
+  AGY_REMOTE_STATUS: "agy-remote-status",
+  AGY_REMOTE_SWITCH: "agy-remote-switch",
 } as const;
 
 export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
@@ -64,6 +67,7 @@ export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
   codex_resolve_quota_decision: MCP_TOOLS.RESOLVE_QUOTA_DECISION,
   codex_build_decision_card: MCP_TOOLS.BUILD_DECISION_CARD,
   codex_profiles: MCP_TOOLS.PROFILES,
+  codex_agents: MCP_TOOLS.AGENTS,
   codex_app_launch_skill: MCP_TOOLS.APP_LAUNCH_SKILL,
   codex_get_telemetry: MCP_TOOLS.APP_GET_TELEMETRY,
   codex_clear_telemetry: MCP_TOOLS.APP_CLEAR_TELEMETRY,
@@ -109,6 +113,8 @@ export const INTERNAL_TO_PUBLIC_TOOL: Record<string, string> = {
   codex_app_agy_remove_account: MCP_TOOLS.AGY_APP_REMOVE_ACCOUNT,
   codex_app_agy_oauth_login: MCP_TOOLS.AGY_APP_OAUTH_LOGIN,
   codex_app_agy_warmup: MCP_TOOLS.AGY_APP_WARMUP,
+  codex_agy_remote_status: MCP_TOOLS.AGY_REMOTE_STATUS,
+  codex_agy_remote_switch: MCP_TOOLS.AGY_REMOTE_SWITCH,
 };
 
 export function formatPublicToolName(tool: string | null | undefined): string {

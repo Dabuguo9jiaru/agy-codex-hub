@@ -260,6 +260,14 @@ _HEADER_FORMATTERS: dict[str, Callable[[dict[str, Any], Any, Any], str]] = {
         f"Changed: {d['counts']['changed']}/{d['counts']['total']}]"
     ),
     "codex_app_pi_agent": lambda d, _q, _a: (
+        f"[{d['action']} | Revision: {d['engines_revision']} | Preview: {d.get('dry_run', False)}]"
+        if d.get("action") in ("engine_import", "engine_export") else
+        f"[Engine: {d['engine_id']} | Models: {len(d['models'])}]"
+        if d.get("action") == "engine_models" else
+        f"[{d['action']} | Engine: {d.get('engine_id') or d.get('active_engine')} | OK: {d['ok']}]"
+        if d.get("action", "").startswith("engine_") else
+        f"[Codex CLI | Action: {d['action']} | OK: {d['ok']} | Source: {d['codex_runtime']['source']}]"
+        if d.get("action") in ("setup_codex", "remove_managed_codex") else
         f"[Pi Agent | Action: {d.get('action') or 'status'} | Ready: {bool((d.get('status') if isinstance(d.get('status'), dict) else d).get('ready'))} | "
         f"Version: {(d.get('status') if isinstance(d.get('status'), dict) else d).get('version') or 'none'} | "
         f"Engine: {(d.get('status') if isinstance(d.get('status'), dict) else d).get('execution_engine') or 'codex'}]"
@@ -327,6 +335,15 @@ for _acc_tool in ("codex_app_accounts_import", "codex_app_accounts_switch", "cod
 def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
     quota = data.get("quota_disposition")
     agy_quota = data.get("agy_quota_disposition")
+
+    if tool_name == "codex_agents":
+        engine = data.get("engine")
+        if engine:
+            detail = f"{engine['id']} | Models: {len(engine['models'])} | Candidates: {len(engine['candidate_models'])}"
+        else:
+            ids = ', '.join(e['id'] for e in data.get('engines', []))
+            detail = f"Active: {data.get('active_engine')} | Engines: {ids}"
+        return f"[Codex Agents:{data.get('action')} | {detail} | Revision: {data.get('engines_revision')}]"
 
     if tool_name == "codex_open_status":
         stats = data.get("stats") or {}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,8 @@ from typing import Any, Callable
 
 from codex_mcp.agy.host_api import create_conversation_with_prompt
 from codex_mcp.decision_cards import build_decision_card as _build_decision_card
+from codex_mcp.engines.bindings import resolve_stage_binding
+from codex_mcp.engines.cli_runner import check_capability
 from codex_mcp.prefs import _locked_prefs
 from codex_mcp.routing import decide_route
 from codex_mcp.sidebar_state import permanent_session_key as _permanent_session_key
@@ -137,7 +140,10 @@ def route_task(
 ) -> dict[str, Any]:
     """Deterministic v3 router (zero codex.exe startup, <5ms) with live quota elasticity and playbook feedback."""
     prefs = client.get_prefs(session_key=session_key)
-    cached_quota = client.get_cached_rate_limits(session_key=session_key)
+    bindings = {stage: resolve_stage_binding(client.engine_registry, prefs, stage)
+                for stage in ("plan", "execute", "review")}
+    is_independent = all(b.account_policy == "independent" for b in bindings.values())
+    cached_quota = None if is_independent else client.get_cached_rate_limits(session_key=session_key)
     codex_5h = None
     codex_weekly = None
     if isinstance(cached_quota, dict) and cached_quota.get("available"):
@@ -182,7 +188,7 @@ def route_task(
         mode=prefs["mode"],
         manual_effort=prefs.get("manual_reasoning_effort"),
         auto_effort_by_stage=prefs["auto_effort_by_stage"],
-        quota_elasticity=prefs.get("quota_elasticity"),
+        quota_elasticity={"enabled": False, "mode": "balanced"} if is_independent else prefs.get("quota_elasticity"),
         profile_model_overrides=prefs.get("profile_model_overrides"),
         target_paths=target_paths,
         estimated_files=estimated_files,
@@ -202,7 +208,42 @@ def route_task(
         profile_store=client.profile_store,
     )
     result["session_key"] = prefs["session_key"]
-    result["primary_model"] = prefs["primary_model"]
+    execution = bindings["execute"]
+    result["execution_engine"] = execution.engine_id
+    result["account_policy"] = execution.account_policy
+    result["primary_model"] = execution.model if execution.account_policy == "independent" else execution.model or prefs["primary_model"]
+    result["stage_bindings"] = {}
+    for stage, key in (("plan", "design"), ("execute", "develop"), ("review", "verify")):
+        binding = bindings[stage]
+        target = result["three_stage_plan"][key]
+        old_model, old_effort = target["codex_model"], target["codex_effort"]
+        model, effort = binding.model, binding.reasoning_effort
+        if binding.account_policy == "codex_pool":
+            model, effort = model or old_model, effort or old_effort
+        result["stage_bindings"][stage] = dict(engine_id=binding.engine_id, account_policy=binding.account_policy,
+                                               model=model, reasoning_effort=effort)
+        fields = dict(engine_id=binding.engine_id, account_policy=binding.account_policy,
+                      codex_model=model or "", codex_effort=effort or "")
+        target.update(fields)
+        result["effort_budget"]["efforts"][stage] = effort
+        for workflow in (result["two_stage_plan"], result["profile"]["two_stage_workflow"]):
+            section = workflow["design" if stage == "plan" else "delivery"]
+            prefix = "review_" if stage == "review" else ""
+            section.update({prefix + k: v for k, v in fields.items()})
+
+        label = f"{binding.spec.name} [{model or 'default'}" + (f"/{effort}" if effort else "") + "]"
+        options = (f", model={model!r}" if model else "") + (f", reasoning_effort={effort!r}" if effort else "")
+        for index, step in enumerate(result["next_steps"]):
+            if stage == "execute" and step.startswith("Stage 2 "):
+                step = step.replace(f"Codex [{old_model}/{old_effort}]", label)
+                if "codex-dispatch-wave(" in step:
+                    step = step.replace(f"with reasoning_effort='{old_effort}'", f"using {label}")
+            elif (stage == "plan" and "codex-ask(" in step) or (stage == "review" and "codex-review(" in step):
+                step = step.replace(f", model='{old_model}', reasoning_effort='{old_effort}'", options)
+                if binding.engine_id != "codex":
+                    tool = "codex-ask" if stage == "plan" else "codex-review"
+                    step = step.replace(tool + "(", f"{binding.spec.name} via {tool}(")
+            result["next_steps"][index] = step
     result["quota_snapshot"] = {
         "codex_5h_remaining": codex_5h,
         "codex_weekly_remaining": codex_weekly,
@@ -362,6 +403,18 @@ def launch_profile_skill(
         cmd = f"/{cmd}"
     clean_name = (name or "").strip()[:60]
     clean_src = (source_text or "").strip()[:12000]
+    creator = create_conv_fn or create_conversation_with_prompt
+    if cmd == "/codex-agent":
+        parts = ["/codex-agent"]
+        if clean_name or clean_src:
+            parts.append("请帮我接入或配置执行智能体，并自动识别已接入的模型：")
+            if clean_name:
+                parts.append(f"目标智能体：{clean_name}")
+            if clean_src:
+                parts.append(f"\n补充描述与需求：\n{clean_src}")
+        title = f"接入智能体：{clean_name}" if clean_name else "接入执行智能体 (/codex-agent)"
+        return {"ok": True, **creator("\n".join(parts), title=title, tags=["codex-agent"])}
+
     clean_tpl = (template_mode or "").strip().lower()
     if clean_tpl not in {"template_edit", "distill_custom"}:
         clean_tpl = ""
@@ -388,7 +441,6 @@ def launch_profile_skill(
             parts.append(f"\n参考场景 / 方法论 / 定制要求：\n{clean_src}")
     prompt = "\n".join(parts)
     title = f"创建自定义领域画像：{clean_name}" if clean_name else "创建自定义领域画像 (/codex-profile)"
-    creator = create_conv_fn or create_conversation_with_prompt
     res = creator(prompt, title=title, tags=["codex-profile"])
     return {"ok": True, **res}
 
@@ -473,19 +525,43 @@ def dispatch_wave(
     timeout_sec: float | None = None,
 ) -> dict[str, Any]:
     prefs = client.get_prefs(session_key=session_key)
-    client._ensure_codex_enabled(prefs, session_key, stage="execute")
+    frozen = client._stage_binding(prefs, "execute", profile_id=profile_id, cwd=cwd,
+                                   allow_high_cost_model=allow_high_cost_model)
+    policy = frozen.account_policy
+    prefs = {**prefs, "execution_engine": frozen.engine_id}
+    frozen_account_id = None
+    if policy == "codex_pool":
+        client._ensure_codex_enabled(prefs, session_key, stage="execute")
+        binding, target_acc, _ = client._resolve_session_account(
+            prefs, session_key=session_key, require_usable=True,
+        )
+        frozen_account_id = str(target_acc["id"]) if target_acc is not None else None
+    elif prefs["codex_enabled"] is False:
+        raise RuntimeError("CODEX_DISABLED: Codex is disabled for this session/global configuration.")
     if not os.path.isdir(cwd):
         raise ValueError(f"Working directory does not exist: {cwd}")
-    frozen_engine = client._resolve_engine(prefs)
-    binding, target_acc, _ = client._resolve_session_account(
-        prefs, session_key=session_key, require_usable=True,
-    )
-    frozen_account_id = str(target_acc["id"]) if target_acc is not None else None
 
     def _start_wave_task(**kwargs: Any) -> dict[str, Any]:
         if frozen_account_id:
             kwargs["_account_id"] = frozen_account_id
-        return client.start_task(**kwargs)
+        check_capability(frozen.spec, kwargs["sandbox"])
+        model, effort = kwargs["model"], kwargs["reasoning_effort"]
+        if policy == "independent":
+            if not frozen.spec.capabilities.model_selection:
+                model = None
+            if not frozen.spec.capabilities.reasoning_effort:
+                effort = None
+        elif prefs["mode"] == "manual":
+            model = effort = None
+        else:
+            if frozen.model_locked:
+                model = None
+            elif model:
+                model = client._guard_auto_model(model, prefs, allow_high_cost_model, profile_model=frozen.model)
+            if prefs["stage_bindings"].get("execute", {}).get("reasoning_effort"):
+                effort = None
+        task_binding = replace(frozen, model=model or frozen.model, reasoning_effort=effort or frozen.reasoning_effort)
+        return client.start_task(**kwargs, _stage_binding=task_binding)
 
     wave_res = client.wave_manager.dispatch_wave(
         start_task_fn=_start_wave_task,
@@ -501,11 +577,12 @@ def dispatch_wave(
         max_parallel=max_parallel,
         allow_high_cost_model=allow_high_cost_model,
         timeout_sec=timeout_sec,
-        execution_engine=frozen_engine,
+        execution_engine=frozen.engine_id,
     )
     if frozen_account_id:
         wave_res["account_id"] = frozen_account_id
         wave_res["binding_mode"] = binding.get("mode")
+    wave_res.update(account_policy=policy, engine=frozen.engine_id, engine_revision=frozen.engine_revision)
     return wave_res
 
 

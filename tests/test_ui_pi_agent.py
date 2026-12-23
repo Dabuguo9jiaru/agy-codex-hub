@@ -199,19 +199,103 @@ const codexReady = {
 const codexReadyPanel = renderCodexRuntimeDetailsPanel({ data: codexReady });
 assert.ok(codexReadyPanel.includes("0.179.0-alpha.5.1"));
 assert.ok(codexReadyPanel.includes("dev@example.com · PLUS"));
-assert.ok(!codexReadyPanel.includes('data-codex-runtime-action="open_accounts"'));
+assert.ok(codexReadyPanel.includes('class="btn btn-subtle" data-codex-runtime-action="open_accounts"'));
 
 const codexMissingPanel = renderCodexRuntimeDetailsPanel({
-  data: { ...codexReady, installed: false, codex_exe: null, version: null, ready: false, error: "not found" },
+  data: {
+    ...codexReady,
+    installed: false,
+    codex_exe: null,
+    version: null,
+    ready: false,
+    source: "none",
+    can_setup: true,
+    can_remove_managed: false,
+    install_command: "npm install -g @openai/codex",
+    error: "not found",
+  },
 });
 assert.ok(codexMissingPanel.includes("未检测到官方 Codex"));
-assert.ok(codexMissingPanel.includes("CODEX_BIN"));
+assert.ok(codexMissingPanel.includes('data-codex-runtime-action="install"'));
+assert.ok(codexMissingPanel.includes('data-codex-runtime-action="copy_install"'));
+assert.ok(codexMissingPanel.includes("一键安装 Codex CLI"));
+
+const codexMissingNoNpmPanel = renderCodexRuntimeDetailsPanel({
+  data: {
+    ...codexReady,
+    installed: false,
+    codex_exe: null,
+    version: null,
+    ready: false,
+    source: "none",
+    can_setup: false,
+    error: "not found",
+  },
+});
+assert.ok(codexMissingNoNpmPanel.includes("未检测到 npm"));
+
+const codexManagedPanel = renderCodexRuntimeDetailsPanel({
+  data: { ...codexReady, source: "managed", can_remove_managed: true },
+});
+assert.ok(codexManagedPanel.includes("插件托管"));
+assert.ok(codexManagedPanel.includes('data-codex-runtime-action="remove_managed"'));
 
 const codexNoAuthPanel = renderCodexRuntimeDetailsPanel({
   data: { ...codexReady, auth_ready: false, auth_mode: "missing", email: null, plan_type: null, ready: false },
 });
-assert.ok(codexNoAuthPanel.includes('data-codex-runtime-action="open_accounts"'));
-assert.ok(codexNoAuthPanel.includes("前往登录账号"));
+assert.ok(codexNoAuthPanel.includes('class="btn btn-primary" data-codex-runtime-action="open_accounts"'));
+assert.ok(codexNoAuthPanel.includes("导入 / 管理 Codex 凭证"));
+
+const codexMissingSidebarHtml = renderOrchestrationCockpit({
+  scope: "sidebar",
+  prefs: { ...basePrefs, execution_engine: "codex" },
+  savedPrefs: { ...basePrefs, execution_engine: "codex" },
+  modelOptions: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+  getSupportedEfforts: () => ["low", "medium", "high", "xhigh", "max"],
+  domainProfiles: [],
+  snapshot: null,
+  accordions: { model: false, exhausted: false, profiles: false, pi: false },
+  piAgent: {
+    ...readyData,
+    codex_runtime: {
+      ...codexReady,
+      installed: false,
+      codex_exe: null,
+      version: null,
+      ready: false,
+      source: "none",
+      can_setup: true,
+    },
+  },
+});
+assert.ok(codexMissingSidebarHtml.includes('data-codex-runtime-action="install"'));
+assert.ok(codexMissingSidebarHtml.includes('data-codex-runtime-action="copy_install"'));
+// Independent error state: piAgentError never leaks into Sidebar Codex install strip
+const codexIsolatedErrHtml = renderOrchestrationCockpit({
+  scope: "sidebar",
+  prefs: { ...basePrefs, execution_engine: "codex" },
+  savedPrefs: { ...basePrefs, execution_engine: "codex" },
+  modelOptions: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+  getSupportedEfforts: () => ["low", "medium", "high", "xhigh", "max"],
+  domainProfiles: [],
+  snapshot: null,
+  accordions: { model: false, exhausted: false, profiles: false, pi: false },
+  piAgentError: "PI_ONLY_ERROR_MUST_NOT_LEAK",
+  codexInstallError: null,
+  piAgent: {
+    ...readyData,
+    codex_runtime: {
+      ...codexReady,
+      installed: false,
+      codex_exe: null,
+      version: null,
+      ready: false,
+      source: "none",
+      can_setup: true,
+    },
+  },
+});
+assert.ok(!codexIsolatedErrHtml.includes("PI_ONLY_ERROR_MUST_NOT_LEAK"));
 
 const codexCockpitHtml = renderOrchestrationCockpit({
   scope: "sidebar",
@@ -225,7 +309,9 @@ const codexCockpitHtml = renderOrchestrationCockpit({
   piAgent: { ...readyData, codex_runtime: { ...codexReady, auth_ready: false, auth_mode: "missing", ready: false } },
 });
 assert.ok(codexCockpitHtml.includes("Codex 未登录"));
-assert.ok(codexCockpitHtml.includes('data-codex-runtime-action="open_accounts"'));
+assert.ok(codexCockpitHtml.includes('data-agent-open-creator="sidebar"'));
+assert.ok(!codexCockpitHtml.includes("data-open-agents-page"));
+assert.ok(!codexCockpitHtml.includes('data-codex-runtime-action="open_accounts"'));
 assert.ok(!codexCockpitHtml.includes('data-pi-action="setup_and_use"'));
 
 // 6. English locale + XSS escaping

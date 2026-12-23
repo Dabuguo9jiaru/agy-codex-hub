@@ -28,6 +28,7 @@ SESSION_TOOLS = (
     "agy-codex-open-status",
     "agy-codex-resolve-quota-decision",
     "agy-codex-build-decision-card",
+    "agy-codex-agents",
     "agy-codex-profiles",
 )
 REJECTING_TOOLS = (

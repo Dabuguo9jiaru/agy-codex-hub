@@ -421,19 +421,55 @@ def _handle_global_rules(client: Any, name: str, args: dict[str, Any], _req_at: 
     return client.manage_global_rules(action=args.get("action", "status"), scope=args.get("scope", "all"))
 
 
-def _handle_pi_agent(client: Any, name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:
+def _engine_options(name: str, args: dict[str, Any]) -> dict[str, Any]:
     properties = _TOOL_SCHEMAS[name]["inputSchema"]["properties"]
     unknown = args.keys() - properties.keys()
     if unknown:
-        raise ValueError(f"Unknown Pi Agent parameter: {', '.join(sorted(unknown))}")
+        label = "Pi Agent" if name == "codex_app_pi_agent" else "agent"
+        raise ValueError(f"Unknown {label} parameter: {', '.join(sorted(unknown))}")
+    options = {}
+    for key in ("engine_id", "cwd"):
+        if key in args:
+            options[key] = _optional_str(args, key)
+    for key in ("force_probe", "run_smoke_prompt", "create_only", "refresh", "dry_run"):
+        if key in args:
+            options[key] = _optional_bool(args, key)
+    for key in ("engine", "bundle", "sidebar_engine_visibility"):
+        if key in args:
+            if not isinstance(args[key], dict):
+                raise ValueError(f"{key} must be an object")
+            options[key] = args[key]
+    for key in ("default_model", "model_selection_mode", "test_model", "conflict_policy"):
+        if key in args:
+            if not isinstance(args[key], str):
+                raise ValueError(f"{key} must be a string")
+            options[key] = args[key]
+    for key in ("models", "selected_models"):
+        if key in args:
+            options[key] = _optional_str_list(args, key, allow_blank=key == "models")
+    if "expected_revision" in args:
+        revision = args["expected_revision"]
+        if type(revision) is not int or revision < 0:
+            raise ValueError("expected_revision must be a non-negative integer")
+        options["expected_revision"] = revision
+    return options
+
+
+def _handle_agents(client: Any, name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:
+    return client.manage_agents(action=args.get("action", "list"), session_key=_optional_session_key(args),
+                                **_engine_options(name, args))
+
+
+def _handle_pi_agent(client: Any, name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:
     action = str(args.get("action") or "status").strip().lower()
-    if action not in properties["action"]["enum"]:
+    if action not in _TOOL_SCHEMAS[name]["inputSchema"]["properties"]["action"]["enum"]:
         raise ValueError(f"Invalid Pi Agent action: {action!r}")
     raw_sk = args.get("session_key")
     if raw_sk is not None and not isinstance(raw_sk, str):
         raise ValueError("session_key must be a string or null.")
     session_key = raw_sk.strip() or None if isinstance(raw_sk, str) else None
     return client.manage_pi_agent(
+        **_engine_options(name, args),
         action=action,
         force_reinstall=_optional_bool(args, "force_reinstall", default=False),
         switch_to_pi=_optional_bool(args, "switch_to_pi", default=False),
@@ -629,6 +665,7 @@ _TOOL_HANDLERS: dict[str, Callable[[Any, str, dict[str, Any], float | None, Any]
         session_key=_optional_session_key(a),
     ),
     "codex_profiles": _handle_profiles,
+    "codex_agents": _handle_agents,
     "codex_app_launch_skill": lambda c, _n, a, _r, _h: c.launch_profile_skill(
         name=_optional_str(a, "name"),
         source_text=_optional_str(a, "source_text"),

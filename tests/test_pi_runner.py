@@ -226,9 +226,12 @@ class TestPiRunner(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
-            prefs_path = home / "prefs.json"
-            with mock.patch.dict(os.environ, {"CODEX_PREFS_FILE": str(prefs_path)}):
-                client = CodexAppServerClient()
+            self.enterContext(mock.patch.dict(os.environ, {
+                "CODEX_TELEMETRY_FILE": str(home / "telemetry.jsonl"),
+                "CODEX_ALLOW_API_KEY": "1",
+                "USERPROFILE": td, "HOME": td,
+            }))
+            client = CodexAppServerClient()
             try:
                 res = run_server.handle_message(
                     client,
@@ -256,8 +259,7 @@ class TestPiRunner(unittest.TestCase):
                     "node_exe": sys.executable, "node_version": "v24.0.0", "node_ok": True,
                     "npm_exe": "npm", "git_bash": "/bin/bash",
                 }
-                with mock.patch.object(client, "_active_account_snapshot", return_value=("default", codex_home)), \
-                     mock.patch.object(pi_runner, "find_pi_runtime", return_value=fake_rt), \
+                with mock.patch.object(pi_runner, "find_pi_runtime", return_value=fake_rt), \
                      mock.patch.object(pi_runner, "build_pi_launch_cmd", return_value=[sys.executable, str(mock_script), "ok"]), \
                      mock.patch("codex_mcp.pi_runtime._restrict_owner_only", return_value=None):
                     started = client.start_task(prompt="Run pi job", cwd=td, sandbox="read-only")

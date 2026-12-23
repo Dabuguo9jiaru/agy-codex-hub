@@ -13,7 +13,15 @@ from typing import Any, Callable
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from .accounts import NativeAccountsManager, default_data_dir, evaluate_direct_refresh_policy, extract_weekly_bucket
+from .accounts import (
+    DEFAULT_REMOTE_CLIENT_MODE,
+    NativeAccountsManager,
+    default_data_dir,
+    evaluate_direct_refresh_policy,
+    extract_weekly_bucket,
+    is_remote_supported_tier,
+    normalize_remote_client_mode,
+)
 from .auto_switch import (
     DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
     AutoSwitchController,
@@ -31,6 +39,7 @@ from .launcher import (
     resolve_desktop_executable,
     resolve_desktop_host_pid,
 )
+from .mobile_panel import MobilePanelServer
 from .oauth_login import AgyOAuthLoginManager
 from .warmup import AgyWarmupManager
 
@@ -191,6 +200,12 @@ def _project_account(
         "switchable": block_reason is None,
         "switchBlockReason": block_reason,
         "quotaUpdatedAtMs": _finite(record.get("lastQuotaUpdatedAtMs")),
+        "mobileReady": bool(record.get("mobileReady")),
+        "remoteSupported": (
+            record["remoteSupported"]
+            if isinstance(record.get("remoteSupported"), bool)
+            else is_remote_supported_tier(record.get("tierId"), record.get("tierName"))
+        ),
         "pools": pools,
     }
     if allow_direct is not None:
@@ -260,6 +275,7 @@ def _project_offload_advice(
     *,
     direct_backup_query_enabled: bool,
     low_quota_threshold_pct: float,
+    require_mobile_ready: bool = False,
 ) -> dict[str, Any]:
     fresh = [acc for acc in accounts if is_fresh_account(acc, now_ms, max_age_ms)]
     active_acc = next((acc for acc in fresh if acc.get("isActive")), None)
@@ -278,6 +294,7 @@ def _project_offload_advice(
         direct_backup_query_enabled=direct_backup_query_enabled,
         low_quota_threshold_pct=low_quota_threshold_pct,
         max_candidate_age_ms=max_age_ms,
+        require_mobile_ready=require_mobile_ready,
     ) is not None
 
     def _usable(win: dict[str, Any] | None) -> bool:
@@ -414,12 +431,22 @@ class AgyService:
             data_dir=self.data_dir,
             connect_host_fn=self._connect_host,
         )
+        self.mobile_panel = MobilePanelServer(
+            get_overview=lambda: self.get_overview(include_auto_switch=True),
+            refresh_quota=lambda aid: self.refresh_quota(account_id=aid),
+            set_settings=self.set_auto_switch,
+            switch_account=lambda aid, cid: self.switch_account(account_id=aid, confirmation_id=cid),
+            finish_restart=lambda rid, go: self.finish_restart(rid, go=go),
+            is_codex_busy=self._is_codex_busy,
+            now_ms_fn=self._now_ms,
+        )
 
     def start_background(self) -> None:
         self.auto_switch.start()
         self.warmup.start_scheduler()
 
     def close(self) -> None:
+        self.mobile_panel.close()
         self.oauth_login_manager.close()
         self.warmup.stop_scheduler()
         self.auto_switch.close()
@@ -468,6 +495,7 @@ class AgyService:
             "active": active,
             "accounts": accounts,
             "directBackupQueryEnabled": direct_enabled,
+            "mobileRemoteGuardEnabled": state.get("mobileRemoteGuardEnabled") is True,
             "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
         }
 
@@ -553,8 +581,14 @@ class AgyService:
         desired_mode = "full_restart"
         fallback_reason: str | None = None
         host_snapshot: dict[str, Any] | None = None
+        remote_guard_full_restart = (
+            self.manager.get_mobile_remote_guard_enabled()
+            and self.manager.get_remote_prefer_full_restart()
+        )
         if not self.manager.get_seamless_reload_enabled():
             fallback_reason = "disabled"
+        elif remote_guard_full_restart:
+            fallback_reason = "remote_guard_full_restart"
         elif sys.platform != "win32" and self._reload_service is reload_desktop_service:
             fallback_reason = "unsupported_platform"
         elif self.manager.is_seamless_reload_in_cooldown():
@@ -767,10 +801,14 @@ class AgyService:
                 if (acc := _project_account(rec, active["email"], now, include_cred=True, allow_direct=direct_enabled)) is not None
             ]
             auto_accounts = sort_accounts_by_switch_order(auto_accounts, active["email"], now, low_quota_threshold_pct=threshold)
+            mobile_guard_enabled = state.get("mobileRemoteGuardEnabled") is True
+            remote_client_mode = normalize_remote_client_mode(state.get("remoteClientMode"))
+            remote_prefer_full = state.get("remotePreferFullRestart") is not False
             auto_view = {
                 "active": active,
                 "accounts": auto_accounts,
                 "directBackupQueryEnabled": direct_enabled,
+                "mobileRemoteGuardEnabled": mobile_guard_enabled,
                 "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
             }
             self.auto_switch.observe_overview(auto_view)
@@ -782,6 +820,7 @@ class AgyService:
                 self._max_candidate_age_ms,
                 direct_backup_query_enabled=direct_enabled,
                 low_quota_threshold_pct=auto_state["lowQuotaThresholdPct"],
+                require_mobile_ready=mobile_guard_enabled,
             )
             payload: dict[str, Any] = {
                 "schemaVersion": 1,
@@ -791,6 +830,9 @@ class AgyService:
                 "viewerVersion": None,
                 "directBackupQueryEnabled": direct_enabled,
                 "seamlessReloadEnabled": state.get("seamlessReloadEnabled") is not False,
+                "remoteClientMode": remote_client_mode,
+                "mobileRemoteGuardEnabled": mobile_guard_enabled,
+                "remotePreferFullRestart": remote_prefer_full,
                 "active": active,
                 "accounts": accounts,
                 "switchState": _project_switch_state(state),
@@ -860,17 +902,41 @@ class AgyService:
         with self._op_lock:
             direct_saved: bool | None = None
             seamless_saved: bool | None = None
+            remote_mode_saved: str | None = None
+            remote_guard_saved: bool | None = None
+            remote_full_saved: bool | None = None
+            updated_mobile_ready: dict[str, Any] | None = None
             settings_patch: dict[str, Any] = {}
             if isinstance(args.get("directBackupQueryEnabled"), bool):
                 settings_patch["directBackupQueryEnabled"] = args["directBackupQueryEnabled"]
             if isinstance(args.get("seamlessReloadEnabled"), bool):
                 settings_patch["seamlessReloadEnabled"] = args["seamlessReloadEnabled"]
+            if isinstance(args.get("remoteClientMode"), str):
+                settings_patch["remoteClientMode"] = args["remoteClientMode"]
+            if isinstance(args.get("mobileRemoteGuardEnabled"), bool):
+                settings_patch["mobileRemoteGuardEnabled"] = args["mobileRemoteGuardEnabled"]
+            if isinstance(args.get("remotePreferFullRestart"), bool):
+                settings_patch["remotePreferFullRestart"] = args["remotePreferFullRestart"]
             if settings_patch:
                 res = self.manager.save_settings(settings_patch)
                 if "directBackupQueryEnabled" in settings_patch:
                     direct_saved = res.get("directBackupQueryEnabled") is True
                 if "seamlessReloadEnabled" in settings_patch:
                     seamless_saved = res.get("seamlessReloadEnabled") is not False
+                if "remoteClientMode" in settings_patch:
+                    remote_mode_saved = normalize_remote_client_mode(res.get("remoteClientMode"))
+                if "mobileRemoteGuardEnabled" in settings_patch:
+                    remote_guard_saved = res.get("mobileRemoteGuardEnabled") is True
+                if "remotePreferFullRestart" in settings_patch:
+                    remote_full_saved = res.get("remotePreferFullRestart") is not False
+            if isinstance(args.get("mobileReadyAccountId"), str) and isinstance(args.get("mobileReady"), bool):
+                mr_res = self.manager.set_account_mobile_ready(args["mobileReadyAccountId"], args["mobileReady"])
+                if mr_res.get("ok"):
+                    updated_mobile_ready = {
+                        "accountId": mr_res["accountId"],
+                        "email": mr_res["email"],
+                        "mobileReady": bool(mr_res["mobileReady"]),
+                    }
             if args.get("dismissSwitchNotice") is True:
                 self.manager.dismiss_switch_notice()
             patch: dict[str, Any] = {}
@@ -881,12 +947,215 @@ class AgyService:
             if "lowQuotaThresholdPct" in args:
                 patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
             auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
+            if remote_guard_saved is not None or updated_mobile_ready is not None:
+                auto_state = self.auto_switch.state(self._automation_view())
             out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
             if direct_saved is not None:
                 out["directBackupQueryEnabled"] = direct_saved
             if seamless_saved is not None:
                 out["seamlessReloadEnabled"] = seamless_saved
+            if remote_mode_saved is not None:
+                out["remoteClientMode"] = remote_mode_saved
+            if remote_guard_saved is not None:
+                out["mobileRemoteGuardEnabled"] = remote_guard_saved
+            if remote_full_saved is not None:
+                out["remotePreferFullRestart"] = remote_full_saved
+            if updated_mobile_ready is not None:
+                out["updatedAccountMobileReady"] = updated_mobile_ready
             return out
+
+    def remote_status(self, *, mobile_only: bool = False, open_panel: bool = False) -> dict[str, Any]:
+        ov = self.get_overview(include_auto_switch=True)
+        accounts = list(ov.get("accounts") or ())
+        if mobile_only:
+            accounts = [a for a in accounts if a.get("isActive") or (a.get("mobileReady") and a.get("remoteSupported", True))]
+        auto_state = ov.get("autoSwitch") if isinstance(ov.get("autoSwitch"), dict) else None
+        cand = auto_state.get("nextCandidate") if isinstance(auto_state, dict) else None
+        recommended = None
+        if isinstance(cand, dict):
+            matched = next(
+                (a for a in ov.get("accounts") or () if a.get("accountId") == cand.get("accountId") or a.get("email") == cand.get("email")),
+                None,
+            )
+            if matched is not None:
+                recommended = {
+                    "accountId": matched["accountId"],
+                    "email": matched["email"],
+                    "mobileReady": bool(matched.get("mobileReady")),
+                    "remoteSupported": bool(matched.get("remoteSupported", True)),
+                }
+        panel_url: str | None = None
+        panel_expires_at_ms: int | None = None
+        if open_panel:
+            info = self.mobile_panel.ensure_started()
+            panel_url = str(info.get("url") or "") or None
+            panel_expires_at_ms = int(info["expiresAtMs"]) if info.get("expiresAtMs") else None
+        return {
+            "schemaVersion": 1,
+            "available": True,
+            "unavailableReason": None,
+            "remoteClientMode": ov.get("remoteClientMode") or DEFAULT_REMOTE_CLIENT_MODE,
+            "mobileRemoteGuardEnabled": ov.get("mobileRemoteGuardEnabled") is True,
+            "remotePreferFullRestart": ov.get("remotePreferFullRestart") is not False,
+            "seamlessReloadEnabled": ov.get("seamlessReloadEnabled") is not False,
+            "active": ov["active"],
+            "accounts": accounts,
+            "switchState": ov["switchState"],
+            "autoSwitch": auto_state,
+            "recommendedTarget": recommended,
+            "panelUrl": panel_url,
+            "panelExpiresAtMs": panel_expires_at_ms,
+        }
+
+    def remote_switch(
+        self,
+        *,
+        account_id: str | None = None,
+        confirm: bool = False,
+        confirmation_id: str | None = None,
+        force_if_codex_busy: bool = False,
+        codex_busy: bool = False,
+    ) -> tuple[dict[str, Any], str | None]:
+        with self._op_lock:
+            ov = self.get_overview(include_auto_switch=True)
+            remote_mode = ov.get("remoteClientMode") or DEFAULT_REMOTE_CLIENT_MODE
+            remote_guard = ov.get("mobileRemoteGuardEnabled") is True
+            prefer_full = ov.get("remotePreferFullRestart") is not False
+            seamless = ov.get("seamlessReloadEnabled") is not False
+            expected_mode = "full_restart" if (not seamless or (remote_guard and prefer_full)) else "service_reload"
+            accounts = list(ov.get("accounts") or ())
+            active_email = normalize_email((ov.get("active") or {}).get("email"))
+
+            req_id = str(account_id or "").strip()
+            target_acc: dict[str, Any] | None = None
+            if not req_id or req_id.lower() == "best":
+                cand = (ov.get("autoSwitch") or {}).get("nextCandidate")
+                if not cand:
+                    cand = select_auto_switch_candidate(
+                        accounts,
+                        active_email,
+                        float(self._now_ms()),
+                        direct_backup_query_enabled=ov.get("directBackupQueryEnabled"),
+                        low_quota_threshold_pct=float(self.auto_switch._config.get("lowQuotaThresholdPct", DEFAULT_LOW_QUOTA_THRESHOLD_PCT)),
+                        max_candidate_age_ms=self._max_candidate_age_ms,
+                        require_mobile_ready=remote_guard,
+                    )
+                if cand:
+                    target_acc = next(
+                        (a for a in accounts if a.get("accountId") == cand.get("accountId") or normalize_email(a.get("email")) == normalize_email(cand.get("email"))),
+                        None,
+                    )
+                if target_acc is None:
+                    reason = "no_mobile_ready_candidates" if remote_guard else "no_eligible_candidates"
+                    return {
+                        "schemaVersion": 1,
+                        "status": "blocked",
+                        "reason": reason,
+                        "targetEmail": None,
+                        "targetAccountId": None,
+                        "targetMobileReady": None,
+                        "targetRemoteSupported": None,
+                        "remoteClientMode": remote_mode,
+                        "mobileRemoteGuardEnabled": remote_guard,
+                        "expectedSwitchMode": expected_mode,
+                        "handoffUrl": None,
+                        "confirmationId": None,
+                        "rollback": "not_needed",
+                    }, None
+            else:
+                norm_req = normalize_email(req_id)
+                target_acc = next(
+                    (a for a in accounts if a.get("accountId") == req_id or (norm_req and normalize_email(a.get("email")) == norm_req)),
+                    None,
+                )
+                if target_acc is None:
+                    return {
+                        "schemaVersion": 1,
+                        "status": "blocked",
+                        "reason": "account_not_found",
+                        "targetEmail": norm_req or None,
+                        "targetAccountId": None,
+                        "targetMobileReady": None,
+                        "targetRemoteSupported": None,
+                        "remoteClientMode": remote_mode,
+                        "mobileRemoteGuardEnabled": remote_guard,
+                        "expectedSwitchMode": expected_mode,
+                        "handoffUrl": None,
+                        "confirmationId": None,
+                        "rollback": "not_needed",
+                    }, None
+
+            t_email = target_acc["email"]
+            t_id = target_acc["accountId"]
+            t_mobile = bool(target_acc.get("mobileReady"))
+            t_remote_ok = bool(target_acc.get("remoteSupported", True))
+            base_meta = {
+                "targetEmail": t_email,
+                "targetAccountId": t_id,
+                "targetMobileReady": t_mobile,
+                "targetRemoteSupported": t_remote_ok,
+                "remoteClientMode": remote_mode,
+                "mobileRemoteGuardEnabled": remote_guard,
+                "expectedSwitchMode": expected_mode,
+            }
+            if target_acc.get("isActive"):
+                return {
+                    "schemaVersion": 1,
+                    "status": "already_active",
+                    "reason": "already_active",
+                    "handoffUrl": _handoff_url(t_email),
+                    "confirmationId": None,
+                    "rollback": "not_needed",
+                    **base_meta,
+                }, None
+            if not target_acc.get("switchable"):
+                block_map = {
+                    "suspended": "account_suspended",
+                    "auth_invalid": "target_auth_invalid",
+                    "missing_refresh_token": "missing_target_refresh_token",
+                }
+                reason = block_map.get(str(target_acc.get("switchBlockReason") or ""), "target_not_eligible")
+                return {
+                    "schemaVersion": 1,
+                    "status": "blocked",
+                    "reason": reason,
+                    "handoffUrl": None,
+                    "confirmationId": None,
+                    "rollback": "not_needed",
+                    **base_meta,
+                }, None
+            if not confirm:
+                return {
+                    "schemaVersion": 1,
+                    "status": "preview",
+                    "reason": None,
+                    "handoffUrl": _handoff_url(t_email),
+                    "confirmationId": None,
+                    "rollback": "not_needed",
+                    **base_meta,
+                }, None
+            if codex_busy and not force_if_codex_busy:
+                return {
+                    "schemaVersion": 1,
+                    "status": "blocked",
+                    "reason": "deferred_codex_busy",
+                    "handoffUrl": None,
+                    "confirmationId": None,
+                    "rollback": "not_needed",
+                    **base_meta,
+                }, None
+
+            self._manual_busy = True
+            try:
+                res, release_id = self._perform_switch(t_id, confirmation_id=confirmation_id, trigger="manual")
+            finally:
+                self._manual_busy = False
+            merged = {
+                **res,
+                **base_meta,
+                "targetEmail": res.get("targetEmail") or t_email,
+            }
+            return merged, release_id
 
     def remove_account(self, *, account_id: str) -> dict[str, Any]:
         with self._op_lock:
@@ -955,4 +1224,17 @@ class AgyService:
             return self.oauth_login(action=str(args.get("action") or "status")), None
         if method == "warmup":
             return self.warmup_action(args), None
+        if method == "remote_status":
+            return self.remote_status(
+                mobile_only=args.get("mobileOnly") is True,
+                open_panel=args.get("openPanel") is True,
+            ), None
+        if method == "remote_switch":
+            return self.remote_switch(
+                account_id=args.get("accountId"),
+                confirm=args.get("confirm") is True,
+                confirmation_id=args.get("confirmationId"),
+                force_if_codex_busy=args.get("forceIfCodexBusy") is True,
+                codex_busy=args.get("_codexBusy") is True,
+            )
         raise ValueError(f"Unknown AGY method: {method}")

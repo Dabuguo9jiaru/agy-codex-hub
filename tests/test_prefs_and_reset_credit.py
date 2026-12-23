@@ -125,6 +125,38 @@ class TestPreferences(ClientTestCase):
             "reset_credit_policy": DEFAULT_PREFS["reset_credit_policy"],
         }), defaults)
 
+    def test_sidebar_engine_visibility_global_only_and_hidden_engines(self):
+        field = "sidebar_engine_visibility"
+        self.assertIn(field, ACCOUNT_PREF_FIELDS)
+        self.assertNotIn(field, SESSION_PREF_FIELDS)
+        self.assertEqual(self.client.get_prefs()[field], {"mode": "all", "ids": []})
+        self.client.set_prefs({"execution_engine": "claude-code", "stage_bindings": {
+            "review": {"engine_id": "gemini-cli"},
+        }}, session_key="chat:one")
+        result = self.client.set_prefs({field: {"ids": ["pi", "codex", "pi"]}})
+        self.assertEqual(result[field], {"mode": "all", "ids": ["pi", "codex"]})
+        self.client.set_prefs({field: {"mode": "selected", "ids": ["local_cli"]}})
+        self.assertEqual(self.client.get_prefs("chat:one")[field]["ids"], ["local_cli"])
+        self.client.set_prefs({field: {"ids": []}})
+        saved = json.loads(self.prefs_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved[field], {"mode": "selected", "ids": []})
+        self.assertNotIn(field, saved["session_overrides"]["chat:one"])
+        for key in ("chat:one", "chat:two"):
+            self.assertEqual(self.client.get_prefs(key)[field], saved[field])
+        prefs = self.client.get_prefs("chat:one")
+        self.assertEqual(prefs["execution_engine"], "claude-code")
+        self.assertEqual(prefs["stage_bindings"]["review"]["engine_id"], "gemini-cli")
+        with self.assertRaisesRegex(ValueError, "globally"):
+            self.client.set_prefs({field: {"mode": "all"}}, session_key="chat:one")
+
+    def test_sidebar_engine_visibility_validation(self):
+        for value in (None, [], {"unknown": True}, {"mode": "none"}, {"ids": "pi"},
+                      {"ids": ["pi"] * 65}, {"ids": [1]}, {"ids": ["a" * 49]}, {"ids": ["Bad"]},
+                      {"ids": ["-bad"]}, {"ids": [""]}):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                self.client.set_prefs({"sidebar_engine_visibility": value})
+        self.assertFalse(self.prefs_path.exists())
+
     def test_sidebar_default_view_defaults_to_all(self) -> None:
         self.assertEqual(self.client.get_prefs()["sidebar_default_view"], "all")
         self.assertEqual(self.client.get_prefs(session_key="chat:one")["sidebar_default_view"], "all")
@@ -340,7 +372,7 @@ class TestPreferences(ClientTestCase):
         self.assertEqual(list(repo.rglob("*.lock")), [])
 
     def test_dashboard_edits_thaw_full_snapshots_and_preserve_sparse_writes(self) -> None:
-        snapshot = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS}
+        snapshot = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS if k != "stage_bindings"}
         self.assertEqual(len(snapshot), 18)
         snapshot["auto_effort_by_stage"] = {**snapshot["auto_effort_by_stage"], "review": "max"}
         snapshot["quota_elasticity"] = {"enabled": True, "mode": "balanced"}
@@ -355,6 +387,7 @@ class TestPreferences(ClientTestCase):
 
         self.client.set_prefs({
             "codex_enabled": True, "default_profile": "research_writing",
+            "stage_bindings": {"plan": {"engine_id": "claude-code"}},
             "auto_effort_by_stage": {"plan": "high"}, "quota_elasticity": {"mode": "aggressive"},
             "quota_exhausted_behavior": "ask_user",
         })
@@ -362,6 +395,7 @@ class TestPreferences(ClientTestCase):
             prefs = self.client.get_prefs(key)
             self.assertIs(prefs["codex_enabled"], key == "chat:toggle")
             self.assertEqual(prefs["default_profile"], "research_writing")
+            self.assertEqual(prefs["stage_bindings"], {"plan": {"engine_id": "claude-code"}})
             self.assertEqual(prefs["quota_exhausted_behavior"], "ask_user")
             self.assertEqual(prefs["auto_effort_by_stage"]["plan"], "high")
             self.assertEqual(prefs["quota_elasticity"]["mode"], "aggressive")
@@ -372,6 +406,42 @@ class TestPreferences(ClientTestCase):
             "codex_enabled": False, "auto_effort_by_stage": {"review": "max"},
             "quota_elasticity": {"enabled": True},
         })
+
+    def test_stage_bindings_atomic_overlay_and_clear(self):
+        c = self.client
+        bindings = dict(plan=dict(engine_id="claude-code", model="opus", reasoning_effort="max"),
+                        execute=dict(engine_id="codex", model="gpt-own"))
+        c.set_prefs({"stage_bindings": bindings})
+        key = "chat:stages"
+        session = c.set_prefs({"stage_bindings": {"plan": {"engine_id": "pi"}}}, session_key=key)
+        self.assertEqual(session["stage_bindings"], {**bindings, "plan": {"engine_id": "pi"}})
+        self.assertEqual(session["session_override_keys"], ["stage_bindings"])
+        self.assertTrue(session["has_policy_override"])
+        c.set_prefs({"stage_bindings": {"review": {"model": "a"}, "plan": None}}, session_key=key)
+        self.assertEqual(c.get_prefs(key)["stage_bindings"], {**bindings, "review": {"model": "a"}})
+        c.set_prefs({"stage_bindings": {"review": {"engine_id": "opencode"}}}, session_key=key)
+        self.assertEqual(c.get_prefs(key)["stage_bindings"]["review"], {"engine_id": "opencode"})
+        session = c.set_prefs({"stage_bindings": {}}, session_key=key)
+        self.assertEqual(session["stage_bindings"], bindings)
+        self.assertFalse(session["has_policy_override"])
+        self.assertEqual(session["session_override_keys"], [])
+        c.set_prefs({"stage_bindings": {"execute": {"engine_id": "opencode"}, "plan": None}})
+        self.assertEqual(c.get_prefs(key)["stage_bindings"], {"execute": {"engine_id": "opencode"}})
+        self.assertEqual(c.set_prefs({"stage_bindings": {}})["stage_bindings"], {})
+        c.set_prefs({"stage_bindings": {"plan": {}}, "codex_enabled": True}, session_key=key)
+        session = c.set_prefs({"stage_bindings": {"plan": None}}, session_key=key)
+        self.assertEqual(session["session_override_keys"], ["codex_enabled"])
+        self.assertFalse(session["has_policy_override"])
+
+    def test_stage_bindings_validation(self):
+        for entry in ({"engine_id": "Bad"}, {"engine_id": "a" * 49}, {"model": "a" * 161},
+                      {"model": "a\0"}, {"model": None}, {"reasoning_effort": "huge"}, {"bad": ""}, []):
+            with self.subTest(entry=entry), self.assertRaises(ValueError):
+                self.client.set_prefs({"stage_bindings": {"plan": entry}})
+        with self.assertRaises(ValueError):
+            self.client.set_prefs({"stage_bindings": {"design": None}})
+        valid = {"plan": {"engine_id": "", "model": "a" * 160, "reasoning_effort": ""}}
+        self.assertEqual(self.client.set_prefs({"stage_bindings": valid})["stage_bindings"], valid)
 
     def test_session_follows_global_except_explicit_fields_until_reset(self) -> None:
         key, other = "chat:one", "chat:two"

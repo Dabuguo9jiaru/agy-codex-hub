@@ -29,6 +29,7 @@
         "agy-codex-resolve-quota-decision": { "approval_mode": "approve" },
         "agy-codex-build-decision-card": { "approval_mode": "approve" },
         "agy-codex-profiles": { "approval_mode": "approve" },
+        "agy-codex-agents": { "approval_mode": "approve" },
         "agy-codex-app-launch-skill": { "approval_mode": "approve" },
         "agy-codex-app-get-telemetry": { "approval_mode": "approve" },
         "agy-codex-app-clear-telemetry": { "approval_mode": "approve" },
@@ -60,7 +61,9 @@
         "agy-app-set-auto-switch": { "approval_mode": "approve" },
         "agy-app-remove-account": { "approval_mode": "approve" },
         "agy-app-oauth-login": { "approval_mode": "approve" },
-        "agy-app-warmup": { "approval_mode": "approve" }
+        "agy-app-warmup": { "approval_mode": "approve" },
+        "agy-remote-status": { "approval_mode": "approve" },
+        "agy-remote-switch": { "approval_mode": "approve" }
       }
     }
   }

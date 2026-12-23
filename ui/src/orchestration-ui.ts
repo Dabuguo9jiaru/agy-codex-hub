@@ -1,7 +1,21 @@
 import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
+import { AGENTS_HUB_STYLES } from "./agents-ui.js";
 import {
+  ENGINE_UI_STYLES,
+  renderEngineBadge,
+  renderEngineSelectorGrid,
+  renderExternalEngineStatusPill,
+  resolveEngineCatalog,
+  resolveSidebarEngineCatalog,
+  type CustomEngineDraftState,
+} from "./engine-ui.js";
+import {
+  engineDisplayLabel,
+  engineShortBadgeLabel,
   escapeHtml,
+  isAnyStageCodexPool,
+  isIndependentEngine,
   normalizeAutonomyLevel,
   normalizeCollaborationIntensity,
   normalizeDefaultProfile,
@@ -9,16 +23,20 @@ import {
   normalizeExhaustedBehavior,
   normalizeProfileModelOverrides,
   normalizeQuotaElasticity,
+  normalizeStageBindings,
   type AutonomyLevel,
   type CollaborationIntensity,
   type DomainProfilePayload,
   type ElasticityMode,
+  type EngineSummaryPayload,
+  type EngineTestResultPayload,
   type ExecutionEngine,
   type GlobalRuleTargetPayload,
   type GlobalRulesPayload,
   type PiAgentStatusPayload,
   type ProfileModelOverrideEntry,
   type QuotaPayload,
+  type StageKey,
   type TelemetrySnapshot,
   type TwoStageWorkflowPayload,
   type UserPrefsPayload,
@@ -817,6 +835,25 @@ export const ORCH_UI_CSS = `
   font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold);
   box-shadow: 0 2px 8px color-mix(in srgb, var(--fg-accent) 24%, transparent);
 }
+.ts-controls-3 {
+  display: grid; grid-template-columns: minmax(0, 1.05fr) minmax(0, 1.35fr) minmax(84px, 0.72fr); gap: 6px;
+}
+.ts-ctrl-field {
+  display: grid; gap: 3px; min-width: 0;
+}
+.ts-ctrl-label {
+  font-size: 10px; color: var(--fg-subtle); font-weight: var(--fg-w-medium);
+}
+.ts-ctrl-field select {
+  width: 100%; min-width: 0;
+}
+@media (max-width: 520px) {
+  .ts-controls-3 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+${ENGINE_UI_STYLES}
+${AGENTS_HUB_STYLES}
 `;
 
 export interface LiveIntelStripOpts {
@@ -971,6 +1008,7 @@ export interface OrchestrationCockpitOpts {
   inspectedProfileId?: string;
   profileCreatorOpen?: boolean;
   profileCreatorAttached?: boolean;
+  agentCreatorAttached?: boolean;
   profileCreatorTemplate?: ProfileCreatorTemplateStyle;
   profileCreatorBaseId?: string;
   profileCreatorNameDraft?: string;
@@ -987,16 +1025,25 @@ export interface OrchestrationCockpitOpts {
   piAgentLoading?: boolean;
   piAgentBusy?: boolean;
   piAgentError?: string | null;
+  codexInstallBusy?: boolean;
+  codexInstallError?: string | null;
+  engines?: EngineSummaryPayload[] | null;
+  engineTesting?: boolean;
+  engineTestResult?: EngineTestResultPayload | null;
+  customEngineDraft?: CustomEngineDraftState | null;
 }
 
-export function renderPiEngineBadge(engine: string | null | undefined): string {
-  if (engine !== "pi") return "";
-  return `<span class="pill intel-pill-violet mono">Pi</span>`;
+export function renderPiEngineBadge(
+  engine: string | null | undefined,
+  engines?: EngineSummaryPayload[] | null,
+): string {
+  return renderEngineBadge(engine, engines);
 }
 
 export function renderCodexRuntimeDetailsPanel(opts: {
   data: PiAgentStatusPayload["codex_runtime"] | null | undefined;
   loading?: boolean;
+  busy?: boolean;
   error?: string | null;
   globalRules?: GlobalRulesPayload | null;
   globalRulesLoading?: boolean;
@@ -1006,18 +1053,21 @@ export function renderCodexRuntimeDetailsPanel(opts: {
   const {
     data,
     loading = false,
+    busy = false,
     error = null,
     globalRules = null,
     globalRulesLoading = false,
     globalRulesBusy = false,
     globalRulesError = null,
   } = opts;
+  const sourceSuffix =
+    data?.source === "managed" ? ` · ${t("codexRtSourceManaged")}` : "";
   const runtimeText = !data
     ? "—"
     : data.installed
       ? data.version
-        ? `v${data.version} · ${t("codexRtDetected")}`
-        : t("codexRtDetected")
+        ? `v${data.version} · ${data.source === "managed" ? t("codexRtSourceManaged") : t("codexRtDetected")}`
+        : `${t("codexRtDetected")}${sourceSuffix}`
       : t("codexRtMissing");
   const pathText = data?.codex_exe ? shortenRulePath(data.codex_exe) : "—";
   const emailLabel = data?.email
@@ -1097,7 +1147,11 @@ export function renderCodexRuntimeDetailsPanel(opts: {
   }
   const rulesDisabled = globalRulesBusy || globalRulesLoading || !rulesSwitchAction;
 
+  const canSetupCodex = data ? data.can_setup !== false : true;
+  const npmMissingTip = data && data.can_setup === false ? t("codexRtNpmMissingHint") : "";
+
   return `<div class="codex-rt-panel">
+    ${busy ? `<div class="gr-info-note">${escapeHtml(t("codexRtInstallingHint"))}</div>` : ""}
     ${error ? `<div class="gr-err">${escapeHtml(error)}</div>` : ""}
     ${globalRulesError ? `<div class="gr-err">${escapeHtml(globalRulesError)}</div>` : ""}
     <div class="pi-kv-grid">
@@ -1115,13 +1169,21 @@ export function renderCodexRuntimeDetailsPanel(opts: {
       </div>
     </div>
     <p class="cockpit-micro-desc">${escapeHtml(hintText)}</p>
+    ${data && !data.installed && data.can_setup === false ? `<p class="cockpit-micro-desc">${escapeHtml(t("codexRtNpmMissingHint"))}</p>` : ""}
     <div class="gr-actions">
       ${
-        data && data.installed && !data.auth_ready
-          ? `<button type="button" class="btn btn-primary" data-codex-runtime-action="open_accounts"><span>${escapeHtml(t("codexRtBtnOpenAccounts"))}</span></button>`
+        data && !data.installed
+          ? `<button type="button" class="btn btn-primary" data-codex-runtime-action="install" ${npmMissingTip ? `data-opt-tip="${escapeHtml(npmMissingTip)}"` : ""} ${busy || loading || !canSetupCodex ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(busy ? t("codexRtBtnInstalling") : t("codexRtBtnInstall"))}</span></button>
+             <button type="button" class="btn btn-subtle" data-codex-runtime-action="copy_install" ${busy ? "disabled" : ""}>${ICONS.copy}<span>${escapeHtml(t("codexRtBtnCopyInstall"))}</span></button>`
           : ""
       }
-      <button type="button" class="btn btn-subtle" data-pi-action="refresh" ${loading || globalRulesLoading ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("antiDefBtnRefresh"))}</span></button>
+      <button type="button" class="btn ${data && data.installed && !data.auth_ready ? "btn-primary" : "btn-subtle"}" data-codex-runtime-action="open_accounts"><span>${escapeHtml(t("codexRtBtnManageCreds"))}</span></button>
+      ${
+        data?.can_remove_managed
+          ? `<button type="button" class="btn btn-danger" data-codex-runtime-action="remove_managed" ${busy || loading ? "disabled" : ""}><span>${escapeHtml(t("codexRtBtnRemoveManaged"))}</span></button>`
+          : ""
+      }
+      <button type="button" class="btn btn-subtle" data-pi-action="refresh" ${busy || loading || globalRulesLoading ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("antiDefBtnRefresh"))}</span></button>
     </div>
   </div>`;
 }
@@ -1179,6 +1241,7 @@ export function renderPiAgentDetailsPanel(opts: {
           ? `<button type="button" class="btn btn-primary" data-pi-action="setup_and_use" ${busy || loading || (data && !data.can_setup && !data.installed) ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(busy ? t("piBtnBusy") : t("piBtnSetupAndUse"))}</span></button>`
           : `<button type="button" class="btn btn-subtle" data-pi-action="sync_auth" ${busy || loading ? "disabled" : ""}><span>${escapeHtml(busy ? t("piBtnBusy") : t("piBtnSyncAuth"))}</span></button>`
       }
+      <button type="button" class="btn btn-subtle" data-codex-runtime-action="open_accounts"><span>${escapeHtml(t("codexRtBtnManageCreds"))}</span></button>
       ${
         data?.installed
           ? `<button type="button" class="btn btn-subtle" data-pi-action="reinstall" ${busy || loading ? "disabled" : ""}><span>${escapeHtml(t("piBtnReinstall"))}</span></button>`
@@ -1473,6 +1536,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     inspectedProfileId = "",
     profileCreatorOpen = false,
     profileCreatorAttached = false,
+    agentCreatorAttached = false,
     profileCreatorTemplate = "template_edit",
     profileCreatorBaseId = "software_engineering",
     profileCreatorNameDraft = "",
@@ -1489,6 +1553,12 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     piAgentLoading = false,
     piAgentBusy = false,
     piAgentError = null,
+    codexInstallBusy = false,
+    codexInstallError = null,
+    engines = null,
+    engineTesting = false,
+    engineTestResult = null,
+    customEngineDraft = null,
   } = opts;
 
   const isDash = scope === "dashboard";
@@ -1619,6 +1689,14 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       : "";
 
   const engineVal: ExecutionEngine = normalizeExecutionEngine(prefs.execution_engine);
+  const rawEngines = engines && engines.length > 0 ? engines : piAgent?.engines || null;
+  const engineList = resolveEngineCatalog(rawEngines, engineVal);
+  const sidebarVisInfo = !isDash
+    ? resolveSidebarEngineCatalog(engineList, prefs.sidebar_engine_visibility, engineVal)
+    : { visibleEngines: engineList, hiddenIds: new Set<string>(), activeIsHidden: false };
+  const selectorEngines = isDash ? engineList : sidebarVisInfo.visibleEngines;
+  const selectedEngineObj = engineList.find((e) => e.id === engineVal);
+  const engineStatusKnown = Boolean(piAgent || (rawEngines && rawEngines.length > 0));
   const codexRt = piAgent?.codex_runtime;
   const codexStatusPill = piAgentLoading && !codexRt
     ? `<span class="pill">${escapeHtml(t("piStatusLoading"))}</span>`
@@ -1638,45 +1716,43 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
         : !piAgent.node_ok
           ? `<span class="pill pill-err">${escapeHtml(t("piStatusNodeMissing"))}</span>`
           : `<span class="pill pill-run">${escapeHtml(t("piStatusNotInstalled"))}</span>`;
-  const piQuickSetupBtn =
-    engineVal === "pi" && piAgent && !piAgent.ready
-      ? `<button type="button" class="btn btn-primary gr-quick-btn" data-pi-action="setup_and_use" ${piAgentBusy || piAgentLoading ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(piAgentBusy ? t("piBtnBusy") : t("piBtnQuickSetup"))}</span></button>`
-      : "";
-  const piDetailsOpen =
-    Boolean(accordions.pi) ||
-    (engineVal === "pi" && (piAgentBusy || Boolean(piAgent && !piAgent.ready))) ||
-    (engineVal === "codex" && Boolean(codexRt && !codexRt.ready));
+  const activeEngineStatusPill =
+    engineVal === "codex"
+      ? codexStatusPill
+      : engineVal === "pi"
+        ? piStatusPill
+        : renderExternalEngineStatusPill(selectedEngineObj, piAgentLoading && !engineStatusKnown);
+
+  const engineActionBtnHtml = isDash
+    ? `<button type="button" class="prof-create-btn" data-open-agents-page data-opt-tip="${escapeHtml(t("engManagePageBtnTip"))}">${escapeHtml(t("engManagePageBtn"))}</button>`
+    : `<button type="button" class="prof-create-btn${agentCreatorAttached ? " is-attached" : ""}" data-agent-open-creator="sidebar" aria-pressed="${String(agentCreatorAttached)}" data-opt-tip="${escapeHtml(agentCreatorAttached ? t("agentCapsuleBtnAttachedTip") : t("agentCapsuleBtnSidebarTip"))}">${escapeHtml(agentCreatorAttached ? t("agentCapsuleBtnAttached") : t("agentCapsuleBtnShort"))}</button>`;
 
   const coreLayerHtml = `<div class="cockpit-core">
     <div class="cockpit-row">
       <div class="cockpit-row-head">
         <span class="cockpit-row-title">${escapeHtml(t("sbEngineTitle"))}${helpTip(t("sbEngineOverviewTip"))}</span>
         <div class="pi-engine-head-right">
-          ${engineVal === "codex" ? codexStatusPill : piStatusPill}
-          ${piQuickSetupBtn}
-          <button type="button" class="agy-adv-btn ${piDetailsOpen ? "is-open" : ""}" data-acc-toggle="pi" aria-expanded="${piDetailsOpen}">
-            <span>${escapeHtml(piDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
-            <span aria-hidden="true">${piDetailsOpen ? "▴" : "▾"}</span>
-          </button>
+          ${activeEngineStatusPill}
+          ${engineActionBtnHtml}
         </div>
       </div>
-      <div class="ui-seg">
-        <button type="button" class="ui-seg-btn ${engineVal === "codex" ? "is-active" : ""}" data-${dataPrefix}-engine="codex" data-opt-tip="${escapeHtml(t("sbEngineCodexTip"))}">${escapeHtml(t("sbEngineCodex"))}</button>
-        <button type="button" class="ui-seg-btn ${engineVal === "pi" ? "is-active is-violet-tone" : ""}" data-${dataPrefix}-engine="pi" data-opt-tip="${escapeHtml(t("sbEnginePiTip"))}">${escapeHtml(t("sbEnginePi"))}</button>
-      </div>
+      ${renderEngineSelectorGrid({
+        dataPrefix,
+        selectedEngine: engineVal,
+        engines: selectorEngines,
+        statusKnown: engineStatusKnown,
+        hiddenIds: isDash ? undefined : sidebarVisInfo.hiddenIds,
+      })}
       ${
-        piDetailsOpen
-          ? engineVal === "codex"
-            ? renderCodexRuntimeDetailsPanel({
-                data: codexRt,
-                loading: piAgentLoading,
-                error: piAgentError,
-                globalRules,
-                globalRulesLoading,
-                globalRulesBusy,
-                globalRulesError,
-              })
-            : renderPiAgentDetailsPanel({ data: piAgent, loading: piAgentLoading, busy: piAgentBusy, error: piAgentError })
+        !isDash && engineVal === "codex" && codexRt && !codexRt.installed
+          ? `<div class="codex-rt-panel">
+              ${codexInstallBusy ? `<div class="gr-info-note">${escapeHtml(t("codexRtInstallingHint"))}</div>` : ""}
+              ${codexInstallError ? `<div class="gr-err">${escapeHtml(codexInstallError)}</div>` : ""}
+              <div class="gr-actions">
+                <button type="button" class="btn btn-primary" data-codex-runtime-action="install" ${codexRt.can_setup === false ? `data-opt-tip="${escapeHtml(t("codexRtNpmMissingHint"))}"` : ""} ${codexInstallBusy || piAgentLoading || codexRt.can_setup === false ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(codexInstallBusy ? t("codexRtBtnInstalling") : t("codexRtBtnInstall"))}</span></button>
+                <button type="button" class="btn btn-subtle" data-codex-runtime-action="copy_install" ${codexInstallBusy ? "disabled" : ""}>${ICONS.copy}<span>${escapeHtml(t("codexRtBtnCopyInstall"))}</span></button>
+              </div>
+            </div>`
           : ""
       }
     </div>
@@ -1714,7 +1790,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     ${includeQuotaPolicies ? renderElasticityControl(scope, prefs) : ""}
   </div>`;
 
-  // Accordion 1: Profile-matched Three-Stage Pipeline (Design -> Develop -> Verify) + Single AGY Recommendation Hint
+  // Accordion 1: Selection-only Three-Stage Agent & Connected-Model Pipeline (Design -> Develop -> Verify)
   const isAutoProfile = profileVal === "auto";
   const effectiveInspectedId =
     !isAutoProfile
@@ -1728,15 +1804,156 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
   const wf = resolveEffectiveTwoStage(inspectedProfileObj, inspectedOverride);
   const selCls = isDash ? "orch-select" : "sb-select";
 
-  const designCodexEfforts = getSupportedEfforts(wf.design.codex_model);
-  const execCodexEfforts = getSupportedEfforts(wf.delivery.codex_model);
-  const reviewCodexEfforts = getSupportedEfforts(wf.delivery.review_codex_model);
-  const lightSkipsSecondReview = intensityVal === "light" && effectiveInspectedId !== "security_audit";
+  const stageBindings = normalizeStageBindings(prefs.stage_bindings);
+  const hasStageBindingOverride = Object.keys(stageBindings).length > 0;
+  const defaultEngineLabel = engineDisplayLabel(engineVal, engineList);
+  const effSummary = resolveEffectiveStageSummary(prefs, wf, quota);
 
+  const resolveStageUi = (stage: StageKey) => {
+    const bound = stageBindings[stage];
+    const effectiveEngineId = bound?.engine_id || engineVal;
+    const engObj = engineList.find((e) => e.id === effectiveEngineId) || null;
+    const isCodexPool = !isIndependentEngine(effectiveEngineId, engineList);
+    const defaultCodexModel =
+      stage === "plan"
+        ? effSummary.isManual
+          ? effSummary.model
+          : wf.design.codex_model
+        : stage === "execute"
+          ? effSummary.isManual
+            ? effSummary.model
+            : wf.delivery.codex_model
+          : effSummary.isManual
+            ? effSummary.model
+            : wf.delivery.review_codex_model;
+    const defaultCodexEffort =
+      stage === "plan" ? effSummary.design : stage === "execute" ? effSummary.develop : effSummary.verify;
+    const boundModel = bound?.model || "";
+    const boundEffort = bound?.reasoning_effort || "";
+    const effectiveModel = isCodexPool ? boundModel || defaultCodexModel : boundModel || engObj?.default_model || "";
+    const effectiveEffort = isCodexPool ? boundEffort || defaultCodexEffort : boundEffort;
+    const modelSupported = isCodexPool || engObj?.capabilities?.model_selection !== false;
+    const effortOptions = isCodexPool
+      ? getSupportedEfforts(effectiveModel)
+      : Array.isArray(engObj?.supported_efforts) && engObj.supported_efforts.length > 0
+        ? engObj.supported_efforts
+        : engObj?.capabilities?.reasoning_effort
+          ? ["low", "medium", "high", "xhigh", "max"]
+          : [];
+    const effortSupported = effortOptions.length > 0;
+    const connectedModels = Array.isArray(engObj?.models) ? engObj.models : [];
+    const boundModelUnrecognized =
+      !isCodexPool &&
+      Boolean(boundModel) &&
+      engObj?.model_selection_mode === "selected" &&
+      !connectedModels.includes(boundModel);
+    return {
+      stage,
+      bound,
+      effectiveEngineId,
+      engObj,
+      isCodexPool,
+      defaultCodexModel,
+      defaultCodexEffort,
+      boundModel,
+      boundEffort,
+      boundModelUnrecognized,
+      effectiveModel,
+      effectiveEffort,
+      modelSupported,
+      effortOptions,
+      effortSupported,
+    };
+  };
+
+  const renderStageEngineOpts = (stage: StageKey, selectedBoundEngineId: string): string => {
+    const out = [
+      `<option value="" ${!selectedBoundEngineId ? "selected" : ""}>${escapeHtml(t("stageEngineFollowDefault", { name: defaultEngineLabel }))}</option>`,
+    ];
+    for (const eng of engineList) {
+      const isHiddenInSidebar = !isDash && sidebarVisInfo.hiddenIds.has(eng.id);
+      if (isHiddenInSidebar && eng.id !== selectedBoundEngineId) continue;
+      const needWrite = stage === "execute";
+      const missingCap = needWrite ? eng.capabilities?.workspace_write === false : eng.capabilities?.read_only === false;
+      const disabled = !eng.enabled || missingCap;
+      const hiddenSuffix = isHiddenInSidebar ? ` (${t("sbEngineHiddenTag")})` : "";
+      const capSuffix = !eng.enabled
+        ? ` (${t("agentsDisabledBadge")})`
+        : missingCap
+          ? needWrite
+            ? t("stageCapNoWriteTag")
+            : t("stageCapNoReadTag")
+          : "";
+      const lbl = (isZh ? eng.name_zh || eng.name : eng.name) + hiddenSuffix + capSuffix;
+      out.push(
+        `<option value="${escapeHtml(eng.id)}" ${eng.id === selectedBoundEngineId ? "selected" : ""} ${disabled && eng.id !== selectedBoundEngineId ? "disabled" : ""}>${escapeHtml(lbl)}</option>`,
+      );
+    }
+    return out.join("");
+  };
+
+  const renderStageModelOpts = (info: ReturnType<typeof resolveStageUi>): string => {
+    if (!info.modelSupported) {
+      return `<option value="" selected>${escapeHtml(t("stageModelUnsupported"))}</option>`;
+    }
+    if (info.isCodexPool) {
+      return renderCodexModelOpts(info.effectiveModel);
+    }
+    const connected = Array.isArray(info.engObj?.models) ? info.engObj.models : [];
+    const strictSelected = info.engObj?.model_selection_mode === "selected";
+    const defaultSuffix = info.engObj?.default_model ? ` (${info.engObj.default_model})` : "";
+    const boundAllowed = !strictSelected || !info.boundModel || connected.includes(info.boundModel);
+    const out = [
+      `<option value="" ${!info.boundModel || !boundAllowed ? "selected" : ""}>${escapeHtml(t("stageModelFollowDefault") + defaultSuffix)}</option>`,
+    ];
+    const seen = new Set<string>();
+    for (const m of connected) {
+      seen.add(m);
+      out.push(`<option value="${escapeHtml(m)}" ${m === info.boundModel ? "selected" : ""}>${escapeHtml(m)}</option>`);
+    }
+    if (info.boundModel && !seen.has(info.boundModel) && !strictSelected) {
+      out.push(`<option value="${escapeHtml(info.boundModel)}" selected>${escapeHtml(info.boundModel)}</option>`);
+    }
+    return out.join("");
+  };
+
+  const renderStageEffortOpts = (info: ReturnType<typeof resolveStageUi>): string => {
+    if (!info.effortSupported) {
+      return `<option value="" selected>${escapeHtml(t("stageEffortUnsupported"))}</option>`;
+    }
+    if (info.isCodexPool) {
+      return renderEffortOpts(info.effortOptions, info.effectiveEffort);
+    }
+    const out = [
+      `<option value="" ${!info.boundEffort ? "selected" : ""}>${escapeHtml(t("stageEffortFollowDefault"))}</option>`,
+    ];
+    const list = info.boundEffort && !info.effortOptions.includes(info.boundEffort)
+      ? [info.boundEffort, ...info.effortOptions]
+      : info.effortOptions;
+    for (const e of list) {
+      out.push(`<option value="${escapeHtml(e)}" ${e === info.boundEffort ? "selected" : ""}>${escapeHtml(e)}</option>`);
+    }
+    return out.join("");
+  };
+
+  const lightSkipsSecondReview = intensityVal === "light" && effectiveInspectedId !== "security_audit";
   const agyRec = parseAgyRecommendation(wf.design.agy_model);
   const agyRoleNote = isZh ? wf.design.draft_task_zh : wf.design.draft_task_en;
-  const effSummary = resolveEffectiveStageSummary(prefs, wf, quota);
-  const summaryChip = `${effSummary.model.replace(/^gpt-/i, "")} · ${effSummary.design}/${effSummary.develop}/${effSummary.verify}${effSummary.isManual ? " (manual)" : effSummary.isElasticTrimmed ? " ⚡" : ""}`;
+
+  const planUi = resolveStageUi("plan");
+  const execUi = resolveStageUi("execute");
+  const reviewUi = resolveStageUi("review");
+
+  const shortStageTag = (info: ReturnType<typeof resolveStageUi>): string => {
+    const eTag = info.effectiveEngineId === "codex" ? "Codex" : engineShortBadgeLabel(info.effectiveEngineId, engineList) || info.effectiveEngineId;
+    const mTag = info.effectiveModel ? info.effectiveModel.replace(/^gpt-/i, "") : "default";
+    return `${eTag}:${mTag}`;
+  };
+  const allCodexPoolNoStage =
+    !hasStageBindingOverride && planUi.isCodexPool && execUi.isCodexPool && reviewUi.isCodexPool;
+  const summaryChip = allCodexPoolNoStage
+    ? `${effSummary.model.replace(/^gpt-/i, "")} · ${effSummary.design}/${effSummary.develop}/${effSummary.verify}${effSummary.isManual ? " (manual)" : effSummary.isElasticTrimmed ? " ⚡" : ""}`
+    : `${shortStageTag(planUi)} · ${shortStageTag(execUi)} · ${shortStageTag(reviewUi)}`;
   const headerProfileBadge = isAutoProfile
     ? t("twoStageAutoMatchPill")
     : profileShortLabel(effectiveInspectedId, inspectedProfileObj);
@@ -1747,6 +1964,47 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
   const execTaskLabel = isZh ? wf.delivery.execute_task_zh : wf.delivery.execute_task_en;
   const stage3Title = (isZh ? wf.delivery.verify_title_zh : wf.delivery.verify_title_en) || t("stageLabelVerify");
   const reviewTaskLabel = isZh ? wf.delivery.review_task_zh : wf.delivery.review_task_en;
+
+  const renderStageRowControls = (
+    info: ReturnType<typeof resolveStageUi>,
+    stageTitle: string,
+    legacyModelKey: "design_codex_model" | "execute_codex_model" | "review_codex_model",
+    legacyEffortKey: "design_codex_effort" | "execute_codex_effort" | "review_codex_effort",
+  ): string => {
+    const isBound = Boolean(info.bound);
+    const engineSelectCls = `${selCls} fg-select-styled ${info.bound?.engine_id ? "is-override" : ""}`;
+    const modelSelectCls = `${selCls} fg-select-styled mono ${info.boundModel || inspectedOverride[legacyModelKey] ? "is-override" : ""}`;
+    const effortSelectCls = `${selCls} fg-select-styled mono ${info.boundEffort || inspectedOverride[legacyEffortKey] ? "is-override" : ""}`;
+    const manualLocked = info.isCodexPool && prefs.mode === "manual" && !isBound;
+    return `<div class="ts-controls-3">
+      <div class="ts-ctrl-field">
+        <span class="ts-ctrl-label">${escapeHtml(t("stageLabelEngine"))}</span>
+        <select class="${engineSelectCls}" data-stage-engine="${info.stage}" aria-label="${escapeHtml(stageTitle)} ${escapeHtml(t("stageLabelEngine"))}">${renderStageEngineOpts(info.stage, info.bound?.engine_id || "")}</select>
+      </div>
+      <div class="ts-ctrl-field">
+        <span class="ts-ctrl-label">${escapeHtml(t("stageLabelModel"))}</span>
+        <select class="${modelSelectCls}" data-stage-model="${info.stage}" data-stage-eff-engine="${escapeHtml(info.effectiveEngineId)}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="${legacyModelKey}" aria-label="${escapeHtml(stageTitle)} ${escapeHtml(t("stageLabelModel"))}" ${!info.modelSupported || manualLocked ? "disabled" : ""}>${renderStageModelOpts(info)}</select>
+      </div>
+      <div class="ts-ctrl-field">
+        <span class="ts-ctrl-label">${escapeHtml(t("stageLabelEffort"))}</span>
+        <select class="${effortSelectCls}" data-stage-effort="${info.stage}" data-stage-eff-engine="${escapeHtml(info.effectiveEngineId)}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="${legacyEffortKey}" aria-label="${escapeHtml(stageTitle)} ${escapeHtml(t("stageLabelEffort"))}" ${!info.effortSupported || manualLocked ? "disabled" : ""}>${renderStageEffortOpts(info)}</select>
+      </div>
+    </div>${
+      info.boundModelUnrecognized
+        ? `<div class="ts-stale-warn" role="status">
+            <span>${escapeHtml(t("stageModelUnrecognizedWarn", { model: info.boundModel }))}</span>
+            <button type="button" class="tibo-link-btn" data-stage-model-clear="${info.stage}">${escapeHtml(t("stageModelClearBtn"))}</button>
+          </div>`
+        : ""
+    }`;
+  };
+
+  const stageAuthPill = (info: ReturnType<typeof resolveStageUi>): string =>
+    `<span class="pill ${info.isCodexPool ? "pill-info" : ""}" title="${escapeHtml(
+      info.isCodexPool
+        ? t("agentsAuthPoolNote")
+        : t("agentsAuthIndepNote", { name: engineDisplayLabel(info.effectiveEngineId, engineList) }),
+    )}">${escapeHtml(info.isCodexPool ? t("agentsAuthPoolShort") : t("agentsAuthIndepShort"))}</span>`;
 
   const threeStageBodyHtml = `<div class="ts-wrap">
     <div class="ts-agy-rec" role="note" aria-label="${escapeHtml(t("twoStageAgyRecTitle"))}">
@@ -1760,6 +2018,8 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       <div class="ts-agy-rec-role">${escapeHtml(agyRoleNote)}</div>
     </div>
 
+    <p class="cockpit-micro-desc">${escapeHtml(t("stageRoutingSub"))}</p>
+
     <div class="ts-pipeline">
       <div class="ts-stage-card">
         <div class="ts-stage-head">
@@ -1768,11 +2028,9 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span>${escapeHtml(stage1Title)}</span>
             <span class="ts-stage-sub">· ${escapeHtml(auditTaskLabel)}</span>
           </span>
+          ${stageAuthPill(planUi)}
         </div>
-        <div class="ts-controls-2">
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.design_codex_model ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="design_codex_model" aria-label="${escapeHtml(stage1Title)} Codex Model">${renderCodexModelOpts(effSummary.isManual ? effSummary.model : wf.design.codex_model)}</select>
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.design_codex_effort ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="design_codex_effort" aria-label="${escapeHtml(stage1Title)} Effort">${renderEffortOpts(designCodexEfforts, effSummary.design)}</select>
-        </div>
+        ${renderStageRowControls(planUi, stage1Title, "design_codex_model", "design_codex_effort")}
       </div>
 
       <div class="ts-stage-card">
@@ -1782,12 +2040,12 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span>${escapeHtml(stage2Title)}</span>
             <span class="ts-stage-sub">· ${escapeHtml(execTaskLabel)}</span>
           </span>
-          ${wf.delivery.execute_owner === "antigravity" ? `<span class="pill pill-ok">${escapeHtml(t("twoStageOwnerAgyHint"))}</span>` : ""}
+          <div class="agents-hub-actions">
+            ${stageAuthPill(execUi)}
+            ${wf.delivery.execute_owner === "antigravity" ? `<span class="pill pill-ok">${escapeHtml(t("twoStageOwnerAgyHint"))}</span>` : ""}
+          </div>
         </div>
-        <div class="ts-controls-2">
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.execute_codex_model ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="execute_codex_model" aria-label="${escapeHtml(stage2Title)} Codex Model">${renderCodexModelOpts(effSummary.isManual ? effSummary.model : wf.delivery.codex_model)}</select>
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.execute_codex_effort ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="execute_codex_effort" aria-label="${escapeHtml(stage2Title)} Effort">${renderEffortOpts(execCodexEfforts, effSummary.develop)}</select>
-        </div>
+        ${renderStageRowControls(execUi, stage2Title, "execute_codex_model", "execute_codex_effort")}
       </div>
 
       <div class="ts-stage-card ${lightSkipsSecondReview ? "is-dimmed" : ""}">
@@ -1797,24 +2055,31 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span>${escapeHtml(stage3Title)}</span>
             <span class="ts-stage-sub">· ${escapeHtml(reviewTaskLabel)}</span>
           </span>
-          ${lightSkipsSecondReview ? `<span class="pill pill-run">${escapeHtml(t("twoStageLightSkipHint"))}</span>` : ""}
+          <div class="agents-hub-actions">
+            ${stageAuthPill(reviewUi)}
+            ${lightSkipsSecondReview ? `<span class="pill pill-run">${escapeHtml(t("twoStageLightSkipHint"))}</span>` : ""}
+          </div>
         </div>
-        <div class="ts-controls-2">
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.review_codex_model ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="review_codex_model" aria-label="${escapeHtml(stage3Title)} Codex Model">${renderCodexModelOpts(effSummary.isManual ? effSummary.model : wf.delivery.review_codex_model)}</select>
-          <select class="${selCls} fg-select-styled mono ${inspectedOverride.review_codex_effort ? "is-override" : ""}" data-prof-ov-pid="${escapeHtml(effectiveInspectedId)}" data-prof-ov-key="review_codex_effort" aria-label="${escapeHtml(stage3Title)} Effort">${renderEffortOpts(reviewCodexEfforts, effSummary.verify)}</select>
-        </div>
+        ${renderStageRowControls(reviewUi, stage3Title, "review_codex_model", "review_codex_effort")}
       </div>
     </div>
 
     ${
-      isAutoProfile || hasProfileOverride
+      isAutoProfile || hasProfileOverride || hasStageBindingOverride
         ? `<div class="ts-foot">
             <span class="ts-hybrid-note">${escapeHtml(isAutoProfile ? t("twoStageAutoPreviewHint") : t("twoStageAgyHybridNote"))}</span>
-            ${
-              hasProfileOverride
-                ? `<button type="button" class="tibo-link-btn" data-prof-ov-reset="${escapeHtml(effectiveInspectedId)}">${escapeHtml(t("twoStageResetBtn"))}</button>`
-                : ""
-            }
+            <div class="agents-hub-actions">
+              ${
+                hasStageBindingOverride
+                  ? `<button type="button" class="tibo-link-btn" data-stage-bindings-reset>${escapeHtml(t("stageResetAllBtn"))}</button>`
+                  : ""
+              }
+              ${
+                hasProfileOverride
+                  ? `<button type="button" class="tibo-link-btn" data-prof-ov-reset="${escapeHtml(effectiveInspectedId)}">${escapeHtml(t("twoStageResetBtn"))}</button>`
+                  : ""
+              }
+            </div>
           </div>`
         : ""
     }
@@ -1824,7 +2089,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     <div class="fg-acc-head">
       <div class="fg-acc-head-left">
         <span class="fg-acc-title">${escapeHtml(t("accModelTitle"))}</span>
-        <span class="pill intel-pill-violet">${escapeHtml(headerProfileBadge)}${hasProfileOverride ? ` · ${escapeHtml(t("twoStageOverrideTag"))}` : ""}</span>
+        <span class="pill intel-pill-violet">${escapeHtml(headerProfileBadge)}${hasProfileOverride || hasStageBindingOverride ? ` · ${escapeHtml(t("twoStageOverrideTag"))}` : ""}</span>
         <span class="pill intel-pill-accent mono cm-summary-pill" title="${escapeHtml(summaryChip)}">${escapeHtml(summaryChip)}</span>
       </div>
       <div class="fg-acc-head-right">
@@ -2007,13 +2272,16 @@ export function renderSidebarReadyCard(opts: {
   prefs: UserPrefsPayload;
   quota?: QuotaPayload | null;
   domainProfiles?: DomainProfilePayload[];
+  engines?: EngineSummaryPayload[] | null;
   busy?: boolean;
 }): string {
-  const { codexEnabled, quotaUnavailable, prefs, quota = null, domainProfiles = [], busy = false } = opts;
+  const { codexEnabled, quotaUnavailable, prefs, quota = null, domainProfiles = [], engines = null, busy = false } = opts;
+  const engId = normalizeExecutionEngine(prefs.execution_engine);
+  const independent = isIndependentEngine(engId, engines);
   if (!codexEnabled) {
     return `<div class="sb-ready-card is-off">
       <div class="sb-ready-actions" style="justify-content:space-between;">
-        <button type="button" class="btn btn-primary sb-ready-enable-btn" id="sb-quick-enable-codex" ${quotaUnavailable || busy ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("sbQuickEnableBtn"))}</span></button>
+        <button type="button" class="btn btn-primary sb-ready-enable-btn" id="sb-quick-enable-codex" ${(!independent && quotaUnavailable) || busy ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("sbQuickEnableBtn"))}</span></button>
         <span class="pill intel-pill-violet mono">v3</span>
       </div>
     </div>`;
@@ -2026,16 +2294,16 @@ export function renderSidebarReadyCard(opts: {
   const effSummary = resolveEffectiveStageSummary(prefs, wf, quota);
   const agyRec = parseAgyRecommendation(wf.design.agy_model);
   const profPill = profVal === "auto" ? t("twoStageAutoMatchPill") : profileShortLabel(profVal, profObj);
-  const engineChip = normalizeExecutionEngine(prefs.execution_engine) === "pi"
-    ? `<span class="pill intel-pill-violet mono">Pi</span>`
-    : "";
-  const stageChip = `${effSummary.model.replace(/^gpt-/i, "")} ${effSummary.design}/${effSummary.develop}/${effSummary.verify}${effSummary.isManual ? " (manual)" : effSummary.isElasticTrimmed ? " ⚡" : ""}`;
+  const engineChip = renderEngineBadge(engId, engines);
+  const stageChip = independent
+    ? t("engAuthIndependentBadge")
+    : `${effSummary.model.replace(/^gpt-/i, "")} ${effSummary.design}/${effSummary.develop}/${effSummary.verify}${effSummary.isManual ? " (manual)" : effSummary.isElasticTrimmed ? " ⚡" : ""}`;
   return `<div class="sb-ready-card">
     <div class="sb-ready-pipeline">
       <div class="sb-ready-meta">
         ${engineChip}
         <span class="pill intel-pill-violet">${escapeHtml(profPill)}</span>
-        <span class="pill intel-pill-accent mono">${escapeHtml(stageChip)}</span>
+        <span class="pill ${independent ? "pill-ok" : "intel-pill-accent mono"}">${escapeHtml(stageChip)}</span>
         <span class="pill pill-ok mono">AGY · ${escapeHtml(agyRec.model)} (${escapeHtml(agyRec.effort)})</span>
       </div>
     </div>
@@ -2046,6 +2314,7 @@ export function formatSessionContextText(opts: {
   key: string;
   prefs: UserPrefsPayload;
   domainProfiles?: DomainProfilePayload[];
+  engines?: EngineSummaryPayload[] | null;
   includeDisableAck?: boolean;
   agyExhausted?: boolean;
   guardLine?: string;
@@ -2057,6 +2326,7 @@ export function formatSessionContextText(opts: {
     key,
     prefs,
     domainProfiles = [],
+    engines = null,
     includeDisableAck = false,
     agyExhausted = false,
     guardLine = "",
@@ -2066,7 +2336,7 @@ export function formatSessionContextText(opts: {
   } = opts;
   const isTempKey = key.startsWith("conv-");
   const engine = normalizeExecutionEngine(prefs.execution_engine);
-  const engineLabel = engine === "pi" ? t("sbEnginePi") : t("sbEngineCodex");
+  const engineLabel = engineDisplayLabel(engine, engines);
   const resolvedProf = normalizeDefaultProfile(prefs.default_profile);
   const activePid = resolvedProf === "auto" ? "software_engineering" : resolvedProf;
   const activeProfObj = domainProfiles.find((prof) => prof.id === activePid) || null;
@@ -2083,7 +2353,34 @@ export function formatSessionContextText(opts: {
         : t("sbElasticityBalanced");
   const exhaustedLabel = exhaustedDisplayLabel(normalizeExhaustedBehavior(prefs.quota_exhausted_behavior));
 
-  const extraAlerts = [guardLine.trim(), agyLine.trim(), ...decisionLines.map((l) => l.trim())].filter(Boolean);
+  const usesCodexPool = isAnyStageCodexPool(prefs, engines);
+  const isIndependent = !usesCodexPool;
+  const stageBindings = normalizeStageBindings(prefs.stage_bindings);
+  const hasStageBindings = Object.keys(stageBindings).length > 0;
+  const selectedEngineObj = engines?.find((e) => e.id === engine) || null;
+  const effectiveExhaustedLabel = isIndependent ? t("engAuthIndependentBadge") : exhaustedLabel;
+  const filteredDecisionLines = isIndependent
+    ? decisionLines.filter((l) => !/source=codex\b/i.test(l))
+    : decisionLines;
+  const extraAlerts = [
+    isIndependent ? "" : guardLine.trim(),
+    agyLine.trim(),
+    ...filteredDecisionLines.map((l) => l.trim()),
+  ].filter(Boolean);
+
+  const stageSummaryLine = (() => {
+    if (!hasStageBindings) return "";
+    const fmt = (stg: StageKey): string => {
+      const b = stageBindings[stg];
+      const eid = b?.engine_id || engine;
+      const eObj = engines?.find((e) => e.id === eid) || null;
+      const eLabel = engineDisplayLabel(eid, engines);
+      const mLabel = b?.model || (isIndependentEngine(eid, engines) ? eObj?.default_model || t("engModelCliDefault") : "");
+      const effLabel = b?.reasoning_effort || "";
+      return `${stg}=${eLabel}${mLabel ? `/${mLabel}` : ""}${effLabel ? `(${effLabel})` : ""}`;
+    };
+    return `Stage Routing: ${fmt("plan")} | ${fmt("execute")} | ${fmt("review")}`;
+  })();
 
   if (!prefs.codex_enabled && (prefs.has_session_override || includeDisableAck)) {
     const lines = [
@@ -2109,8 +2406,8 @@ export function formatSessionContextText(opts: {
       t("ctxPolicyLine", {
         intensity: intensityLabel,
         autonomy: autonomyLabel,
-        elasticity: elasticityLabel,
-        exhausted: exhaustedLabel,
+        elasticity: isIndependent ? t("ctxElasticOff") : elasticityLabel,
+        exhausted: effectiveExhaustedLabel,
       }),
     ];
     if (isTempKey) {
@@ -2133,7 +2430,17 @@ export function formatSessionContextText(opts: {
       exhausted: exhaustedLabel,
     }),
   ];
-  if (prefs.mode === "manual") {
+  if (hasStageBindings && stageSummaryLine) {
+    lines.push(stageSummaryLine);
+    lines.push(t("ctxAgyRecLine", { model: activeWf.design.agy_model }));
+  } else if (isIndependent) {
+    lines.push(
+      t("ctxExternalModelLine", {
+        model: selectedEngineObj?.default_model || t("engModelCliDefault"),
+      }),
+    );
+    lines.push(t("ctxAgyRecLine", { model: activeWf.design.agy_model }));
+  } else if (prefs.mode === "manual") {
     lines.push(
       t("ctxManualModelLine", {
         model: prefs.manual_model || "gpt-6.2-sol",

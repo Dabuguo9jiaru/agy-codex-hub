@@ -18,6 +18,7 @@ from codex_mcp.git_audit import _git_root
 
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
 EXECUTION_ENGINES = ("codex", "pi")
+BUILTIN_EXECUTION_ENGINES = ("codex", "pi", "claude-code", "gemini-cli", "opencode")
 COLLABORATION_INTENSITIES = ("light", "standard", "strict")
 AUTONOMY_LEVELS = ("autopilot", "checkpoint", "copilot")
 ELASTICITY_MODES = ("balanced", "conservative", "aggressive")
@@ -30,6 +31,7 @@ DEFAULT_PREFS = {
     "schema_version": 4,
     "codex_enabled": False,
     "execution_engine": "codex",
+    "stage_bindings": {},
     "default_profile": "auto",
     "collaboration_intensity": "standard",
     "default_autonomy": "checkpoint",
@@ -47,6 +49,7 @@ DEFAULT_PREFS = {
     "block_high_cost_models": False,
     "auto_check_update": False,
     "sidebar_default_view": "all",
+    "sidebar_engine_visibility": {"mode": "all", "ids": []},
     "quota_guard_5h_min_remaining_percent": 5,
     "quota_exhausted_behavior": "auto_handback",
     "handback_wrapup_owner": "antigravity",
@@ -76,6 +79,7 @@ DEFAULT_PREFS = {
 SESSION_PREF_FIELDS = {
     "codex_enabled",
     "execution_engine",
+    "stage_bindings",
     "default_profile",
     "collaboration_intensity",
     "default_autonomy",
@@ -97,6 +101,7 @@ ACCOUNT_PREF_FIELDS = {
     "reset_credit_policy",
     "auto_check_update",
     "sidebar_default_view",
+    "sidebar_engine_visibility",
     "quota_guard_5h_min_remaining_percent",
     "tibo_monitor_enabled",
     "slim_codex_runtime",
@@ -182,6 +187,34 @@ _PROFILE_MODEL_OVERRIDE_ENTRY_SCHEMA = {
         "review_codex_effort": {"type": "string", "enum": ["", *REASONING_EFFORTS]},
     },
 }
+_SIDEBAR_ENGINE_VISIBILITY_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "mode": {"type": "string", "enum": ["all", "selected"]},
+        "ids": {
+            "type": "array", "maxItems": 64,
+            "items": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,47}$"},
+        },
+    },
+}
+_STAGE_BINDING_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        "engine_id": {"type": "string", "pattern": r"^(?:[a-z0-9][a-z0-9_-]{0,47})?$"},
+        "model": {"type": "string", "maxLength": 160, "pattern": r"^[^\x00]*$"},
+        "reasoning_effort": {"type": "string", "enum": ["", *REASONING_EFFORTS]},
+    },
+}
+_STAGE_BINDINGS_SCHEMA = {
+    "type": "object",
+    "additionalProperties": False,
+    "properties": {
+        stage: {"anyOf": [_STAGE_BINDING_SCHEMA, {"type": "null"}]}
+        for stage in ("plan", "execute", "review")
+    },
+}
 _PROFILE_MODEL_OVERRIDES_SCHEMA = {
     "type": "object",
     "additionalProperties": True,
@@ -191,7 +224,8 @@ PREFS_UPDATE_SCHEMA = {
     "additionalProperties": False,
     "properties": {
         "codex_enabled": {"type": "boolean"},
-        "execution_engine": {"type": "string", "enum": list(EXECUTION_ENGINES)},
+        "execution_engine": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,47}$"},
+        "stage_bindings": _STAGE_BINDINGS_SCHEMA,
         "default_profile": {"type": "string", "pattern": r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$"},
         "collaboration_intensity": {"type": "string", "enum": list(COLLABORATION_INTENSITIES)},
         "default_autonomy": {"type": "string", "enum": list(AUTONOMY_LEVELS)},
@@ -210,6 +244,7 @@ PREFS_UPDATE_SCHEMA = {
         "block_high_cost_models": {"type": "boolean"},
         "auto_check_update": {"type": "boolean"},
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
+        "sidebar_engine_visibility": _SIDEBAR_ENGINE_VISIBILITY_SCHEMA,
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
         "quota_exhausted_behavior": {"type": "string", "enum": ["auto_handback", "wait_for_reset", "ask_user"]},
         "handback_wrapup_owner": {"type": "string", "enum": ["antigravity", "codex"]},
@@ -290,12 +325,14 @@ _V1_PREFS_SCHEMA = {
                 "auto_effort_by_stage",
                 "codex_enabled",
                 "execution_engine",
+                "stage_bindings",
                 "default_profile",
                 "collaboration_intensity",
                 "default_autonomy",
                 "quota_elasticity",
                 "profile_model_overrides",
                 "sidebar_default_view",
+                "sidebar_engine_visibility",
                 "quota_guard_5h_min_remaining_percent",
                 "handback_wrapup_owner",
                 "codex_wrapup_reserve_percent",
@@ -371,6 +408,8 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
         raise ValueError(f"{field} must be of type {kind}.")
     if kind == "object":
         current = {} if current is None else current
+        if schema is _STAGE_BINDINGS_SCHEMA and not updates:
+            return {}
         properties = schema["properties"]
         for req in schema.get("required", ()):
             if req not in updates and req not in current:
@@ -378,6 +417,12 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
         for key, value in updates.items():
             if key not in properties:
                 raise ValueError(f"Unknown preference: {field}.{key}")
+            if schema is _STAGE_BINDINGS_SCHEMA:
+                if value is None:
+                    current.pop(key, None)
+                else:
+                    current[key] = _merge({}, value, _STAGE_BINDING_SCHEMA, f"{field}.{key}")
+                continue
             if key == "codex_account_id":
                 if value is None:
                     current.pop(key, None)
@@ -393,6 +438,11 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
                 current[key] = cleaned_acc
                 continue
             current[key] = _merge(current.get(key), value, properties[key], f"{field}.{key}")
+            if schema is _SESSION_PREFS_SCHEMA and key == "stage_bindings" and not current[key]:
+                del current[key]
+        if schema is _SIDEBAR_ENGINE_VISIBILITY_SCHEMA:
+            current.setdefault("mode", "all")
+            current["ids"] = list(dict.fromkeys(current.get("ids", [])))
         return current
     if kind == "array":
         max_items = schema.get("maxItems")
@@ -404,6 +454,8 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
         raise ValueError(f"{field} must be one of {', '.join(schema['enum'])}.")
     if "pattern" in schema and not re.fullmatch(schema["pattern"], updates):
         raise ValueError(f"{field} does not match required format.")
+    if "maxLength" in schema and len(updates) > schema["maxLength"]:
+        raise ValueError(f"{field} exceeds maximum length {schema['maxLength']}.")
     if (
         (type(updates) is float and not math.isfinite(updates))
         or ("minimum" in schema and updates < schema["minimum"])
@@ -561,7 +613,7 @@ def _session_snapshot(prefs: dict[str, Any]) -> dict[str, Any]:
     return deepcopy({key: value for key, value in prefs.items() if key in SESSION_PREF_FIELDS})
 
 
-_LEGACY_SNAPSHOT_CORE_FIELDS = SESSION_PREF_FIELDS - {"profile_model_overrides", "execution_engine"}
+_LEGACY_SNAPSHOT_CORE_FIELDS = SESSION_PREF_FIELDS - {"profile_model_overrides", "execution_engine", "stage_bindings"}
 
 
 def _thaw_snapshot(override: dict[str, Any], prefs: dict[str, Any]) -> None:
@@ -571,7 +623,7 @@ def _thaw_snapshot(override: dict[str, Any], prefs: dict[str, Any]) -> None:
         if key == "codex_enabled" or key not in SESSION_PREF_FIELDS:
             continue
         value = override[key]
-        if key in ("auto_effort_by_stage", "quota_elasticity") and isinstance(value, dict):
+        if key in ("auto_effort_by_stage", "quota_elasticity", "stage_bindings") and isinstance(value, dict):
             base_map = prefs.get(key) if isinstance(prefs.get(key), dict) else {}
             cleaned = {k: v for k, v in value.items() if v != base_map.get(k)}
             if cleaned:
@@ -608,7 +660,7 @@ def _overlay_session(base: dict[str, Any], patch: dict[str, Any], *, enforce_lim
                 pid: {**profiles.get(pid, {}), **value.get(pid, {})}
                 for pid in merged_keys[:32]
             }
-        elif key in ("auto_effort_by_stage", "quota_elasticity"):
+        elif key in ("auto_effort_by_stage", "quota_elasticity", "stage_bindings"):
             base.setdefault(key, {}).update(value)
         else:
             base[key] = value
@@ -619,6 +671,15 @@ def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str
     override = overrides.get(session_key)
     effective_session = _session_snapshot(prefs)
     if override is not None:
+        if (
+            "execution_engine" in override
+            and override["execution_engine"] != prefs["execution_engine"]
+        ):
+            effective_session["stage_bindings"] = {
+                stg: entry
+                for stg, entry in effective_session.get("stage_bindings", {}).items()
+                if isinstance(entry, dict) and entry.get("engine_id")
+            }
         _overlay_session(effective_session, override)
     return {
         **effective_session,
@@ -734,6 +795,13 @@ def write_prefs(
         elif key is None:
             prev_global = deepcopy(prefs)
             _merge(prefs, updates, PREFS_UPDATE_SCHEMA, "prefs")
+            if prefs["execution_engine"] != prev_global["execution_engine"]:
+                explicit_stages = set((updates.get("stage_bindings") or {}).keys()) if isinstance(updates.get("stage_bindings"), dict) else set()
+                prefs["stage_bindings"] = {
+                    stg: entry
+                    for stg, entry in prefs.get("stage_bindings", {}).items()
+                    if stg in explicit_stages or (isinstance(entry, dict) and entry.get("engine_id"))
+                }
             for override in overrides.values():
                 _thaw_snapshot(override, prev_global)
             prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]

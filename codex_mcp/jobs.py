@@ -29,14 +29,14 @@ class ExecutionJob(dict):
             claimed=False, turn_started=False, cancel_requested=False,
             handed_off=False, handback_to_antigravity=False,
             cwd=None, sandbox=None, model=None, reasoning_effort=None,
-            engine=None, thread_id=None, turn_id=None, session_key=None, account_id=None, binding_mode=None,
+            engine=None, account_policy="codex_pool", thread_id=None, turn_id=None, session_key=None, account_id=None, binding_mode=None,
             prompt=None, allowed_paths=[], forbidden_paths=[],
             started_at=time.monotonic(), completed_at=None,
             result=None, error=None, **initial_progress(),
         )
         self["progress_note"] = "starting"
         for key in (
-            "cwd", "sandbox", "model", "reasoning_effort", "engine", "thread_id",
+            "cwd", "sandbox", "model", "reasoning_effort", "engine", "account_policy", "thread_id",
             "session_key", "account_id", "binding_mode", "prompt", "started_at",
         ):
             if key in metadata:
@@ -116,6 +116,10 @@ class JobManager:
             self._active_workers.discard(job.job_id)
             self.jobs.pop(job.job_id, None)
 
+    def engine_running(self, engine_id: str) -> bool:
+        with self._lock:
+            return any(j.get("engine") == engine_id and j["status"] == "running" for j in self.jobs.values())
+
     def active_resumed_jobs(self) -> list[ExecutionJob]:
         with self._lock:
             return [
@@ -147,6 +151,7 @@ class JobManager:
         *,
         account_id: str | None = None,
         binding_mode: str | None = None,
+        account_policy: str | None = None,
     ) -> bool:
         with self._lock:
             job = self._get(job_id)
@@ -157,6 +162,7 @@ class JobManager:
                 return False
             job.update(
                 claimed=True,
+                account_policy=account_policy or job["account_policy"],
                 account_id=account_id or job.get("account_id"),
                 binding_mode=binding_mode or job.get("binding_mode"),
             )
@@ -185,7 +191,7 @@ class JobManager:
             job.update({
                 key: value for key, value in fields.items()
                 if key in {
-                    "thread_id", "turn_id", "model", "reasoning_effort", "engine", "progress_note",
+                    "thread_id", "turn_id", "model", "reasoning_effort", "engine", "account_policy", "progress_note",
                     "cwd", "sandbox", "session_key", "account_id", "binding_mode", "allowed_paths", "forbidden_paths",
                 } and value is not None
             })
@@ -229,6 +235,8 @@ class JobManager:
             return job is not None and self._withdraw(job, reason, details)
 
     def _withdraw(self, job: dict[str, Any], reason: str, details: dict[str, Any]) -> bool:
+        if job.get("account_policy") == "independent":
+            return False
         if job["status"] != "running" or job.get("claimed") or job.get("turn_started"):
             return False
         job.update(
@@ -246,7 +254,7 @@ class JobManager:
         withdrawn = []
         with self._lock:
             for job_id, job in self.jobs.items():
-                if job is exclude_job:
+                if job is exclude_job or job.get("account_policy") == "independent":
                     continue
                 if account_id is not None:
                     job_acc = job.get("account_id")
@@ -304,7 +312,7 @@ class JobManager:
             if job.get("cancel_requested"):
                 self._finish(job, "cancelled")
                 return
-            for key in ("model", "reasoning_effort", "engine", "thread_id", "turn_id", "cwd", "sandbox"):
+            for key in ("model", "reasoning_effort", "engine", "account_policy", "thread_id", "turn_id", "cwd", "sandbox"):
                 if result.get(key) is not None:
                     job[key] = result[key]
             self._finish(job, "completed", result=result)
@@ -338,7 +346,7 @@ class JobManager:
     def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
         public = (
             "job_id", "tool", "status", "claimed", "account_id", "turn_started", "cancel_requested", "handed_off",
-            "handback_to_antigravity", "cwd", "sandbox", "model", "reasoning_effort", "engine",
+            "handback_to_antigravity", "cwd", "sandbox", "model", "reasoning_effort", "engine", "account_policy",
             "thread_id", "turn_id", "allowed_paths", "forbidden_paths", "result", "error",
             "quota_disposition", "resets_at", "resets_at_iso", *PROGRESS_FIELDS,
         )

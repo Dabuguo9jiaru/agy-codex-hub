@@ -81,6 +81,20 @@ def default_legacy_viewer_accounts_path(*, platform: str | None = None, home_dir
     return base / "AntigravityContextMeter" / "accounts_v1.json"
 
 
+REMOTE_CLIENT_MODES = ("desktop_only", "web", "mobile_app")
+DEFAULT_REMOTE_CLIENT_MODE = "mobile_app"
+
+
+def normalize_remote_client_mode(raw: Any) -> str:
+    val = str(raw or "").strip().lower()
+    return val if val in REMOTE_CLIENT_MODES else DEFAULT_REMOTE_CLIENT_MODE
+
+
+def is_remote_supported_tier(tier_id: Any, tier_name: Any) -> bool:
+    combined = f"{tier_id or ''} {tier_name or ''}".strip().lower()
+    return "enterprise" not in combined
+
+
 def _empty_store() -> dict[str, Any]:
     return {
         "schemaVersion": 1,
@@ -90,6 +104,9 @@ def _empty_store() -> dict[str, Any]:
         "settings": {
             "directBackupQueryEnabled": False,  # Safe zero-direct-API default
             "seamlessReloadEnabled": True,
+            "remoteClientMode": DEFAULT_REMOTE_CLIENT_MODE,
+            "mobileRemoteGuardEnabled": False,
+            "remotePreferFullRestart": True,
         },
         "switchStatus": {
             "lastResult": None,
@@ -145,6 +162,7 @@ def _sanitize_imported_account(email: str, raw: dict[str, Any]) -> dict[str, Any
         "lastCalibratedResetAtMs": raw.get("lastCalibratedResetAtMs"),
         "backoffUntilMs": raw.get("backoffUntilMs"),
         "weeklyAnchors": raw.get("weeklyAnchors") if isinstance(raw.get("weeklyAnchors"), dict) else {},
+        "mobileReady": bool(raw.get("mobileReady")),
         "addedAtMs": raw.get("addedAtMs") or int(time.time() * 1000),
         "lastUsedAtMs": raw.get("lastUsedAtMs"),
     }
@@ -712,13 +730,26 @@ class NativeAccountsManager:
 
     def get_settings(self) -> dict[str, Any]:
         store = self._load_store()
+        settings = store.get("settings") if isinstance(store.get("settings"), dict) else {}
         return {
-            "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
-            "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
+            "directBackupQueryEnabled": settings.get("directBackupQueryEnabled") is True,
+            "seamlessReloadEnabled": settings.get("seamlessReloadEnabled") is not False,
+            "remoteClientMode": normalize_remote_client_mode(settings.get("remoteClientMode")),
+            "mobileRemoteGuardEnabled": settings.get("mobileRemoteGuardEnabled") is True,
+            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is not False,
         }
 
     def get_seamless_reload_enabled(self) -> bool:
         return self.get_settings()["seamlessReloadEnabled"]
+
+    def get_remote_client_mode(self) -> str:
+        return self.get_settings()["remoteClientMode"]
+
+    def get_mobile_remote_guard_enabled(self) -> bool:
+        return self.get_settings()["mobileRemoteGuardEnabled"]
+
+    def get_remote_prefer_full_restart(self) -> bool:
+        return self.get_settings()["remotePreferFullRestart"]
 
     def set_seamless_reload_enabled(self, enabled: bool) -> dict[str, Any]:
         return self.save_settings({"seamlessReloadEnabled": bool(enabled)})
@@ -756,16 +787,48 @@ class NativeAccountsManager:
                     "reason": "store_read_failed",
                     "directBackupQueryEnabled": False,
                     "seamlessReloadEnabled": True,
+                    "remoteClientMode": DEFAULT_REMOTE_CLIENT_MODE,
+                    "mobileRemoteGuardEnabled": False,
+                    "remotePreferFullRestart": True,
                 }
             if isinstance(patch.get("directBackupQueryEnabled"), bool):
                 store["settings"]["directBackupQueryEnabled"] = patch["directBackupQueryEnabled"]
             if isinstance(patch.get("seamlessReloadEnabled"), bool):
                 store["settings"]["seamlessReloadEnabled"] = patch["seamlessReloadEnabled"]
+            if isinstance(patch.get("remoteClientMode"), str) and patch["remoteClientMode"] in REMOTE_CLIENT_MODES:
+                store["settings"]["remoteClientMode"] = patch["remoteClientMode"]
+            if isinstance(patch.get("mobileRemoteGuardEnabled"), bool):
+                store["settings"]["mobileRemoteGuardEnabled"] = patch["mobileRemoteGuardEnabled"]
+            if isinstance(patch.get("remotePreferFullRestart"), bool):
+                store["settings"]["remotePreferFullRestart"] = patch["remotePreferFullRestart"]
             saved = self._save_store(store)
             return {
                 "ok": saved,
                 "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
                 "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
+                "remoteClientMode": normalize_remote_client_mode(store["settings"].get("remoteClientMode")),
+                "mobileRemoteGuardEnabled": store["settings"].get("mobileRemoteGuardEnabled") is True,
+                "remotePreferFullRestart": store["settings"].get("remotePreferFullRestart") is not False,
+            }
+
+    def set_account_mobile_ready(self, email_or_id: str, mobile_ready: bool) -> dict[str, Any]:
+        with self._lock:
+            store = self._load_store()
+            if store.get("_readFailed") is True:
+                return {"ok": False, "reason": "store_read_failed"}
+            target_email = self._resolve_email_in_store(store, email_or_id)
+            if not target_email or target_email not in store["accounts"]:
+                return {"ok": False, "reason": "account_not_found"}
+            rec = store["accounts"][target_email]
+            if not isinstance(rec, dict):
+                return {"ok": False, "reason": "account_not_found"}
+            rec["mobileReady"] = bool(mobile_ready)
+            saved = self._save_store(store)
+            return {
+                "ok": saved,
+                "accountId": rec.get("accountScopeKey") or build_account_scope_key(target_email),
+                "email": target_email,
+                "mobileReady": bool(rec["mobileReady"]),
             }
 
     def dismiss_switch_notice(self) -> dict[str, Any]:
@@ -1179,18 +1242,24 @@ class NativeAccountsManager:
                 "weeklyAnchors": rec.get("weeklyAnchors") if isinstance(rec.get("weeklyAnchors"), dict) else {},
                 "quotaSnapshot": rec.get("quotaSnapshot"),
                 "oauthSlot": rec.get("oauthSlot") or "classic",
+                "mobileReady": bool(rec.get("mobileReady")),
+                "remoteSupported": is_remote_supported_tier(rec.get("tierId"), rec.get("tierName")),
             })
         accounts.sort(key=lambda item: (0 if item["email"] == active else 1, item["email"]))
         pending = store["switchStatus"].get("lastResult")
         pending_target = pending.get("toEmail") if isinstance(pending, dict) and pending.get("restartPending") else None
+        settings = store.get("settings") if isinstance(store.get("settings"), dict) else {}
         return {
             "activeAccountEmail": active or None,
             "activeAccountScopeKey": build_account_scope_key(active) if active else None,
             "accounts": accounts,
             "pendingRestartTargetEmail": pending_target,
             "switchStatus": store["switchStatus"],
-            "directBackupQueryEnabled": store["settings"].get("directBackupQueryEnabled") is True,
-            "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
+            "directBackupQueryEnabled": settings.get("directBackupQueryEnabled") is True,
+            "seamlessReloadEnabled": settings.get("seamlessReloadEnabled") is not False,
+            "remoteClientMode": normalize_remote_client_mode(settings.get("remoteClientMode")),
+            "mobileRemoteGuardEnabled": settings.get("mobileRemoteGuardEnabled") is True,
+            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is not False,
         }
 
     def refresh_account_quota(

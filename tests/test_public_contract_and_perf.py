@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 import codex_mcp
 from codex_mcp.telemetry import TelemetryStore
@@ -20,11 +21,11 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class TestPublicContractFreeze(unittest.TestCase):
-    def test_exact_50_tools_and_resources_preserved(self) -> None:
-        self.assertEqual(len(TOOL_SPECS), 50)
-        self.assertEqual(len(run_server.TOOLS), 50)
+    def test_exact_53_tools_and_resources_preserved(self) -> None:
+        self.assertEqual(len(TOOL_SPECS), 53)
+        self.assertEqual(len(run_server.TOOLS), 53)
         public_names = [tool["name"] for tool in run_server.TOOLS]
-        self.assertEqual(len(set(public_names)), 50)
+        self.assertEqual(len(set(public_names)), 53)
         self.assertEqual(set(public_names), {spec.public_name for spec in TOOL_SPECS})
 
         app_only_specs = {spec.public_name for spec in TOOL_SPECS if spec.app_only}
@@ -39,6 +40,36 @@ class TestPublicContractFreeze(unittest.TestCase):
         self.assertEqual(uris, [run_server.SIDEBAR_URI, run_server.DASHBOARD_URI])
         for res in run_server.RESOURCES:
             self.assertEqual(res["mimeType"], run_server.MIME_MCP_APP)
+
+    def test_agents_public_schema(self):
+        tools = {t["name"]: t for t in run_server.TOOLS}
+        agents = tools["agy-codex-agents"]
+        self.assertNotIn("_meta", agents)
+        props = agents["inputSchema"]["properties"]
+        self.assertEqual(props["action"]["enum"], ["list", "discover_models", "save_agent", "set_models", "set_sidebar_visibility"])
+        self.assertNotIn("run_smoke_prompt", props)
+        self.assertEqual(props["sidebar_engine_visibility"], run_server.PREFS_UPDATE_SCHEMA["properties"]["sidebar_engine_visibility"])
+        for schema in (props, tools["codex-app-pi-agent"]["inputSchema"]["properties"]):
+            self.assertEqual(schema["model_selection_mode"]["enum"], ["auto", "selected"])
+            for key in ("models", "selected_models"):
+                self.assertEqual(schema[key]["maxItems"], 120)
+        for command in ("/codex-profile", "/codex-agent"):
+            self.assertIn(command, tools["agy-codex-app-launch-skill"]["description"])
+
+    def test_agent_creator_prompt_and_profile_default(self):
+        from codex_mcp.client_orchestration import launch_profile_skill
+
+        create = Mock(return_value={"launched": True})
+        launch_profile_skill(None, skill_command="/codex-agent", name=" Local ", source_text=" notes ",
+                             template_mode="template_edit", base_profile_id="ignored", create_conv_fn=create)
+        create.assert_called_once_with(
+            "/codex-agent\n请帮我接入或配置执行智能体，并自动识别已接入的模型：\n目标智能体：Local\n\n补充描述与需求：\nnotes",
+            title="接入智能体：Local", tags=["codex-agent"],
+        )
+        launch_profile_skill(None, skill_command="codex-agent", create_conv_fn=create)
+        create.assert_called_with("/codex-agent", title="接入执行智能体 (/codex-agent)", tags=["codex-agent"])
+        launch_profile_skill(None, create_conv_fn=create)
+        create.assert_called_with("/codex-profile", title="创建自定义领域画像 (/codex-profile)", tags=["codex-profile"])
 
     def test_run_server_and_package_exports_preserved(self) -> None:
         required_run_server = (

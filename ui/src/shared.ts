@@ -8,7 +8,7 @@ import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
 
-export const APP_VERSION = "2.7.0";
+export const APP_VERSION = "2.8.0";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",
@@ -313,6 +313,104 @@ export interface CodexRuntimeStatusPayload {
   codex_home: string;
   ready: boolean;
   error: string | null;
+  source?: "existing" | "managed" | "none" | string;
+  can_setup?: boolean;
+  can_remove_managed?: boolean;
+  install_command?: string;
+  npm_available?: boolean;
+}
+
+export interface EngineCapabilitiesPayload {
+  streaming: boolean;
+  resume: boolean;
+  tools: boolean;
+  read_only: boolean;
+  workspace_write: boolean;
+  model_selection: boolean;
+  reasoning_effort: boolean;
+  image_generation?: boolean;
+}
+
+export interface CustomEngineConfigPayload {
+  id?: string;
+  name: string;
+  description?: string;
+  enabled?: boolean;
+  executable: string;
+  args?: string[];
+  readonly_args?: string[];
+  write_args?: string[];
+  prompt_transport?: "stdin" | "arg";
+  prompt_arg_template?: string;
+  output_format?: "text" | "json" | "jsonl";
+  model_flag?: string;
+  default_model?: string;
+  models?: string[];
+  models_args?: string[];
+  effort_flag?: string;
+  resume_flag?: string;
+  version_args?: string[];
+  env_names?: string[];
+  timeout_sec?: number;
+  supports_readonly?: boolean;
+  supports_workspace_write?: boolean;
+}
+
+export interface EngineSummaryPayload {
+  id: string;
+  name: string;
+  name_zh?: string;
+  description?: string;
+  description_zh?: string;
+  builtin: boolean;
+  kind: "codex" | "pi" | "claude-code" | "gemini-cli" | "opencode" | "custom" | string;
+  account_policy: "codex_pool" | "independent";
+  enabled: boolean;
+  installed: boolean;
+  ready: boolean;
+  version: string | null;
+  executable: string | null;
+  resolved_command?: string[] | null;
+  auth_hint?: string | null;
+  auth_hint_zh?: string | null;
+  default_model?: string | null;
+  models?: string[];
+  discovered_models?: string[];
+  configured_models?: string[];
+  preset_models?: string[];
+  candidate_models?: string[];
+  model_selection_mode?: "auto" | "selected";
+  selected_models?: string[];
+  supported_efforts?: string[];
+  supports_model_discovery?: boolean;
+  capabilities: EngineCapabilitiesPayload;
+  warnings: string[];
+  error?: string | null;
+  revision?: number;
+  custom_config?: CustomEngineConfigPayload | null;
+}
+
+export interface EngineTestResultPayload {
+  ok: boolean;
+  action: "engine_test" | "engine_probe" | string;
+  engine_id: string;
+  mode?: "probe" | "smoke_prompt" | string;
+  duration_ms?: number;
+  version?: string | null;
+  executable?: string | null;
+  output_preview?: string | null;
+  tested_model?: string | null;
+  confirmed_model?: string | null;
+  error?: string | null;
+  engine?: EngineSummaryPayload;
+}
+
+export interface EngineImportPreviewPayload {
+  to_create: string[];
+  to_overwrite: string[];
+  to_skip: string[];
+  builtin_overrides: string[];
+  warnings?: string[];
 }
 
 export interface PiAgentStatusPayload {
@@ -340,20 +438,72 @@ export interface PiAgentStatusPayload {
   can_remove_managed: boolean;
   warnings: string[];
   codex_runtime?: CodexRuntimeStatusPayload;
+  engines?: EngineSummaryPayload[];
+  active_engine?: string;
+  engines_revision?: number;
 }
 
 export interface PiAgentActionPayload {
   ok: boolean;
-  action: "status" | "setup" | "sync_auth" | "remove_managed" | string;
+  action:
+    | "status"
+    | "setup"
+    | "sync_auth"
+    | "remove_managed"
+    | "setup_codex"
+    | "remove_managed_codex"
+    | "engine_list"
+    | "engine_probe"
+    | "engine_save"
+    | "engine_delete"
+    | "engine_test"
+    | "engine_select"
+    | "engine_reset"
+    | "engine_models"
+    | "engine_import"
+    | "engine_export"
+    | string;
   steps?: PiAgentStepResult[];
   auth_synced?: boolean;
   switched_to_pi?: boolean;
+  switched_to_codex?: boolean;
   synced?: boolean;
   removed?: boolean;
   email?: string | null;
   error?: string | null;
   message?: string;
   status?: PiAgentStatusPayload;
+  codex_runtime?: CodexRuntimeStatusPayload;
+  engine?: EngineSummaryPayload;
+  engines?: EngineSummaryPayload[];
+  active_engine?: string;
+  revision?: number;
+  engines_revision?: number;
+  deleted_id?: string;
+  engine_id?: string;
+  mode?: "probe" | "smoke_prompt" | string;
+  duration_ms?: number;
+  version?: string | null;
+  executable?: string | null;
+  output_preview?: string | null;
+  tested_model?: string | null;
+  confirmed_model?: string | null;
+  models?: string[];
+  discovered_models?: string[];
+  configured_models?: string[];
+  preset_models?: string[];
+  candidate_models?: string[];
+  model_selection_mode?: "auto" | "selected";
+  selected_models?: string[];
+  default_model?: string | null;
+  supported_efforts?: string[];
+  bundle?: Record<string, unknown>;
+  dry_run?: boolean;
+  preview?: EngineImportPreviewPayload;
+  created?: string[];
+  overwritten?: string[];
+  skipped?: string[];
+  updated_builtins?: string[];
 }
 
 export interface GlobalRulesPayload {
@@ -930,6 +1080,94 @@ export type CollaborationIntensity = "light" | "standard" | "strict";
 export type AutonomyLevel = "autopilot" | "checkpoint" | "copilot";
 export type ElasticityMode = "balanced" | "conservative" | "aggressive";
 
+export type StageKey = "plan" | "execute" | "review";
+
+export interface StageBindingEntry {
+  engine_id?: string;
+  model?: string;
+  reasoning_effort?: string;
+}
+
+export type StageBindingsMap = Partial<Record<StageKey, StageBindingEntry>>;
+
+export const STAGE_KEYS: readonly StageKey[] = ["plan", "execute", "review"] as const;
+
+export function normalizeStageBindings(raw: unknown): StageBindingsMap {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const src = raw as Record<string, unknown>;
+  const out: StageBindingsMap = {};
+  for (const stage of STAGE_KEYS) {
+    const val = src[stage];
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const obj = val as Record<string, unknown>;
+    const entry: StageBindingEntry = {};
+    if (typeof obj.engine_id === "string") {
+      const eid = obj.engine_id.trim().toLowerCase();
+      if (eid && /^[a-z0-9][a-z0-9_-]{0,47}$/.test(eid)) entry.engine_id = eid;
+    }
+    if (typeof obj.model === "string") {
+      const m = obj.model.trim();
+      if (m) entry.model = m.slice(0, 160);
+    }
+    if (typeof obj.reasoning_effort === "string") {
+      const eff = obj.reasoning_effort.trim().toLowerCase();
+      if (eff) entry.reasoning_effort = eff;
+    }
+    if (entry.engine_id || entry.model || entry.reasoning_effort) {
+      out[stage] = entry;
+    }
+  }
+  return out;
+}
+
+export function stageBindingsKey(raw: unknown): string {
+  const norm = normalizeStageBindings(raw);
+  return STAGE_KEYS.map((s) => {
+    const e = norm[s];
+    return e ? `${s}:${e.engine_id || ""}|${e.model || ""}|${e.reasoning_effort || ""}` : "";
+  })
+    .filter(Boolean)
+    .join(";");
+}
+
+export interface SidebarEngineVisibility {
+  mode: "all" | "selected";
+  ids: string[];
+}
+
+export function normalizeSidebarEngineVisibility(raw: unknown): SidebarEngineVisibility {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { mode: "all", ids: [] };
+  }
+  const obj = raw as Record<string, unknown>;
+  const mode = obj.mode === "selected" ? "selected" : "all";
+  const rawIds = Array.isArray(obj.ids) ? obj.ids : [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of rawIds) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim().toLowerCase();
+    if (!clean || !/^[a-z0-9][a-z0-9_-]{0,47}$/.test(clean) || seen.has(clean)) continue;
+    seen.add(clean);
+    ids.push(clean);
+    if (ids.length >= 64) break;
+  }
+  return { mode, ids };
+}
+
+export function isAnyStageCodexPool(
+  prefs: Pick<UserPrefsPayload, "execution_engine" | "stage_bindings">,
+  engines?: EngineSummaryPayload[] | null,
+): boolean {
+  const baseEngine = normalizeExecutionEngine(prefs.execution_engine);
+  const bindings = normalizeStageBindings(prefs.stage_bindings);
+  for (const stage of STAGE_KEYS) {
+    const eid = bindings[stage]?.engine_id || baseEngine;
+    if (!isIndependentEngine(eid, engines)) return true;
+  }
+  return false;
+}
+
 export interface ProfileModelOverrideEntry {
   design_agy_model?: string;
   design_codex_model?: string;
@@ -1063,15 +1301,67 @@ export function normalizeWrapupReservePct(raw: unknown): number {
   return Math.max(0, Math.min(20, Math.round(num * 10) / 10));
 }
 
-export type ExecutionEngine = "codex" | "pi";
+export type ExecutionEngine = string;
+
+const EXECUTION_ENGINE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/;
 
 export function normalizeExecutionEngine(raw: unknown): ExecutionEngine {
-  return raw === "pi" ? "pi" : "codex";
+  if (typeof raw !== "string") return "codex";
+  const cleaned = raw.trim().toLowerCase();
+  return EXECUTION_ENGINE_ID_RE.test(cleaned) ? cleaned : "codex";
+}
+
+export function isIndependentEngine(
+  engineId: string | null | undefined,
+  engines?: EngineSummaryPayload[] | null,
+): boolean {
+  const norm = normalizeExecutionEngine(engineId);
+  if (norm === "codex" || norm === "pi") return false;
+  const matched = engines?.find((e) => e.id === norm);
+  if (matched) return matched.account_policy === "independent";
+  return true;
+}
+
+export function engineDisplayLabel(
+  engineId: string | null | undefined,
+  engines?: EngineSummaryPayload[] | null,
+): string {
+  const norm = normalizeExecutionEngine(engineId);
+  const matched = engines?.find((e) => e.id === norm);
+  if (matched) {
+    return getLang() === "zh" ? matched.name_zh || matched.name : matched.name;
+  }
+  if (norm === "pi") return t("sbEnginePi");
+  if (norm === "codex") return t("sbEngineCodex");
+  if (norm === "claude-code") return "Claude Code";
+  if (norm === "gemini-cli") return "Gemini CLI";
+  if (norm === "opencode") return "OpenCode";
+  return norm;
+}
+
+export function engineShortBadgeLabel(
+  engineId: string | null | undefined,
+  engines?: EngineSummaryPayload[] | null,
+): string {
+  const norm = normalizeExecutionEngine(engineId);
+  if (norm === "codex") return "";
+  if (norm === "pi") return "Pi";
+  if (norm === "claude-code") return "Claude";
+  if (norm === "gemini-cli") return "Gemini";
+  if (norm === "opencode") return "OpenCode";
+  const matched = engines?.find((e) => e.id === norm);
+  if (matched) {
+    const raw = getLang() === "zh" ? matched.name_zh || matched.name : matched.name;
+    return raw.length > 14 ? `${raw.slice(0, 13)}…` : raw;
+  }
+  return norm.length > 14 ? `${norm.slice(0, 13)}…` : norm;
 }
 
 export interface UserPrefsPayload {
   codex_enabled: boolean;
   execution_engine?: ExecutionEngine;
+  stage_bindings?: StageBindingsMap;
+  sidebar_engine_visibility?: SidebarEngineVisibility;
   default_profile: string;
   collaboration_intensity: CollaborationIntensity;
   default_autonomy: AutonomyLevel;
@@ -3665,6 +3955,8 @@ export function normalizeSharedUserPrefs(
   return {
     codex_enabled: Boolean(src.codex_enabled),
     execution_engine: normalizeExecutionEngine(src.execution_engine),
+    stage_bindings: normalizeStageBindings(src.stage_bindings),
+    sidebar_engine_visibility: normalizeSidebarEngineVisibility(src.sidebar_engine_visibility),
     default_profile: normalizeDefaultProfile(src.default_profile),
     collaboration_intensity: normalizeCollaborationIntensity(
       (src as Record<string, unknown>).collaboration_intensity ?? (src as Record<string, unknown>).execution_bias,

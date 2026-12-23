@@ -68,6 +68,8 @@
           "enum": ["already_active", "suspended", "auth_invalid", "missing_refresh_token", null]
         },
         "quotaUpdatedAtMs": { "type": ["number", "null"] },
+        "mobileReady": { "type": "boolean" },
+        "remoteSupported": { "type": "boolean" },
         "pools": {
           "type": "array",
           "items": { "$ref": "#/definitions/quotaPool" }
@@ -306,6 +308,12 @@
           },
           "directBackupQueryEnabled": { "type": "boolean" },
           "seamlessReloadEnabled": { "type": "boolean" },
+          "remoteClientMode": {
+            "type": "string",
+            "enum": ["desktop_only", "web", "mobile_app"]
+          },
+          "mobileRemoteGuardEnabled": { "type": "boolean" },
+          "remotePreferFullRestart": { "type": "boolean" },
           "active": {
             "type": "object",
             "additionalProperties": false,
@@ -378,7 +386,8 @@
                   "no_supervised_service",
                   "host_pid_unavailable",
                   "unsupported_platform",
-                  "breakaway_unavailable"
+                  "breakaway_unavailable",
+                  "remote_guard_full_restart"
                 ]
               }
             }
@@ -545,7 +554,8 @@
               "no_supervised_service",
               "host_pid_unavailable",
               "unsupported_platform",
-              "breakaway_unavailable"
+              "breakaway_unavailable",
+              "remote_guard_full_restart"
             ]
           }
         }
@@ -569,6 +579,16 @@
           "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
           "directBackupQueryEnabled": { "type": "boolean" },
           "seamlessReloadEnabled": { "type": "boolean" },
+          "remoteClientMode": {
+            "type": "string",
+            "enum": ["desktop_only", "web", "mobile_app"],
+            "minLength": 1,
+            "maxLength": 32
+          },
+          "mobileRemoteGuardEnabled": { "type": "boolean" },
+          "remotePreferFullRestart": { "type": "boolean" },
+          "mobileReadyAccountId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "mobileReady": { "type": "boolean" },
           "dismissSwitchNotice": { "type": "boolean" }
         }
       },
@@ -580,7 +600,23 @@
           "schemaVersion": { "const": 1 },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
           "directBackupQueryEnabled": { "type": "boolean" },
-          "seamlessReloadEnabled": { "type": "boolean" }
+          "seamlessReloadEnabled": { "type": "boolean" },
+          "remoteClientMode": {
+            "type": "string",
+            "enum": ["desktop_only", "web", "mobile_app"]
+          },
+          "mobileRemoteGuardEnabled": { "type": "boolean" },
+          "remotePreferFullRestart": { "type": "boolean" },
+          "updatedAccountMobileReady": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["accountId", "email", "mobileReady"],
+            "properties": {
+              "accountId": { "type": "string" },
+              "email": { "type": "string" },
+              "mobileReady": { "type": "boolean" }
+            }
+          }
         }
       }
     },
@@ -712,6 +748,164 @@
           "warmup": { "$ref": "#/definitions/warmupState" },
           "run": { "type": ["object", "null"] },
           "reason": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "remote_status": {
+      "title": "AGY Remote Quota & Accounts Status",
+      "description": "Inspect the active Antigravity Desktop account, saved accounts quota (5h/weekly), mobile-ready tags, Remote Guard status, and recommended next switch candidate. Safe read-only tool usable directly from Antigravity Mobile, Web Remote Control, or CLI chats without a desktop side panel.",
+      "meta": {},
+      "annotations": {
+        "readOnlyHint": true,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "mobileOnly": { "type": "boolean" },
+          "openPanel": { "type": "boolean" }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "available",
+          "remoteClientMode",
+          "mobileRemoteGuardEnabled",
+          "remotePreferFullRestart",
+          "codexBusy",
+          "active",
+          "accounts",
+          "switchState"
+        ],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "available": { "type": "boolean" },
+          "unavailableReason": { "type": ["string", "null"] },
+          "remoteClientMode": {
+            "type": "string",
+            "enum": ["desktop_only", "web", "mobile_app"]
+          },
+          "mobileRemoteGuardEnabled": { "type": "boolean" },
+          "remotePreferFullRestart": { "type": "boolean" },
+          "seamlessReloadEnabled": { "type": "boolean" },
+          "codexBusy": { "type": "boolean" },
+          "active": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["email", "source"],
+            "properties": {
+              "email": { "type": ["string", "null"] },
+              "source": {
+                "type": "string",
+                "enum": ["host_live", "os_credential", "desktop_db", "cli", "store_cached", "none"]
+              }
+            }
+          },
+          "accounts": {
+            "type": "array",
+            "items": { "$ref": "#/definitions/account" }
+          },
+          "switchState": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "targetEmail", "rollback", "messageCode"],
+            "properties": {
+              "status": { "type": "string", "enum": ["idle", "restart_pending", "verified", "failed"] },
+              "targetEmail": { "type": ["string", "null"] },
+              "rollback": { "type": "string", "enum": ["not_needed", "reported_restored", "unconfirmed"] },
+              "messageCode": { "type": ["string", "null"] },
+              "switchMode": { "type": ["string", "null"], "enum": ["service_reload", "full_restart", null] },
+              "fallbackReason": { "type": ["string", "null"] }
+            }
+          },
+          "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "recommendedTarget": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["accountId", "email", "mobileReady", "remoteSupported"],
+            "properties": {
+              "accountId": { "type": "string" },
+              "email": { "type": "string" },
+              "mobileReady": { "type": "boolean" },
+              "remoteSupported": { "type": "boolean" }
+            }
+          },
+          "panelUrl": { "type": ["string", "null"] },
+          "panelExpiresAtMs": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "remote_switch": {
+      "title": "AGY Remote Account Switch",
+      "description": "Two-step safe Antigravity Desktop account switch usable directly from Antigravity Mobile, Web Remote Control, or CLI chats. Always call with confirm=false first to preview the target account, mobile-ready compatibility, and reconnect impact, ask the user to confirm, and only then call with confirm=true.",
+      "meta": {},
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false
+      },
+      "inputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "accountId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "confirm": { "type": "boolean" },
+          "confirmationId": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "forceIfCodexBusy": { "type": "boolean" }
+        }
+      },
+      "outputSchema": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "schemaVersion",
+          "status",
+          "reason",
+          "targetEmail",
+          "targetAccountId",
+          "targetMobileReady",
+          "targetRemoteSupported",
+          "remoteClientMode",
+          "mobileRemoteGuardEnabled",
+          "expectedSwitchMode",
+          "handoffUrl",
+          "confirmationId",
+          "rollback"
+        ],
+        "properties": {
+          "schemaVersion": { "const": 1 },
+          "status": {
+            "type": "string",
+            "enum": ["preview", "restart_scheduled", "already_active", "confirmation_required", "blocked", "failed"]
+          },
+          "reason": { "type": ["string", "null"] },
+          "targetEmail": { "type": ["string", "null"] },
+          "targetAccountId": { "type": ["string", "null"] },
+          "targetMobileReady": { "type": ["boolean", "null"] },
+          "targetRemoteSupported": { "type": ["boolean", "null"] },
+          "remoteClientMode": {
+            "type": "string",
+            "enum": ["desktop_only", "web", "mobile_app"]
+          },
+          "mobileRemoteGuardEnabled": { "type": "boolean" },
+          "expectedSwitchMode": {
+            "type": ["string", "null"],
+            "enum": ["service_reload", "full_restart", null]
+          },
+          "handoffUrl": { "type": ["string", "null"] },
+          "confirmationId": { "type": ["string", "null"] },
+          "rollback": {
+            "type": "string",
+            "enum": ["not_needed", "reported_restored", "unconfirmed"]
+          },
+          "switchMode": {
+            "type": ["string", "null"],
+            "enum": ["service_reload", "full_restart", null]
+          },
+          "fallbackReason": { "type": ["string", "null"] }
         }
       }
     }

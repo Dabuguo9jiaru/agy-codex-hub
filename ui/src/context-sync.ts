@@ -1,11 +1,12 @@
 export type CollaborationIntensityLike = "light" | "standard" | "strict";
 export type AutonomyLevelLike = "autopilot" | "checkpoint" | "copilot";
-export type ExecutionEngineLike = "codex" | "pi";
+export type ExecutionEngineLike = string;
 export type QuotaElasticityLike = { enabled?: boolean; mode?: "balanced" | "conservative" | "aggressive" };
 
 export type ConfigSyncSnapshot = {
   codex_enabled: boolean;
   execution_engine: ExecutionEngineLike;
+  stage_bindings_key: string;
   default_profile: string;
   collaboration_intensity: CollaborationIntensityLike;
   default_autonomy: AutonomyLevelLike;
@@ -38,12 +39,18 @@ export type ProfileCreatorDraftState = {
   sessionKey: string | null;
 } | null;
 
+export type AgentCreatorDraftState = {
+  sessionKey: string | null;
+} | null;
+
 export type ComposeModelContextInput = {
   systemDecision: ContextSyncDecision;
   systemBlock: { reason: ContextAttachReason; label: string; text: string } | null;
   profileCreatorDraft: ProfileCreatorDraftState;
   currentSessionKey: string | null;
   profileCreatorBlock: { label: string; text: string } | null;
+  agentCreatorDraft?: AgentCreatorDraftState;
+  agentCreatorBlock?: { label: string; text: string } | null;
 };
 
 export type ComposedModelContextResult =
@@ -55,6 +62,7 @@ export type ContextSyncPrefsLike = {
   has_session_override?: boolean;
   codex_enabled: boolean;
   execution_engine?: ExecutionEngineLike;
+  stage_bindings?: Record<string, { engine_id?: string; model?: string; reasoning_effort?: string } | null | undefined>;
   global_codex_enabled?: boolean;
   default_profile?: string;
   collaboration_intensity?: CollaborationIntensityLike;
@@ -217,14 +225,37 @@ function normElasticityKey(raw: QuotaElasticityLike | undefined): string {
   return `${enabled ? "on" : "off"}:${mode}`;
 }
 
+const ENGINE_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
 function normEngine(raw: unknown): ExecutionEngineLike {
-  return raw === "pi" ? "pi" : "codex";
+  if (typeof raw !== "string") return "codex";
+  const cleaned = raw.trim().toLowerCase();
+  return ENGINE_ID_PATTERN.test(cleaned) ? cleaned : "codex";
+}
+
+function normStageBindingsKey(raw: unknown): string {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "";
+  const obj = raw as Record<string, unknown>;
+  const parts: string[] = [];
+  for (const stg of ["plan", "execute", "review"]) {
+    const val = obj[stg];
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const item = val as Record<string, unknown>;
+    const eid = typeof item.engine_id === "string" && ENGINE_ID_PATTERN.test(item.engine_id.trim().toLowerCase())
+      ? item.engine_id.trim().toLowerCase()
+      : "";
+    const model = typeof item.model === "string" ? item.model.trim() : "";
+    const eff = typeof item.reasoning_effort === "string" ? item.reasoning_effort.trim().toLowerCase() : "";
+    if (eid || model || eff) parts.push(`${stg}:${eid}|${model}|${eff}`);
+  }
+  return parts.join(";");
 }
 
 export function captureConfigSyncSnapshot(prefs: ContextSyncPrefsLike): ConfigSyncSnapshot {
   return {
     codex_enabled: Boolean(prefs.codex_enabled),
     execution_engine: normEngine(prefs.execution_engine),
+    stage_bindings_key: normStageBindingsKey(prefs.stage_bindings),
     default_profile: normProfile(prefs.default_profile),
     collaboration_intensity: normIntensity(prefs.collaboration_intensity),
     default_autonomy: normAutonomy(prefs.default_autonomy),
@@ -240,6 +271,7 @@ export function needsConfigSyncNotice(
   if (Boolean(current.codex_enabled) !== baseline.codex_enabled) return true;
   if (!current.codex_enabled) return false;
   if (normEngine(current.execution_engine) !== baseline.execution_engine) return true;
+  if (normStageBindingsKey(current.stage_bindings) !== baseline.stage_bindings_key) return true;
   if (normProfile(current.default_profile) !== baseline.default_profile) return true;
   if (normIntensity(current.collaboration_intensity) !== baseline.collaboration_intensity) return true;
   if (normAutonomy(current.default_autonomy) !== baseline.default_autonomy) return true;
@@ -307,6 +339,7 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
 }
 
 export const PROFILE_CREATOR_SLASH_COMMAND = "/codex-profile";
+export const AGENT_CREATOR_SLASH_COMMAND = "/codex-agent";
 
 export function isProfileCreatorDraftActive(
   draft: ProfileCreatorDraftState,
@@ -319,12 +352,19 @@ export function isProfileCreatorDraftActive(
   return draft.sessionKey === currentSessionKey;
 }
 
+export function isAgentCreatorDraftActive(
+  draft: AgentCreatorDraftState | undefined,
+  currentSessionKey: string | null,
+): boolean {
+  return isProfileCreatorDraftActive(draft ?? null, currentSessionKey);
+}
+
 /**
  * Pure single-source composer for Antigravity `app.updateModelContext` blocks.
  *
- * Combines the transient system pill (Session / Quota Alert) and the minimal
- * `/codex-profile` draft pill into one ordered payload so background telemetry
- * refreshes never clobber the user's attached pill and vice versa.
+ * Combines the transient system pill (Session / Quota Alert) and optional
+ * `/codex-profile` & `/codex-agent` draft pills into one ordered payload so
+ * background telemetry refreshes never clobber the user's attached pill.
  */
 export function composeModelContextBlocks(input: ComposeModelContextInput): ComposedModelContextResult {
   const draftActive = Boolean(
@@ -332,7 +372,12 @@ export function composeModelContextBlocks(input: ComposeModelContextInput): Comp
       input.profileCreatorBlock &&
       input.profileCreatorBlock.text.trim(),
   );
-  if (input.systemDecision.kind === "skip_stale" && !draftActive) {
+  const agentDraftActive = Boolean(
+    isAgentCreatorDraftActive(input.agentCreatorDraft, input.currentSessionKey) &&
+      input.agentCreatorBlock &&
+      input.agentCreatorBlock.text.trim(),
+  );
+  if (input.systemDecision.kind === "skip_stale" && !draftActive && !agentDraftActive) {
     return { kind: "skip_stale" };
   }
 
@@ -361,6 +406,18 @@ export function composeModelContextBlocks(input: ComposeModelContextInput): Comp
       _meta: { "com.google.antigravity/ui": { label: input.profileCreatorBlock.label } },
     });
     sigParts.push(`prof:${input.profileCreatorBlock.label}:${input.profileCreatorBlock.text}`);
+    if (!key && input.currentSessionKey) {
+      key = input.currentSessionKey;
+    }
+  }
+
+  if (agentDraftActive && input.agentCreatorBlock) {
+    blocks.push({
+      type: "text",
+      text: input.agentCreatorBlock.text,
+      _meta: { "com.google.antigravity/ui": { label: input.agentCreatorBlock.label } },
+    });
+    sigParts.push(`agent:${input.agentCreatorBlock.label}:${input.agentCreatorBlock.text}`);
     if (!key && input.currentSessionKey) {
       key = input.currentSessionKey;
     }

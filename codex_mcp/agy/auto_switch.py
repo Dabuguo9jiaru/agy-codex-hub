@@ -24,7 +24,8 @@ _OUTCOMES = frozenset({"restart_scheduled", "verified", "blocked", "failed"})
 _REASON_CODES = frozenset({
     "low_quota_buffer", "only_tail_fallback",
     "active_account_missing_credential", "active_host_unavailable",
-    "candidate_quota_stale", "no_eligible_candidates", "generation_in_progress", "idle_required", "idle_unverified",
+    "candidate_quota_stale", "no_eligible_candidates", "no_mobile_ready_candidates",
+    "generation_in_progress", "idle_required", "idle_unverified",
     "quota_block_unconfirmed", "quota_block_recovered", "source_account_changed", "target_not_eligible",
     "auto_switch_aborted", "auto_switch_persistence_failed", "concurrent_in_flight",
     "restart_pending", "switch_lock_busy", "desktop_executable_not_found", "worker_stage_failed",
@@ -287,6 +288,10 @@ def upcoming_weekly_reset(accounts: list[dict[str, Any]], active_email: str | No
     return upcoming
 
 
+def _is_mobile_eligible(account: dict[str, Any]) -> bool:
+    return account.get("mobileReady") is True and account.get("remoteSupported", True) is not False
+
+
 def rank_auto_switch_candidates(
     accounts: list[dict[str, Any]],
     active_email: str | None,
@@ -296,6 +301,7 @@ def rank_auto_switch_candidates(
     low_quota_threshold_pct: float = DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
     allow_assumed_weekly_reset: bool = False,
     allow_assumed_five_hour_reset: bool = True,
+    require_mobile_ready: bool = False,
 ) -> list[dict[str, Any]]:
     """Rank eligible standby accounts.
 
@@ -310,6 +316,8 @@ def rank_auto_switch_candidates(
     eligible: list[dict[str, Any]] = []
     for account in accounts:
         if not _is_standby(account, active_email):
+            continue
+        if require_mobile_ready and not _is_mobile_eligible(account):
             continue
         pool = _gemini_pool(account) or {}
         weekly = pool.get("weekly")
@@ -428,6 +436,7 @@ def select_auto_switch_candidate(
     tail_only: bool = False,
     low_quota_threshold_pct: float = DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
     max_candidate_age_ms: float = 300_000,
+    require_mobile_ready: bool = False,
 ) -> dict[str, Any] | None:
     items = list(accounts or ())
     non_future = [
@@ -445,6 +454,7 @@ def select_auto_switch_candidate(
         low_quota_threshold_pct=low_quota_threshold_pct,
         allow_assumed_weekly_reset=False,
         allow_assumed_five_hour_reset=not for_proactive,
+        require_mobile_ready=require_mobile_ready,
     )
     if confirmed_ranked:
         return confirmed_ranked[0]
@@ -464,6 +474,7 @@ def select_auto_switch_candidate(
             tail_only=False,
             low_quota_threshold_pct=low_quota_threshold_pct,
             allow_assumed_weekly_reset=True,
+            require_mobile_ready=require_mobile_ready,
         )
         return assumed_ranked[0] if assumed_ranked else None
     return None
@@ -726,6 +737,7 @@ class AutoSwitchController:
             tail_only=tail_only,
             low_quota_threshold_pct=self._config["lowQuotaThresholdPct"],
             max_candidate_age_ms=self._max_candidate_age_ms,
+            require_mobile_ready=bool(view.get("mobileRemoteGuardEnabled") is True),
         )
 
     def state(self, view: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1021,15 +1033,18 @@ class AutoSwitchController:
             return
 
         self._sample_idle(probe_started)
+        mobile_guard = bool(view.get("mobileRemoteGuardEnabled") is True)
         ready_normal = rank_auto_switch_candidates(
             view.get("accounts") or [],
             (view.get("active") or {}).get("email"),
             now_ms,
             low_quota_threshold_pct=self._config["lowQuotaThresholdPct"],
             allow_assumed_weekly_reset=False,
+            require_mobile_ready=mobile_guard,
         )
         armed_buffer_breach = self._update_buffer_arm(view, now_ms)
-        need_switch_now = bool(event_key or armed_buffer_breach)
+        effective_buffer_breach = False if mobile_guard else armed_buffer_breach
+        need_switch_now = bool(event_key or effective_buffer_breach)
         if self._on_needs_refresh and need_switch_now and not ready_normal and view.get("directBackupQueryEnabled") is True:
             try:
                 self._on_needs_refresh()
@@ -1037,7 +1052,9 @@ class AutoSwitchController:
                 if not can_commit():
                     return
                 now_ms = float(self._now_ms())
+                mobile_guard = bool(view.get("mobileRemoteGuardEnabled") is True)
                 armed_buffer_breach = self._update_buffer_arm(view, now_ms)
+                effective_buffer_breach = False if mobile_guard else armed_buffer_breach
             except Exception:
                 pass
 
@@ -1046,7 +1063,12 @@ class AutoSwitchController:
         stale_candidates = False
 
         if not normal and not (fallback and event_key):
-            reason = "only_tail_fallback" if fallback else ("candidate_quota_stale" if stale_candidates else "no_eligible_candidates")
+            if fallback:
+                reason = "only_tail_fallback"
+            elif mobile_guard:
+                reason = "no_mobile_ready_candidates"
+            else:
+                reason = "candidate_quota_stale" if stale_candidates else "no_eligible_candidates"
             self._update_status("blocked_no_candidates", reason)
             return
 
@@ -1054,8 +1076,13 @@ class AutoSwitchController:
             self._update_status("watching", "quota_block_unconfirmed")
             return
 
-        buffer_hit = not confirmed and armed_buffer_breach
+        buffer_hit = not confirmed and effective_buffer_breach
         proactive = not confirmed and not buffer_hit
+        if mobile_guard and not confirmed:
+            # Mobile Remote Guard strictly blocks non-exhaustion switches (both low-quota buffer
+            # and proactive earliest-reset) to prevent dropping an active mobile Remote Control session.
+            self._update_status("watching")
+            return
         chosen = self.select_candidate(view, now_ms, for_proactive=True) if proactive else (normal or fallback)
         if proactive and (not chosen or not self._qualifies_proactively(view, chosen, now_ms)):
             self._update_status("watching")
@@ -1081,6 +1108,8 @@ class AutoSwitchController:
             if normalize_email(ident.get("activeEmail")) != source_email:
                 return "source_account_changed"
             current = read_current()
+            if current.get("mobileRemoteGuardEnabled") is True and trigger != "quota_blocked":
+                return "auto_switch_aborted"
             if current.get("switchPending") and phase == "before_credential_write":
                 return "restart_pending"
             check_now = float(self._now_ms())

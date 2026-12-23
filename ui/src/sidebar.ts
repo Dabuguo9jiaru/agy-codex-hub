@@ -2,6 +2,7 @@ import "./zod-csp.js";
 import { App } from "@modelcontextprotocol/ext-apps";
 import { AGY_ACCOUNTS_CSS, AgyAccountsController } from "./agy-accounts.js";
 import {
+  AGENT_CREATOR_SLASH_COMMAND,
   PROFILE_CREATOR_SLASH_COMMAND,
   arbitrateSidebarForegroundEvents,
   captureConfigSyncSnapshot,
@@ -9,6 +10,7 @@ import {
   decideModelContextAction,
   decideSidebarActivationSync,
   decideSidebarStatusSync,
+  isAgentCreatorDraftActive,
   isCodexQuotaKnownUnavailable,
   isProfileCreatorDraftActive,
   normalizeSidebarActivation,
@@ -16,6 +18,7 @@ import {
   normalizeSidebarSync,
   normalizeSidebarView,
   updatePendingConfigSync,
+  type AgentCreatorDraftState,
   type PendingConfigSyncState,
   type ProfileCreatorDraftState,
   type SidebarInvocationEvent,
@@ -57,6 +60,8 @@ import {
   DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
   effortToneClass,
+  engineDisplayLabel,
+  engineShortBadgeLabel,
   escapeHtml,
   extractStructuredPayload,
   extractToolError,
@@ -73,6 +78,8 @@ import {
   FROSTED_BASE_CSS,
   inspectHotReloadFirstChunk,
   installInFlightToolQueue,
+  isAnyStageCodexPool,
+  isIndependentEngine,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
   loadScopedPendingRedeemKey,
@@ -88,6 +95,7 @@ import {
   normalizeQuotaElasticity,
   normalizeResetCreditPolicy,
   normalizeSharedUserPrefs,
+  normalizeStageBindings,
   normalizeTelemetrySnapshot,
   normalizeWrapupOwner,
   normalizeWrapupReservePct,
@@ -122,6 +130,9 @@ import {
   type ConsumeResetCreditPayload,
   type DailyWarmupConfig,
   type DomainProfilePayload,
+  type EngineSummaryPayload,
+  type EngineTestResultPayload,
+  type StageKey,
   type GlobalRulesPayload,
   type HotReloadChunkPayload,
   type PiAgentActionPayload,
@@ -1077,6 +1088,7 @@ type HotSidebarState = {
   sessionBindingMode?: "explicit" | "auto_restored" | "unbound";
   pendingConfigSync?: PendingConfigSyncState;
   profileCreatorDraft?: ProfileCreatorDraftState;
+  agentCreatorDraft?: AgentCreatorDraftState;
   pageBootMs?: number;
   lastSeenActivationSeq?: number;
   lastSeenSyncSeq?: number;
@@ -1224,7 +1236,8 @@ function savePendingRedeemKey(key: string | null, accountId?: string | null): vo
   saveScopedPendingRedeemKey(key, aid);
 }
 
-let activeDrawer: "accounts" | "agy" | "quota" | "model" | null = hotState?.activeDrawer ?? null;
+let activeDrawer: "accounts" | "agy" | "quota" | "model" | null =
+  hotState?.activeDrawer && hotState.activeDrawer !== ("agents" as never) ? hotState.activeDrawer : null;
 const drawerScrollTop: Record<string, number> = {};
 let quotaPoolResyncInFlight = false;
 let confirmResetOpen = false;
@@ -1316,6 +1329,7 @@ let viewPersistInFlight = false;
 let viewPersistQueuedMode: TelemetryViewMode | null = null;
 let pendingConfigSync: PendingConfigSyncState = hotState?.pendingConfigSync ?? null;
 let profileCreatorDraft: ProfileCreatorDraftState = hotState?.profileCreatorDraft ?? null;
+let agentCreatorDraft: AgentCreatorDraftState = hotState?.agentCreatorDraft ?? null;
 let sbAccOpen = { model: false, exhausted: false, profiles: false, rules: false, pi: false };
 let sbGlobalRulesData: GlobalRulesPayload | null = hotState?.globalRulesData ?? null;
 let sbGlobalRulesLoading = false;
@@ -1327,6 +1341,11 @@ let sbPiAgentLoading = false;
 let sbPiAgentBusy = false;
 let sbPiAgentError: string | null = null;
 let sbPiAgentReqSeq = 0;
+let sbCodexInstallBusy = false;
+let sbCodexInstallError: string | null = null;
+let sbCodexInstallReqSeq = 0;
+let sbEnginesData: EngineSummaryPayload[] = Array.isArray(sbPiAgentData?.engines) ? sbPiAgentData.engines : [];
+let sbEnginesRevision: number | null = typeof sbPiAgentData?.engines_revision === "number" ? sbPiAgentData.engines_revision : null;
 let lastSyncedContextSig = "";
 let lastSyncedContextKey = "";
 let contextSyncInFlight = false;
@@ -1473,6 +1492,14 @@ function extractHostConversationKey(ctx: unknown): string | null {
 }
 
 function isSidebarCodexQuotaUnavailable(): boolean {
+  const baseEngine = normalizeExecutionEngine(prefsData.execution_engine);
+  const bindings = normalizeStageBindings(prefsData.stage_bindings);
+  const allCodexPool = (["plan", "execute", "review"] as const).every(
+    (stage) => !isIndependentEngine(bindings[stage]?.engine_id || baseEngine, sbEnginesData),
+  );
+  if (!allCodexPool) {
+    return false;
+  }
   const wrapupOwner = normalizeWrapupOwner(prefsData.handback_wrapup_owner);
   const basePct = Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5);
   const reservePct = wrapupOwner === "codex" ? normalizeWrapupReservePct(prefsData.codex_wrapup_reserve_percent) : 0;
@@ -1514,6 +1541,9 @@ function ensureSessionKeyForWrite(): string {
   draftSessionKey = fresh;
   if (profileCreatorDraft && profileCreatorDraft.sessionKey === null) {
     profileCreatorDraft = { sessionKey: fresh };
+  }
+  if (agentCreatorDraft && agentCreatorDraft.sessionKey === null) {
+    agentCreatorDraft = { sessionKey: fresh };
   }
   return fresh;
 }
@@ -1572,8 +1602,9 @@ function buildModelContextText(
             ? Math.max(60, guard.seconds_until_reset + 60)
             : null)
       : null;
+  const isIndependent = !isAnyStageCodexPool(p, sbEnginesData);
   const guardLine =
-    p.codex_enabled !== false && guard?.paused
+    !isIndependent && p.codex_enabled !== false && guard?.paused
       ? guard.can_rotate
         ? `\nquota_guard=waiting_rotation(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; next=${guard.next_available_account || "standby"}) | Healthy Codex standby is available; wait for in-flight turn drain/cooldown and automatic account rotation instead of duplicating queued Codex tasks locally.`
         : exhaustedBehavior === "wait_for_reset" && hasKnownReset && computedWaitSec !== null
@@ -1593,11 +1624,12 @@ function buildModelContextText(
                 : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=auto_handback; solo_antigravity_mode=true) | No eligible Codex standby remains and AGY is confirmed usable. Take over purely in Antigravity solo mode (skip blind dual-plan collision, Codex task delegation, and codex-review; complete tasks locally with Antigravity alone) until 5h quota resets. Re-check via ${MCP_TOOLS.CODEX_LIST_MODELS} after resets_at to resume.`
       : "";
   const agyLine = buildAgyAlertLine(agyAlert);
-  const decisionLines = quotaDecisionsCtrl.getContextLines(key);
+  const decisionLines = quotaDecisionsCtrl.getContextLines(key, { excludeCodex: isIndependent });
   return formatSessionContextText({
     key,
     prefs: p,
     domainProfiles: sidebarDomainProfiles,
+    engines: sbEnginesData,
     includeDisableAck: opts.includeDisableAck,
     agyExhausted,
     guardLine,
@@ -1619,8 +1651,15 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
       try {
         const key = hostBoundSessionKey;
         const agyAlert = agyCtrl.getCollapsedAlert();
-        const hasCodexGuardPaused = Boolean(nextPrefs.codex_enabled && quotaData?.quota_guard?.paused);
-        const hasQuotaDecisions = Boolean(key && quotaDecisionsCtrl.getContextLines(key).length > 0);
+        const nextIsIndependent = !isAnyStageCodexPool(nextPrefs, sbEnginesData);
+        const hasCodexGuardPaused = Boolean(
+          nextPrefs.codex_enabled &&
+            !nextIsIndependent &&
+            quotaData?.quota_guard?.paused,
+        );
+        const hasQuotaDecisions = Boolean(
+          key && quotaDecisionsCtrl.getContextLines(key, { excludeCodex: nextIsIndependent }).length > 0,
+        );
         const decision = decideModelContextAction({
           hostBoundSessionKey: key,
           prefs: nextPrefs,
@@ -1631,7 +1670,11 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
           codexQuotaUnavailable: isSidebarCodexQuotaUnavailable(),
         });
 
-        if (decision.kind === "skip_stale" && !isProfileCreatorDraftActive(profileCreatorDraft, key)) {
+        if (
+          decision.kind === "skip_stale" &&
+          !isProfileCreatorDraftActive(profileCreatorDraft, key) &&
+          !isAgentCreatorDraftActive(agentCreatorDraft, key)
+        ) {
           continue;
         }
 
@@ -1671,6 +1714,11 @@ async function syncConversationContext(p: UserPrefsPayload): Promise<boolean> {
           profileCreatorBlock: {
             label: PROFILE_CREATOR_SLASH_COMMAND,
             text: t("profContextPrompt"),
+          },
+          agentCreatorDraft,
+          agentCreatorBlock: {
+            label: AGENT_CREATOR_SLASH_COMMAND,
+            text: t("agentContextPrompt"),
           },
         });
         if (composed.kind === "skip_stale") {
@@ -1820,9 +1868,12 @@ function renderEffectiveStatusBar(): void {
         : "";
 
   const curEngine = normalizeExecutionEngine(viewPrefs.execution_engine);
-  const enginePillChip = curEngine === "pi"
-    ? `<span class="sb-chip is-mode-auto">${escapeHtml(t("sbChipEnginePi"))}</span>`
-    : "";
+  const enginePillChip =
+    curEngine === "pi"
+      ? `<span class="sb-chip is-mode-auto">${escapeHtml(t("sbChipEnginePi"))}</span>`
+      : curEngine !== "codex"
+        ? `<span class="sb-chip is-on">${escapeHtml(engineShortBadgeLabel(curEngine, sbEnginesData))}</span>`
+        : "";
   const curIntensity = normalizeCollaborationIntensity(viewPrefs.collaboration_intensity);
   const curProf = normalizeDefaultProfile(viewPrefs.default_profile);
   const curAutonomy = normalizeAutonomyLevel(viewPrefs.default_autonomy);
@@ -2539,7 +2590,7 @@ function renderDrawer(): void {
     return;
   }
 
-  // Model & orchestration drawer (unified Day-1 cockpit)
+  // Model & orchestration drawer (selection-only Day-1 cockpit; Agents management lives in Dashboard)
   const opts = getModelOptions();
   const isCustomSession = Boolean(prefsData.has_session_override);
   const savedEnabled = prefsData.codex_enabled === true;
@@ -2556,6 +2607,7 @@ function renderDrawer(): void {
     domainProfiles: sidebarDomainProfiles,
     inspectedProfileId: sbInspectedProfileId,
     profileCreatorAttached: isProfileCreatorDraftActive(profileCreatorDraft, hostBoundSessionKey),
+    agentCreatorAttached: isAgentCreatorDraftActive(agentCreatorDraft, hostBoundSessionKey),
     snapshot,
     accordions: sbAccOpen,
     globalRules: sbGlobalRulesData,
@@ -2566,6 +2618,9 @@ function renderDrawer(): void {
     piAgentLoading: sbPiAgentLoading,
     piAgentBusy: sbPiAgentBusy,
     piAgentError: sbPiAgentError,
+    codexInstallBusy: sbCodexInstallBusy,
+    codexInstallError: sbCodexInstallError,
+    engines: sbEnginesData,
   });
 
   const stickySaveHtml = modelDirty
@@ -2915,6 +2970,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         prefs: prefsData,
         quota: quotaData,
         domainProfiles: sidebarDomainProfiles,
+        engines: sbEnginesData,
         busy: Boolean(inFlightSessionSave),
       }),
     );
@@ -3229,8 +3285,9 @@ function reconcileSidebarActivation(rawActivation: unknown): boolean {
   if (pendingConfigSync?.sessionKey === decision.sessionKey || decision.codexEnabled) {
     pendingConfigSync = null;
   }
-  if (profileCreatorDraft) {
+  if (profileCreatorDraft || agentCreatorDraft) {
     profileCreatorDraft = null;
+    agentCreatorDraft = null;
     if (activeDrawer === "model") renderDrawer();
   }
   void fetchPrefs(switchedSession, { force: true });
@@ -3280,8 +3337,9 @@ function reconcileSidebarForeground(rawInvocation: unknown, rawView: unknown): b
     if (!hostBoundSessionKey && currentSessionKey === arb.action.sessionKey) {
       commitSessionKey(arb.action.sessionKey, "explicit", { isHostConfirmed: true });
     }
-    if (profileCreatorDraft) {
+    if (profileCreatorDraft || agentCreatorDraft) {
       profileCreatorDraft = null;
+      agentCreatorDraft = null;
       if (activeDrawer === "model") renderDrawer();
       void syncConversationContext(prefsData);
     }
@@ -3303,14 +3361,20 @@ function reconcileSidebarForeground(rawInvocation: unknown, rawView: unknown): b
     }
   }
   if (
-    profileCreatorDraft &&
+    (profileCreatorDraft || agentCreatorDraft) &&
     (arb.action.kind === "invocation_bind" || (switchedSession && prevBoundKey !== null))
   ) {
     profileCreatorDraft = null;
+    agentCreatorDraft = null;
     if (activeDrawer === "model") renderDrawer();
     void syncConversationContext(prefsData);
-  } else if (profileCreatorDraft && profileCreatorDraft.sessionKey === null && prevBoundKey === null && targetKey) {
-    profileCreatorDraft = { sessionKey: targetKey };
+  } else if (prevBoundKey === null && targetKey) {
+    if (profileCreatorDraft && profileCreatorDraft.sessionKey === null) {
+      profileCreatorDraft = { sessionKey: targetKey };
+    }
+    if (agentCreatorDraft && agentCreatorDraft.sessionKey === null) {
+      agentCreatorDraft = { sessionKey: targetKey };
+    }
   }
   void fetchPrefs(switchedSession, { force: true });
   refreshQuotaDecisionsScoped(true);
@@ -3355,9 +3419,10 @@ function reconcileSidebarStatusSync(rawSync: unknown): boolean {
     if (clearedPending) {
       pendingConfigSync = null;
     }
-    const clearedDraft = Boolean(profileCreatorDraft);
+    const clearedDraft = Boolean(profileCreatorDraft || agentCreatorDraft);
     if (clearedDraft) {
       profileCreatorDraft = null;
+      agentCreatorDraft = null;
       if (activeDrawer === "model") renderDrawer();
     }
     if ((prefsLoaded && clearedPending) || clearedDraft) {
@@ -3379,8 +3444,9 @@ function reconcileSidebarStatusSync(rawSync: unknown): boolean {
   if (pendingConfigSync?.sessionKey === decision.sessionKey) {
     pendingConfigSync = null;
   }
-  if (profileCreatorDraft && (switchedSession || decision.sessionKey === hostBoundSessionKey)) {
+  if ((profileCreatorDraft || agentCreatorDraft) && (switchedSession || decision.sessionKey === hostBoundSessionKey)) {
     profileCreatorDraft = null;
+    agentCreatorDraft = null;
     if (activeDrawer === "model") renderDrawer();
   }
   void fetchPrefs(switchedSession, { force: true });
@@ -3906,7 +3972,10 @@ async function fetchSidebarPiAgentStatus(): Promise<void> {
       const data = extractStructuredPayload<PiAgentStatusPayload>(res);
       if (data) {
         sbPiAgentData = data;
+        if (Array.isArray(data.engines)) sbEnginesData = data.engines;
+        if (typeof data.engines_revision === "number") sbEnginesRevision = data.engines_revision;
         sbPiAgentError = null;
+        renderEffectiveStatusBar();
       }
     }
   } catch (err) {
@@ -3915,6 +3984,72 @@ async function fetchSidebarPiAgentStatus(): Promise<void> {
   } finally {
     if (reqSeq === sbPiAgentReqSeq) {
       sbPiAgentLoading = false;
+      if (activeDrawer === "model") renderDrawer();
+    }
+  }
+}
+
+async function runSidebarCodexRuntimeAction(
+  action: "setup_codex" | "remove_managed_codex",
+): Promise<void> {
+  if (sbCodexInstallBusy) return;
+  const reqSeq = ++sbCodexInstallReqSeq;
+  const reqSessionKey = currentSessionKey;
+  sbCodexInstallBusy = true;
+  sbCodexInstallError = null;
+  if (activeDrawer === "model") renderDrawer();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.CODEX_APP_PI_AGENT,
+      arguments: {
+        action,
+        ...(reqSessionKey ? { session_key: reqSessionKey } : {}),
+      },
+    });
+    if (reqSeq !== sbCodexInstallReqSeq) return;
+    if (reqSessionKey !== currentSessionKey) {
+      void fetchSidebarPiAgentStatus();
+      return;
+    }
+    const toolErr = extractToolError(res);
+    if (toolErr) {
+      sbCodexInstallError = toolErr;
+      showToast(t("codexRtToastFailed", { msg: toolErr }), true);
+    } else {
+      const payload = extractStructuredPayload<PiAgentActionPayload>(res);
+      if (payload?.status) {
+        sbPiAgentData = payload.status;
+        if (Array.isArray(payload.status.engines)) sbEnginesData = payload.status.engines;
+        if (typeof payload.status.engines_revision === "number") sbEnginesRevision = payload.status.engines_revision;
+      }
+      if (payload?.codex_runtime && sbPiAgentData) {
+        sbPiAgentData = { ...sbPiAgentData, codex_runtime: payload.codex_runtime };
+      }
+      if (Array.isArray(payload?.engines)) sbEnginesData = payload.engines;
+      if (typeof payload?.engines_revision === "number") sbEnginesRevision = payload.engines_revision;
+      if (!payload?.ok) {
+        const msg = payload?.error || payload?.message || "Invalid response";
+        sbCodexInstallError = msg;
+        showToast(t("codexRtToastFailed", { msg }), true);
+      } else {
+        sbCodexInstallError = null;
+        if (action === "remove_managed_codex") {
+          showToast(t("codexRtToastRemoved"));
+        } else {
+          const authReady = Boolean(payload?.codex_runtime?.auth_ready ?? payload?.status?.codex_runtime?.auth_ready);
+          showToast(authReady ? t("codexRtToastInstalled") : t("codexRtToastInstalledNeedAuth"));
+        }
+      }
+    }
+  } catch (err) {
+    if (reqSeq !== sbCodexInstallReqSeq || reqSessionKey !== currentSessionKey) return;
+    const msg = extractToolError(null, err) || "Unavailable";
+    sbCodexInstallError = msg;
+    showToast(t("codexRtToastFailed", { msg }), true);
+  } finally {
+    if (reqSeq === sbCodexInstallReqSeq) {
+      sbCodexInstallBusy = false;
+      renderEffectiveStatusBar();
       if (activeDrawer === "model") renderDrawer();
     }
   }
@@ -3952,6 +4087,14 @@ async function runSidebarPiAgentAction(
       const payload = extractStructuredPayload<PiAgentActionPayload>(res);
       if (payload?.status) {
         sbPiAgentData = payload.status;
+        if (Array.isArray(payload.status.engines)) sbEnginesData = payload.status.engines;
+        if (typeof payload.status.engines_revision === "number") sbEnginesRevision = payload.status.engines_revision;
+      }
+      if (Array.isArray(payload?.engines)) {
+        sbEnginesData = payload.engines;
+      }
+      if (typeof payload?.revision === "number") {
+        sbEnginesRevision = payload.revision;
       }
       if (payload && !payload.ok) {
         const msg = payload.error || payload.message || "error";
@@ -4451,14 +4594,14 @@ async function redeemResetCredit(): Promise<void> {
 
 root.addEventListener("input", (event) => {
   if (!activeDrawer) return;
-  const target = event.target as HTMLInputElement | null;
+  const target = event.target as HTMLInputElement | HTMLTextAreaElement | null;
   syncDraftFromDom();
   if (activeDrawer === "model") {
     renderEffectiveStatusBar();
     const hadBar = Boolean(document.querySelector(".fg-sticky-bar"));
     const needsBar = hasUnsavedModelChanges();
     if (hadBar !== needsBar) {
-      const selStart = target?.selectionStart ?? null;
+      const selStart = target && "selectionStart" in target ? target.selectionStart : null;
       const selId = target?.id || "";
       renderDrawer();
       if (selId) {
@@ -4478,6 +4621,53 @@ root.addEventListener("change", (event) => {
   const target = event.target as HTMLInputElement | HTMLSelectElement | null;
   if (!target) return;
   syncDraftFromDom();
+  if (target instanceof HTMLSelectElement && target.dataset.stageEngine) {
+    const stage = target.dataset.stageEngine as StageKey;
+    const nextEid = target.value.trim().toLowerCase();
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    if (nextEid) curMap[stage] = { engine_id: nextEid };
+    else delete curMap[stage];
+    draftPrefs.stage_bindings = curMap;
+    renderDrawer();
+    renderEffectiveStatusBar();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs(
+      { session_key: sk, stage_bindings: { [stage]: nextEid ? { engine_id: nextEid } : null } },
+      { toastOnSuccess: t("stageBindingSavedToast") },
+    );
+    return;
+  }
+  if (target instanceof HTMLSelectElement && (target.dataset.stageModel || target.dataset.stageEffort)) {
+    const stage = (target.dataset.stageModel || target.dataset.stageEffort) as StageKey;
+    const effEngine = target.dataset.stageEffEngine || normalizeExecutionEngine(draftPrefs.execution_engine);
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    const existing = curMap[stage];
+    const useStageBinding = isIndependentEngine(effEngine, sbEnginesData) || Boolean(existing);
+    if (useStageBinding) {
+      const nextEntry = { ...(existing || {}) };
+      if (target.dataset.stageModel) {
+        const val = target.value.trim();
+        if (val) nextEntry.model = val;
+        else delete nextEntry.model;
+      } else {
+        const val = target.value.trim().toLowerCase();
+        if (val) nextEntry.reasoning_effort = val;
+        else delete nextEntry.reasoning_effort;
+      }
+      const isEmpty = !nextEntry.engine_id && !nextEntry.model && !nextEntry.reasoning_effort;
+      if (isEmpty) delete curMap[stage];
+      else curMap[stage] = nextEntry;
+      draftPrefs.stage_bindings = curMap;
+      renderDrawer();
+      renderEffectiveStatusBar();
+      const sk = ensureSessionKeyForWrite();
+      void savePrefs(
+        { session_key: sk, stage_bindings: { [stage]: isEmpty ? null : nextEntry } },
+        { toastOnSuccess: t("stageBindingSavedToast") },
+      );
+      return;
+    }
+  }
   if (target.dataset.accRotChk === "sb") {
     void savePrefs({ account_rotation_enabled: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;
@@ -4681,6 +4871,15 @@ root.addEventListener("click", async (event) => {
     void fetchAccountPool();
     return;
   }
+  if (button.dataset.codexRuntimeAction === "install") {
+    void runSidebarCodexRuntimeAction("setup_codex");
+    return;
+  }
+  if (button.dataset.codexRuntimeAction === "copy_install") {
+    const cmd = sbPiAgentData?.codex_runtime?.install_command || "npm install -g @openai/codex";
+    await copyWithFeedback(cmd, cmd, t("codexRtToastCopiedCmd"));
+    return;
+  }
   if (button.dataset.piAction) {
     const act = button.dataset.piAction as "setup_and_use" | "reinstall" | "sync_auth" | "remove_managed" | "refresh";
     if (act === "refresh") {
@@ -4689,6 +4888,56 @@ root.addEventListener("click", async (event) => {
     } else {
       void runSidebarPiAgentAction(act);
     }
+    return;
+  }
+  if (button.dataset.agentOpenCreator === "sidebar") {
+    const caps = app.getHostCapabilities();
+    const currentlyAttached = isAgentCreatorDraftActive(agentCreatorDraft, hostBoundSessionKey);
+    if (caps?.updateModelContext) {
+      const prevDraft = agentCreatorDraft;
+      agentCreatorDraft = currentlyAttached ? null : { sessionKey: hostBoundSessionKey };
+      const synced = await syncConversationContext(prefsData);
+      if (synced) {
+        if (activeDrawer === "model") renderDrawer();
+        showToast(currentlyAttached ? t("agentCapsuleDetachedToast") : t("agentCapsuleAttachedToast"));
+        return;
+      }
+      agentCreatorDraft = prevDraft;
+      if (activeDrawer === "model") renderDrawer();
+    }
+    await copyWithFeedback("/codex-agent ", "/codex-agent", t("agentCapsuleCopiedSlashToast"));
+    return;
+  }
+  if (button.dataset.stageModelClear) {
+    const stage = button.dataset.stageModelClear as StageKey;
+    const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+    const existing = curMap[stage];
+    if (existing) {
+      const nextEntry = { ...existing };
+      delete nextEntry.model;
+      const isEmpty = !nextEntry.engine_id && !nextEntry.model && !nextEntry.reasoning_effort;
+      if (isEmpty) delete curMap[stage];
+      else curMap[stage] = nextEntry;
+      draftPrefs.stage_bindings = curMap;
+      renderDrawer();
+      renderEffectiveStatusBar();
+      const sk = ensureSessionKeyForWrite();
+      void savePrefs(
+        { session_key: sk, stage_bindings: { [stage]: isEmpty ? null : nextEntry } },
+        { toastOnSuccess: t("stageModelClearedToast") },
+      );
+    }
+    return;
+  }
+  if (button.hasAttribute("data-stage-bindings-reset")) {
+    draftPrefs.stage_bindings = {};
+    renderDrawer();
+    renderEffectiveStatusBar();
+    const sk = ensureSessionKeyForWrite();
+    void savePrefs(
+      { session_key: sk, stage_bindings: {} },
+      { toastOnSuccess: t("stageResetToast") },
+    );
     return;
   }
   if (button.dataset.globalRulesAction) {
@@ -4965,6 +5214,7 @@ root.addEventListener("click", async (event) => {
             sessionBindingMode,
             pendingConfigSync,
             profileCreatorDraft,
+            agentCreatorDraft,
             pageBootMs,
             lastSeenActivationSeq,
             lastSeenSyncSeq,
@@ -5516,11 +5766,37 @@ root.addEventListener("click", async (event) => {
       showToast(t("piToastNotReady"));
       return;
     }
+    const targetEng = sbEnginesData.find((e) => e.id === nextEngine);
+    const prevEngine = normalizeExecutionEngine(draftPrefs.execution_engine);
     draftPrefs.execution_engine = nextEngine;
+    if (nextEngine !== "codex" && nextEngine !== "pi" && targetEng && !targetEng.ready) {
+      sbAccOpen.pi = true;
+      renderDrawer();
+      showToast(t("engToastNotReady", { name: engineDisplayLabel(nextEngine, sbEnginesData) }));
+      return;
+    }
+    const sk = ensureSessionKeyForWrite();
+    const patch: Record<string, unknown> = { session_key: sk, execution_engine: nextEngine };
+    if (nextEngine !== prevEngine) {
+      const curMap = { ...normalizeStageBindings(draftPrefs.stage_bindings) };
+      const clearPatch: Record<string, null> = {};
+      for (const stg of ["plan", "execute", "review"] as const) {
+        if (curMap[stg] && !curMap[stg]?.engine_id) {
+          delete curMap[stg];
+          clearPatch[stg] = null;
+        }
+      }
+      if (Object.keys(clearPatch).length > 0) {
+        draftPrefs.stage_bindings = curMap;
+        patch.stage_bindings = clearPatch;
+      }
+    }
     renderDrawer();
     renderEffectiveStatusBar();
-    const sk = ensureSessionKeyForWrite();
-    void savePrefs({ session_key: sk, execution_engine: nextEngine }, { toastOnSuccess: t("intelInstantSaved") });
+    void savePrefs(
+      patch,
+      { toastOnSuccess: t("engToastSwitched", { name: engineDisplayLabel(nextEngine, sbEnginesData) }) },
+    );
     return;
   }
   if (button.dataset.setAutonomy) {
@@ -5797,7 +6073,7 @@ root.addEventListener("click", async (event) => {
 
 onLangChange(() => {
   mountShell();
-  if (prefsLoaded || profileCreatorDraft) {
+  if (prefsLoaded || profileCreatorDraft || agentCreatorDraft) {
     void syncConversationContext(prefsData);
   }
 });
@@ -5915,6 +6191,7 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
             baseline: {
               codex_enabled: false,
               execution_engine: "codex",
+              stage_bindings_key: "",
               default_profile: "auto",
               collaboration_intensity: "standard",
               default_autonomy: "checkpoint",
@@ -5981,9 +6258,10 @@ app.ontoolinput = (params) => {
     if (clearedPending) {
       pendingConfigSync = null;
     }
-    const clearedDraft = Boolean(profileCreatorDraft);
+    const clearedDraft = Boolean(profileCreatorDraft || agentCreatorDraft);
     if (clearedDraft) {
       profileCreatorDraft = null;
+      agentCreatorDraft = null;
       if (activeDrawer === "model") renderDrawer();
     }
     if (keyChanged || args?.enable_codex === true) {

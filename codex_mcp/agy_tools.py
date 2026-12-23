@@ -38,16 +38,22 @@ def _tool(name: str, method: str) -> dict[str, Any]:
         output["properties"].update(extra)
         output["properties"]["viewerError"] = extra["unavailableReason"]
         output["required"].extend(extra)
-    return {
+    tool_def: dict[str, Any] = {
         "name": name, "title": spec["title"], "description": spec["description"],
-        "inputSchema": spec["inputSchema"], "outputSchema": output, "_meta": spec["meta"],
+        "inputSchema": spec["inputSchema"], "outputSchema": output,
     }
+    if spec.get("meta"):
+        tool_def["_meta"] = spec["meta"]
+    if spec.get("annotations"):
+        tool_def["annotations"] = spec["annotations"]
+    return tool_def
 
 
 TOOLS = [_tool(name, method) for name, method in METHODS.items()]
 _REASONS = frozenset("""
     active_account_missing_credential active_host_unavailable viewer_auto_switch_enabled
-    low_quota_buffer only_tail_fallback candidate_quota_stale no_eligible_candidates generation_in_progress idle_required idle_unverified
+    low_quota_buffer only_tail_fallback candidate_quota_stale no_eligible_candidates no_mobile_ready_candidates
+    generation_in_progress idle_required idle_unverified
     quota_block_unconfirmed quota_block_recovered source_account_changed target_not_eligible
     auto_switch_aborted auto_switch_persistence_failed concurrent_in_flight restart_pending
     switch_lock_busy desktop_executable_not_found worker_stage_failed switch_failed viewer_unavailable
@@ -67,6 +73,8 @@ _SUMMARIES = {
     "remove_account": "AGY account removal result.",
     "oauth_login": "AGY OAuth login status.",
     "warmup": "AGY primary account daily warmup status.",
+    "remote_status": "AGY remote accounts and quota status.",
+    "remote_switch": "AGY remote account switch result.",
 }
 _UNSAFE_LABEL = re.compile(
     r"[\x00-\x1f\x7f/\\:=]|\b(?:oauth|access[_ -]?token|refresh[_ -]?token|bearer|token|secret|password|stack trace)\b"
@@ -125,6 +133,13 @@ def _oauth_auth_url(value: Any) -> str | None:
     return value
 
 
+_LOCAL_PANEL_URL = re.compile(r"^http://localhost:\d{1,5}/\?token=[A-Za-z0-9_-]{16,128}$")
+
+
+def _panel_url(value: Any) -> str | None:
+    return value if isinstance(value, str) and _LOCAL_PANEL_URL.fullmatch(value) else None
+
+
 def _epoch_ms(value: Any) -> int | None:
     ms = _number(value)
     return int(ms) if ms is not None and 0 <= ms <= _MAX_EPOCH_MS else None
@@ -171,7 +186,10 @@ def _account(value: Any) -> dict | None:
         "switchable": value.get("switchable") is True, "switchBlockReason": _enum(
             value.get("switchBlockReason"), _DEFINITIONS["account"]["properties"]["switchBlockReason"]["enum"],
         ),
-        "quotaUpdatedAtMs": _number(value.get("quotaUpdatedAtMs")), "pools": pools,
+        "quotaUpdatedAtMs": _number(value.get("quotaUpdatedAtMs")),
+        "mobileReady": value.get("mobileReady") is True,
+        "remoteSupported": value.get("remoteSupported") is not False,
+        "pools": pools,
     }
 
     fields = _DEFINITIONS["account"]["properties"]
@@ -395,6 +413,13 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         )
         if isinstance(view.get("seamlessReloadEnabled"), bool):
             result["seamlessReloadEnabled"] = view["seamlessReloadEnabled"]
+        remote_mode = _enum(view.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"))
+        if remote_mode:
+            result["remoteClientMode"] = remote_mode
+        if isinstance(view.get("mobileRemoteGuardEnabled"), bool):
+            result["mobileRemoteGuardEnabled"] = view["mobileRemoteGuardEnabled"]
+        if isinstance(view.get("remotePreferFullRestart"), bool):
+            result["remotePreferFullRestart"] = view["remotePreferFullRestart"]
         for key in ("switchMode", "fallbackReason"):
             if key in state:
                 result["switchState"][key] = _enum(state[key], fields["switchState"]["properties"][key]["enum"])
@@ -409,10 +434,101 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         return result
     if method == "set_auto_switch":
         result["autoSwitch"] = _auto(data.get("autoSwitch"), unavailable)
-        for key in ("directBackupQueryEnabled", "seamlessReloadEnabled"):
+        for key in ("directBackupQueryEnabled", "seamlessReloadEnabled", "mobileRemoteGuardEnabled", "remotePreferFullRestart"):
             if isinstance(data.get(key), bool):
                 result[key] = data[key]
+        remote_mode = _enum(data.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"))
+        if remote_mode:
+            result["remoteClientMode"] = remote_mode
+        upd_mr = _object(data.get("updatedAccountMobileReady"))
+        if upd_mr:
+            mr_id, mr_email = _account_id(upd_mr.get("accountId")), _email(upd_mr.get("email"))
+            if mr_id and mr_email and isinstance(upd_mr.get("mobileReady"), bool):
+                result["updatedAccountMobileReady"] = {
+                    "accountId": mr_id, "email": mr_email, "mobileReady": upd_mr["mobileReady"],
+                }
         return result
+    if method == "remote_status":
+        available = unavailable is None and data.get("available") is True
+        reason = None if available else unavailable or _enum(data.get("unavailableReason"), UNAVAILABLE, "bridge_unavailable")
+        view = data if available else {}
+        active, state = _object(view.get("active")), _object(view.get("switchState"))
+        email = _email(active.get("email"))
+        accounts = view.get("accounts")
+        rec_raw = _object(view.get("recommendedTarget"))
+        rec_target = None
+        if rec_raw:
+            r_id, r_email = _account_id(rec_raw.get("accountId")), _email(rec_raw.get("email"))
+            if r_id and r_email:
+                rec_target = {
+                    "accountId": r_id,
+                    "email": r_email,
+                    "mobileReady": rec_raw.get("mobileReady") is True,
+                    "remoteSupported": rec_raw.get("remoteSupported") is not False,
+                }
+        out_rs: dict[str, Any] = {
+            **result,
+            "available": available,
+            "unavailableReason": reason,
+            "remoteClientMode": _enum(view.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"), "mobile_app"),
+            "mobileRemoteGuardEnabled": view.get("mobileRemoteGuardEnabled") is True,
+            "remotePreferFullRestart": view.get("remotePreferFullRestart") is not False,
+            "seamlessReloadEnabled": view.get("seamlessReloadEnabled") is not False,
+            "codexBusy": busy,
+            "active": {
+                "email": email,
+                "source": _enum(active.get("source"), fields["active"]["properties"]["source"]["enum"], "none") if email else "none",
+            },
+            "accounts": [acc for item in accounts if (acc := _account(item)) is not None] if isinstance(accounts, list) else [],
+            "switchState": {
+                "status": _enum(state.get("status"), fields["switchState"]["properties"]["status"]["enum"], "idle"),
+                "targetEmail": _email(state.get("targetEmail")),
+                "rollback": _enum(state.get("rollback"), fields["switchState"]["properties"]["rollback"]["enum"], "not_needed"),
+                "messageCode": _enum(state.get("messageCode"), _SPECS["get_overview"]["outputSchema"]["properties"]["switchState"]["properties"]["messageCode"]["enum"]),
+                **({"switchMode": _enum(state.get("switchMode"), ("service_reload", "full_restart"))} if "switchMode" in state else {}),
+                **({"fallbackReason": _enum(state.get("fallbackReason"), _SPECS["get_overview"]["outputSchema"]["properties"]["switchState"]["properties"]["fallbackReason"]["enum"])} if "fallbackReason" in state else {}),
+            },
+            "recommendedTarget": rec_target,
+            "panelUrl": _panel_url(view.get("panelUrl")),
+            "panelExpiresAtMs": _epoch_ms(view.get("panelExpiresAtMs")),
+        }
+        if isinstance(view.get("autoSwitch"), dict):
+            out_rs["autoSwitch"] = _auto(view.get("autoSwitch"), reason)
+        return out_rs
+    if method == "remote_switch":
+        status = "failed" if unavailable else _enum(data.get("status"), fields["status"]["enum"], "failed")
+        reason = unavailable or _enum(data.get("reason"), _REASONS)
+        email = _email(data.get("targetEmail"))
+        t_id = _account_id(data.get("targetAccountId"))
+        confirmation = data.get("confirmationId")
+        url = None
+        if email and status in {"preview", "already_active", "restart_scheduled"}:
+            expected = "https://accounts.google.com/AccountChooser?" + urlencode({
+                "Email": email, "continue": "https://antigravity.google.com/",
+            })
+            if data.get("handoffUrl") == expected:
+                url = expected
+        out_rsw: dict[str, Any] = {
+            **result,
+            "status": status,
+            "reason": reason,
+            "targetEmail": email,
+            "targetAccountId": t_id,
+            "targetMobileReady": data.get("targetMobileReady") if isinstance(data.get("targetMobileReady"), bool) else None,
+            "targetRemoteSupported": data.get("targetRemoteSupported") if isinstance(data.get("targetRemoteSupported"), bool) else None,
+            "remoteClientMode": _enum(data.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"), "mobile_app"),
+            "mobileRemoteGuardEnabled": data.get("mobileRemoteGuardEnabled") is True,
+            "expectedSwitchMode": _enum(data.get("expectedSwitchMode"), ("service_reload", "full_restart")),
+            "handoffUrl": url,
+            "confirmationId": confirmation if status == "confirmation_required" and isinstance(confirmation, str)
+            and _UUID.fullmatch(confirmation) else None,
+            "rollback": _enum(data.get("rollback"), fields["rollback"]["enum"], "not_needed"),
+        }
+        for key in ("switchMode", "fallbackReason"):
+            if key in data:
+                allowed = ("service_reload", "full_restart") if key == "switchMode" else _SPECS["switch_account"]["outputSchema"]["properties"]["fallbackReason"]["enum"]
+                out_rsw[key] = _enum(data[key], allowed)
+        return out_rsw
     if method == "remove_account":
         status = _enum(data.get("status"), fields["status"]["enum"], "failed")
         reason = unavailable or _enum(data.get("reason"), _REASONS)
@@ -521,10 +637,11 @@ def call_tool(name: str, args: Any, *, busy: bool, bridge: AgyBridge | None
                         raise ValueError("Invalid AGY tool arguments.")
     raw, release = None, None
     unavailable = None
+    bridge_args = {**args, "_codexBusy": busy} if method == "remote_switch" else args
     try:
         if bridge is None:
             raise BridgeUnavailable("disabled_by_env" if switcher_disabled() else "bridge_unavailable")
-        raw, release = bridge.call(method, args)
+        raw, release = bridge.call(method, bridge_args)
     except BridgeUnavailable as exc:
         unavailable = _enum(str(exc), UNAVAILABLE, "bridge_unavailable")
     if release is not None:
@@ -532,7 +649,96 @@ def call_tool(name: str, args: Any, *, busy: bool, bridge: AgyBridge | None
         if _object(raw).get("status") != "restart_scheduled" or release.release_id in json.dumps(raw):
             bridge.finish_restart(release, go=False)
             raw, release, unavailable = None, None, "bridge_unavailable"
-    elif method == "switch_account" and _object(raw).get("status") == "restart_scheduled":
+    elif method in {"switch_account", "remote_switch"} and _object(raw).get("status") == "restart_scheduled":
         raw, unavailable = None, "bridge_unavailable"
     data = _project(method, raw, args, busy, unavailable)
-    return {"content": [{"type": "text", "text": _SUMMARIES[method]}], "structuredContent": data}, release
+    text = _format_summary_text(method, data)
+    return {"content": [{"type": "text", "text": text}], "structuredContent": data}, release
+
+
+def _fmt_pct(win: Any) -> str:
+    if not isinstance(win, dict):
+        return "—"
+    if win.get("isResetPassed") is True:
+        return "已重置"
+    pct = win.get("remainingPct")
+    if isinstance(pct, (int, float)):
+        return f"{pct:.0f}%" if abs(pct - round(pct)) < 0.05 else f"{pct:.1f}%"
+    return "—"
+
+
+def _format_summary_text(method: str, data: dict[str, Any]) -> str:
+    if method == "remote_status":
+        if not data.get("available"):
+            return f"AGY 账号服务暂不可用（原因：{data.get('unavailableReason') or 'bridge_unavailable'}）。"
+        active_email = (data.get("active") or {}).get("email") or "未检测到"
+        mode_labels = {"mobile_app": "原生手机 App", "web": "手机浏览器 Web", "desktop_only": "仅桌面端"}
+        mode_label = mode_labels.get(str(data.get("remoteClientMode") or "mobile_app"), "原生手机 App")
+        guard_label = "已开启（仅在耗尽时切换手机可用号）" if data.get("mobileRemoteGuardEnabled") else "未开启"
+        lines = [
+            f"AGY 桌面端当前活跃账号：{active_email}",
+            f"远程模式：{mode_label} | 手机远程保护：{guard_label} | Codex 任务中：{'是' if data.get('codexBusy') else '否'}",
+        ]
+        accounts = data.get("accounts") or []
+        if accounts:
+            lines.append("号池状态：")
+            for idx, acc in enumerate(accounts, 1):
+                pools = acc.get("pools") or []
+                gem = next((p for p in pools if p.get("poolKey") == "shared_gemini_main"), None) or {}
+                sec = next((p for p in pools if p.get("poolKey") == "shared_3p_pool"), None) or {}
+                tags: list[str] = []
+                if acc.get("isActive"):
+                    tags.append("当前活跃")
+                if acc.get("mobileReady"):
+                    tags.append("手机可用")
+                if acc.get("remoteSupported") is False:
+                    tags.append("Enterprise·不支持手机")
+                if not acc.get("isActive") and not acc.get("switchable"):
+                    tags.append(f"不可切:{acc.get('switchBlockReason') or 'blocked'}")
+                tag_str = f" [{' · '.join(tags)}]" if tags else ""
+                sec_str = f" | Claude/GPT 5h:{_fmt_pct(sec.get('fiveHour'))} 7d:{_fmt_pct(sec.get('weekly'))}" if sec else ""
+                lines.append(
+                    f"{idx}. {acc['email']}{tag_str} — Gemini 5h:{_fmt_pct(gem.get('fiveHour'))} 7d:{_fmt_pct(gem.get('weekly'))}{sec_str}"
+                )
+        rec = data.get("recommendedTarget")
+        if isinstance(rec, dict) and rec.get("email"):
+            lines.append(f"推荐下一个切换账号：{rec['email']}（手机可用：{'是' if rec.get('mobileReady') else '否'}）")
+        if data.get("panelUrl"):
+            lines.append(f"可视化移动切号面板（点击在手机 App 内预览，15 分钟闲置自动关闭）：{data['panelUrl']}")
+        return "\n".join(lines)
+
+    if method == "remote_switch":
+        status = data.get("status")
+        email = data.get("targetEmail") or ""
+        mode = data.get("remoteClientMode") or "mobile_app"
+        if status == "preview":
+            warns: list[str] = []
+            if data.get("targetRemoteSupported") is False:
+                warns.append("⚠️ 该账号为 Gemini Enterprise，官方不支持手机端与 Remote Control，切换后手机端将无法重连！")
+            elif not data.get("targetMobileReady"):
+                warns.append("⚠️ 该账号尚未标记为「手机可用」，若手机端未登录此账号或地区受限，切换后手机 Remote Control 会断开。")
+            sw_mode = "整窗重启（重建远程隧道，约 10–30 秒）" if data.get("expectedSwitchMode") == "full_restart" else "无感热重载（约 2–4 秒）"
+            lines = [
+                f"[切号预览] 目标账号：{email}",
+                f"预计切换方式：{sw_mode}",
+                *warns,
+                "请向用户确认后再使用 confirm=true 执行切换。",
+            ]
+            return "\n".join(lines)
+        if status == "restart_scheduled":
+            sw_mode = "无感热重载（约 2–4 秒）" if data.get("switchMode") == "service_reload" else "整窗重启（约 10–30 秒）"
+            lines = [f"已触发电脑端切换至：{email}（方式：{sw_mode}）。"]
+            if mode == "mobile_app":
+                lines.append(f"手机原生 App 重连步骤：复制邮箱 {email} → 在 Antigravity 手机 App 切换至同一 Google 账号 → 通过面容/指纹解锁主机后重新选择电脑。")
+                if data.get("handoffUrl"):
+                    lines.append(f"若改用手机浏览器 Web 远程，也可打开：{data['handoffUrl']}")
+            elif mode == "web":
+                lines.append(f"请在手机浏览器切换至同一 Google 账号：{data.get('handoffUrl') or 'https://antigravity.google.com/'}")
+            return "\n".join(lines)
+        if status == "already_active":
+            return f"桌面端当前已经是目标账号：{email}，无需切换。"
+        if status == "confirmation_required":
+            return f"当前活跃账号缺少本地备份凭证，需用户明确二次确认后携带 confirmationId={data.get('confirmationId')} 重试切换至 {email}。"
+        return f"远程切号未执行（状态：{status}，原因：{data.get('reason') or 'unknown'}）。"
+
+    return _SUMMARIES[method]

@@ -1974,6 +1974,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "agy-codex-app-resolve-quota-decision",
                 "agy-codex-resolve-quota-decision",
                 "agy-codex-build-decision-card",
+                "agy-codex-agents",
                 "agy-codex-profiles",
                 "agy-codex-app-launch-skill",
                 "agy-codex-app-playbook",
@@ -1986,6 +1987,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "agy-app-remove-account",
                 "agy-app-oauth-login",
                 "agy-app-warmup",
+                "agy-remote-status",
+                "agy-remote-switch",
             ],
         )
         self.assertNotIn("_meta", by_name["codex-ask"])
@@ -2037,7 +2040,8 @@ class TestMcpFramingAndApps(unittest.TestCase):
         self.assertEqual(
             set(by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]),
             {
-                "execution_engine", "default_profile", "collaboration_intensity", "default_autonomy", "quota_elasticity",
+                "execution_engine", "stage_bindings", "sidebar_engine_visibility",
+                "default_profile", "collaboration_intensity", "default_autonomy", "quota_elasticity",
                 "profile_model_overrides",
                 "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",

@@ -4,6 +4,40 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.8.0] - 2026-12-23
+
+### 多智能体引擎、智能体中心与一键 Codex 托管安装
+- **多执行智能体引擎与三阶段模型编排（零独立 API 密钥存储）**：
+  - 新增 `codex_mcp/engines/` 模块（内置 **Codex 原生**、**Pi Agent**、**Claude Code**、**Gemini CLI**、**OpenCode** 及自定义 CLI 智能体适配器），API 与密钥完全留在各 CLI 内部管理，插件专注执行引擎选择、已接入模型识别与三阶段（设计 / 执行 / 审核）独立绑定。
+  - 明确区隔认证归属：`Codex` 与 `Pi Agent` 共享 Codex 账号池与按对话独立绑号；其余外部/自定义 CLI 使用各自独立认证，导入 GPT 模型也不占用 Codex 账号池。
+  - 新增 `agy-codex-agents` 公开 MCP 工具与 `/codex-agent` 技能模板（`examples/skills/codex-agent/SKILL.md`），支持自然语言一键接入智能体与自动扫描本机已接入模型；自定义智能体默认禁用以防未经确认执行。
+- **「智能体中心」Day-1 整体重构与全页即时保存**：
+  - 独立 Dashboard **智能体中心**（`ui/src/agents-ui.ts`），侧边栏收敛为纯选择与轻量 `+ 加智能体` `/codex-agent` 胶囊，并通过全局 `sidebar_engine_visibility` 精细控制哪些智能体出现在侧边栏。
+  - 升级一体式 `/codex-agent` 对话式输入盒（支持 `扫描本机已有智能体` 一键触发与 `Ctrl+Enter` 快捷发送）、2 列模型卡片网格（整卡点击勾选 + ★ 一键设默认 + 实时搜索 + 回车批量添加 + 350ms 防抖自动落盘与切页 Flush）、以及模型调度页失效阶段模型提醒与一键重置。
+- **Codex CLI 隔离托管一键安装（插件零膨胀）**：
+  - 新增 `codex_mcp/codex_runtime.py`，在保持所有本机已有安装最高优先级前提下，支持一键通过隔离 `npm --prefix ~/.codex/codex-runtime --ignore-scripts` 安装官方 `@openai/codex` 原生二进制（原子暂存校验提升、父目录与目标符号链接防护、Windows 自动跳过 `.cmd`/`.ps1` 包装器、零账号依赖、支持一键卸载托管副本与复制安装命令）。
+  - Codex 与 Pi Agent 详情页均常驻 `导入 / 管理 Codex 凭证` 直达入口。
+- **AGY 远程移动端账号控制（`agy-remote-status` / `agy-remote-switch`）**：
+  - 新增 `codex_mcp/agy/mobile_panel.py` 与 `/agy-remote` 技能模板，支持在 Antigravity Mobile / Web Remote Control 中安全查看 AGY 配额并执行两步确认切号（公开 MCP 工具数同步更新为 **53** 个）。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Multi-Agent Execution Engines, Agents Hub & One-Click Managed Codex CLI
+- **Multi-Engine Execution & Per-Stage Model Routing (Zero Standalone API Key Storage)**:
+  - Added `codex_mcp/engines/` with built-in adapters for **Codex Native**, **Pi Agent**, **Claude Code**, **Gemini CLI**, **OpenCode**, and user-defined custom CLI agents; credentials stay inside each CLI while the plugin handles engine selection, connected model discovery, and independent Design/Execute/Review stage bindings.
+  - Clearly separates auth policies: `Codex` and `Pi Agent` share the Codex account pool and per-conversation binding; all external/custom CLIs use independent auth (even with GPT models).
+  - Added the `agy-codex-agents` tool and `/codex-agent` skill (`examples/skills/codex-agent/SKILL.md`) for natural-language onboarding and model discovery, defaulting newly saved custom agents to disabled until reviewed.
+- **Day-1 Agents Hub Redesign & Instant Auto-Save**:
+  - Dedicated Dashboard Agents Hub (`ui/src/agents-ui.ts`) with global `sidebar_engine_visibility` controls, keeping the Sidebar focused on selection plus a lightweight `/codex-agent` capsule.
+  - Upgraded the `/codex-agent` sheet with an integrated full-width AI prompt composer (`Ctrl+Enter` send, one-click local CLI scan), 2-column clickable model cards with ★ default toggle, live search, Enter batch-add, 350ms debounced auto-save with flush-on-switch, and stale stage-binding reset warnings in Model Routing.
+- **One-Click Isolated Managed Codex CLI Install**:
+  - Added `codex_mcp/codex_runtime.py` supporting isolated `~/.codex/codex-runtime` installs via `npm --ignore-scripts` with atomic staging & strict `--version` verification, parent/target symlink protection, Windows native binary resolution (skipping `.cmd`/`.ps1` wrappers), complete auth decoupling, one-click managed uninstall, and copy-command fallback.
+- **AGY Mobile Remote Controls (`agy-remote-status` / `agy-remote-switch`)**:
+  - Added `codex_mcp/agy/mobile_panel.py` and `/agy-remote` skill for safe mobile/web AGY quota inspection and two-step confirmed account switching (public MCP tool count updated to **53**).
+
+</details>
+
 ## [2.7.0] - 2026-12-22
 
 ### 架构重构与核心新能力

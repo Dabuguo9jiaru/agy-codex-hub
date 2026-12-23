@@ -204,10 +204,16 @@ export class QuotaDecisionsController {
     void this.fetchDecisions(true);
   }
 
-  public getContextDecisions(targetSessionKey?: string | null): QuotaDecisionRecord[] {
+  public getContextDecisions(
+    targetSessionKey?: string | null,
+    opts?: { excludeCodex?: boolean },
+  ): QuotaDecisionRecord[] {
     const nowSec = Date.now() / 1000;
     const key = targetSessionKey !== undefined ? targetSessionKey : this.getSessionKey();
     return this.decisions.filter((d) => {
+      if (opts?.excludeCodex && d.source === "codex") {
+        return false;
+      }
       if (d.session_key && d.session_key !== key) {
         return false;
       }
@@ -233,9 +239,12 @@ export class QuotaDecisionsController {
     });
   }
 
-  public getContextLines(targetSessionKey?: string | null): string[] {
+  public getContextLines(
+    targetSessionKey?: string | null,
+    opts?: { excludeCodex?: boolean },
+  ): string[] {
     const lines: string[] = [];
-    for (const d of this.getContextDecisions(targetSessionKey).slice(0, 6)) {
+    for (const d of this.getContextDecisions(targetSessionKey, opts).slice(0, 6)) {
       const choicePart = d.choice ? ` choice=${d.choice}` : "";
       const jobPart = d.resumed_job_id ? ` resumed_job=${d.resumed_job_id}` : "";
       const choicesPart =
