@@ -4,6 +4,33 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.0] - 2026-12-24
+
+### 按账号加入 / 排除智能切号队列（仅手动切入）
+- **AGY（Antigravity）账号池队列控制**：
+  - 新增账号级 `autoSwitchEnabled` 字段（默认 `true`，老配置向后兼容，重登录自动保留）及 `switchGroup: "manual_only"` 排序分组；扩展 `agy-app-set-auto-switch` 契约（`autoSwitchAccountId` / `autoSwitchEnabled` / `updatedAccountAutoSwitch`）与手机远程面板 `/api/settings`。
+  - 被排除账号永不自动切入（覆盖常规、推算重置、尾量兜底、`upcoming_weekly_reset`、`offloadAdvice`、后台校准与远程默认推荐），且不占 `#1 / #2` 队列序号；保留手动切换与远程显式指定切入。处于仅手动账号时抑制“更早重置”主动抢占，额度耗尽后仍自动切出到队列内健康账号。
+- **Codex 账号池队列控制**：
+  - 新增独立 `auto_switch_enabled` 字段（默认 `true`，不与彻底禁用的 `enabled` 混用），扩展 `codex-app-accounts-remove`（账号配置更新）接口与 telemetry 变更指纹。
+  - `_switch_candidates` 与非在线备选 `earliest_reset_timestamp` 自动跳过已排除账号；手动切入与按对话绑定（Session Pin）完全可用；当前处于已排除账号时抑制 `proactive_earliest_reset` 主动抢占，5H 低额度/耗尽仍自动切出到队列内健康账号。
+- **Dashboard / Sidebar / Mobile 统一交互**：
+  - AGY、Codex 账号卡片及 AGY 手机远程面板均新增 `✓ 自动切号 / 仅手动`（`✓ Auto Queue / Manual Only`）一键切换标签与中英文提示文案。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Per-Account Smart-Switch Queue Opt-In / Exclusion (Manual-Only Accounts)
+- **AGY Account Pool Queue Control**:
+  - Added per-account `autoSwitchEnabled` (default `true`, backward-compatible, preserved across re-auth) and `switchGroup: "manual_only"`, extending `agy-app-set-auto-switch` (`autoSwitchAccountId` / `autoSwitchEnabled` / `updatedAccountAutoSwitch`) and the mobile panel `/api/settings`.
+  - Excluded accounts are never auto-selected (normal, assumed-reset, tail fallback, `upcoming_weekly_reset`, `offloadAdvice`, background calibration, or default remote recommendation) and do not occupy `#1 / #2` queue slots; manual switch and explicit remote switch remain allowed. While active on an excluded account, proactive earliest-reset preemption is suppressed while quota exhaustion still auto-switches out to queued healthy accounts.
+- **Codex Account Pool Queue Control**:
+  - Added dedicated `auto_switch_enabled` (default `true`, decoupled from `enabled` which blocks manual use and pinning), extending `codex-app-accounts-remove` and the telemetry revision fingerprint.
+  - `_switch_candidates` and standby `earliest_reset_timestamp` skip excluded accounts; manual switch and per-session account pinning remain enabled; proactive earliest-reset preemption is suppressed on excluded active accounts while low-quota/exhaustion auto-rotation still exits to queued accounts.
+- **Unified UI Toggles (Dashboard, Sidebar & Mobile Panel)**:
+  - Added one-click `✓ 自动切号 / 仅手动` (`✓ Auto Queue / Manual Only`) toggle pills with bilingual tooltips and toasts across AGY cards, Codex cards, and the AGY mobile remote panel.
+
+</details>
+
 ## [2.8.0] - 2026-12-23
 
 ### 多智能体引擎、智能体中心与一键 Codex 托管安装
