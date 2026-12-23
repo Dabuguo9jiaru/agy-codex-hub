@@ -715,3 +715,25 @@ class TestNativeInProcessBridge(unittest.TestCase):
         self.assertEqual(removed["removedEmail"], "backup+test@example.test")
         emails = [a["email"] for a in self.overview()["accounts"]]
         self.assertEqual(emails, ["first@example.test"])
+
+    def test_set_auto_switch_toggles_account_queue_membership(self):
+        before = self.overview()
+        backup = next(a for a in before["accounts"] if a["email"] == "backup+test@example.test")
+        self.assertTrue(backup["autoSwitchEnabled"])
+
+        reply = run_server.handle_message(
+            self.client,
+            message("set-auto-switch", autoSwitchAccountId="backup", autoSwitchEnabled=False),
+            agy_bridge=self.bridge,
+        )["structuredContent"]
+        self.assertEqual(
+            reply["updatedAccountAutoSwitch"],
+            {
+                "accountId": "backup",
+                "email": "backup+test@example.test",
+                "autoSwitchEnabled": False,
+            },
+        )
+        after = self.overview()
+        backup_after = next(a for a in after["accounts"] if a["email"] == "backup+test@example.test")
+        self.assertFalse(backup_after["autoSwitchEnabled"])

@@ -201,6 +201,7 @@ def _project_account(
         "switchBlockReason": block_reason,
         "quotaUpdatedAtMs": _finite(record.get("lastQuotaUpdatedAtMs")),
         "mobileReady": bool(record.get("mobileReady")),
+        "autoSwitchEnabled": record.get("autoSwitchEnabled") is not False,
         "remoteSupported": (
             record["remoteSupported"]
             if isinstance(record.get("remoteSupported"), bool)
@@ -906,6 +907,7 @@ class AgyService:
             remote_guard_saved: bool | None = None
             remote_full_saved: bool | None = None
             updated_mobile_ready: dict[str, Any] | None = None
+            updated_auto_switch: dict[str, Any] | None = None
             settings_patch: dict[str, Any] = {}
             if isinstance(args.get("directBackupQueryEnabled"), bool):
                 settings_patch["directBackupQueryEnabled"] = args["directBackupQueryEnabled"]
@@ -937,6 +939,16 @@ class AgyService:
                         "email": mr_res["email"],
                         "mobileReady": bool(mr_res["mobileReady"]),
                     }
+            if isinstance(args.get("autoSwitchAccountId"), str) and isinstance(args.get("autoSwitchEnabled"), bool):
+                as_res = self.manager.set_account_auto_switch_enabled(
+                    args["autoSwitchAccountId"], args["autoSwitchEnabled"],
+                )
+                if as_res.get("ok"):
+                    updated_auto_switch = {
+                        "accountId": as_res["accountId"],
+                        "email": as_res["email"],
+                        "autoSwitchEnabled": bool(as_res["autoSwitchEnabled"]),
+                    }
             if args.get("dismissSwitchNotice") is True:
                 self.manager.dismiss_switch_notice()
             patch: dict[str, Any] = {}
@@ -947,7 +959,7 @@ class AgyService:
             if "lowQuotaThresholdPct" in args:
                 patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
             auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
-            if remote_guard_saved is not None or updated_mobile_ready is not None:
+            if remote_guard_saved is not None or updated_mobile_ready is not None or updated_auto_switch is not None:
                 auto_state = self.auto_switch.state(self._automation_view())
             out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
             if direct_saved is not None:
@@ -962,6 +974,8 @@ class AgyService:
                 out["remotePreferFullRestart"] = remote_full_saved
             if updated_mobile_ready is not None:
                 out["updatedAccountMobileReady"] = updated_mobile_ready
+            if updated_auto_switch is not None:
+                out["updatedAccountAutoSwitch"] = updated_auto_switch
             return out
 
     def remote_status(self, *, mobile_only: bool = False, open_panel: bool = False) -> dict[str, Any]:

@@ -188,6 +188,7 @@ def _account(value: Any) -> dict | None:
         ),
         "quotaUpdatedAtMs": _number(value.get("quotaUpdatedAtMs")),
         "mobileReady": value.get("mobileReady") is True,
+        "autoSwitchEnabled": value.get("autoSwitchEnabled") is not False,
         "remoteSupported": value.get("remoteSupported") is not False,
         "pools": pools,
     }
@@ -446,6 +447,13 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
             if mr_id and mr_email and isinstance(upd_mr.get("mobileReady"), bool):
                 result["updatedAccountMobileReady"] = {
                     "accountId": mr_id, "email": mr_email, "mobileReady": upd_mr["mobileReady"],
+                }
+        upd_as = _object(data.get("updatedAccountAutoSwitch"))
+        if upd_as:
+            as_id, as_email = _account_id(upd_as.get("accountId")), _email(upd_as.get("email"))
+            if as_id and as_email and isinstance(upd_as.get("autoSwitchEnabled"), bool):
+                result["updatedAccountAutoSwitch"] = {
+                    "accountId": as_id, "email": as_email, "autoSwitchEnabled": upd_as["autoSwitchEnabled"],
                 }
         return result
     if method == "remote_status":

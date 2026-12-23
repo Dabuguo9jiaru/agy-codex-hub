@@ -69,6 +69,7 @@
         },
         "quotaUpdatedAtMs": { "type": ["number", "null"] },
         "mobileReady": { "type": "boolean" },
+        "autoSwitchEnabled": { "type": "boolean" },
         "remoteSupported": { "type": "boolean" },
         "pools": {
           "type": "array",
@@ -84,6 +85,7 @@
             "tail_fallback",
             "five_hour_limited",
             "weekly_exhausted",
+            "manual_only",
             "unavailable"
           ]
         },
@@ -589,6 +591,8 @@
           "remotePreferFullRestart": { "type": "boolean" },
           "mobileReadyAccountId": { "type": "string", "minLength": 1, "maxLength": 256 },
           "mobileReady": { "type": "boolean" },
+          "autoSwitchAccountId": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "autoSwitchEnabled": { "type": "boolean" },
           "dismissSwitchNotice": { "type": "boolean" }
         }
       },
@@ -615,6 +619,16 @@
               "accountId": { "type": "string" },
               "email": { "type": "string" },
               "mobileReady": { "type": "boolean" }
+            }
+          },
+          "updatedAccountAutoSwitch": {
+            "type": ["object", "null"],
+            "additionalProperties": false,
+            "required": ["accountId", "email", "autoSwitchEnabled"],
+            "properties": {
+              "accountId": { "type": "string" },
+              "email": { "type": "string" },
+              "autoSwitchEnabled": { "type": "boolean" }
             }
           }
         }

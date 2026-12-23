@@ -163,6 +163,7 @@ def _sanitize_imported_account(email: str, raw: dict[str, Any]) -> dict[str, Any
         "backoffUntilMs": raw.get("backoffUntilMs"),
         "weeklyAnchors": raw.get("weeklyAnchors") if isinstance(raw.get("weeklyAnchors"), dict) else {},
         "mobileReady": bool(raw.get("mobileReady")),
+        "autoSwitchEnabled": raw.get("autoSwitchEnabled") is not False,
         "addedAtMs": raw.get("addedAtMs") or int(time.time() * 1000),
         "lastUsedAtMs": raw.get("lastUsedAtMs"),
     }
@@ -831,6 +832,26 @@ class NativeAccountsManager:
                 "mobileReady": bool(rec["mobileReady"]),
             }
 
+    def set_account_auto_switch_enabled(self, email_or_id: str, auto_switch_enabled: bool) -> dict[str, Any]:
+        with self._lock:
+            store = self._load_store()
+            if store.get("_readFailed") is True:
+                return {"ok": False, "reason": "store_read_failed"}
+            target_email = self._resolve_email_in_store(store, email_or_id)
+            if not target_email or target_email not in store["accounts"]:
+                return {"ok": False, "reason": "account_not_found"}
+            rec = store["accounts"][target_email]
+            if not isinstance(rec, dict):
+                return {"ok": False, "reason": "account_not_found"}
+            rec["autoSwitchEnabled"] = bool(auto_switch_enabled)
+            saved = self._save_store(store)
+            return {
+                "ok": saved,
+                "accountId": rec.get("accountScopeKey") or build_account_scope_key(target_email),
+                "email": target_email,
+                "autoSwitchEnabled": bool(rec["autoSwitchEnabled"]),
+            }
+
     def dismiss_switch_notice(self) -> dict[str, Any]:
         with self._lock:
             store = self._load_store()
@@ -1243,6 +1264,7 @@ class NativeAccountsManager:
                 "quotaSnapshot": rec.get("quotaSnapshot"),
                 "oauthSlot": rec.get("oauthSlot") or "classic",
                 "mobileReady": bool(rec.get("mobileReady")),
+                "autoSwitchEnabled": rec.get("autoSwitchEnabled") is not False,
                 "remoteSupported": is_remote_supported_tier(rec.get("tierId"), rec.get("tierName")),
             })
         accounts.sort(key=lambda item: (0 if item["email"] == active else 1, item["email"]))

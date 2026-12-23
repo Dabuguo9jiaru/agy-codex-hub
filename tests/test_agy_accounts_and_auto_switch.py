@@ -1384,3 +1384,51 @@ class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
         ctrl.evaluate_once()  # 2nd confirmed sample -> commits
         self.assertEqual(len(commits), 1)
         self.assertEqual(commits[0]["targetEmail"], "b@example.test")
+
+    def test_agy_auto_switch_enabled_defaults_persists_and_survives_reauth(self) -> None:
+        optin_dir = self.data_dir / "optin"
+        cred = SystemCredentialStore(platform="linux", home_dir=optin_dir / "home", disable_os_keyring=True)
+        mgr = NativeAccountsManager(
+            data_dir=optin_dir,
+            credential_store=cred,
+            connect_host_fn=lambda: (_ for _ in ()).throw(RuntimeError("offline")),
+            disable_legacy_migration=True,
+        )
+        enroll = mgr.enroll_oauth_account(
+            email="alpha@example.test",
+            name="Alpha",
+            refresh_token="rt-alpha-1",
+        )
+        self.assertTrue(enroll["ok"])
+
+        ov = mgr.get_overview_state()
+        acc = next(a for a in ov["accounts"] if a["email"] == "alpha@example.test")
+        self.assertTrue(acc["autoSwitchEnabled"])
+
+        res = mgr.set_account_auto_switch_enabled(acc["accountScopeKey"], False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["email"], "alpha@example.test")
+        self.assertFalse(res["autoSwitchEnabled"])
+
+        # Reload from disk and re-authenticate; autoSwitchEnabled=False must be preserved.
+        mgr2 = NativeAccountsManager(
+            data_dir=optin_dir,
+            credential_store=cred,
+            connect_host_fn=lambda: (_ for _ in ()).throw(RuntimeError("offline")),
+            disable_legacy_migration=True,
+        )
+        ov2 = mgr2.get_overview_state()
+        self.assertFalse(next(a for a in ov2["accounts"] if a["email"] == "alpha@example.test")["autoSwitchEnabled"])
+
+        reauth = mgr2.enroll_oauth_account(
+            email="alpha@example.test",
+            name="Alpha Renewed",
+            refresh_token="rt-alpha-2",
+        )
+        self.assertTrue(reauth["ok"])
+        self.assertTrue(reauth["existed"])
+        ov3 = mgr2.get_overview_state()
+        self.assertFalse(next(a for a in ov3["accounts"] if a["email"] == "alpha@example.test")["autoSwitchEnabled"])
+
+        missing = mgr2.set_account_auto_switch_enabled("nonexistent@example.test", False)
+        self.assertEqual(missing, {"ok": False, "reason": "account_not_found"})
