@@ -750,6 +750,7 @@ export interface CodexAccountEntry {
   email?: string | null;
   codex_home: string;
   enabled: boolean;
+  auto_switch_enabled?: boolean;
   priority?: number;
   is_active: boolean;
   has_auth: boolean;
@@ -929,6 +930,7 @@ export interface AccountPoolPayload {
   best_account_label?: string | null;
   total_accounts: number;
   enabled_accounts: number;
+  auto_switch_accounts?: number;
   healthy_accounts: number;
   in_flight_turns: number;
   total_in_flight_turns?: number;
@@ -2816,6 +2818,7 @@ export function renderAccountPoolPanel(
     const rankOf = (acc: CodexAccountEntry): number => {
       if (acc.is_active) return 0;
       if (!acc.enabled || !acc.has_auth) return 5;
+      if (acc.auto_switch_enabled === false) return 4.5;
       if (nextCodexId && acc.id === nextCodexId) return 1;
       const wRem = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
       const isTail = typeof wRem === "number" && wRem > 0 && wRem < 5 && !acc.secondary_estimated_reset;
@@ -2877,15 +2880,18 @@ export function renderAccountPoolPanel(
       const isSessionPinned = Boolean(pinnedAccountId && acc.id === pinnedAccountId);
       const inFlightCnt = typeof acc.in_flight_turns === "number" ? acc.in_flight_turns : 0;
       const pinnedSessionCnt = typeof acc.pinned_session_count === "number" ? acc.pinned_session_count : 0;
+      const autoIncluded = acc.auto_switch_enabled !== false;
       const isCodexUnavail = !isActive && (!acc.enabled || !acc.has_auth);
-      const codexOrder = !multi || isActive || isCodexUnavail ? null : ++codexStandbySeq;
-      const isCodexNext = !isActive && Boolean(nextCodexId && acc.id === nextCodexId);
+      const isCodexManualOnly = !isActive && acc.enabled && acc.has_auth && !autoIncluded;
+      const codexOrder = !multi || isActive || isCodexUnavail || isCodexManualOnly ? null : ++codexStandbySeq;
+      const isCodexNext = !isActive && !isCodexManualOnly && Boolean(nextCodexId && acc.id === nextCodexId);
       const wRemVal = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
       const isCodexFallback =
         !isActive &&
+        !isCodexManualOnly &&
         (Boolean(fallbackCodexId && acc.id === fallbackCodexId) ||
           (typeof wRemVal === "number" && wRemVal > 0 && wRemVal < 5 && !acc.secondary_estimated_reset));
-      const codexOrderPillHtml = !multi || isActive
+      const codexOrderPillHtml = !multi || isActive || isCodexManualOnly
         ? ""
         : isCodexUnavail || codexOrder === null
           ? `<span class="agy-pill is-rank" title="${escapeHtml(t("agySwitchOrderUnavailableTip"))}">${escapeHtml(t("agySwitchOrderUnavailable"))}</span>`
@@ -2989,6 +2995,7 @@ export function renderAccountPoolPanel(
               <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
               ${isSessionPinned ? `<span class="agy-pill is-accent">${escapeHtml(t("accSessionPinnedBadge"))}</span>` : ""}
               ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(multi && !isWide ? t("accGlobalActiveBadge") : t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
+              ${acc.enabled ? `<button type="button" class="agy-queue-tag ${autoIncluded ? "is-on" : "is-manual"}" data-acc-auto-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(autoIncluded ? t("autoQueueTipOn") : t("autoQueueTipOff"))}" ${busy ? "disabled" : ""}>${escapeHtml(autoIncluded ? t("autoQueueBtnOn") : t("autoQueueBtnOff"))}</button>` : ""}
               ${inFlightCnt > 0 ? `<span class="agy-pill is-info mono tabular">${escapeHtml(t("accInFlightBadge", { n: inFlightCnt }))}</span>` : ""}
               ${pinnedSessionCnt > 0 ? `<span class="agy-pill mono tabular">${escapeHtml(t("accPinnedSessionsBadge", { n: pinnedSessionCnt }))}</span>` : ""}
               ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}

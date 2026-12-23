@@ -5444,6 +5444,37 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.dataset.accAutoSwitch === "sb") {
+    const accId = button.dataset.accId;
+    if (!accId || accountBusy) return;
+    const curAcc = (accountPoolData?.accounts || []).find((a) => a.id === accId);
+    const nextEnabled = curAcc?.auto_switch_enabled === false;
+    accountBusy = true;
+    renderDrawer();
+    try {
+      const res = await app.callServerTool({
+        name: MCP_TOOLS.CODEX_APP_ACCOUNTS_REMOVE,
+        arguments: { account_id: accId, auto_switch_enabled: nextEnabled },
+      });
+      const err = extractToolError(res);
+      if (err) showToast(err, true);
+      else {
+        const data = extractStructuredPayload<{ pool?: AccountPoolPayload }>(res);
+        if (data?.pool) {
+          accountPoolReqSeq += 1;
+          accountPoolData = data.pool;
+        }
+        showToast(nextEnabled ? t("autoQueueToastOn") : t("autoQueueToastOff"));
+      }
+    } catch (err) {
+      showToast(extractToolError(null, err) || t("sbSaveFailed"), true);
+    } finally {
+      accountBusy = false;
+      renderHeaderPills();
+      renderDrawer();
+    }
+    return;
+  }
   if (button.dataset.accRemove === "sb") {
     const accId = button.dataset.accId;
     if (!accId) return;
