@@ -30,16 +30,16 @@ jobs:
           python-version: "3.11"
       - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
           cache: "npm"
           cache-dependency-path: ui/package-lock.json
-      - name: Run unit tests
-        run: python -m unittest discover -s tests -p "test_*.py"
       - name: Build and verify UI bundles
         run: |
           npm --prefix ui ci
           npm --prefix ui run build
           git diff --exit-code ui/dist
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -p "test_*.py"
       - name: Extract changelog notes
         run: |
           python - <<'PY'

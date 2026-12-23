@@ -4,6 +4,29 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.1] - 2026-12-24
+
+### CI / Release 自动化流水线与跨平台测试修复
+- **GitHub Actions CI & Release 流水线修复**：
+  - 调整 `.github/workflows/release.yml` 与 `.github/workflows/ci.yml` 执行顺序，在运行 Python 单元测试前先执行 `npm --prefix ui ci`（并统一升级至 Node 22），彻底解决依赖 `esbuild` 的 UI 测试报错与自动发布流水线中断问题。
+- **跨平台（Linux / macOS / Windows）零依赖测试加固**：
+  - 修复 `codex_mcp/pi_runtime.py` 中 `_is_wsl_bash()` 在非 Windows 环境下未统一大小写与路径分隔符的边界问题。
+  - 将 `tests/test_progress.py` 迁移为纯标准库 `unittest.TestCase`（移除 `pytest` 外部依赖），兼容 `python -m unittest discover` 与 `pytest` 双入口。
+  - 为 `tests/test_codex_mcp.py`、`tests/test_jobs_and_handoff.py`、`tests/test_quota_decisions.py`、`tests/test_agy_sessions_and_threads.py` 补齐隔离 `CODEX_HOME` 夹具，消除洁净 CI 环境下因缺少宿主 `~/.codex/auth.json` 导致的假失败；为 `tests/test_agy_seamless_reload.py` 补充平台模拟。
+
+<details>
+<summary>English Release Notes</summary>
+
+### CI / Release Workflow & Cross-Platform Test Hardening
+- **GitHub Actions CI & Release Pipeline Fixes**:
+  - Updated `.github/workflows/release.yml` and `.github/workflows/ci.yml` to install `ui/node_modules` (`npm --prefix ui ci` on Node 22) prior to running Python unit tests, fixing `esbuild` module resolution failures and restoring automated tag-triggered GitHub Releases.
+- **Cross-Platform Stdlib Test Reliability**:
+  - Fixed `_is_wsl_bash()` in `codex_mcp/pi_runtime.py` to normalize path separators and case consistently across Linux, macOS, and Windows.
+  - Migrated `tests/test_progress.py` from `pytest` to pure stdlib `unittest.TestCase` so `python -m unittest discover` runs with zero external test dependencies.
+  - Isolated `CODEX_HOME` with a fixture `auth.json` across `test_codex_mcp.py`, `test_jobs_and_handoff.py`, `test_quota_decisions.py`, and `test_agy_sessions_and_threads.py`, and mocked `sys.platform` for the Windows seamless-reload test in `test_agy_seamless_reload.py`.
+
+</details>
+
 ## [2.9.0] - 2026-12-24
 
 ### 按账号加入 / 排除智能切号队列（仅手动切入）

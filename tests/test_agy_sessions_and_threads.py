@@ -150,6 +150,10 @@ class TestAntigravitySessionMetadata(AntigravityFixture):
 class TestThreadLifecycle(AntigravityFixture):
     def setUp(self):
         super().setUp()
+        codex_home = self.root / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
+        self.enterContext(mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_home)}))
         self.client = CodexAppServerClient()
         self.addCleanup(self.client.shutdown)
         self.client.set_prefs({"codex_enabled": True})

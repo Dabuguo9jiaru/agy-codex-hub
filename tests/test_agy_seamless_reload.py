@@ -237,7 +237,8 @@ class SwitchTests(unittest.TestCase):
 
     def test_missing_ready_compensates_once(self):
         self.service._reload_service = launcher.reload_desktop_service
-        _, release = self.stage()
+        with patch("codex_mcp.agy.service.sys.platform", "win32"):
+            _, release = self.stage()
         with (patch.object(subprocess, "Popen") as spawn,
               patch.object(launcher.time, "monotonic", side_effect=[0, 2])):
             spawn.return_value.poll.return_value = None

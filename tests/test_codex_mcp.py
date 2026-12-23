@@ -418,7 +418,11 @@ class TestTelemetryStore(unittest.TestCase):
 class TestAppServerClient(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        codex_home = Path(self.tmp) / "codex-home"
+        codex_home.mkdir()
+        (codex_home / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
         self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_HOME": str(codex_home),
             "CODEX_TELEMETRY_FILE": str(Path(self.tmp) / "telemetry.jsonl"),
             "CODEX_QUOTA_DECISIONS_DB": str(Path(self.tmp) / "decisions.db"),
         }))

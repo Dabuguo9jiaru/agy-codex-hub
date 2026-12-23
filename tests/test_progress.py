@@ -1,12 +1,12 @@
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
 import time
+import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
-
-import pytest
 
 from codex_mcp.client import CodexAppServerClient
 from codex_mcp.progress import TurnProgressTracker
@@ -14,7 +14,7 @@ from codex_mcp.telemetry import TelemetryStore
 import run_server
 
 
-@pytest.mark.parametrize("command,action", [
+_COMMAND_CLASSIFICATION_CASES = [
     (r'''"C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -NonInteractive -Command "python -m pytest -q"''', "run_tests"),
     ("powershell.EXE -c 'Get-Content -Path foo.py'", "read_file"),
     ("cmd.exe /d /C \"npm test\"", "run_tests"),
@@ -29,8 +29,10 @@ import run_server
     ("Get-ChildItem .", "list_files"), ("dir", "list_files"), ("ls", "list_files"),
     ("find .", "list_files"), ("cat a", "read_file"), ("sed -n 1p a", "read_file"),
     ("head a", "read_file"), ("tail a", "read_file"),
-])
-def test_command_classification(command, action):
+]
+
+
+def _check_command_classification(command, action):
     tracker = TurnProgressTracker()
     tracker.on_item_completed({"type": "commandExecution", "command": command,
                                "commandActions": [{"type": "unknown", "command": command}]})
@@ -268,13 +270,12 @@ def test_telemetry_isolation_and_failure_history():
         assert store.get_snapshot()["history"][0] == record
 
 
-@pytest.fixture
-def client(monkeypatch):
-    with tempfile.TemporaryDirectory() as tmp:
-        monkeypatch.setenv("CODEX_TELEMETRY_FILE", str(Path(tmp) / "calls.jsonl"))
-        instance = CodexAppServerClient(sys.executable)
-        yield instance
-        instance.shutdown()
+def _make_client():
+    tmp = tempfile.TemporaryDirectory()
+    env_patch = patch.dict(os.environ, {"CODEX_TELEMETRY_FILE": str(Path(tmp.name) / "calls.jsonl")})
+    env_patch.start()
+    instance = CodexAppServerClient(sys.executable)
+    return instance, tmp, env_patch
 
 
 def run_events(client, events, snapshots, *, reused=False):
@@ -299,7 +300,7 @@ _ANSWER = ("item/completed", {"item": {
 }})
 
 
-def test_turn_malformed_events_and_tracker_faults(client):
+def _run_turn_malformed_events_and_tracker_faults(client):
     snaps = []
     events = [
         ([], {}), ("item/started", []), ("item/completed", {"item": "bad"}),
@@ -320,7 +321,7 @@ def test_turn_malformed_events_and_tracker_faults(client):
         assert run_events(client, [_ANSWER, _DONE], [])["text"] == "Final\n\nanswer"
 
 
-def test_turn_flushes_streams_without_assembling_deltas_as_answers(client):
+def _run_turn_flushes_streams_without_assembling_deltas_as_answers(client):
     snaps = []
     events = [
         ("item/started", {"item": {"type": "reasoning", "id": "r"}}),
@@ -341,7 +342,7 @@ def test_turn_flushes_streams_without_assembling_deltas_as_answers(client):
     assert snaps[-1]["steps"][2]["target"] == "Final"
 
 
-def test_turn_baseline_reuse_and_final_flush_on_error(client):
+def _run_turn_baseline_reuse_and_final_flush_on_error(client):
     def usage(n):
         return ("thread/tokenUsage/updated", {"tokenUsage": {"total": {"totalTokens": n}}})
 
@@ -352,13 +353,17 @@ def test_turn_baseline_reuse_and_final_flush_on_error(client):
     assert first["token_usage"]["total_tokens"] == 100
     assert second["token_usage"]["total_tokens"] == 20
     snaps = []
-    with pytest.raises(RuntimeError, match="interrupted"):
+    try:
         run_events(client, [
             ("thread/compacted", {}), usage(7),
             ("item/started", {"item": {"type": "agentMessage", "id": "m"}}),
             ("item/agentMessage/delta", {"itemId": "m", "delta": "unfinished"}),
             ("turn/completed", {"turn": {"status": "interrupted"}}),
         ], snaps, reused=True)
+    except RuntimeError as exc:
+        assert "interrupted" in str(exc)
+    else:
+        raise AssertionError("Expected RuntimeError matching 'interrupted'")
     assert snaps[-1]["steps"][-1]["target"] == "unfinished"
     assert snaps[-1]["token_usage_scope"] == "thread"
 
@@ -383,7 +388,7 @@ def test_server_trims_oldest_steps_and_keeps_compact_text():
     assert reduced["steps"][-1] == 99
 
 
-def test_review_round1_blocker_regressions(client):
+def _run_review_round1_blocker_regressions(client):
     # Blocker 1: Broader secret formats redacted
     t = TurnProgressTracker()
     cmd = (
@@ -457,13 +462,81 @@ def test_review_round1_blocker_regressions(client):
     assert res["text"] == "OK" and calls["n"] >= 2
 
     # Blocker 10 & 11: Session-scope profile activation requires session_key, strict bool, and ambiguous delete rejected
-    with pytest.raises(ValueError, match="session_key is required"):
-        client.manage_profiles(action="activate", profile_id="software_engineering", scope="session", session_key=None)
-    with pytest.raises(ValueError, match="boolean"):
-        run_server._call_tool(client, "agy-codex-profiles", {"action": "activate", "profile_id": "software_engineering", "enable_codex": "false"})
+    for fn, pattern in (
+        (lambda: client.manage_profiles(action="activate", profile_id="software_engineering", scope="session", session_key=None), "session_key is required"),
+        (lambda: run_server._call_tool(client, "agy-codex-profiles", {"action": "activate", "profile_id": "software_engineering", "enable_codex": "false"}), "boolean"),
+    ):
+        try:
+            fn()
+        except ValueError as exc:
+            assert pattern in str(exc), f"Expected {pattern!r} in {exc!r}"
+        else:
+            raise AssertionError(f"Expected ValueError matching {pattern!r}")
     with patch.object(client.profile_store, "list_profiles", return_value=[
         {"id": "acme_a", "name": "Acme A", "name_zh": "Acme A"},
         {"id": "acme_b", "name": "Acme B", "name_zh": "Acme B"},
     ]):
-        with pytest.raises(ValueError, match="Ambiguous profile query"):
+        try:
             client.manage_profiles(action="delete", query="Acme")
+        except ValueError as exc:
+            assert "Ambiguous profile query" in str(exc)
+        else:
+            raise AssertionError("Expected ValueError matching 'Ambiguous profile query'")
+
+
+class TestProgress(unittest.TestCase):
+    def _with_client(self, fn):
+        client, tmp, env_patch = _make_client()
+        try:
+            fn(client)
+        finally:
+            client.shutdown()
+            env_patch.stop()
+            tmp.cleanup()
+
+    def test_command_classification(self):
+        for command, action in _COMMAND_CLASSIFICATION_CASES:
+            with self.subTest(command=command):
+                _check_command_classification(command, action)
+
+    def test_windows_paths_actions_and_status(self):
+        test_windows_paths_actions_and_status()
+
+    def test_file_changes_and_stage_order(self):
+        test_file_changes_and_stage_order()
+
+    def test_tools_and_other_items(self):
+        test_tools_and_other_items()
+
+    def test_reasoning_and_message_streams_do_not_displace_tools(self):
+        test_reasoning_and_message_streams_do_not_displace_tools()
+
+    def test_late_and_duplicate_completions(self):
+        test_late_and_duplicate_completions()
+
+    def test_plan_replacement_truncation_and_free_text(self):
+        test_plan_replacement_truncation_and_free_text()
+
+    def test_token_scopes_and_deduplication(self):
+        test_token_scopes_and_deduplication()
+
+    def test_redaction_and_bounds(self):
+        test_redaction_and_bounds()
+
+    def test_telemetry_isolation_and_failure_history(self):
+        test_telemetry_isolation_and_failure_history()
+
+    def test_turn_malformed_events_and_tracker_faults(self):
+        self._with_client(_run_turn_malformed_events_and_tracker_faults)
+
+    def test_turn_flushes_streams_without_assembling_deltas_as_answers(self):
+        self._with_client(_run_turn_flushes_streams_without_assembling_deltas_as_answers)
+
+    def test_turn_baseline_reuse_and_final_flush_on_error(self):
+        self._with_client(_run_turn_baseline_reuse_and_final_flush_on_error)
+
+    def test_server_trims_oldest_steps_and_keeps_compact_text(self):
+        test_server_trims_oldest_steps_and_keeps_compact_text()
+
+    def test_review_round1_blocker_regressions(self):
+        self._with_client(_run_review_round1_blocker_regressions)

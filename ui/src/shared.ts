@@ -8,7 +8,7 @@ import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
 
-export const APP_VERSION = "2.9.0";
+export const APP_VERSION = "2.9.1";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",

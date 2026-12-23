@@ -1,7 +1,7 @@
 {
   "name": "agy-codex-hub",
   "displayName": "AGY-Codex Hub",
-  "version": "2.9.0",
+  "version": "2.9.1",
   "description": "Dual-model orchestration hub and live status monitor bridging Antigravity with local OpenAI Codex and Pi Agent, featuring multi-account quota switching, 3-stage domain profiles, and 0-token live telemetry.",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/Dabuguo9jiaru/agy-codex-hub",

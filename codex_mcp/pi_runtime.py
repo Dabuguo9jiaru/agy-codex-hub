@@ -244,11 +244,11 @@ def find_npm_exe() -> str | None:
 
 
 def _is_wsl_bash(path_str: str) -> bool:
-    norm = os.path.normcase(os.path.abspath(path_str))
+    norm = path_str.replace("\\", "/").lower()
     return (
-        norm.endswith(os.path.normcase(r"\system32\bash.exe"))
-        or norm.endswith(os.path.normcase(r"\syswow64\bash.exe"))
-        or os.path.normcase(r"\windowsapps\\") in norm
+        norm.endswith("/system32/bash.exe")
+        or norm.endswith("/syswow64/bash.exe")
+        or "/windowsapps/" in norm
     )
 
 

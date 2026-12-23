@@ -128,7 +128,11 @@ class TestJobManager(unittest.TestCase):
 class TestClientHandoff(unittest.TestCase):
     def setUp(self):
         self.cwd = self.enterContext(tempfile.TemporaryDirectory())
+        codex_home = Path(self.cwd) / ".codex-test-home"
+        codex_home.mkdir()
+        (codex_home / "auth.json").write_text('{"tokens":{"access_token":"dummy"}}', encoding="utf-8")
         self.enterContext(mock.patch.dict(os.environ, {
+            "CODEX_HOME": str(codex_home),
             "CODEX_TELEMETRY_FILE": str(Path(self.cwd) / "telemetry.jsonl"),
             "CODEX_QUOTA_DECISIONS_DB": str(Path(self.cwd) / "decisions.db"),
         }))
