@@ -81,7 +81,7 @@ class TestDoctorConfig(unittest.TestCase):
         self.assertTrue(any("old-allow" in w and "omits core" in w and "agy-codex-open-status" in w for w in warnings))
 
     def test_hub_server_names_are_recognized_without_script_args(self) -> None:
-        for name in ("agy-codex-hub", "Agy-Codex-Hub", "agy_codex_hub"):
+        for name in ("agy-codex-hub", "Agy-Codex-Hub", "agy_codex_hub", "agy-codex-hub_hub", "agy_codex_hub_hub"):
             with self.subTest(name=name):
                 self.write_json(self.config, {"mcpServers": {
                     name: {"disabled": True},
@@ -110,6 +110,39 @@ class TestDoctorConfig(unittest.TestCase):
         script.parent.mkdir()
         script.touch()
         self.assertEqual(collect_config_warnings(), [])
+
+    def test_hook_matcher_warns_once_for_enabled_injectors_without_hub_coverage(self) -> None:
+        (self.root / "inject_session_key.py").touch()
+        hook = {"command": f"python inject_session_key.py --token {SECRET}"}
+        self.write_json(self.hooks, {
+            "legacy": {"PreToolUse": [
+                {"matcher": "call_mcp_tool|mcp_agy-codex-hub_codex-.*", "hooks": [hook]},
+                {"hooks": [{"command": "python unrelated.py"}]},
+                {"enabled": False, "hooks": [hook]},
+                {"hooks": [{**hook, "enabled": False}]},
+            ]},
+            "invalid": {"PreToolUse": [{"matcher": "[", "hooks": [hook]}]},
+            "disabled": {"enabled": False, "PreToolUse": [{"hooks": [hook]}]},
+        })
+        warning, = collect_config_warnings()
+        self.assertIn("PreToolUse", warning)
+        self.assertIn("matcher", warning)
+        self.assertIn("agy-codex-hub_hub", warning)
+        self.assertNotIn(SECRET, warning)
+
+    def test_any_covering_or_unrestricted_injector_suppresses_matcher_warning(self) -> None:
+        (self.root / "inject_session_key.py").touch()
+        hooks = [{"command": "python inject_session_key.py"}]
+        for matcher in (None, "", "*", r"mcp_(?:agy-codex-hub|agy-codex-hub_hub)_codex-.*", r"mcp_.*_codex-ask"):
+            entry = {"hooks": hooks}
+            if matcher is not None:
+                entry["matcher"] = matcher
+            with self.subTest(matcher=matcher):
+                self.write_json(self.hooks, {
+                    "legacy": {"PreToolUse": [{"matcher": "call_mcp_tool", "hooks": hooks}]},
+                    "other": {"PreToolUse": [entry]},
+                })
+                self.assertEqual(collect_config_warnings(), [])
 
     def test_flat_pre_invocation_checks_script_even_without_pre_tool_use(self) -> None:
         script = self.root / "hook scripts" / "track_conversation.py"

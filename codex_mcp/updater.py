@@ -2,12 +2,47 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
+import urllib.error
+import urllib.request
 
 from .__version__ import __version__
 from .proc import NON_INTERACTIVE_GIT_ENV, run_noninteractive
+
+DEFAULT_REPO_URL = "https://github.com/Dabuguo9jiaru/agy-codex-hub"
+DEFAULT_RELEASES_URL = f"{DEFAULT_REPO_URL}/releases"
+GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Dabuguo9jiaru/agy-codex-hub/releases/latest"
+GITHUB_LATEST_RELEASE_WEB = f"{DEFAULT_RELEASES_URL}/latest"
+
+
+def _find_fallback_git_executable() -> str | None:
+    """Locate git in standard install paths when GUI app PATH omits it."""
+    candidates: list[Path] = []
+    if os.name == "nt":
+        for env_key, rel in (
+            ("ProgramFiles", Path("Git") / "cmd" / "git.exe"),
+            ("ProgramFiles", Path("Git") / "bin" / "git.exe"),
+            ("ProgramFiles(x86)", Path("Git") / "cmd" / "git.exe"),
+            ("LOCALAPPDATA", Path("Programs") / "Git" / "cmd" / "git.exe"),
+        ):
+            base = os.environ.get(env_key)
+            if base:
+                candidates.append(Path(base) / rel)
+    else:
+        candidates.extend([
+            Path("/opt/homebrew/bin/git"),
+            Path("/usr/local/bin/git"),
+            Path("/usr/bin/git"),
+        ])
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
 
 
 def _run_git(
@@ -16,16 +51,33 @@ def _run_git(
     *,
     timeout_sec: int = 20,
 ) -> tuple[int, str, str]:
+    effective_timeout = max(3, int(timeout_sec))
     try:
         proc = run_noninteractive(
             ["git", "-c", "core.askPass=", *args],
             cwd=str(repo_root),
-            timeout=max(3, int(timeout_sec)),
+            timeout=effective_timeout,
             extra_env=NON_INTERACTIVE_GIT_ENV,
         )
         return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
     except FileNotFoundError:
-        return 127, "", "git executable not found in PATH"
+        fallback = _find_fallback_git_executable()
+        if not fallback:
+            return 127, "", "git executable not found in PATH"
+        try:
+            proc = run_noninteractive(
+                [fallback, "-c", "core.askPass=", *args],
+                cwd=str(repo_root),
+                timeout=effective_timeout,
+                extra_env=NON_INTERACTIVE_GIT_ENV,
+            )
+            return proc.returncode, proc.stdout.strip(), proc.stderr.strip()
+        except FileNotFoundError:
+            return 127, "", "git executable not found in PATH"
+        except subprocess.TimeoutExpired:
+            return 124, "", f"git {' '.join(args)} timed out after {timeout_sec}s"
+        except Exception as exc:
+            return 1, "", str(exc)
     except subprocess.TimeoutExpired:
         return 124, "", f"git {' '.join(args)} timed out after {timeout_sec}s"
     except Exception as exc:
@@ -46,14 +98,130 @@ def _resolve_upstream(repo_root: Path) -> tuple[str, str, str]:
     return remote, target_branch, f"{remote}/{target_branch}"
 
 
+def _parse_semver(version: str) -> tuple[int, ...] | None:
+    cleaned = version.strip().lstrip("vV")
+    if not cleaned:
+        return None
+    parts = re.split(r"[.+-]", cleaned, maxsplit=3)
+    nums: list[int] = []
+    for part in parts[:3]:
+        if not part.isdigit():
+            return None
+        nums.append(int(part))
+    if not nums:
+        return None
+    while len(nums) < 3:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _is_newer_version(latest_ver: str, current_ver: str) -> bool:
+    cur_tuple = _parse_semver(current_ver)
+    latest_tuple = _parse_semver(latest_ver)
+    if cur_tuple is not None and latest_tuple is not None:
+        return latest_tuple > cur_tuple
+    return latest_ver != current_ver
+
+
+def _check_github_release_redirect(*, timeout_sec: int = 10) -> dict[str, Any]:
+    """Fallback without REST API rate limits by resolving /releases/latest redirect."""
+    req = urllib.request.Request(
+        GITHUB_LATEST_RELEASE_WEB,
+        headers={"User-Agent": f"AGYCodexHub/{__version__} (+{DEFAULT_REPO_URL})"},
+        method="HEAD",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=max(3, min(int(timeout_sec), 20))) as resp:
+            final_url = str(resp.geturl() or "").strip()
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    match = re.search(r"/releases/tag/([^/?#]+)", final_url)
+    if not match:
+        return {"ok": False, "error": "Could not resolve latest release tag from GitHub"}
+    latest_ver = match.group(1).strip().lstrip("vV")
+    if not latest_ver:
+        return {"ok": False, "error": "Latest release tag is empty"}
+    return {
+        "ok": True,
+        "latest_version": latest_ver,
+        "release_url": final_url,
+        "published_at": "",
+        "has_update": _is_newer_version(latest_ver, __version__),
+    }
+
+
+def _check_github_release(*, timeout_sec: int = 10) -> dict[str, Any]:
+    req = urllib.request.Request(
+        GITHUB_LATEST_RELEASE_API,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"AGYCodexHub/{__version__} (+{DEFAULT_REPO_URL})",
+        },
+        method="GET",
+    )
+    api_err = ""
+    try:
+        with urllib.request.urlopen(req, timeout=max(3, min(int(timeout_sec), 20))) as resp:
+            payload = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        api_err = f"GitHub API HTTP {exc.code}"
+        fallback = _check_github_release_redirect(timeout_sec=timeout_sec)
+        if fallback.get("ok"):
+            return fallback
+        return {"ok": False, "error": api_err}
+    except Exception as exc:
+        api_err = str(exc)
+        fallback = _check_github_release_redirect(timeout_sec=timeout_sec)
+        if fallback.get("ok"):
+            return fallback
+        return {"ok": False, "error": api_err}
+
+    tag = str(payload.get("tag_name") or "").strip()
+    latest_ver = tag.lstrip("vV")
+    html_url = str(payload.get("html_url") or DEFAULT_RELEASES_URL).strip() or DEFAULT_RELEASES_URL
+    published_at = str(payload.get("published_at") or "").strip()
+    if not latest_ver:
+        return {"ok": False, "error": "Latest release tag is empty"}
+
+    return {
+        "ok": True,
+        "latest_version": latest_ver,
+        "release_url": html_url,
+        "published_at": published_at[:10] if published_at else "",
+        "has_update": _is_newer_version(latest_ver, __version__),
+    }
+
+
 def _read_repo_status(repo_root: Path) -> dict[str, Any]:
     rc_top, top, err_top = _run_git(repo_root, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top:
+        err_lower = (err_top or "").lower()
+        if rc_top == 127:
+            reason = "git_not_found"
+        elif "dubious ownership" in err_lower or "safe.directory" in err_lower:
+            reason = "git_error"
+        elif "not a git repository" in err_lower or not (repo_root / ".git").exists():
+            reason = "not_git_repo"
+        else:
+            reason = "git_error"
         return {
             "supported": False,
-            "reason": "not_git_repo",
+            "reason": reason,
             "error": err_top or "Not a git repository",
         }
+
+    # Prevent git rev-parse from walking up into an unrelated parent git repo
+    # when the plugin was extracted from a ZIP inside another repository.
+    try:
+        if Path(top).resolve() != repo_root.resolve():
+            return {
+                "supported": False,
+                "reason": "not_git_repo",
+                "error": "Plugin directory is not a standalone git repository (found unrelated parent repository).",
+            }
+    except OSError:
+        pass
 
     rc_b, branch, _ = _run_git(repo_root, ["rev-parse", "--abbrev-ref", "HEAD"])
     rc_h, head_short, _ = _run_git(repo_root, ["rev-parse", "--short", "HEAD"])
@@ -97,6 +265,26 @@ def check_for_updates(
     }
     base.update(info)
     if not info.get("supported"):
+        base["repo_url"] = DEFAULT_REPO_URL
+        base["release_url"] = DEFAULT_RELEASES_URL
+        base["can_fast_forward"] = False
+        if info.get("reason") in ("not_git_repo", "git_not_found"):
+            base["update_mode"] = "release"
+            if fetch:
+                rel = _check_github_release(timeout_sec=min(timeout_sec, 10))
+                if rel.get("ok"):
+                    base.update(
+                        {
+                            "ok": True,
+                            "latest_version": rel["latest_version"],
+                            "release_url": rel["release_url"],
+                            "published_at": rel.get("published_at", ""),
+                            "has_update": bool(rel["has_update"]),
+                            "error": "",
+                        }
+                    )
+                else:
+                    base["error"] = str(rel.get("error") or base.get("error") or "")
         return base
 
     remote = info["remote"]
@@ -173,6 +361,13 @@ def check_for_updates(
 def apply_update(repo_root: Path, *, timeout_sec: int = 30) -> dict[str, Any]:
     """Safely fast-forward the repository when the worktree is completely clean."""
     check = check_for_updates(repo_root, fetch=True, timeout_sec=timeout_sec)
+    if not check.get("supported"):
+        return {
+            **check,
+            "ok": False,
+            "updated": False,
+            "error": check.get("error") or "One-click update requires a git clone installation.",
+        }
     if not check.get("ok"):
         return {
             **check,

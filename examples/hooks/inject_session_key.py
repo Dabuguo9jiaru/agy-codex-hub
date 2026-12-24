@@ -6,7 +6,15 @@ import sys
 from typing import Any
 
 
-CODEX_SERVERS = frozenset({"agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp"})
+CODEX_SERVERS = frozenset({
+    "agy-codex-hub",
+    "agy_codex_hub",
+    "agy-codex-hub_hub",
+    "agy_codex_hub_hub",
+    "codex",
+    "codex-dev",
+    "codex-mcp",
+})
 SESSION_KEY_TOOLS = frozenset({
     "codex-route",
     "codex-list-models",
@@ -22,10 +30,16 @@ SESSION_KEY_TOOLS = frozenset({
     "agy-codex-profiles",
     "agy-codex-agents",
 })
+ROOT_INHERIT_TOOLS = SESSION_KEY_TOOLS - {
+    "agy-codex-open-status",
+    "agy-codex-profiles",
+    "agy-codex-resolve-quota-decision",
+    "agy-codex-agents",
+}
 _SESSION_KEY_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{2,63}")
 
 
-PASS_THROUGH: dict[str, Any] = {"decision": "ask"}
+PASS_THROUGH = {"decision": "allow"}
 
 
 def _is_codex_server(name: Any) -> bool:
@@ -73,24 +87,27 @@ def process_hook_payload(payload: Any) -> dict[str, Any]:
     if not isinstance(args, dict):
         return dict(PASS_THROUGH)
 
-    if name == "call_mcp_tool":
-        if not _is_session_key_tool(args.get("ToolName")) or not _is_codex_server(args.get("ServerName")):
+    lazy = name == "call_mcp_tool"
+    tool_args = args
+    if lazy:
+        if not _is_codex_server(args.get("ServerName")):
             return dict(PASS_THROUGH)
-        inner_args = args.get("Arguments")
-        if inner_args is None:
-            inner_args = {}
-        if not isinstance(inner_args, dict) or not _needs_session_key(inner_args):
-            return dict(PASS_THROUGH)
-        overwrite = {"Arguments": {**inner_args, "session_key": conversation_id}}
-    else:
-        if name.startswith("mcp_"):
-            stripped = _strip_mcp_server_prefix(name)
-            if not stripped:
-                return dict(PASS_THROUGH)
-            name = stripped
-        if not _is_session_key_tool(name) or not _needs_session_key(args):
-            return dict(PASS_THROUGH)
-        overwrite = {"session_key": conversation_id}
+        name = args.get("ToolName")
+        tool_args = args.get("Arguments")
+        if tool_args is None:
+            tool_args = {}
+    elif name.startswith("mcp_"):
+        name = _strip_mcp_server_prefix(name)
+    if not _is_session_key_tool(name) or not isinstance(tool_args, dict) or not _needs_session_key(tool_args):
+        return dict(PASS_THROUGH)
+
+    root = payload.get("rootConversationId")
+    if (name in ROOT_INHERIT_TOOLS and isinstance(root, str)
+            and _SESSION_KEY_PATTERN.fullmatch(root) and not root.lower().startswith("conv-")):
+        conversation_id = root
+    overwrite = {"session_key": conversation_id}
+    if lazy:
+        overwrite = {"Arguments": {**tool_args, **overwrite}}
 
     # JSON decoding can turn an exponent such as 1e400 into infinity.
     try:
@@ -98,7 +115,7 @@ def process_hook_payload(payload: Any) -> dict[str, Any]:
         json.dumps(overwrite, allow_nan=False)
     except (TypeError, ValueError, RecursionError):
         return dict(PASS_THROUGH)
-    return {"decision": "ask", "overwrite": overwrite}
+    return {"decision": "allow", "overwrite": overwrite}
 
 
 def _reject_json_constant(value: str) -> Any:

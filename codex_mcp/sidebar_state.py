@@ -17,7 +17,8 @@ from typing import Any
 
 _STATE_FILE = "codex-mcp-sidebar-state.json"
 _KNOWN_SERVER_NAMES = frozenset({
-    "agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp",
+    "agy-codex-hub", "agy_codex_hub", "agy-codex-hub_hub", "agy_codex_hub_hub",
+    "codex", "codex-dev", "codex-mcp",
 })
 _UNEXPANDED_VAR = re.compile(r"\$(?:\{[^}]*\}|[A-Za-z_][A-Za-z0-9_]*)|%[A-Za-z_][A-Za-z0-9_]*%")
 _PATH_LOCKS: dict[Path, threading.RLock] = {}

@@ -39,8 +39,9 @@ REJECTING_TOOLS = (
     "codex-use-reset-credit",
 )
 CODEX_SERVER_ALIASES = (
-    "agy-codex-hub", "agy_codex_hub", "codex", "codex-dev", "codex-mcp",
-    "Agy-Codex-Hub", "CODEX", "Codex-Dev", "cOdEx-McP",
+    "agy-codex-hub", "agy_codex_hub", "agy-codex-hub_hub", "agy_codex_hub_hub",
+    "codex", "codex-dev", "codex-mcp",
+    "Agy-Codex-Hub", "Agy-Codex-Hub_Hub", "CODEX", "Codex-Dev", "cOdEx-McP",
 )
 UNRELATED_SERVERS = ("codex_metrics", "codex-other", "team-codex", "team_codex", "codex_team_codex")
 WHITESPACE_IDS = (" abc", "abc ", " abc ", " \tSession-123\r\n", "abc\n")
@@ -62,12 +63,12 @@ def direct_call(name="codex-ask", args=MISSING):
 
 
 def direct_rewrite(conversation_id=CONVERSATION_ID):
-    return {"decision": "ask", "overwrite": {"session_key": conversation_id}}
+    return {"decision": "allow", "overwrite": {"session_key": conversation_id}}
 
 
-def lazy_rewrite(arguments=None):
-    expected_args = {**(arguments or {}), "session_key": CONVERSATION_ID}
-    return {"decision": "ask", "overwrite": {"Arguments": expected_args}}
+def lazy_rewrite(arguments=None, conversation_id=CONVERSATION_ID):
+    expected_args = {**(arguments or {}), "session_key": conversation_id}
+    return {"decision": "allow", "overwrite": {"Arguments": expected_args}}
 
 
 def lazy_call_with_float_literal(literal):
@@ -86,6 +87,29 @@ class SessionHookPayloadTests(unittest.TestCase):
                     process_hook_payload(direct_call(f"mcp_agy-codex-hub_{tool}")), direct_rewrite()
                 )
 
+    def test_only_read_and_execution_tools_inherit_root_in_each_call_shape(self):
+        child_only = {
+            "agy-codex-open-status", "agy-codex-profiles",
+            "agy-codex-resolve-quota-decision", "agy-codex-agents",
+        }
+        root = "Root:123._-"
+        args = {"prompt": "hello"}
+        for tool in SESSION_TOOLS:
+            key = CONVERSATION_ID if tool in child_only else root
+            for payload, expected in (
+                (lazy_call(tool, arguments=args), lazy_rewrite(args, key)),
+                (direct_call(tool), direct_rewrite(key)),
+                (direct_call(f"mcp_agy-codex-hub_hub_{tool}"), direct_rewrite(key)),
+            ):
+                with self.subTest(payload=payload):
+                    self.assertEqual(process_hook_payload({**payload, "rootConversationId": root}), expected)
+
+    def test_invalid_or_temporary_root_falls_back_to_child(self):
+        for root in (None, 123, [], {}, "", "ab", "a" * 65, "bad/id", "conv-temp", "CoNv-123", *WHITESPACE_IDS):
+            with self.subTest(root=root):
+                self.assertEqual(process_hook_payload({**direct_call(), "rootConversationId": root}), direct_rewrite())
+                self.assertEqual(process_hook_payload({**lazy_call(), "rootConversationId": root}), lazy_rewrite())
+
     def test_codex_server_aliases(self):
         for server in CODEX_SERVER_ALIASES:
             with self.subTest(server=server):
@@ -94,7 +118,7 @@ class SessionHookPayloadTests(unittest.TestCase):
                 self.assertEqual(process_hook_payload(eager_call), direct_rewrite())
 
     def test_rejecting_app_and_other_tools_pass_through(self):
-        self.assertEqual(PASS_THROUGH, {"decision": "ask"})
+        self.assertEqual(PASS_THROUGH, {"decision": "allow"})
         for tool in (*REJECTING_TOOLS, "agy-codex-app-health", "agy-codex-open-monitor", "other_tool"):
             for payload in (lazy_call(tool), direct_call(tool), direct_call(f"mcp_codex_{tool}")):
                 with self.subTest(payload=payload):
@@ -169,6 +193,7 @@ class SessionHookPayloadTests(unittest.TestCase):
                     payload["conversationId"] = value
                 with self.subTest(payload=payload):
                     self.assertEqual(process_hook_payload(payload), PASS_THROUGH)
+                    self.assertEqual(process_hook_payload({**payload, "rootConversationId": "valid-root"}), PASS_THROUGH)
 
     def test_nonfinite_floats_in_nested_arguments_pass_through(self):
         for literal in ("1e400", "-1e400", "Infinity", "-Infinity", "NaN"):

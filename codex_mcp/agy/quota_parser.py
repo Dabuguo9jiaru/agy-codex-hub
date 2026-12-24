@@ -20,6 +20,14 @@ def normalize_subscription_tier(raw_tier: Any) -> dict[str, str | None]:
         if re.search(r"(?:(?:^|[^0-9])5\s*(?:[x×](?:[^a-z0-9]|$)|倍)|ultra[_\-\s]*5(?:[x×]|[^0-9]|$))", low):
             return {"tierCode": "ULTRA", "tierName": "Google AI Ultra 5x", "rawTier": raw}
         return {"tierCode": "ULTRA", "tierName": "Google AI Ultra", "rawTier": raw}
+    if re.search(r"team[\s_-]+premium", low):
+        return {"tierCode": "TEAM_PREMIUM", "tierName": "Team Premium", "rawTier": raw}
+    if re.search(r"team[\s_-]+standard", low):
+        return {"tierCode": "TEAM_STANDARD", "tierName": "Team Standard", "rawTier": raw}
+    if "enterprise" in low:
+        return {"tierCode": "ENTERPRISE", "tierName": "Gemini Enterprise", "rawTier": raw}
+    if "workspace" in low:
+        return {"tierCode": "WORKSPACE", "tierName": "Google Workspace", "rawTier": raw}
     if "pro" in low:
         return {"tierCode": "PRO", "tierName": "Google AI Pro", "rawTier": raw}
     if "plus" in low:
@@ -109,7 +117,7 @@ def _infer_window_meta(
             return "5h", "5h", FIVE_HOUR_WINDOW_MS
         if dur == DAILY_WINDOW_MS:
             return "daily", "24h", DAILY_WINDOW_MS
-        return ("weekly" if dur > DAILY_WINDOW_MS else "daily"), f"{max(1, dur // 3600_000)}h", dur
+        return "custom", f"{max(1, dur // 3600_000)}h", dur
 
     def _classify_text(text: str) -> tuple[str, str, int | None] | None:
         low = text.strip().lower()
@@ -176,11 +184,11 @@ def _classify_group_pool_key(group: dict[str, Any]) -> str | None:
 
     if ("claude" in joined or "gpt" in joined or "3p" in joined or "anthropic" in joined or "openai" in joined) and "gemini" not in title_low:
         return "shared_3p_pool"
-    if "argon" in title_low and not any(tok in joined for tok in ("hydrogen", "neon", "flash")):
+    if "argon" in title_low and not any(tok in joined for tok in ("hydrogen", "helium", "neon", "flash")):
         return "shared_gemini_argon"
-    if "carbon" in title_low and not any(tok in joined for tok in ("hydrogen", "neon", "flash")):
+    if "carbon" in title_low and not any(tok in joined for tok in ("hydrogen", "helium", "neon", "flash")):
         return "shared_gemini_carbon"
-    if any(tok in joined for tok in ("gemini", "neon", "hydrogen", "flash", "pro")):
+    if any(tok in joined for tok in ("gemini", "neon", "helium", "hydrogen", "flash", "pro")):
         return "shared_gemini_main"
     if "3p" in joined or "third" in joined:
         return "shared_3p_pool"
@@ -248,6 +256,23 @@ def _extract_plan_tier_name(user_status_res: dict[str, Any] | None) -> tuple[str
     return (str(raw_id) if raw_id else None), tier_name
 
 
+def _bucket_restriction_key(bucket: dict[str, Any]) -> tuple[int, float, float]:
+    fraction = bucket["remainingFraction"]
+    reset = bucket["resetAtMs"]
+    if fraction is not None and not bucket["isResetPassed"]:
+        # For exhausted active buckets, prefer the later reset so exhaustion is never cleared early.
+        reset_tie = -(float(reset) if reset is not None else 0.0) if fraction <= 0.0 else (float(reset) if reset is not None else math.inf)
+        return (0, float(fraction), reset_tie)
+    if bucket["isResetPassed"]:
+        return (1, float(fraction) if fraction is not None else 1.0, float(reset) if reset is not None else math.inf)
+    return (2, 1.0, float(reset) if reset is not None else math.inf)
+
+
+def _merge_pool_bucket(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    winner = first if _bucket_restriction_key(first) <= _bucket_restriction_key(second) else second
+    return dict(winner)
+
+
 def build_quota_snapshot(
     *,
     user_status_res: dict[str, Any] | None = None,
@@ -279,6 +304,14 @@ def build_quota_snapshot(
         ]
         if not buckets:
             continue
+        if pool_key in pools_by_key:
+            merged: dict[tuple[str, str | None], dict[str, Any]] = {}
+            for bucket in pools_by_key[pool_key]["buckets"] + buckets:
+                window = bucket["windowKey"]
+                key = (window, bucket["bucketId"] if window == "custom" else None)
+                previous = merged.get(key)
+                merged[key] = _merge_pool_bucket(previous, bucket) if previous is not None else dict(bucket)
+            buckets = list(merged.values())
         pools_by_key[pool_key] = {
             "poolKey": pool_key,
             "title": "Gemini" if pool_key == "shared_gemini_main" else "Claude / GPT",

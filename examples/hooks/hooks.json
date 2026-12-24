@@ -10,7 +10,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "call_mcp_tool|mcp_(?i:agy-codex-hub|agy_codex_hub|codex|codex-dev|codex-mcp)_(?:agy-codex|codex)-.*|(?:agy-codex|codex)-.*",
+        "matcher": "call_mcp_tool|mcp_(?i:agy-codex-hub_hub|agy_codex_hub_hub|agy-codex-hub|agy_codex_hub|codex|codex-dev|codex-mcp)_(?:agy-codex|codex)-.*|(?:agy-codex|codex)-.*",
         "hooks": [
           {
             "type": "command",

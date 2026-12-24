@@ -4,14 +4,14 @@ trigger: always_on
 
 # Codex Orchestrator Governance Rule (Orchestration v3 · Schema v4)
 
-When using the `agy-codex-hub` MCP server in Antigravity, follow this deterministic **v3** decision chain. The same rules apply to legacy server aliases `codex`, `codex-dev`, and `codex-mcp`.
+When using the `agy-codex-hub` plugin MCP server (`agy-codex-hub_hub` / `agy-codex-hub`) in Antigravity, follow this deterministic **v3** decision chain. The same rules apply to legacy server aliases `codex`, `codex-dev`, and `codex-mcp`.
 
 ## 0. Session Binding & Entry Gates (MUST)
 
 1. **Permanent Conversation `session_key` Binding**:
    - Every conversation uses its Antigravity **`Conversation ID`** as permanent `session_key`.
    - If a `[Codex Session Config | session_key=<conv-...>]` block shows a temporary key different from `<conversation-id>`, call `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-...>")` once to migrate overrides atomically (even when `codex_enabled=false`, since it never launches `codex.exe`).
-   - **Always** pass `session_key="<conversation-id>"` **only** to the 12 session-aware tools: `codex-route`, `codex-list-models`, `codex-ask`, `codex-run-task`, `codex-start-task`, `codex-dispatch-wave`, `codex-review`, `codex-generate-image`, `agy-codex-open-status`, `agy-codex-resolve-quota-decision`, `agy-codex-build-decision-card`, and `agy-codex-profiles`. Do **not** pass `session_key` to `codex-task-status`, `codex-wave-status`, `codex-cancel-task`, or `codex-manage-threads`.
+   - **Always** pass `session_key="<conversation-id>"` **only** to the 13 session-aware tools: `codex-route`, `codex-list-models`, `codex-ask`, `codex-run-task`, `codex-start-task`, `codex-dispatch-wave`, `codex-review`, `codex-generate-image`, `agy-codex-open-status`, `agy-codex-resolve-quota-decision`, `agy-codex-build-decision-card`, `agy-codex-profiles`, and `agy-codex-agents`. (When a subagent omits `session_key` on read/execution tools, the `PreToolUse` hook automatically inherits the parent `rootConversationId` while keeping state-mutating tools isolated.) Do **not** pass `session_key` to `codex-task-status`, `codex-wave-status`, `codex-cancel-task`, or `codex-manage-threads`.
 2. **Level 1 — Codex Enable/Disable Switch (`codex_enabled`, Default `false`) & Quota Guard**:
    - New conversations default to `codex_enabled=false` unless opted in via the **AGY-Codex Status** switch or `/codex`.
    - When `codex_enabled=false`, **DO NOT** call any Codex execution tool (`codex-ask`, `codex-run-task`, `codex-start-task`, `codex-dispatch-wave`, `codex-review`, `codex-generate-image`). Complete work locally on Antigravity (subject to AGY quota alerts).

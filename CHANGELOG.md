@@ -4,6 +4,37 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.2] - 2026-12-24
+
+### 插件更新诊断与非 Git 回退检测、原生插件打包及 AGY 分级增强
+- **插件更新器加固与非 Git / ZIP 安装支持 (`codex_mcp/updater.py`, `dispatch.py`, Dashboard UI)**：
+  - 精确区分 `git_not_found`（未检测到 `git`）、`not_git_repo`（确实非 Git 目录）与 `git_error`（如 `safe.directory` / `dubious ownership`），并在 GUI 进程 `PATH` 缺少 `git` 时自动回退探测常见安装路径。
+  - 校验 `git rev-parse --show-toplevel` 与插件根目录严格一致，防止 ZIP 解压在父 Git 仓库内时误绑或误拉取父仓库。
+  - 非 Git 安装与缺少 Git 场景支持零依赖回退检查 GitHub Releases 最新版本（含 REST API 403 限流时的 `/releases/latest` 重定向回退），同时 `apply_update()` 保持安全拒绝自动覆盖；修复 `codex_app_check_update` 省略 `fetch` 参数时的默认值。
+  - 中控台更新卡片在非 Git / 异常状态下完整展示当前版本号、简洁状态徽章、准确提示及沙盒可用的 `data-open-url` Release 跳转按钮；在 `README.md` / `README.en.md` 方式 A 补充可直接复制的 `git clone` 安装命令。
+- **Antigravity 原生插件根结构与 Hook 增强 (`hooks.json`, `rules/`, `skills/`, `doctor.py`)**：
+  - 在仓库根目录内置完整原生插件资产（`hooks.json`、`rules/AGENTS.md`、`skills/*`），支持克隆至 `~/.gemini/config/plugins/agy-codex-hub` 开箱即用。
+  - 扩展 `PreToolUse` 钩子匹配与 `sidebar_state` 服务名识别至 `agy-codex-hub_hub` / `agy_codex_hub_hub`，支持子代理自动继承 `rootConversationId`（同时隔离写状态工具），并由 `doctor.py` 校验 `PreToolUse` matcher 配置。
+- **AGY 订阅分级、模型池合并与推荐模型更新 (`cloudcode.py`, `quota_parser.py`, `profiles.py`, UI)**：
+  - 新增 `Team Premium`、`Team Standard`、`Gemini Enterprise`、`Google Workspace` 订阅分级识别及 `Helium` / `Neon` / `Carbon` / `Orchestrator` 模型池与推荐模型列表支持，完善同池多窗口配额合并逻辑。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Non-Git Update Fallback & Diagnostics, Native Plugin Bundle & AGY Tier Recognition
+- **Hardened Plugin Updater & Non-Git Release Checking (`codex_mcp/updater.py`, `dispatch.py`, Dashboard UI)**:
+  - Separated `git_not_found`, `not_git_repo`, and `git_error` (including `safe.directory` / `dubious ownership`) diagnostics, and added fallback lookup for standard Git install paths when GUI app `PATH` omits `git`.
+  - Enforced exact `git rev-parse --show-toplevel` matching against `repo_root` so ZIP extractions inside an unrelated parent Git repo never bind to or pull the parent repository.
+  - Added zero-dependency GitHub Releases fallback checks for non-git / missing-git installs (with `/releases/latest` redirect fallback on REST API 403 rate limits) while keeping `apply_update()` safely blocked on non-git installs; fixed `codex_app_check_update` default `fetch=True`.
+  - Improved the Hub update card with version display, concise status pills, actionable guidance, and sandbox-safe `data-open-url` Release links; added copy-paste `git clone` plugin install instructions to `README.md` and `README.en.md`.
+- **Native Antigravity Plugin Layout & Hook Enhancements (`hooks.json`, `rules/`, `skills/`, `doctor.py`)**:
+  - Added root-level native plugin bundle assets (`hooks.json`, `rules/AGENTS.md`, `skills/*`) for drop-in installation under `~/.gemini/config/plugins/agy-codex-hub`.
+  - Added `agy-codex-hub_hub` / `agy_codex_hub_hub` matching across `PreToolUse` hooks, `sidebar_state`, and `doctor.py` matcher checks, plus `rootConversationId` inheritance for read/execution subagent tool calls.
+- **AGY Subscription Tiers, Pool Merging & Recommended Models (`cloudcode.py`, `quota_parser.py`, `profiles.py`, UI)**:
+  - Added tier normalization for `Team Premium`, `Team Standard`, `Gemini Enterprise`, and `Google Workspace`, updated AGY recommended models (`Gemini Neon (XHigh)`, `Gemini Helium`, `Gemini Carbon`, `Orchestrator (Neon)`), and tightened multi-bucket quota pool merging.
+
+</details>
+
 ## [2.9.1] - 2026-12-24
 
 ### CI / Release 自动化流水线与跨平台测试修复

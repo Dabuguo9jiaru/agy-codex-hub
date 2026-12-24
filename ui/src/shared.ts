@@ -8,7 +8,7 @@ import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
 
-export const APP_VERSION = "2.9.1";
+export const APP_VERSION = "2.9.2";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",
@@ -538,11 +538,18 @@ export interface GlobalRulesPayload {
   message: string;
 }
 
+export const DEFAULT_CODEX_FALLBACK_MODEL = "gpt-6.3-astra";
+
 export const AGY_RECOMMENDED_MODELS = [
+  "Gemini Neon (XHigh)",
   "Gemini Neon (High)",
   "Gemini Neon (Medium)",
   "Gemini Neon (Low)",
-  "Gemini Flash",
+  "Gemini Helium (High)",
+  "Gemini Helium (Medium)",
+  "Gemini Helium (Low)",
+  "Gemini Carbon (High)",
+  "Orchestrator (Neon)",
   "Claude Opus 5.5",
 ] as const;
 
@@ -1489,9 +1496,14 @@ export interface UpdateStatusPayload {
   ok: boolean;
   supported?: boolean;
   updated?: boolean;
+  update_mode?: "git" | "release";
   reason?: string;
   error?: string;
   current_version?: string;
+  latest_version?: string;
+  release_url?: string;
+  repo_url?: string;
+  published_at?: string;
   branch?: string;
   local_commit?: string;
   previous_commit?: string;

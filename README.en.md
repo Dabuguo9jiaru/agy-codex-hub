@@ -70,7 +70,13 @@
 ### 2. Installation (Choose One)
 
 #### Option A: Install as a Native Antigravity Plugin (Recommended)
-Clone or symlink this repository into `~/.gemini/config/plugins/agy-codex-hub/` (`plugin.json` is included at the repository root), then restart Antigravity.
+Clone (or symlink) this repository directly into `~/.gemini/config/plugins/agy-codex-hub/` (`plugin.json` is included at the repository root), then restart Antigravity:
+
+```powershell
+git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git ~/.gemini/config/plugins/agy-codex-hub
+```
+
+> Use `git clone` (rather than Download ZIP or copying files without the hidden `.git` folder) so one-click fast-forward updates work in the dashboard.
 
 #### Option B: Register Manually in `mcp_config.json`
 ```powershell

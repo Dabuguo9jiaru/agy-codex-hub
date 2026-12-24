@@ -114,6 +114,94 @@ class TestUpdater(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertFalse(res["supported"])
         self.assertEqual(res["reason"], "not_git_repo")
+        self.assertEqual(res["update_mode"], "release")
+
+    def test_git_not_found_is_not_reported_as_not_git_repo(self) -> None:
+        from unittest.mock import patch
+
+        plain = self.root / "no_git_bin"
+        plain.mkdir()
+        with patch("codex_mcp.updater._run_git", return_value=(127, "", "git executable not found in PATH")):
+            res = check_for_updates(plain, fetch=False)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["supported"])
+        self.assertEqual(res["reason"], "git_not_found")
+
+    def test_git_dubious_ownership_reports_git_error(self) -> None:
+        from unittest.mock import patch
+
+        plain = self.root / "owned_elsewhere"
+        plain.mkdir()
+        (plain / ".git").mkdir()
+        with patch("codex_mcp.updater._run_git", return_value=(128, "", "fatal: detected dubious ownership in repository")):
+            res = check_for_updates(plain, fetch=False)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["supported"])
+        self.assertEqual(res["reason"], "git_error")
+
+    def test_non_git_fetch_falls_back_to_github_release(self) -> None:
+        from unittest.mock import patch
+
+        plain = self.root / "zip_install"
+        plain.mkdir()
+        with patch(
+            "codex_mcp.updater._check_github_release",
+            return_value={
+                "ok": True,
+                "latest_version": "99.0.0",
+                "release_url": "https://github.com/Dabuguo9jiaru/agy-codex-hub/releases/tag/v99.0.0",
+                "published_at": "2026-12-24",
+                "has_update": True,
+            },
+        ):
+            checked = check_for_updates(plain, fetch=True)
+            applied = apply_update(plain)
+        self.assertTrue(checked["ok"])
+        self.assertFalse(checked["supported"])
+        self.assertEqual(checked["reason"], "not_git_repo")
+        self.assertEqual(checked["update_mode"], "release")
+        self.assertTrue(checked["has_update"])
+        self.assertEqual(checked["latest_version"], "99.0.0")
+        self.assertFalse(applied["ok"])
+        self.assertFalse(applied["updated"])
+        self.assertEqual(applied["reason"], "not_git_repo")
+
+    def test_nested_plain_dir_inside_parent_git_repo_is_not_treated_as_git_repo(self) -> None:
+        nested = self.local / "extracted_plugin"
+        nested.mkdir()
+        res = check_for_updates(nested, fetch=False)
+        self.assertFalse(res["ok"])
+        self.assertFalse(res["supported"])
+        self.assertEqual(res["reason"], "not_git_repo")
+        self.assertEqual(res["update_mode"], "release")
+
+    def test_github_api_rate_limit_falls_back_to_release_redirect(self) -> None:
+        import urllib.error
+        from unittest.mock import patch
+
+        from codex_mcp.updater import _check_github_release
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def geturl(self) -> str:
+                return "https://github.com/Dabuguo9jiaru/agy-codex-hub/releases/tag/v99.1.0"
+
+        def _fake_urlopen(req, timeout=10):
+            if "api.github.com" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, "rate limit exceeded", {}, None)
+            return _FakeResp()
+
+        with patch("codex_mcp.updater.urllib.request.urlopen", side_effect=_fake_urlopen):
+            rel = _check_github_release(timeout_sec=5)
+        self.assertTrue(rel["ok"])
+        self.assertEqual(rel["latest_version"], "99.1.0")
+        self.assertTrue(rel["has_update"])
+        self.assertTrue(rel["release_url"].endswith("/releases/tag/v99.1.0"))
 
 
 if __name__ == "__main__":

@@ -356,7 +356,23 @@ def _extract_tier_from_load_code_assist(payload: dict[str, Any]) -> str:
             return obj.strip()
         if not isinstance(obj, dict):
             return None
-        parts = [str(obj.get(k)).strip() for k in ("id", "name", "displayName", "display_name", "description") if isinstance(obj.get(k), str) and obj.get(k).strip()]
+        parts = [obj[k].strip() for k in ("id", "name", "displayName", "display_name") if isinstance(obj.get(k), str) and obj[k].strip()]
+        org_priority = {"ENTERPRISE": 0, "TEAM_PREMIUM": 1, "TEAM_STANDARD": 2, "WORKSPACE": 3}
+        best_org: tuple[int, str] | None = None
+        recognized = None
+        for part in parts:
+            code = normalize_subscription_tier(part)["tierCode"]
+            if code in org_priority:
+                rank = org_priority[code]
+                if best_org is None or rank < best_org[0]:
+                    best_org = (rank, part)
+            elif code and not recognized:
+                recognized = part
+        if best_org is not None:
+            return best_org[1]
+        description = obj.get("description")
+        if isinstance(description, str) and description.strip():
+            parts.append(description.strip())
         for mult_key in ("quotaMultiplier", "quota_multiplier", "tierMultiplier", "tier_multiplier", "multiplier"):
             val = obj.get(mult_key)
             if isinstance(val, (int, float)) and val in {5, 20}:
@@ -367,7 +383,7 @@ def _extract_tier_from_load_code_assist(payload: dict[str, Any]) -> str:
         joined = " ".join(parts)
         if re.search(r"(?:(?:^|[^0-9])(20|5)\s*(?:[x×](?:[^a-z0-9]|$)|倍)|ultra[_\-\s]*(20|5)(?:[x×]|[^0-9]|$))", joined, re.I):
             return joined
-        return str(obj.get("id") or obj.get("name") or obj.get("displayName") or obj.get("display_name") or parts[0])
+        return recognized or parts[0]
 
     paid = payload.get("paidTier") or payload.get("paid_tier")
     current = payload.get("currentTier") or payload.get("current_tier")
@@ -381,7 +397,7 @@ def _extract_tier_from_load_code_assist(payload: dict[str, Any]) -> str:
         )
 
     active_paid = next(
-        (t for t in allowed if is_active(t) and re.search(r"ultra|pro|plus", f"{t.get('id', '')} {t.get('name', '')} {t.get('displayName', '')}", re.I)),
+        (t for t in allowed if is_active(t) and normalize_subscription_tier(pick(t))["tierCode"] not in (None, "FREE")),
         None,
     )
     active_any = next((t for t in allowed if is_active(t)), None)

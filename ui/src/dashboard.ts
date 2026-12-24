@@ -66,6 +66,7 @@ import {
   collectWarmupDraftFromDom,
   confirmDialog,
   copyWithFeedback,
+  DEFAULT_CODEX_FALLBACK_MODEL,
   DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
   engineDisplayLabel,
@@ -83,6 +84,7 @@ import {
   formatTokens,
   formatWindowLastResetLabel,
   FROSTED_BASE_CSS,
+  GITHUB_REPO_URL,
   installInFlightToolQueue,
   isIndependentEngine,
   isQuotaFailureRecovered,
@@ -579,9 +581,9 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   quota_elasticity: { enabled: false, mode: "balanced" },
   profile_model_overrides: {},
   mode: "auto",
-  manual_model: "gpt-6.2-sol",
+  manual_model: DEFAULT_CODEX_FALLBACK_MODEL,
   manual_reasoning_effort: "medium",
-  auto_primary_model: "gpt-6.2-sol",
+  auto_primary_model: DEFAULT_CODEX_FALLBACK_MODEL,
   auto_review_model: "",
   auto_effort_by_stage: {
     plan: "medium",
@@ -1231,7 +1233,7 @@ function getOrchModelOptions(): { id: string; label: string }[] {
     seen.add(m.id);
     opts.push({ id: m.id, label: m.id });
   }
-  for (const fb of [prefsData.auto_primary_model, prefsData.auto_review_model, prefsData.manual_model, "gpt-6.2-sol", "gpt-6.2-astra"]) {
+  for (const fb of [prefsData.auto_primary_model, prefsData.auto_review_model, prefsData.manual_model, DEFAULT_CODEX_FALLBACK_MODEL, "gpt-6.2-sol", "gpt-6.2-astra"]) {
     if (fb && !seen.has(fb)) {
       seen.add(fb);
       opts.push({ id: fb, label: fb });
@@ -2501,7 +2503,53 @@ function renderUpdateSection(): string {
   }
 
   if (updateStatus.supported === false) {
-    return `<p class="notice">${escapeHtml(t("updNotGit"))}</p>${autoToggleHtml}`;
+    const versionMeta = [
+      updateStatus.current_version ? `v${updateStatus.current_version}` : "",
+      updateStatus.latest_version && updateStatus.latest_version !== updateStatus.current_version
+        ? `→ v${updateStatus.latest_version}`
+        : "",
+      updateStatus.published_at || "",
+    ]
+      .filter(Boolean)
+      .join(" · ");
+    const defaultReleasesUrl = `${GITHUB_REPO_URL}/releases`;
+    const releaseHref = updateStatus.release_url || defaultReleasesUrl;
+    const safeHref = /^https:\/\//.test(releaseHref) ? releaseHref : defaultReleasesUrl;
+
+    let pill = "";
+    let message = "";
+    if (updateStatus.reason === "git_not_found") {
+      if (updateStatus.ok && updateStatus.has_update && updateStatus.latest_version) {
+        pill = `<span class="pill pill-accent">${escapeHtml(t("updReleaseAvailable", { ver: updateStatus.latest_version }))}</span>`;
+      } else {
+        pill = `<span class="pill pill-err">${escapeHtml(t("updBadgeGitMissing"))}</span>`;
+      }
+      message = `<p class="notice" style="margin-top:8px;">${escapeHtml(t("updGitNotFound"))}</p>`;
+    } else if (updateStatus.reason === "git_error") {
+      const errText = (updateStatus.error || "").slice(0, 180);
+      pill = `<span class="pill pill-err">${escapeHtml(t("updBadgeGitError"))}</span>`;
+      message = `<p class="notice" style="color:var(--fg-warn);margin-top:8px;">${escapeHtml(t("updGitError", { err: errText }))}</p>`;
+    } else if (updateStatus.ok && updateStatus.has_update && updateStatus.latest_version) {
+      pill = `<span class="pill pill-accent">${escapeHtml(t("updReleaseAvailable", { ver: updateStatus.latest_version }))}</span>`;
+      message = `<p class="notice" style="margin-top:8px;">${escapeHtml(t("updNotGitHint"))}</p>`;
+    } else if (updateStatus.ok) {
+      pill = `<span class="pill pill-ok">${escapeHtml(t("updUpToDate"))}</span>`;
+      message = `<p class="notice" style="margin-top:8px;">${escapeHtml(t("updNotGitHint"))}</p>`;
+    } else {
+      pill = `<span class="pill">${escapeHtml(t("updBadgeNotGit"))}</span>`;
+      const relErr = updateStatus.error ? `<p class="notice" style="color:var(--fg-warn);margin-top:4px;">${escapeHtml(t("updReleaseCheckFailed", { err: updateStatus.error.slice(0, 90) }))}</p>` : "";
+      message = `<p class="notice" style="margin-top:8px;">${escapeHtml(t("updNotGit"))}</p><p class="notice" style="margin-top:4px;">${escapeHtml(t("updNotGitHint"))}</p>${relErr}`;
+    }
+
+    const releaseBtn =
+      updateStatus.reason === "not_git_repo" || updateStatus.reason === "git_not_found"
+        ? `<div class="controls" style="margin-top:10px;"><button type="button" class="btn" data-open-url="${escapeHtml(safeHref)}">${ICONS.externalLink}<span>${escapeHtml(t("updReleaseLink"))}</span></button></div>`
+        : "";
+
+    return `<div style="display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;">
+      <span class="mono muted" style="font-size:12px;">${escapeHtml(versionMeta || "non-git")}</span>
+      ${pill}
+    </div>${message}${releaseBtn}${autoToggleHtml}`;
   }
 
   const metaLine = [
@@ -4780,8 +4828,10 @@ async function checkPluginUpdate(silent = false): Promise<void> {
       updateStatus = data;
       if (!silent) {
         if (!data.ok && data.error) showToast(t("updFailed", { err: data.error.slice(0, 60) }));
-        else if (data.has_update) showToast(t("updAvailable", { n: data.behind_count || 0 }));
-        else if (data.supported !== false) showToast(t("updUpToDate"));
+        else if (data.has_update && data.update_mode === "release" && data.latest_version) {
+          showToast(t("updReleaseAvailable", { ver: data.latest_version }));
+        } else if (data.has_update) showToast(t("updAvailable", { n: data.behind_count || 0 }));
+        else showToast(t("updUpToDate"));
       }
       if (data.has_update) renderShell();
     }

@@ -1,6 +1,12 @@
 ---
 name: codex-orchestration
-description: Playbook for Antigravity x local Codex Orchestration v3 (Schema v4): permanent session_key binding, codex-route deterministic capability router, 6 built-in + custom declarative Domain Profiles, Quota-Elastic effort scaling, Objective Context Pack, Blind Plan v2 + Red/Blue Cross-Exam, Contract-First Wave DAG parallel dispatch, Evidence-Backed code & non-code reviews, Decision Diff Cards, and Closed-Loop Playbooks.
+description: >-
+  Playbook for Antigravity x local Codex Orchestration v3 (Schema v4): permanent
+  session_key binding, codex-route deterministic capability router, 6 built-in +
+  custom declarative Domain Profiles, Quota-Elastic effort scaling, Objective
+  Context Pack, Blind Plan v2 + Red/Blue Cross-Exam, Contract-First Wave DAG
+  parallel dispatch, Evidence-Backed code & non-code reviews, Decision Diff
+  Cards, and Closed-Loop Playbooks.
 ---
 
 # codex-orchestration: Antigravity × Codex Orchestration v3 全领域双脑协同规范
@@ -12,7 +18,7 @@ description: Playbook for Antigravity x local Codex Orchestration v3 (Schema v4)
 ## 1. 会话隔离与入口门控（MUST）
 
 1. **永久主键绑定（`session_key` = `Conversation ID`）**：
-   - 必须向以下 **12 个会话工具**透传 `session_key="<conversation-id>"`：`codex-route`、`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-dispatch-wave`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`、`agy-codex-build-decision-card`、`agy-codex-profiles`。（严禁传给 `codex-task-status`、`codex-wave-status`、`codex-cancel-task`、`codex-manage-threads`。）
+   - 必须向以下 **13 个会话工具**透传 `session_key="<conversation-id>"`：`codex-route`、`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-dispatch-wave`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`、`agy-codex-build-decision-card`、`agy-codex-profiles`、`agy-codex-agents`。（严禁传给 `codex-task-status`、`codex-wave-status`、`codex-cancel-task`、`codex-manage-threads`。）
    - 若上下文存在临时 `conv-*` 会话键，优先调用一次 `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-...>")` 完成原子迁移。
 2. **开关与 Low 短路**：
    - 默认全局 `codex_enabled=false`；未开启（或反重力处于 Low 档位且用户未显式点名调用）时严禁调用任何 Codex 执行工具。

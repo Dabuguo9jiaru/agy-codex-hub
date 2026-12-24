@@ -35,10 +35,15 @@ EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 RISK_LEVELS = ("low", "medium", "high")
 EXECUTE_OWNERS = ("codex", "antigravity", "hybrid")
 AGY_RECOMMENDED_MODELS = (
+    "Gemini Neon (XHigh)",
     "Gemini Neon (High)",
     "Gemini Neon (Medium)",
     "Gemini Neon (Low)",
-    "Gemini Flash",
+    "Gemini Helium (High)",
+    "Gemini Helium (Medium)",
+    "Gemini Helium (Low)",
+    "Gemini Carbon (High)",
+    "Orchestrator (Neon)",
     "Claude Opus 5.5",
 )
 DEFAULT_AGY_MODEL = "Gemini Neon (High)"

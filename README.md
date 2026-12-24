@@ -70,7 +70,13 @@
 ### 2. 安装方式（二选一）
 
 #### 方式 A：作为 Antigravity 原生插件安装（推荐）
-将仓库克隆或软链接到 `~/.gemini/config/plugins/agy-codex-hub/`（仓库根目录已自带 `plugin.json`），重启 Antigravity 即可自动发现。
+将仓库直接克隆（或软链接）到 `~/.gemini/config/plugins/agy-codex-hub/`（仓库根目录已自带 `plugin.json`），重启 Antigravity 即可自动发现：
+
+```powershell
+git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git ~/.gemini/config/plugins/agy-codex-hub
+```
+
+> 推荐使用 `git clone`（而非下载 ZIP 解压或漏掉隐藏 `.git` 目录的手动复制），以便后续在中控台直接一键快进更新。
 
 #### 方式 B：手动注册 MCP Server
 ```powershell

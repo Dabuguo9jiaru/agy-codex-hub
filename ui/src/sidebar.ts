@@ -57,6 +57,7 @@ import {
   confirmDialog,
   collectWarmupDraftFromDom,
   copyWithFeedback,
+  DEFAULT_CODEX_FALLBACK_MODEL,
   DEFAULT_REASONING_EFFORTS,
   defaultConditionForMetric,
   effortToneClass,
@@ -159,9 +160,9 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   quota_elasticity: { enabled: false, mode: "balanced" },
   profile_model_overrides: {},
   mode: "auto",
-  manual_model: "gpt-6.2-sol",
+  manual_model: DEFAULT_CODEX_FALLBACK_MODEL,
   manual_reasoning_effort: "medium",
-  auto_primary_model: "gpt-6.2-sol",
+  auto_primary_model: DEFAULT_CODEX_FALLBACK_MODEL,
   auto_review_model: "",
   auto_effort_by_stage: {
     plan: "medium",
@@ -1752,7 +1753,7 @@ function normalizePrefs(raw: Partial<UserPrefsPayload> | null | undefined): User
 }
 
 function shortModelName(modelId?: string | null): string {
-  const raw = (modelId || "gpt-6.2-sol").trim();
+  const raw = (modelId || DEFAULT_CODEX_FALLBACK_MODEL).trim();
   return raw.replace(/^gpt-/i, "");
 }
 
@@ -1804,6 +1805,7 @@ function getModelOptions(): { id: string; label: string; efforts: string[] }[] {
     prefsData.auto_primary_model,
     prefsData.auto_review_model,
     prefsData.manual_model,
+    DEFAULT_CODEX_FALLBACK_MODEL,
     "gpt-6.2-sol",
     "gpt-6.2-astra",
   ]) {

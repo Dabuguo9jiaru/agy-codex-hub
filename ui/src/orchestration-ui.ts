@@ -11,6 +11,7 @@ import {
   type CustomEngineDraftState,
 } from "./engine-ui.js";
 import {
+  DEFAULT_CODEX_FALLBACK_MODEL,
   engineDisplayLabel,
   engineShortBadgeLabel,
   escapeHtml,
@@ -142,15 +143,20 @@ export const FALLBACK_TWO_STAGE: TwoStageWorkflowPayload = {
   },
 };
 
-export function parseAgyRecommendation(agyModel?: string | null): { raw: string; model: string; effort: string } {
+export function parseAgyRecommendation(agyModel?: string | null): {
+  raw: string;
+  model: string;
+  effort: string;
+  hasExplicitEffort: boolean;
+} {
   const raw = (agyModel || "Gemini Neon (High)").trim() || "Gemini Neon (High)";
   const m = raw.match(/^(.*?)\s*\((High|Medium|Low|XHigh|Max|Minimal)\)\s*$/i);
   if (m) {
     const rawEff = m[2].toLowerCase();
     const effort = rawEff === "xhigh" ? "XHigh" : rawEff.charAt(0).toUpperCase() + rawEff.slice(1);
-    return { raw, model: m[1].trim(), effort };
+    return { raw, model: m[1].trim(), effort, hasExplicitEffort: true };
   }
-  return { raw, model: raw, effort: "High" };
+  return { raw, model: raw, effort: "High", hasExplicitEffort: false };
 }
 
 export function resolveEffectiveTwoStage(
@@ -2011,8 +2017,8 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       <div class="ts-agy-rec-top">
         <div class="ts-agy-rec-left">
           <span class="ts-agy-rec-kicker">${ICONS.spark}<span>${escapeHtml(t("twoStageAgyRecTitle"))}</span></span>
-          <span class="ts-agy-rec-model">${escapeHtml(agyRec.model)}</span>
-          <span class="ts-agy-rec-effort">${escapeHtml(t("twoStageAgyEffortSuffix", { effort: agyRec.effort }))}</span>
+          <span class="ts-agy-rec-model">${escapeHtml(agyRec.hasExplicitEffort ? agyRec.model : agyRec.raw)}</span>
+          ${agyRec.hasExplicitEffort ? `<span class="ts-agy-rec-effort">${escapeHtml(t("twoStageAgyEffortSuffix", { effort: agyRec.effort }))}</span>` : ""}
         </div>
       </div>
       <div class="ts-agy-rec-role">${escapeHtml(agyRoleNote)}</div>
@@ -2304,7 +2310,7 @@ export function renderSidebarReadyCard(opts: {
         ${engineChip}
         <span class="pill intel-pill-violet">${escapeHtml(profPill)}</span>
         <span class="pill ${independent ? "pill-ok" : "intel-pill-accent mono"}">${escapeHtml(stageChip)}</span>
-        <span class="pill pill-ok mono">AGY · ${escapeHtml(agyRec.model)} (${escapeHtml(agyRec.effort)})</span>
+        <span class="pill pill-ok mono">AGY · ${escapeHtml(agyRec.hasExplicitEffort ? `${agyRec.model} (${agyRec.effort})` : agyRec.raw)}</span>
       </div>
     </div>
   </div>`;
@@ -2443,7 +2449,7 @@ export function formatSessionContextText(opts: {
   } else if (prefs.mode === "manual") {
     lines.push(
       t("ctxManualModelLine", {
-        model: prefs.manual_model || "gpt-6.2-sol",
+        model: prefs.manual_model || DEFAULT_CODEX_FALLBACK_MODEL,
         effort: prefs.manual_reasoning_effort || "medium",
       }),
     );

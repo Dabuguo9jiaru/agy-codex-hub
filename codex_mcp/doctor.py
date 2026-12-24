@@ -79,13 +79,11 @@ def _hook_scripts(command: str, filename: str = _HOOK_SCRIPT) -> Iterable[Path]:
         arg = double_quoted or single_quoted or re.sub(r"\\([ \t])", r"\1", unquoted)
         if _filename(arg) != filename:
             continue
-        expanded = os.path.expanduser(os.path.expandvars(arg))
-        if _UNEXPANDED_VAR.search(expanded):
-            continue
-        yield Path(expanded)
+        yield Path(os.path.expanduser(os.path.expandvars(arg)))
 
 
 def _hook_warnings(path: Path, cwd: Path | None) -> Iterable[str]:
+    matchers = []
     for group in _read_json_object(path).values():
         if not isinstance(group, dict) or group.get("enabled") is False:
             continue
@@ -94,17 +92,21 @@ def _hook_warnings(path: Path, cwd: Path | None) -> Iterable[str]:
             if not isinstance(entries, list):
                 continue
             if event == "PreToolUse":
-                entries = [
-                    hook for entry in entries
+                hooks = (
+                    (entry, hook) for entry in entries
                     if isinstance(entry, dict) and isinstance(entry.get("hooks"), list)
                     for hook in entry["hooks"]
-                ]
-            for hook in entries:
+                )
+            else:
+                hooks = ((entry, entry) for entry in entries)
+            for entry, hook in hooks:
                 command = hook.get("command") if isinstance(hook, dict) else None
                 if not isinstance(command, str):
                     continue
                 for script in _hook_scripts(command, filename):
-                    if not script.is_absolute() and cwd is None:
+                    if event == "PreToolUse" and entry.get("enabled") is not False and hook.get("enabled") is not False:
+                        matchers.append(entry.get("matcher"))
+                    if _UNEXPANDED_VAR.search(str(script)) or (not script.is_absolute() and cwd is None):
                         continue
                     if cwd is not None:
                         script = cwd / script
@@ -118,6 +120,17 @@ def _hook_warnings(path: Path, cwd: Path | None) -> Iterable[str]:
                             "Correct the script path in the hook command or restore the script."
                         )
 
+    for matcher in matchers:
+        if not isinstance(matcher, str) or matcher.strip() in ("", "*"):
+            return
+        try:
+            if re.fullmatch(matcher, "mcp_agy-codex-hub_hub_codex-ask"):
+                return
+        except (re.error, OverflowError, RecursionError):
+            continue
+    if matchers:
+        yield f"{path}: Add agy-codex-hub_hub to the PreToolUse matcher for {_HOOK_SCRIPT}."
+
 
 def collect_config_warnings(
     *,
@@ -125,7 +138,7 @@ def collect_config_warnings(
     hooks_path: str | Path | None = None,
     cwd: str | Path | None = None,
 ) -> list[str]:
-    """Report config issues using only server filters and hook script paths."""
+    """Report config issues using only server filters, hook script paths and matchers."""
     try:
         workdir = Path(cwd) if cwd else Path.cwd()
     except OSError:

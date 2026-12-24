@@ -13,6 +13,7 @@ import run_server
 from codex_mcp.client import CodexAppServerClient
 from codex_mcp.prefs import read_prefs, write_prefs
 from codex_mcp.profiles import (
+    AGY_RECOMMENDED_MODELS,
     BUILTIN_PROFILE_MAP,
     DEFAULT_ANTI_BLOAT_DIRECTIVE,
     DEFAULT_REVIEW_GATE_DIRECTIVE,
@@ -63,6 +64,24 @@ class TestTwoStageDomainProfiles(unittest.TestCase):
             self.assertTrue(wf["delivery"]["verify_title_zh"], pid)
             self.assertNotIn("无阻塞即放行", wf["delivery"]["review_task_zh"])
             self.assertNotIn("防膨胀", wf["delivery"]["execute_task_zh"])
+
+    def test_agy_recommendations_and_freeform_overrides(self):
+        self.assertEqual(AGY_RECOMMENDED_MODELS, (
+            "Gemini Neon (XHigh)", "Gemini Neon (High)", "Gemini Neon (Medium)", "Gemini Neon (Low)",
+            "Gemini Helium (High)", "Gemini Helium (Medium)", "Gemini Helium (Low)",
+            "Gemini Carbon (High)", "Orchestrator (Neon)", "Claude Opus 5.5",
+        ))
+        for raw, model, effort in (
+            ("Gemini Neon (XHigh)", "Gemini Neon", "XHigh"),
+            ("Gemini Helium (Low)", "Gemini Helium", "Low"),
+            ("Orchestrator (Neon)", "Orchestrator (Neon)", "High"),
+            ("Gemini Flash", "Gemini Flash", "High"),
+            ("Custom Model", "Custom Model", "High"),
+        ):
+            with self.subTest(raw=raw):
+                merged = resolve_profile_two_stage(BUILTIN_PROFILE_MAP["general_auto"], {"design_agy_model": raw})
+                self.assertEqual(merged["design"]["agy_model"], raw)
+                self.assertEqual(parse_agy_recommendation(raw), {"raw": raw, "model": model, "effort": effort})
 
     def test_parse_agy_recommendation_splits_model_and_thinking_effort(self):
         self.assertEqual(
