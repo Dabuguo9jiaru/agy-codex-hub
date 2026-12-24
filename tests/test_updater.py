@@ -203,6 +203,14 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(rel["has_update"])
         self.assertTrue(rel["release_url"].endswith("/releases/tag/v99.1.0"))
 
+    def test_reads_updated_version_from_disk_without_restarting_process(self) -> None:
+        ver_dir = self.local / "codex_mcp"
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        (ver_dir / "__version__.py").write_text('__version__ = "9.9.9"\n', encoding="utf-8")
+        checked = check_for_updates(self.local, fetch=False)
+        self.assertTrue(checked["ok"])
+        self.assertEqual(checked["current_version"], "9.9.9")
+
 
 if __name__ == "__main__":
     unittest.main()

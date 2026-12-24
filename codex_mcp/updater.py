@@ -18,6 +18,20 @@ DEFAULT_REPO_URL = "https://github.com/Dabuguo9jiaru/agy-codex-hub"
 DEFAULT_RELEASES_URL = f"{DEFAULT_REPO_URL}/releases"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Dabuguo9jiaru/agy-codex-hub/releases/latest"
 GITHUB_LATEST_RELEASE_WEB = f"{DEFAULT_RELEASES_URL}/latest"
+_VERSION_ASSIGN_RE = re.compile(r"""^\s*__version__\s*=\s*["']([^"']+)["']""", re.MULTILINE)
+
+
+def _read_disk_version(repo_root: Path) -> str:
+    """Read version from disk so version stays in sync with HEAD before server restart."""
+    ver_file = repo_root / "codex_mcp" / "__version__.py"
+    try:
+        text = ver_file.read_text(encoding="utf-8")
+        match = _VERSION_ASSIGN_RE.search(text)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    except OSError:
+        pass
+    return __version__
 
 
 def _find_fallback_git_executable() -> str | None:
@@ -123,11 +137,11 @@ def _is_newer_version(latest_ver: str, current_ver: str) -> bool:
     return latest_ver != current_ver
 
 
-def _check_github_release_redirect(*, timeout_sec: int = 10) -> dict[str, Any]:
+def _check_github_release_redirect(*, current_version: str = __version__, timeout_sec: int = 10) -> dict[str, Any]:
     """Fallback without REST API rate limits by resolving /releases/latest redirect."""
     req = urllib.request.Request(
         GITHUB_LATEST_RELEASE_WEB,
-        headers={"User-Agent": f"AGYCodexHub/{__version__} (+{DEFAULT_REPO_URL})"},
+        headers={"User-Agent": f"AGYCodexHub/{current_version} (+{DEFAULT_REPO_URL})"},
         method="HEAD",
     )
     try:
@@ -147,16 +161,16 @@ def _check_github_release_redirect(*, timeout_sec: int = 10) -> dict[str, Any]:
         "latest_version": latest_ver,
         "release_url": final_url,
         "published_at": "",
-        "has_update": _is_newer_version(latest_ver, __version__),
+        "has_update": _is_newer_version(latest_ver, current_version),
     }
 
 
-def _check_github_release(*, timeout_sec: int = 10) -> dict[str, Any]:
+def _check_github_release(*, current_version: str = __version__, timeout_sec: int = 10) -> dict[str, Any]:
     req = urllib.request.Request(
         GITHUB_LATEST_RELEASE_API,
         headers={
             "Accept": "application/vnd.github+json",
-            "User-Agent": f"AGYCodexHub/{__version__} (+{DEFAULT_REPO_URL})",
+            "User-Agent": f"AGYCodexHub/{current_version} (+{DEFAULT_REPO_URL})",
         },
         method="GET",
     )
@@ -166,13 +180,13 @@ def _check_github_release(*, timeout_sec: int = 10) -> dict[str, Any]:
             payload = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         api_err = f"GitHub API HTTP {exc.code}"
-        fallback = _check_github_release_redirect(timeout_sec=timeout_sec)
+        fallback = _check_github_release_redirect(current_version=current_version, timeout_sec=timeout_sec)
         if fallback.get("ok"):
             return fallback
         return {"ok": False, "error": api_err}
     except Exception as exc:
         api_err = str(exc)
-        fallback = _check_github_release_redirect(timeout_sec=timeout_sec)
+        fallback = _check_github_release_redirect(current_version=current_version, timeout_sec=timeout_sec)
         if fallback.get("ok"):
             return fallback
         return {"ok": False, "error": api_err}
@@ -189,7 +203,7 @@ def _check_github_release(*, timeout_sec: int = 10) -> dict[str, Any]:
         "latest_version": latest_ver,
         "release_url": html_url,
         "published_at": published_at[:10] if published_at else "",
-        "has_update": _is_newer_version(latest_ver, __version__),
+        "has_update": _is_newer_version(latest_ver, current_version),
     }
 
 
@@ -253,10 +267,11 @@ def check_for_updates(
     timeout_sec: int = 20,
 ) -> dict[str, Any]:
     """Check whether upstream has newer commits without modifying the working tree."""
+    current_version = _read_disk_version(repo_root)
     info = _read_repo_status(repo_root)
     base: dict[str, Any] = {
         "ok": False,
-        "current_version": __version__,
+        "current_version": current_version,
         "supported": info.get("supported", False),
         "has_update": False,
         "behind_count": 0,
@@ -271,7 +286,10 @@ def check_for_updates(
         if info.get("reason") in ("not_git_repo", "git_not_found"):
             base["update_mode"] = "release"
             if fetch:
-                rel = _check_github_release(timeout_sec=min(timeout_sec, 10))
+                rel = _check_github_release(
+                    current_version=current_version,
+                    timeout_sec=min(timeout_sec, 10),
+                )
                 if rel.get("ok"):
                     base.update(
                         {
@@ -431,7 +449,7 @@ def apply_update(repo_root: Path, *, timeout_sec: int = 30) -> dict[str, Any]:
         "ok": True,
         "updated": True,
         "reason": "updated",
-        "current_version": __version__,
+        "current_version": _read_disk_version(repo_root),
         "branch": check.get("branch", ""),
         "remote": remote,
         "remote_branch": remote_branch,
