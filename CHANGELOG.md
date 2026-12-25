@@ -4,6 +4,39 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.3] - 2026-12-25
+
+### Tibo 重置信号分级、多源抓取与 OpenAI Status 多源研判
+- **Tibo (`@thsottiaux`) 重置信号分级识别与防误判状态机 (`codex_mcp/tibo_monitor.py`)**：
+  - 新增软信号层级 `kind="tease"`，准确识别 `@thsottiaux` 标志性的 `reset button` 暗示语境（如 `generating one for my reset button right now`），避免被句中 `right now` 误判为已完成重置；区分明确排期（`scheduled`）、已按下（`completed`）与暗示（`tease`），严格排除硬件/UI/游戏语境、否定句（含复数）与引用推文污染，并在逗号/连词混合句中保留前置时间修饰语。
+  - 将 `tease_signal` 与 `unconfirmed_plan` 的前端展示窗口统一对齐至 **48 小时**（与 `_TEASE_TTL_SEC`、`Back to 100%.` 48h 跟进收口及 OpenAI Status 48h 故障窗口一致），同时保持 `has_alert` 与静默重置检测不受软信号屏蔽。
+- **免登录多源抓取通道与跨源一致去重 (`codex_mcp/tibo_monitor.py`)**：
+  - 优先接入两个白名单校验的 Bluesky AT Protocol 公开镜像（`selfhosted.social` 与 `eurosky.social`）及 FxEmbed JSON 时间线作为默认抓取源（原 `r.jina.ai`/Nitter/Syndication 保留为后备）。
+  - 新增 `dismissed_fingerprints` 跨源指纹持久化（兼容旧 v2 缓存迁移与跨实例迟到忽略）及集中式 `_cmp_revision` 混合 ID 比较，防止跨源重放复活已取消计划。
+- **OpenAI Status 故障上下文与多源信号研判 (`tibo_monitor.py`, UI)**：
+  - 新增 `status.openai.com/api/v2/incidents.json` 故障抓取（与推文源故障隔离）及透明 `reset_advisory` 五级研判（`confirmed / high / medium / low / none`），自动过滤无关工单及早于最近一次重置的已补偿故障。
+  - 侧栏与中控台升级为三部分洞察卡片（新增「③ 多源重置信号研判」区块）、琥珀色信号胶囊（`.is-signal`）、顶栏可忽略的琥珀色轻提示卡、命中词居中摘要截断、`dismiss` 与刷新双向并发保护，以及统一的外部 URL 域名白名单校验。
+- **插件用语与更新器同步修复 (`codex_mcp/updater.py`, `ui/src/`)**：
+  - 修复更新器从磁盘读取当前版本以始终与 `HEAD` 同步（`fc4b9af`）；将界面中旧版「重启 Codex MCP Server」提示统一更新为「停用并重新启用 `AGY-Codex Hub` 插件」。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Tibo Reset-Signal Tiering, Multi-Source Feeds & OpenAI Status Multi-Signal Advisory
+- **Reset-Button Tease Detection & Guarded State Machine (`codex_mcp/tibo_monitor.py`)**:
+  - Added a dedicated `kind="tease"` soft-signal tier to capture `@thsottiaux` reset-button hints without letting phrases like `"right now"` misfire as completed resets; separated explicit schedules (`scheduled`), presses (`completed`), and teases (`tease`) while excluding non-quota/UI/game contexts, negated button statements, and quoted tweets, and preserving leading time modifiers in mixed clauses.
+  - Aligned `tease_signal` and `unconfirmed_plan` UI visibility to **48 hours** (matching `_TEASE_TTL_SEC`, 48h `"Back to 100%."` follow-up confirmation, and the 48h incident window) without suppressing silent-reset detection or altering `has_alert`.
+- **Unauthenticated Multi-Source Feeds & Cross-Source Safety (`codex_mcp/tibo_monitor.py`)**:
+  - Added allowlisted Bluesky AT Protocol mirrors (`selfhosted.social`, `eurosky.social`) and FxEmbed JSON timeline parsing ahead of legacy fallbacks.
+  - Added `dismissed_fingerprints` (with v2 cache backfill and cross-instance late-dismiss handling) and centralized `_cmp_revision` mixed-ID ordering so cross-source replays cannot resurrect cancelled plans.
+- **OpenAI Status Incident Context & Multi-Signal Advisory (`tibo_monitor.py`, UI)**:
+  - Integrated failure-isolated OpenAI Status incident fetching (`status.openai.com/api/v2/incidents.json`) and a transparent 5-level `reset_advisory` (`confirmed / high / medium / low / none`) that filters unrelated tickets and suppresses pre-reset incidents.
+  - Upgraded the Insights card to 3 sections (adding Multi-Signal Reset Advisory), added amber `.is-signal` pills, dismissible soft-signal sidebar banners with match-centered excerpts, bidirectional dismiss/refresh concurrency guards, and HTTPS allowlisting for external links.
+- **Plugin Wording & Updater Sync (`codex_mcp/updater.py`, `ui/src/`)**:
+  - Read current version from disk in `updater.py` to stay in sync with `HEAD`, and updated legacy `"restart Codex MCP Server"` UI notices to reference disabling and re-enabling the `AGY-Codex Hub` plugin.
+
+</details>
+
 ## [2.9.2] - 2026-12-24
 
 ### 插件更新诊断与非 Git 回退检测、原生插件打包及 AGY 分级增强
