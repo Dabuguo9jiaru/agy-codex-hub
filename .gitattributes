@@ -1,0 +1,2 @@
+# Keep prebuilt single-file MCP App HTML bundles LF-only on Windows checkouts
+ui/dist/*.html text eol=lf

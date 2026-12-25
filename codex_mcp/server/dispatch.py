@@ -273,7 +273,7 @@ def _handle_telemetry_views(client: Any, name: str, args: dict[str, Any], _req_a
                 activation = False if prefs.get("codex_enabled") else None
             if activation is not None:
                 prefs, _ = client.apply_sidebar_codex_activation(session_key, activation)
-            if has_enable_codex:
+            elif has_enable_codex:
                 hooks._record_sidebar_binding(client, session_key)
             else:
                 client.record_sidebar_sync(session_key)
