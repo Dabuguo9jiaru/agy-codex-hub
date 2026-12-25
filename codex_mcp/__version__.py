@@ -1,3 +1,3 @@
 """Single source of truth for agy-codex-hub version."""
 
-__version__ = "2.9.4"
+__version__ = "2.9.5"

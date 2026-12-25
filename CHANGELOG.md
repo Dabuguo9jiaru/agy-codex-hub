@@ -4,6 +4,33 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.5] - 2026-12-25
+
+### 双栏可关闭版本更新提醒、品牌统一任务执行面板与全局门控侧栏自动开启
+- **双展示栏版本更新提醒与跨面板持久化关闭 (`codex_mcp/updater.py`, `codex_mcp/prefs.py`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**：
+  - 在 **AGY-Codex 状态栏** 与 **AGY-Codex 中控台** 顶部新增品牌渐变风格的版本更新提醒条：Git 安装支持栏内一键更新（`git pull --ff-only`），非 Git 安装直达 GitHub Releases；中控台「系统」导航角标与提醒条通过 `#nav-system-update-badge` 实时联动。
+  - 新增账号级偏好 `dismissed_update_version`（同时默认开启 `auto_check_update`），任一面板点击 `×` 关闭后双侧同步静默且重启持久生效，保存失败自动回滚乐观隐藏状态且不覆盖未保存的编排策略草稿；Git 模式采用提交级更新键（`v{ver}@{sha}` / `git:{sha}`），同版本号下推送新提交可准确重新提醒。
+  - 后端更新检测引入 30 分钟进程内缓存与单调代际号（`_UPDATE_CACHE_GENERATION`），避免双面板重复联网拉取并彻底消除并发检测与一键更新交错导致的过期缓存反写；偏好读取失败时严格禁止静默联网检测。
+- **Codex 任务执行面板品牌视觉统一 (`ui/src/session-wave.ts`, `ui/src/particle-orb.ts`, `ui/src/progress-ui.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**：
+  - 基于插件 Logo（`assets/logo.svg`）的宝石蓝 `#2563EB` → 暮光紫 `#7C3AED` 渐变、四芒星 `✦`、代码尖括号 `›` 与右上翡翠绿信号点 `#10B981` 重构执行面板视觉体系：替换原纯绿正弦波为品牌几何信号纹样，完成态保留通透蓝紫磨砂底面与翡翠绿状态焦点，统一粒子球、多轮切换胶囊、任务摘要竖条、蓝紫渐进时间线、执行结果卡及中控台总览执行卡的深浅主题配色。
+- **中控台门控的「打开侧边栏自动开启本对话 Codex」(`ui/src/context-sync.ts`, `ui/src/sidebar.ts`, `codex_mcp/prefs.py`)**：
+  - 中控台全局开关 `global_codex_enabled` 现精确控制打开侧边栏的自动行为：全局开启时，冷启动并行拉取偏好/额度/账号池后自动为当前对话开启 Codex 并向输入框挂载上下文胶囊（未绑定会话创建 `conv-auto-*` 临时键防旧对话抢焦点；仅按 `session_override_keys` 识别显式 `codex_enabled` 覆盖，不覆盖既有显式关闭且支持热重载隔离）；全局关闭时，打开侧边栏保持只看状态，不自动开启或消耗额度。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Dismissible Update Reminders, Logo-Unified Task Panel & Global-Gated Sidebar Auto-Enable
+- **Cross-Panel Dismissible Version Update Reminders (`codex_mcp/updater.py`, `codex_mcp/prefs.py`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**:
+  - Added brand-styled update reminder banners to both **AGY-Codex Status** (Sidebar) and **AGY-Codex Hub** (Dashboard) with inline one-click fast-forward updates for git installs, GitHub Release links for non-git installs, and live `#nav-system-update-badge` synchronization.
+  - Added account-level `dismissed_update_version` persistence (with `auto_check_update` enabled by default): dismissing in either panel silences both panels across restarts without clobbering unsaved Orchestration drafts (rolling back on save failure), while commit-scoped keys (`v{ver}@{sha}` / `git:{sha}`) re-surface reminders on newer commits even under the same version tag.
+  - Added a 30-minute in-process update check cache guarded by a monotonic `_UPDATE_CACHE_GENERATION` counter to prevent stale cache writes during concurrent check/apply operations, and blocked background update fetches whenever preference reads fail.
+- **Logo-Unified Codex Task Execution Panel (`ui/src/session-wave.ts`, `ui/src/particle-orb.ts`, `ui/src/progress-ui.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**:
+  - Redesigned the task execution panel artwork and palette around `assets/logo.svg` (Royal Blue `#2563EB` → Violet `#7C3AED`, 4-point AI spark `✦`, code chevrons `›`, and Emerald status node `#10B981`), unifying the Hero signal wave, particle orb, multi-turn strip, prompt accent rail, vertical timeline, result card, and Dashboard `#orb-hero` across light and dark themes.
+- **Dashboard-Gated Auto-Enable Codex on Sidebar Open (`ui/src/context-sync.ts`, `ui/src/sidebar.ts`, `codex_mcp/prefs.py`)**:
+  - Wired `decideSidebarAutoEnableOnOpen` to the Dashboard master switch (`global_codex_enabled`): when enabled, opening the sidebar waits for parallel prefs/quota/account-pool bootstrap, auto-enables Codex for the current chat, and attaches model context using synthetic `conv-auto-*` keys that never overwrite explicit per-session `codex_enabled=false` overrides on adoption, respect `session_override_keys`, and stay isolated across hot reloads. When disabled, opening the sidebar remains view-only.
+
+</details>
+
 ## [2.9.4] - 2026-12-25
 
 ### Codex 任务细节执行前端重构与全链路缓存命中率口径统一

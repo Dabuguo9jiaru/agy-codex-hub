@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agy-codex-hub"
-version = "2.9.4"
+version = "2.9.5"
 description = "AGY-Codex Hub: Zero-dependency local OpenAI Codex & Antigravity unified MCP server with Frosted Graphite Hub & Status UI."
 readme = "README.md"
 license = { text = "MIT" }
