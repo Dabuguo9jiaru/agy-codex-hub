@@ -653,6 +653,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "fetch": {"type": "boolean"},
+                "force": {"type": "boolean"},
             },
             "additionalProperties": False,
         },

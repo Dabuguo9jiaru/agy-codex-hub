@@ -46,6 +46,7 @@ import {
   type CustomEngineDraftState,
 } from "./engine-ui.js";
 import { ParticleOrb, resolveOrbPhase, type OrbState } from "./particle-orb.js";
+import { sessionWave } from "./session-wave.js";
 import {
   PROGRESS_UI_CSS,
   computeProgressSignature,
@@ -128,10 +129,12 @@ import {
   resolvePhaseColor,
   resolvePhaseTitle,
   resolveQuotaTone,
+  resolveUpdateReminderKey,
   saveScopedPendingRedeemKey,
   setElementHtmlIfChanged,
   SHIELD_SVG,
   shortCwd,
+  shouldShowUpdateReminder,
   showToast,
   sortResetConditionsByPriority,
   sortResetScenariosByPriority,
@@ -227,8 +230,69 @@ body { padding: clamp(12px, 2vw, 22px); }
 .call p, .hist-body p, .local-model p { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fg-fs-base); line-height: var(--fg-lh-base); }
 .call-meta { font-size: var(--fg-fs-sm); color: var(--fg-muted); }
 
-.orb-hero { display: grid; gap: 11px; padding: 14px 15px; min-width: 0; overflow: hidden; }
+.orb-hero {
+  --sb-blue: #2563eb;
+  --sb-violet: #7c3aed;
+  --sb-brand: #4f46e5;
+  --sb-emerald: #10b981;
+  --sb-wave-a: var(--sb-blue);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--sb-emerald);
+  position: relative;
+  display: grid; gap: 11px; padding: 14px 15px; min-width: 0; overflow: hidden;
+  border-color: color-mix(in srgb, var(--sb-brand) 22%, var(--fg-border));
+  background:
+    linear-gradient(142deg, color-mix(in srgb, var(--sb-blue) 5%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-violet) 4%, var(--fg-surface)) 48%, var(--fg-surface) 88%);
+}
+[data-theme="dark"] .orb-hero {
+  --sb-blue: #60a5fa;
+  --sb-violet: #a78bfa;
+  --sb-brand: #818cf8;
+  --sb-emerald: #34d399;
+  border-color: color-mix(in srgb, var(--sb-brand) 28%, var(--fg-border));
+  background:
+    linear-gradient(142deg, color-mix(in srgb, var(--sb-blue) 10%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-violet) 9%, var(--fg-surface)) 48%, var(--fg-surface) 88%);
+}
 .orb-hero > * { min-width: 0; }
+.orb-hero-banner {
+  position: relative;
+  overflow: hidden;
+  border-radius: 12px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 22%, var(--fg-border));
+  background: linear-gradient(112deg, color-mix(in srgb, var(--sb-blue) 9%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-brand) 4%, var(--fg-surface)) 50%, color-mix(in srgb, var(--sb-violet) 10%, var(--fg-surface)) 100%);
+}
+[data-theme="dark"] .orb-hero-banner {
+  border-color: color-mix(in srgb, var(--sb-brand) 30%, var(--fg-border));
+  background: linear-gradient(112deg, color-mix(in srgb, var(--sb-blue) 14%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-brand) 8%, var(--fg-surface)) 50%, color-mix(in srgb, var(--sb-violet) 15%, var(--fg-surface)) 100%);
+}
+.orb-hero-banner .session-wave {
+  position: absolute; top: 0; right: 0; height: 100%; width: 52%;
+  pointer-events: none; z-index: 0; opacity: 0.72;
+  mask-image: linear-gradient(90deg, transparent, black 42%);
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 42%);
+}
+.orb-hero-banner[data-phase="idle"] .session-wave { opacity: 0.36; }
+.orb-hero-banner[data-phase="failed"] {
+  --sb-wave-a: var(--fg-err);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--fg-err);
+  border-color: color-mix(in srgb, var(--fg-err) 34%, var(--fg-border));
+}
+.orb-hero-banner[data-phase="executing"],
+.orb-hero-banner[data-phase="waiting_reset"] {
+  --sb-wave-node: var(--fg-warn);
+}
+.orb-hero-banner .orb-hero-top { position: relative; z-index: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .orb-hero-banner[data-live="true"] .session-wave .wave-strands {
+    animation: dash-wave-drift 4.5s ease-in-out infinite alternate;
+  }
+  .orb-hero-banner[data-live="true"] .session-wave .wave-dots {
+    animation: dash-wave-drift 3.2s ease-in-out infinite alternate-reverse;
+  }
+}
+@keyframes dash-wave-drift { to { transform: translateX(-18px); } }
 .orb-scope-bar {
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
   padding-bottom: 8px; border-bottom: 1px solid var(--fg-border); min-width: 0; overflow: hidden;
@@ -393,8 +457,47 @@ body.is-timeline-view .dash-wrap { height: 100%; }
 body.is-timeline-view .dash { height: 100%; display: flex; flex-direction: column; min-height: 0; }
 body.is-timeline-view .dash > header,
 body.is-timeline-view #telemetry-error,
+body.is-timeline-view #dash-update-alert-host,
 body.is-timeline-view #dash-agy-alert-host { flex: none; }
+#dash-update-alert-host:empty,
 #dash-agy-alert-host:empty { display: none; }
+.dash-update-alert {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 9px 13px; border-radius: var(--fg-radius-sm);
+  border: 1px solid color-mix(in srgb, #6366f1 38%, var(--fg-border));
+  background: linear-gradient(120deg, color-mix(in srgb, #2563eb 8%, var(--fg-surface)), color-mix(in srgb, #7c3aed 8%, var(--fg-surface)));
+  box-shadow: 0 1px 6px color-mix(in srgb, #4f46e5 10%, transparent);
+}
+[data-theme="dark"] .dash-update-alert {
+  border-color: color-mix(in srgb, #818cf8 42%, var(--fg-border));
+  background: linear-gradient(120deg, color-mix(in srgb, #3b82f6 14%, var(--fg-surface)), color-mix(in srgb, #8b5cf6 14%, var(--fg-surface)));
+}
+.dash-update-main { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; min-width: 0; }
+.dash-update-title {
+  display: inline-flex; align-items: center; gap: 7px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold);
+  color: color-mix(in srgb, #4f46e5 86%, var(--fg-text));
+}
+[data-theme="dark"] .dash-update-title { color: #a5b4fc; }
+.dash-update-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  background: #10b981;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #10b981 24%, transparent);
+}
+.dash-update-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
+.dash-update-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.dash-update-actions .btn { height: 26px; padding: 0 10px; font-size: var(--fg-fs-xs); }
+.dash-update-actions .btn-update-brand {
+  background: linear-gradient(110deg, #2563eb, #7c3aed); color: #ffffff; border-color: transparent;
+}
+.dash-update-actions .btn-update-brand:hover:not(:disabled) { filter: brightness(1.07); }
+.dash-update-close {
+  width: 24px; height: 24px; padding: 0; border: 0; border-radius: 7px;
+  background: transparent; color: var(--fg-muted); cursor: pointer;
+  display: grid; place-items: center; font-size: 16px; line-height: 1;
+  transition: background 140ms ease, color 140ms ease;
+}
+.dash-update-close:hover { background: color-mix(in srgb, var(--fg-text) 10%, transparent); color: var(--fg-text); }
 .dash-agy-alert {
   display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
   padding: 9px 13px; border-radius: var(--fg-radius-sm);
@@ -591,7 +694,8 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     review: "medium",
   },
   block_high_cost_models: false,
-  auto_check_update: false,
+  auto_check_update: true,
+  dismissed_update_version: "",
   slim_codex_runtime: true,
   sidebar_default_view: "all",
   quota_guard_5h_min_remaining_percent: 5,
@@ -742,6 +846,7 @@ let checkingUpdate = false;
 let applyingUpdate = false;
 let confirmUpdateOpen = false;
 let autoUpdateCheckedOnce = false;
+let dashDismissedUpdateKey = "";
 let prefsReqSeq = 0;
 let prefsLoading = false;
 let prefsLoaded = false;
@@ -877,7 +982,7 @@ function renderShell(): void {
               ${tabs
                 .map(
                   ([id, label, icon]) => `<button type="button" class="nav-tab" role="tab" data-tab="${id}"
-                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "accounts" ? `<span id="nav-accounts-alert"></span>` : ""}${id === "system" && updateStatus?.has_update ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</button>`,
+                aria-selected="${id === activeTab}">${icon}<span>${escapeHtml(label)}</span>${id === "accounts" ? `<span id="nav-accounts-alert"></span>` : ""}${id === "system" ? `<span id="nav-system-update-badge">${shouldShowUpdateReminder(updateStatus, dashDismissedUpdateKey || prefsData.dismissed_update_version) ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>` : ""}</span>` : ""}</button>`,
                 )
                 .join("")}
             </div>
@@ -886,25 +991,29 @@ function renderShell(): void {
         </header>
 
         <div class="error" id="telemetry-error" role="status"></div>
+        <div id="dash-update-alert-host"></div>
         <div id="dash-agy-alert-host"></div>
 
         <div class="dashboard-tab" id="tab-overview" ${activeTab !== "overview" ? "hidden" : ""}>
           <section class="fg-shell orb-hero" id="orb-hero">
             <div class="orb-scope-bar" id="orb-scope-bar"></div>
-            <div class="orb-hero-top">
-              <div class="orb-canvas-wrap"><canvas id="codex-orb" aria-hidden="true"></canvas></div>
-              <div class="orb-head-info">
-                <div class="orb-title-row">
-                  <span class="orb-title-left">
-                    <span class="orb-title" id="orb-title">${escapeHtml(t("orbIdle"))}</span>
-                    <span class="phase-chip" id="orb-phase-chip"></span>
-                  </span>
-                  <span class="orb-title-right">
-                    <span class="orb-pct mono tabular" id="orb-pct"></span>
-                    <span id="orb-hero-actions"></span>
-                  </span>
+            <div class="orb-hero-banner" id="orb-hero-banner" data-phase="idle" data-live="false">
+              ${sessionWave}
+              <div class="orb-hero-top">
+                <div class="orb-canvas-wrap"><canvas id="codex-orb" aria-hidden="true"></canvas></div>
+                <div class="orb-head-info">
+                  <div class="orb-title-row">
+                    <span class="orb-title-left">
+                      <span class="orb-title" id="orb-title">${escapeHtml(t("orbIdle"))}</span>
+                      <span class="phase-chip" id="orb-phase-chip"></span>
+                    </span>
+                    <span class="orb-title-right">
+                      <span class="orb-pct mono tabular" id="orb-pct"></span>
+                      <span id="orb-hero-actions"></span>
+                    </span>
+                  </div>
+                  <div class="orb-sub" id="orb-sub">${escapeHtml(t("orbIdleSub"))}</div>
                 </div>
-                <div class="orb-sub" id="orb-sub">${escapeHtml(t("orbIdleSub"))}</div>
               </div>
             </div>
             <div id="orb-progress"></div>
@@ -1004,6 +1113,7 @@ function renderShell(): void {
   bindInputEvents();
   document.body.classList.toggle("is-timeline-view", activeTab === "timeline");
   agyCtrl.mount(activeTab === "accounts" && accountsSubTab === "agy" ? document.getElementById("dash-agy-host") : null);
+  renderDashboardUpdateBanner();
   renderDashboardAgyAlert();
   renderAllData();
   if (activeTab === "timeline") scheduleHistoryPageSync();
@@ -1049,6 +1159,62 @@ function getMatchedFreshDashboardCodexAlert(): {
     h5: typeof p5h === "number" ? p5h : null,
     w7: typeof p7d === "number" ? p7d : null,
   };
+}
+
+function renderDashboardUpdateBanner(): void {
+  const host = document.getElementById("dash-update-alert-host");
+  const navBadge = document.getElementById("nav-system-update-badge");
+  const dismissedKey = dashDismissedUpdateKey || prefsData.dismissed_update_version || "";
+  const showReminder = shouldShowUpdateReminder(updateStatus, dismissedKey) && Boolean(updateStatus);
+  if (navBadge) {
+    setElementHtmlIfChanged(
+      navBadge,
+      showReminder
+        ? `<span class="pill pill-accent" style="padding:1px 6px;font-size:var(--fg-fs-xs);">${escapeHtml(t("updBadgeNew"))}</span>`
+        : "",
+    );
+  }
+  if (!host) return;
+  if (!showReminder || !updateStatus) {
+    setElementHtmlIfChanged(host, "");
+    return;
+  }
+  const st = updateStatus;
+  const latestVer = (st.latest_version || "").trim().replace(/^v/i, "");
+  const curVer = (st.current_version || APP_VERSION).trim().replace(/^v/i, "");
+  const hasNewerVer = Boolean(latestVer && latestVer !== curVer);
+  const title = hasNewerVer
+    ? t("updBannerTitleVer", { ver: latestVer })
+    : t("updBannerTitleCommits", { n: st.behind_count || 1 });
+  const meta = hasNewerVer
+    ? t("updBannerMetaVer", { cur: curVer, ver: latestVer })
+    : t("updBannerMetaCommits", { cur: curVer, n: st.behind_count || 1 });
+  const defaultReleasesUrl = `${GITHUB_REPO_URL}/releases`;
+  const rawHref = st.release_url || defaultReleasesUrl;
+  const safeHref = /^https:\/\//.test(rawHref) ? rawHref : defaultReleasesUrl;
+  const primaryAction = st.can_fast_forward
+    ? `<button type="button" class="btn btn-update-brand" id="dash-update-apply" ${applyingUpdate ? "disabled" : ""}>${ICONS.download}<span>${escapeHtml(applyingUpdate ? t("updUpdating") : t("updApplyBtn"))}</span></button>`
+    : st.supported === false
+      ? `<button type="button" class="btn btn-update-brand" data-open-url="${escapeHtml(safeHref)}">${ICONS.externalLink}<span>${escapeHtml(t("updReleaseLink"))}</span></button>`
+      : "";
+  const detailsBtn =
+    activeTab !== "system"
+      ? `<button type="button" class="btn btn-subtle" id="dash-update-details">${escapeHtml(t("updBannerViewDetails"))}</button>`
+      : "";
+  setElementHtmlIfChanged(
+    host,
+    `<div class="dash-update-alert" role="status">
+      <div class="dash-update-main">
+        <span class="dash-update-title"><span class="dash-update-dot" aria-hidden="true"></span><span>${escapeHtml(title)}</span></span>
+        <span class="dash-update-meta mono tabular">${escapeHtml(meta)}</span>
+      </div>
+      <div class="dash-update-actions">
+        ${primaryAction}
+        ${detailsBtn}
+        <button type="button" class="dash-update-close" id="dash-update-dismiss" title="${escapeHtml(t("updBannerDismissTitle"))}" aria-label="${escapeHtml(t("updBannerDismissTitle"))}">×</button>
+      </div>
+    </div>`,
+  );
 }
 
 function renderDashboardAgyAlert(): void {
@@ -1957,6 +2123,11 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
 
   const heroEl = document.getElementById("orb-hero");
   heroEl?.classList.toggle("fg-live-glow", Boolean(primary));
+  const heroBannerEl = document.getElementById("orb-hero-banner");
+  if (heroBannerEl) {
+    heroBannerEl.dataset.phase = phase;
+    heroBannerEl.dataset.live = String(Boolean(primary));
+  }
 
   const scopeSig = JSON.stringify([
     overviewSessionFilter,
@@ -2981,6 +3152,58 @@ async function runRefreshAction(
         latestBtn.innerHTML = `${ICONS.refresh}<span>${escapeHtml(idleLabel)}</span>`;
       }
     }, 1200);
+  }
+}
+
+async function switchDashboardTab(nextTab: Tab): Promise<void> {
+  if (activeTab === "agents" && nextTab !== "agents") {
+    flushPendingDashboardModelSave();
+  }
+  if (activeTab === "orchestration" && nextTab !== "orchestration") {
+    syncOrchDraftFromDom();
+    if (isOrchLeftDirty() || isOrchRightDirty()) {
+      const leave = await confirmDialog({
+        title: t("orchLeaveConfirmTitle"),
+        message: t("orchLeaveConfirmMsg"),
+        confirmLabel: t("orchLeaveConfirmYes"),
+        cancelLabel: t("sbConfirmNo"),
+        tone: "danger",
+      });
+      if (!leave) return;
+    }
+  }
+  activeTab = nextTab;
+  renderShell();
+  if (activeTab === "accounts") {
+    if (accountsSubTab === "agy") void agyCtrl.fetchOverview(false);
+    else {
+      if (shouldAutoRefreshQuota(quotaData)) {
+        void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
+      } else {
+        void fetchDashboardAccountPool();
+      }
+    }
+  }
+  if (activeTab === "overview") {
+    if (shouldAutoRefreshQuota(quotaData)) {
+      void fetchQuota(isQuotaResetPassed(quotaData));
+    }
+  }
+  if (activeTab === "system" && !systemLoaded) void fetchSystem();
+  if (activeTab === "agents") {
+    renderAgentsTab();
+    if (!modelsData) void fetchSystem().then(() => renderActiveAgentsOrOrch());
+    void fetchDashboardPiAgentStatus();
+    void fetchDashboardGlobalRules();
+  }
+  if (activeTab === "orchestration") {
+    draftPrefs = structuredClone(prefsData);
+    renderOrchestration();
+    if (!modelsData) void fetchSystem().then(() => renderOrchestration());
+    void fetchPrefs();
+    void fetchDomainProfiles();
+    void fetchDashboardPiAgentStatus();
+    if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
   }
 }
 
@@ -4174,56 +4397,7 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.tab) {
-    const nextTab = button.dataset.tab as Tab;
-    if (activeTab === "agents" && nextTab !== "agents") {
-      flushPendingDashboardModelSave();
-    }
-    if (activeTab === "orchestration" && nextTab !== "orchestration") {
-      syncOrchDraftFromDom();
-      if (isOrchLeftDirty() || isOrchRightDirty()) {
-        const leave = await confirmDialog({
-          title: t("orchLeaveConfirmTitle"),
-          message: t("orchLeaveConfirmMsg"),
-          confirmLabel: t("orchLeaveConfirmYes"),
-          cancelLabel: t("sbConfirmNo"),
-          tone: "danger",
-        });
-        if (!leave) return;
-      }
-    }
-    activeTab = nextTab;
-    renderShell();
-    if (activeTab === "accounts") {
-      if (accountsSubTab === "agy") void agyCtrl.fetchOverview(false);
-      else {
-        if (shouldAutoRefreshQuota(quotaData)) {
-          void fetchQuota(isQuotaResetPassed(quotaData)).then(() => fetchDashboardAccountPool());
-        } else {
-          void fetchDashboardAccountPool();
-        }
-      }
-    }
-    if (activeTab === "overview") {
-      if (shouldAutoRefreshQuota(quotaData)) {
-        void fetchQuota(isQuotaResetPassed(quotaData));
-      }
-    }
-    if (activeTab === "system" && !systemLoaded) void fetchSystem();
-    if (activeTab === "agents") {
-      renderAgentsTab();
-      if (!modelsData) void fetchSystem().then(() => renderActiveAgentsOrOrch());
-      void fetchDashboardPiAgentStatus();
-      void fetchDashboardGlobalRules();
-    }
-    if (activeTab === "orchestration") {
-      draftPrefs = structuredClone(prefsData);
-      renderOrchestration();
-      if (!modelsData) void fetchSystem().then(() => renderOrchestration());
-      void fetchPrefs();
-      void fetchDomainProfiles();
-      void fetchDashboardPiAgentStatus();
-      if (prefsData.tibo_monitor_enabled !== false) void fetchDashboardTiboStatus(false);
-    }
+    await switchDashboardTab(button.dataset.tab as Tab);
     return;
   }
   if (button.id === "d-discard-all-details" || button.id === "d-reset-model-prefs" || button.id === "d-reset-credit-policy") {
@@ -4494,7 +4668,39 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.id === "check-update-btn") {
-    void checkPluginUpdate(false);
+    void checkPluginUpdate(false, true);
+    return;
+  }
+  if (button.id === "dash-update-apply") {
+    void applyPluginUpdate();
+    return;
+  }
+  if (button.id === "dash-update-details") {
+    await switchDashboardTab("system");
+    return;
+  }
+  if (button.id === "dash-update-dismiss") {
+    const key = resolveUpdateReminderKey(updateStatus);
+    if (key) {
+      const prevDismissed = dashDismissedUpdateKey;
+      const prevPrefsDismissed = prefsData.dismissed_update_version || "";
+      dashDismissedUpdateKey = key;
+      prefsData.dismissed_update_version = key;
+      draftPrefs.dismissed_update_version = key;
+      renderDashboardUpdateBanner();
+      const saved = await saveDashboardPrefs(
+        { dismissed_update_version: key },
+        { dismissUpdateOnly: true, toastOnSuccess: t("updBannerDismissedToast") },
+      );
+      if (!saved) {
+        dashDismissedUpdateKey = prevDismissed;
+        prefsData.dismissed_update_version = prevPrefsDismissed;
+        draftPrefs.dismissed_update_version = prevPrefsDismissed;
+        renderDashboardUpdateBanner();
+      }
+    } else {
+      renderDashboardUpdateBanner();
+    }
     return;
   }
   if (button.id === "apply-update-btn") {
@@ -4822,13 +5028,13 @@ void fetchDashboardPiAgentStatus();
 void fetchDashboardAccountPool();
 void agyCtrl.fetchOverview(true);
 
-async function checkPluginUpdate(silent = false): Promise<void> {
+async function checkPluginUpdate(silent = false, force = !silent): Promise<void> {
   if (checkingUpdate || applyingUpdate) return;
   checkingUpdate = true;
   confirmUpdateOpen = false;
   renderSystem();
   try {
-    const res = await app.callServerTool({ name: MCP_TOOLS.APP_CHECK_UPDATE, arguments: { fetch: true } });
+    const res = await app.callServerTool({ name: MCP_TOOLS.APP_CHECK_UPDATE, arguments: { fetch: true, force } });
     const data = extractStructuredPayload<UpdateStatusPayload>(res);
     if (data) {
       updateStatus = data;
@@ -4839,13 +5045,14 @@ async function checkPluginUpdate(silent = false): Promise<void> {
         } else if (data.has_update) showToast(t("updAvailable", { n: data.behind_count || 0 }));
         else showToast(t("updUpToDate"));
       }
-      if (data.has_update) renderShell();
+      renderDashboardUpdateBanner();
     }
   } catch (err) {
     if (!silent) showToast(t("updFailed", { err: String(err).slice(0, 60) }));
   } finally {
     checkingUpdate = false;
     renderSystem();
+    renderDashboardUpdateBanner();
   }
 }
 
@@ -4875,6 +5082,7 @@ async function applyPluginUpdate(): Promise<void> {
   } finally {
     applyingUpdate = false;
     renderSystem();
+    renderDashboardUpdateBanner();
   }
 }
 
@@ -4934,9 +5142,9 @@ async function fetchPrefs(forceResetDraft = false): Promise<void> {
       prefsLoadFailed = false;
       prefsData = normalizePrefs(data);
       if (!hadUnsaved) draftPrefs = structuredClone(prefsData);
-      if (prefsData.auto_check_update && !autoUpdateCheckedOnce) {
+      if (prefsData.auto_check_update !== false && !autoUpdateCheckedOnce) {
         autoUpdateCheckedOnce = true;
-        void checkPluginUpdate(true);
+        void checkPluginUpdate(true, false);
       }
     } else {
       prefsLoadFailed = true;
@@ -4951,6 +5159,7 @@ async function fetchPrefs(forceResetDraft = false): Promise<void> {
         agyCtrl.render();
       }
       if (activeTab === "orchestration") renderOrchestration();
+      renderDashboardUpdateBanner();
       renderDashboardAgyAlert();
       renderSystem();
     }
@@ -4961,27 +5170,41 @@ let dashboardSaveQueue: Promise<void> = Promise.resolve();
 
 function saveDashboardPrefs(
   payload: Record<string, unknown>,
-  options: { accountOnly?: boolean; strategyOnly?: boolean; exhaustedOnly?: boolean; toastOnSuccess?: string } = {},
+  options: {
+    accountOnly?: boolean;
+    dismissUpdateOnly?: boolean;
+    strategyOnly?: boolean;
+    exhaustedOnly?: boolean;
+    toastOnSuccess?: string;
+  } = {},
 ): Promise<boolean> {
   const run = async (): Promise<boolean> => {
+    const isAccountScoped = Boolean(options.accountOnly || options.dismissUpdateOnly);
     const seq = ++prefsReqSeq;
     try {
       const res = await app.callServerTool({ name: MCP_TOOLS.APP_SET_PREFS, arguments: payload });
-      if (!options.accountOnly && seq !== prefsReqSeq) return false;
+      if (!isAccountScoped && seq !== prefsReqSeq) return false;
       const data = extractStructuredPayload<UserPrefsPayload>(res);
       if (data && !res?.isError) {
         const normalized = normalizePrefs(data);
         prefsLoaded = true;
         prefsLoading = false;
-        if (options.accountOnly) {
+        if (options.dismissUpdateOnly) {
+          prefsData.dismissed_update_version = normalized.dismissed_update_version;
+          draftPrefs.dismissed_update_version = normalized.dismissed_update_version;
+          renderDashboardUpdateBanner();
+        } else if (options.accountOnly) {
           prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
           prefsData.auto_check_update = normalized.auto_check_update;
+          prefsData.dismissed_update_version = normalized.dismissed_update_version;
           prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
           prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
           prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
           prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
           draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
           draftPrefs.auto_check_update = normalized.auto_check_update;
+          draftPrefs.dismissed_update_version = normalized.dismissed_update_version;
+          renderDashboardUpdateBanner();
           draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
           draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
           draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
@@ -5024,14 +5247,18 @@ function saveDashboardPrefs(
       } else {
         const errText = Array.isArray(res?.content) ? String((res.content[0] as { text?: string } | undefined)?.text || "") : "";
         showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
-        await fetchPrefs(true);
+        if (!options.dismissUpdateOnly) {
+          await fetchPrefs(true);
+        }
         return false;
       }
     } catch (err) {
-      if (!options.accountOnly && seq !== prefsReqSeq) return false;
+      if (!isAccountScoped && seq !== prefsReqSeq) return false;
       const msg = err instanceof Error ? err.message : String(err || "");
       showToast(msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed"));
-      await fetchPrefs(true);
+      if (!options.dismissUpdateOnly) {
+        await fetchPrefs(true);
+      }
       return false;
     }
   };

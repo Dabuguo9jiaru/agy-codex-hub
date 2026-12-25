@@ -355,32 +355,32 @@ export class ParticleOrb {
     }
     if (this.state === "completed") {
       return isDark
-        ? { main: "148,163,184", acc: "52,211,153", line: "148,163,184" }
-        : { main: "100,116,139", acc: "5,150,105", line: "148,163,184" };
+        ? { main: "129,140,248", acc: "52,211,153", line: "167,139,250" }
+        : { main: "79,70,229", acc: "16,185,129", line: "124,58,237" };
     }
     if (this.state === "executing") {
       return isDark
-        ? { main: "226,232,240", acc: "251,191,36", line: "148,163,184" }
-        : { main: "30,41,59", acc: "217,119,6", line: "100,116,139" };
+        ? { main: "167,139,250", acc: "251,191,36", line: "96,165,250" }
+        : { main: "79,70,229", acc: "217,119,6", line: "37,99,235" };
     }
     if (this.state === "coding") {
       return isDark
-        ? { main: "226,232,240", acc: "56,189,248", line: "56,189,248" }
-        : { main: "30,41,59", acc: "2,132,199", line: "2,132,199" };
+        ? { main: "96,165,250", acc: "192,132,252", line: "129,140,248" }
+        : { main: "37,99,235", acc: "124,58,237", line: "99,102,241" };
     }
     if (this.state === "thinking") {
       return isDark
-        ? { main: "226,232,240", acc: "96,165,250", line: "148,163,184" }
-        : { main: "30,41,59", acc: "37,99,235", line: "100,116,139" };
+        ? { main: "96,165,250", acc: "167,139,250", line: "129,140,248" }
+        : { main: "37,99,235", acc: "124,58,237", line: "99,102,241" };
     }
     if (this.state === "connecting") {
       return isDark
-        ? { main: "148,163,184", acc: "96,165,250", line: "96,165,250" }
-        : { main: "71,85,105", acc: "37,99,235", line: "37,99,235" };
+        ? { main: "129,140,248", acc: "96,165,250", line: "167,139,250" }
+        : { main: "79,70,229", acc: "37,99,235", line: "124,58,237" };
     }
     return isDark
-      ? { main: "148,163,184", acc: "148,163,184", line: "148,163,184" }
-      : { main: "148,163,184", acc: "100,116,139", line: "148,163,184" };
+      ? { main: "129,140,248", acc: "167,139,250", line: "129,140,248" }
+      : { main: "129,140,248", acc: "99,102,241", line: "129,140,248" };
   }
 
   private drawFrame(t: number, dt: number): boolean {
@@ -490,10 +490,11 @@ export class ParticleOrb {
     for (const p of rendered) {
       const depth = (p.z + 1) / 2;
       const isAcc =
-        (this.state === "thinking" && p.idx % 5 === 0) ||
-        (this.state === "coding" && p.idx % 4 === 0) ||
+        (this.state === "thinking" && p.idx % 3 === 0) ||
+        (this.state === "coding" && p.idx % 2 === 1) ||
         (this.state === "executing" && p.idx % 4 === 0) ||
-        (this.state === "connecting" && p.idx % 3 === 0);
+        (this.state === "connecting" && p.idx % 3 === 0) ||
+        (this.state === "completed" && p.idx % 7 === 0);
       const alpha =
         this.state === "idle"
           ? 0.25 + 0.25 * (0.5 + 0.5 * Math.sin(t * 1.6 + p.idx * 0.4))
@@ -524,8 +525,8 @@ export class ParticleOrb {
       const p2y = cy + sz * 0.7;
       const p3x = cx + sz * 0.92;
       const p3y = cy - sz * 0.65;
-      ctx.strokeStyle = isDark ? "rgba(241,245,249,0.95)" : "rgba(15,23,42,0.92)";
-      ctx.lineWidth = Math.max(1.75, s * 0.05);
+      ctx.strokeStyle = isDark ? "rgba(52,211,153,0.96)" : "rgba(5,150,105,0.95)";
+      ctx.lineWidth = Math.max(1.85, s * 0.054);
       ctx.lineCap = "round";
       ctx.lineJoin = "round";
       ctx.beginPath();

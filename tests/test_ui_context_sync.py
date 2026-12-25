@@ -41,6 +41,7 @@ const {
   updatePendingConfigSync,
   decideModelContextAction,
   decideSidebarActivationSync,
+  decideSidebarAutoEnableOnOpen,
   decideSidebarInvocationSync,
   decideSidebarStatusSync,
   decideSidebarViewSync,
@@ -720,7 +721,110 @@ assert.deepEqual(
   { kind: "refresh", nextSeenSeq: 10, sessionKey: "chat-a" },
 );
 
-console.log(JSON.stringify({ ok: true, cases: 14 }));
+// 15. Auto-enable Codex on fresh sidebar open gated by Dashboard global switch (global_codex_enabled).
+const autoBase = {
+  alreadyAttempted: false,
+  isHotReload: false,
+  hasPendingToolInput: false,
+  userManuallyToggled: false,
+  inFlightSave: false,
+  codexQuotaUnavailable: false,
+  hostBoundSessionKey: null,
+  prefsLoaded: true,
+  prefs: { codex_enabled: true, has_session_override: false, global_codex_enabled: true },
+};
+// Global OFF -> view-only (never auto-enables unbound or bound chats).
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    prefs: { codex_enabled: false, has_session_override: false, global_codex_enabled: false },
+  }),
+  { kind: "skip" },
+);
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-new",
+    prefs: { codex_enabled: false, has_session_override: false, global_codex_enabled: false },
+  }),
+  { kind: "skip" },
+);
+// Global ON -> stale prefs from another session or unbound fetch during boot race -> skip.
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-late-bind",
+    prefs: { session_key: null, codex_enabled: true, has_session_override: false, global_codex_enabled: true },
+  }),
+  { kind: "skip" },
+);
+// Global ON -> unbound mints temp conv-* override; bound following global forces context notice.
+assert.deepEqual(decideSidebarAutoEnableOnOpen(autoBase), { kind: "enable_temp" });
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-global-on",
+    prefs: { ...autoBase.prefs, session_key: "chat-global-on" },
+  }),
+  { kind: "enable_bound", sessionKey: "chat-global-on", forceContextNotice: true },
+);
+// Global ON -> session with non-codex_enabled override (e.g. codex_account_id only) still inherits global and forces notice.
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-account-pinned",
+    prefs: {
+      session_key: "chat-account-pinned",
+      codex_enabled: true,
+      has_session_override: true,
+      session_override_keys: ["codex_account_id"],
+      global_codex_enabled: true,
+    },
+  }),
+  { kind: "enable_bound", sessionKey: "chat-account-pinned", forceContextNotice: true },
+);
+// Global ON -> explicit per-conversation codex_enabled overrides (either ON or manually opted OFF) are preserved.
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-already-on",
+    prefs: {
+      session_key: "chat-already-on",
+      codex_enabled: true,
+      has_session_override: true,
+      session_override_keys: ["codex_enabled"],
+      global_codex_enabled: true,
+    },
+  }),
+  { kind: "skip" },
+);
+assert.deepEqual(
+  decideSidebarAutoEnableOnOpen({
+    ...autoBase,
+    hostBoundSessionKey: "chat-opted-out",
+    prefs: {
+      session_key: "chat-opted-out",
+      codex_enabled: false,
+      has_session_override: true,
+      session_override_keys: ["codex_enabled"],
+      global_codex_enabled: true,
+    },
+  }),
+  { kind: "skip" },
+);
+for (const skipPatch of [
+  { alreadyAttempted: true },
+  { isHotReload: true },
+  { hasPendingToolInput: true },
+  { userManuallyToggled: true },
+  { inFlightSave: true },
+  { codexQuotaUnavailable: true },
+  { prefsLoaded: false },
+]) {
+  assert.deepEqual(decideSidebarAutoEnableOnOpen({ ...autoBase, ...skipPatch }), { kind: "skip" });
+}
+
+console.log(JSON.stringify({ ok: true, cases: 15 }));
 """
 
 
@@ -752,7 +856,7 @@ class UiContextSyncTests(unittest.TestCase):
         )
         payload = json.loads(proc.stdout.strip().splitlines()[-1])
         self.assertTrue(payload.get("ok"))
-        self.assertEqual(payload.get("cases"), 14)
+        self.assertEqual(payload.get("cases"), 15)
 
     def test_ui_entrypoints_csp_guard_and_version_sync(self) -> None:
         from codex_mcp.__version__ import __version__

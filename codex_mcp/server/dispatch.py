@@ -649,7 +649,9 @@ _TOOL_HANDLERS: dict[str, Callable[[Any, str, dict[str, Any], float | None, Any]
     "codex_app_get_prefs": _handle_get_prefs,
     "codex_app_set_prefs": _handle_set_prefs,
     "codex_app_check_update": lambda _c, _n, a, _r, h: h.check_for_updates(
-        h.REPO_ROOT, fetch=_optional_bool(a, "fetch", True),
+        h.REPO_ROOT,
+        fetch=_optional_bool(a, "fetch", True),
+        force=_optional_bool(a, "force", True),
     ),
     "codex_app_apply_update": lambda _c, _n, _a, _r, h: h.apply_update(h.REPO_ROOT),
     "codex_app_quota_decisions": lambda c, _n, a, _r, _h: c.list_quota_decisions(

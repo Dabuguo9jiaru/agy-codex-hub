@@ -2049,7 +2049,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "profile_model_overrides",
                 "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
-                "auto_check_update", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
+                "auto_check_update", "dismissed_update_version", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
                 "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
                 "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",

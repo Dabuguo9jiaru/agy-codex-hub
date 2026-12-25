@@ -9,6 +9,7 @@ import {
   composeModelContextBlocks,
   decideModelContextAction,
   decideSidebarActivationSync,
+  decideSidebarAutoEnableOnOpen,
   decideSidebarStatusSync,
   isAgentCreatorDraftActive,
   isCodexQuotaKnownUnavailable,
@@ -81,6 +82,7 @@ import {
   formatResetCreditExpiry,
   formatTokens,
   FROSTED_BASE_CSS,
+  GITHUB_REPO_URL,
   inspectHotReloadFirstChunk,
   installInFlightToolQueue,
   isAnyStageCodexPool,
@@ -117,6 +119,8 @@ import {
   resolvePhaseBadgeLabel,
   resolvePhaseColor,
   resolvePhaseTitle,
+  resolveUpdateReminderKey,
+  shouldShowUpdateReminder,
   formatCountdownShort,
   formatShortDateTime,
   formatTiboMatchExcerpt,
@@ -154,6 +158,7 @@ import {
   type TelemetryRecord,
   type TelemetrySnapshot,
   type TiboMonitorPayload,
+  type UpdateStatusPayload,
   type UserPrefsPayload,
 } from "./shared.js";
 
@@ -177,6 +182,8 @@ const DEFAULT_PREFS: UserPrefsPayload = {
     review: "medium",
   },
   block_high_cost_models: false,
+  auto_check_update: true,
+  dismissed_update_version: "",
   quota_guard_5h_min_remaining_percent: 5,
   quota_exhausted_behavior: "auto_handback",
   handback_wrapup_owner: "antigravity",
@@ -260,6 +267,7 @@ body {
   background: color-mix(in srgb, var(--fg-muted) 46%, transparent);
 }
 #sb-view-banner-host { display: grid; gap: 6px; }
+#sb-update-alert-host:empty,
 #sb-agy-alert-host:empty,
 #sb-tibo-alert-host:empty,
 #sb-quota-guard-host:empty,
@@ -292,6 +300,43 @@ body {
 .sb-agy-alert-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); }
 .sb-agy-alert-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sb-agy-alert-actions .btn { height: 24px; padding: 0 9px; font-size: var(--fg-fs-xs); }
+.sb-update-alert {
+  display: grid; gap: 6px; padding: 8px 10px; border-radius: 10px;
+  border: 1px solid color-mix(in srgb, #6366f1 38%, var(--fg-border));
+  background: linear-gradient(125deg, color-mix(in srgb, #2563eb 8%, var(--fg-surface)), color-mix(in srgb, #7c3aed 8%, var(--fg-surface)));
+  box-shadow: 0 1px 4px color-mix(in srgb, #4f46e5 10%, transparent);
+}
+[data-theme="dark"] .sb-update-alert {
+  border-color: color-mix(in srgb, #818cf8 42%, var(--fg-border));
+  background: linear-gradient(125deg, color-mix(in srgb, #3b82f6 14%, var(--fg-surface)), color-mix(in srgb, #8b5cf6 14%, var(--fg-surface)));
+}
+.sb-update-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; }
+.sb-update-title {
+  display: inline-flex; align-items: center; gap: 5px;
+  font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold);
+  color: color-mix(in srgb, #4f46e5 86%, var(--fg-text));
+  min-width: 0;
+}
+[data-theme="dark"] .sb-update-title { color: #a5b4fc; }
+.sb-update-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: #10b981;
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, #10b981 24%, transparent);
+}
+.sb-update-close {
+  flex: none; width: 20px; height: 20px; padding: 0; border: 0; border-radius: 6px;
+  background: transparent; color: var(--fg-muted); cursor: pointer;
+  display: grid; place-items: center; font-size: 14px; line-height: 1;
+  transition: background 140ms ease, color 140ms ease;
+}
+.sb-update-close:hover { background: color-mix(in srgb, var(--fg-text) 10%, transparent); color: var(--fg-text); }
+.sb-update-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); line-height: 1.4; }
+.sb-update-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sb-update-actions .btn { height: 24px; padding: 0 9px; font-size: var(--fg-fs-xs); }
+.sb-update-actions .btn-update-brand {
+  background: linear-gradient(110deg, #2563eb, #7c3aed); color: #ffffff; border-color: transparent;
+}
+.sb-update-actions .btn-update-brand:hover:not(:disabled) { filter: brightness(1.07); }
 .sb-setting-block {
   display: grid; gap: 6px; padding: 8px 9px; border-radius: 9px;
   border: 1px solid var(--fg-border);
@@ -984,34 +1029,45 @@ body {
 }
 
 .sb-exec-panel {
-  --sb-brand: #6254d8;
-  --sb-success: #087960;
-  --sb-phase: #758391;
-  --sb-signal: color-mix(in srgb, var(--sb-phase) 70%, var(--fg-text));
-  --sb-tint: color-mix(in srgb, var(--sb-phase) 10%, var(--fg-surface));
+  --sb-blue: #2563eb;
+  --sb-violet: #7c3aed;
+  --sb-brand: #4f46e5;
+  --sb-emerald: #10b981;
+  --sb-success: #059669;
+  --sb-phase: #6366f1;
+  --sb-wave-a: var(--sb-blue);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--sb-emerald);
+  --sb-signal: color-mix(in srgb, var(--sb-brand) 78%, var(--fg-text));
+  --sb-tint: color-mix(in srgb, var(--sb-blue) 8%, var(--fg-surface));
   flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px;
   padding: 10px 11px; border-radius: 12px;
-  border: 1px solid var(--fg-border);
-  background: linear-gradient(165deg, color-mix(in srgb, var(--sb-brand) 4%, var(--fg-surface)), transparent 150px), var(--fg-surface);
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 16%, var(--fg-border));
+  background:
+    linear-gradient(148deg, color-mix(in srgb, var(--sb-blue) 4.5%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet) 3.5%, var(--fg-surface)) 42%, transparent 155px),
+    var(--fg-surface);
   min-width: 0;
   font-variant-numeric: tabular-nums;
 }
 [data-theme="dark"] .sb-exec-panel {
-  --sb-brand: #b4a9ff;
-  --sb-success: #56dbba;
-  --sb-signal: color-mix(in srgb, var(--sb-phase) 62%, #ffffff);
-  --sb-tint: color-mix(in srgb, var(--sb-phase) 16%, var(--fg-surface));
+  --sb-blue: #60a5fa;
+  --sb-violet: #a78bfa;
+  --sb-brand: #818cf8;
+  --sb-emerald: #34d399;
+  --sb-success: #34d399;
+  --sb-signal: color-mix(in srgb, var(--sb-brand) 74%, #ffffff);
+  --sb-tint: color-mix(in srgb, var(--sb-blue) 14%, var(--fg-surface));
 }
 .sb-exec-head {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-  gap: 6px 8px; padding-bottom: 7px; border-bottom: 1px solid var(--fg-border);
+  gap: 6px 8px; padding-bottom: 7px; border-bottom: 1px solid color-mix(in srgb, var(--sb-brand) 12%, var(--fg-border));
 }
 .sb-exec-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .sb-exec-head-right { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-left: auto; }
 .sb-exec-head .btn {
   height: 22px; padding: 0 7px; border-radius: 6px; font-size: 11px; font-weight: var(--fg-w-medium);
 }
-.sb-exec-title { font-size: 12.5px; font-weight: var(--fg-w-semibold); color: var(--fg-muted); letter-spacing: 0.01em; }
+.sb-exec-title { font-size: 12.5px; font-weight: var(--fg-w-semibold); color: var(--fg-text); letter-spacing: 0.01em; }
 .sb-task-tags {
   display: flex; align-items: center; flex-wrap: nowrap; gap: 5px;
   margin-top: -2px; min-width: 0;
@@ -1025,46 +1081,123 @@ body {
 .sb-session-crumb-dot {
   width: 6px; height: 6px; border-radius: 50%; flex: none;
   background: var(--sb-brand);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sb-brand) 20%, transparent);
 }
-.sb-session-crumb-dot.is-ok { background: var(--fg-ok); }
-.sb-session-crumb-dot.is-warn { background: var(--fg-warn); }
-.sb-session-crumb-dot.is-err { background: var(--fg-err); }
-.sb-session-crumb-dot.is-muted { background: var(--fg-muted); }
+.sb-session-crumb-dot.is-ok {
+  background: var(--sb-emerald);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--sb-emerald) 22%, transparent);
+}
+.sb-session-crumb-dot.is-warn { background: var(--fg-warn); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-warn) 22%, transparent); }
+.sb-session-crumb-dot.is-err { background: var(--fg-err); box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg-err) 22%, transparent); }
+.sb-session-crumb-dot.is-muted { background: var(--fg-muted); box-shadow: none; }
 .sb-session-crumb-text {
   min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 
-/* Upstream v5-inspired tinted Hero Signal Card + Session Wave (Focal Surface 1) */
+/* Brand-unified Hero Signal Card (derived from assets/logo.svg: Blue -> Violet glass + Emerald status node) */
 .sb-hero.signal-row {
   position: relative;
   display: flex; flex-direction: column;
   overflow: hidden;
   border-radius: 12px;
   color: var(--sb-signal);
-  background: linear-gradient(108deg, var(--sb-tint), color-mix(in srgb, var(--sb-tint) 38%, var(--fg-surface)) 58%, var(--sb-tint));
-  border: 1px solid color-mix(in srgb, var(--sb-phase) 20%, transparent);
+  background:
+    linear-gradient(112deg, color-mix(in srgb, var(--sb-blue) 10%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-brand) 4.5%, var(--fg-surface)) 50%, color-mix(in srgb, var(--sb-violet) 11%, var(--fg-surface)) 100%);
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 26%, var(--fg-border));
+  box-shadow: inset 0 1px 0 color-mix(in srgb, #ffffff 55%, transparent);
   min-width: 0;
+}
+[data-theme="dark"] .sb-hero.signal-row {
+  background:
+    linear-gradient(112deg, color-mix(in srgb, var(--sb-blue) 15%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-brand) 9%, var(--fg-surface)) 50%, color-mix(in srgb, var(--sb-violet) 16%, var(--fg-surface)) 100%);
+  border-color: color-mix(in srgb, var(--sb-brand) 34%, var(--fg-border));
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
+}
+.sb-hero.signal-row[data-phase="completed"] {
+  --sb-wave-a: var(--sb-blue);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--sb-emerald);
+  color: color-mix(in srgb, var(--sb-success) 72%, var(--fg-text));
+  border-color: color-mix(in srgb, var(--sb-brand) 24%, color-mix(in srgb, var(--sb-emerald) 16%, var(--fg-border)));
+}
+[data-theme="dark"] .sb-hero.signal-row[data-phase="completed"] {
+  color: color-mix(in srgb, var(--sb-emerald) 78%, #ffffff);
+}
+.sb-hero.signal-row[data-phase="thinking"],
+.sb-hero.signal-row[data-phase="connecting"],
+.sb-hero.signal-row[data-phase="coding"] {
+  --sb-wave-a: var(--sb-blue);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--sb-blue);
+  color: var(--sb-brand);
+  border-color: color-mix(in srgb, var(--sb-blue) 42%, var(--sb-violet));
+  box-shadow:
+    inset 0 1px 0 color-mix(in srgb, #ffffff 60%, transparent),
+    0 2px 10px color-mix(in srgb, var(--sb-brand) 12%, transparent);
+}
+.sb-hero.signal-row[data-phase="executing"] {
+  --sb-wave-a: var(--sb-blue);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--fg-warn);
+  color: color-mix(in srgb, var(--fg-warn) 84%, var(--fg-text));
+  border-color: color-mix(in srgb, var(--fg-warn) 34%, color-mix(in srgb, var(--sb-violet) 26%, var(--fg-border)));
+}
+.sb-hero.signal-row[data-phase="failed"] {
+  --sb-wave-a: var(--fg-err);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--fg-err);
+  color: var(--fg-err);
+  background: linear-gradient(112deg, color-mix(in srgb, var(--fg-err) 9%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-violet) 6%, var(--fg-surface)) 100%);
+  border-color: color-mix(in srgb, var(--fg-err) 36%, var(--fg-border));
+}
+.sb-hero.signal-row[data-phase="waiting_reset"] {
+  --sb-wave-a: var(--fg-warn);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--fg-warn);
+  color: var(--fg-warn);
+  background: linear-gradient(112deg, color-mix(in srgb, var(--fg-warn) 9%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-violet) 6%, var(--fg-surface)) 100%);
+  border-color: color-mix(in srgb, var(--fg-warn) 36%, var(--fg-border));
+}
+.sb-hero.signal-row[data-phase="handed_back"] {
+  --sb-wave-a: var(--fg-info);
+  --sb-wave-b: var(--sb-violet);
+  --sb-wave-node: var(--fg-info);
+  color: var(--fg-info);
+  border-color: color-mix(in srgb, var(--fg-info) 36%, var(--fg-border));
+}
+.sb-hero.signal-row[data-phase="idle"],
+.sb-hero.signal-row[data-phase="cancelled"] {
+  --sb-wave-a: color-mix(in srgb, var(--sb-blue) 52%, var(--fg-muted));
+  --sb-wave-b: color-mix(in srgb, var(--sb-violet) 52%, var(--fg-muted));
+  --sb-wave-node: var(--fg-muted);
+  color: var(--fg-muted);
+  background: linear-gradient(112deg, color-mix(in srgb, var(--sb-blue) 5%, var(--fg-surface)) 0%, color-mix(in srgb, var(--sb-violet) 5%, var(--fg-surface)) 100%);
+  border-color: color-mix(in srgb, var(--sb-brand) 16%, var(--fg-border));
 }
 .signal-row .session-wave {
   position: absolute; top: 0; right: 0;
-  height: 100%; width: 62%;
-  pointer-events: none; z-index: 0; opacity: 0.65;
-  color: color-mix(in srgb, var(--sb-phase) 74%, var(--sb-signal));
-  mask-image: linear-gradient(90deg, transparent, black 48%);
-  -webkit-mask-image: linear-gradient(90deg, transparent, black 48%);
+  height: 100%; width: 68%;
+  pointer-events: none; z-index: 0; opacity: 0.85;
+  mask-image: linear-gradient(90deg, transparent, black 38%);
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 38%);
 }
-[data-theme="dark"] .signal-row .session-wave { opacity: 0.48; }
+.sb-hero.signal-row[data-phase="idle"] .session-wave,
+.sb-hero.signal-row[data-phase="cancelled"] .session-wave { opacity: 0.42; }
+[data-theme="dark"] .signal-row .session-wave { opacity: 0.72; }
 .signal-main {
   position: relative; z-index: 1;
   display: flex; align-items: center; gap: 9px;
-  padding: 9px 11px 9px 9px; min-height: 44px; min-width: 0;
+  padding: 9px 11px 9px 9px; min-height: 46px; min-width: 0;
 }
 .sb-orb {
   width: 34px; height: 34px; flex: none;
   display: grid; place-items: center; border-radius: 50%;
-  background: radial-gradient(circle, var(--fg-surface) 44%, transparent 56%);
+  background: radial-gradient(circle, var(--fg-surface) 46%, color-mix(in srgb, var(--sb-brand) 9%, transparent) 66%, transparent 74%);
 }
-[data-theme="dark"] .sb-orb canvas { filter: brightness(1.22); }
+.sb-hero.signal-row[data-phase="completed"] .sb-orb {
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--sb-emerald) 24%, transparent);
+}
+[data-theme="dark"] .sb-orb canvas { filter: brightness(1.18); }
 .signal-body {
   flex: 1; min-width: 0;
   display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5px;
@@ -1077,41 +1210,48 @@ body {
 }
 .sb-meta {
   font-size: 11px; font-weight: var(--fg-w-semibold);
-  color: color-mix(in srgb, var(--fg-text) 72%, var(--sb-signal));
+  color: color-mix(in srgb, var(--fg-text) 78%, var(--sb-brand));
   flex: none; white-space: nowrap;
+  padding: 1px 6px; border-radius: 999px;
+  background: color-mix(in srgb, var(--fg-surface) 74%, transparent);
+  backdrop-filter: blur(4px);
 }
+.sb-meta:empty { display: none; }
 .signal-model-row {
   display: flex; align-items: center; gap: 5px; min-width: 0;
   font-size: 11px; line-height: 1.25;
 }
 .signal-model-name {
   font-weight: 600;
-  color: color-mix(in srgb, var(--fg-text) 86%, var(--sb-signal));
+  color: color-mix(in srgb, var(--fg-text) 88%, var(--sb-brand));
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
 }
 .signal-effort-pill {
   flex: none; font-size: 10px; line-height: 1; font-weight: 600;
-  padding: 2px 6px; border-radius: 999px;
-  color: var(--sb-signal);
-  background: color-mix(in srgb, var(--fg-surface) 74%, transparent);
-  border: 1px solid color-mix(in srgb, var(--sb-phase) 26%, transparent);
+  padding: 2px 6.5px; border-radius: 999px;
+  color: var(--sb-brand);
+  background: linear-gradient(115deg, color-mix(in srgb, var(--sb-blue) 10%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet) 11%, var(--fg-surface)));
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 26%, transparent);
   white-space: nowrap;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .signal-row[data-live="true"] .session-wave g:first-child {
+  .signal-row[data-live="true"] .session-wave .wave-strands {
     animation: sb-wave-drift 4.5s ease-in-out infinite alternate;
   }
-  .signal-row[data-live="true"] .session-wave g:last-child {
-    animation: sb-wave-drift 3s ease-in-out infinite alternate-reverse;
+  .signal-row[data-live="true"] .session-wave .wave-dots {
+    animation: sb-wave-drift 3.2s ease-in-out infinite alternate-reverse;
+  }
+  .signal-row[data-live="true"] .session-wave .wave-node-halo {
+    animation: sb-pulse 1.8s ease-in-out infinite;
   }
 }
-@keyframes sb-wave-drift { to { transform: translateX(-21px); } }
+@keyframes sb-wave-drift { to { transform: translateX(-18px); } }
 
 /* Flat, unboxed multi-turn round switcher strip */
 .sb-turn-strip {
   display: grid; gap: 6px;
   padding: 2px 0 8px;
-  border-bottom: 1px solid color-mix(in srgb, var(--fg-border) 82%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--sb-brand) 12%, var(--fg-border));
   min-width: 0;
 }
 .sb-turn-strip[hidden] { display: none !important; }
@@ -1126,12 +1266,12 @@ body {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 1.5px 7px; border-radius: 999px;
   font: 600 10.5px/1.25 var(--fg-sans);
-  color: var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
-  border: 1px solid color-mix(in srgb, var(--fg-accent) 32%, transparent);
+  color: var(--sb-brand);
+  background: linear-gradient(115deg, color-mix(in srgb, var(--sb-blue) 11%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet) 11%, var(--fg-surface)));
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 34%, transparent);
   cursor: pointer;
 }
-.sb-return-live:hover { background: color-mix(in srgb, var(--fg-accent) 18%, var(--fg-surface)); }
+.sb-return-live:hover { filter: brightness(1.04); }
 .sb-turn-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
 .sb-turn-chip {
   display: inline-flex; align-items: center; gap: 3.5px;
@@ -1141,23 +1281,29 @@ body {
   font: 600 11px/1.3 var(--fg-mono); cursor: pointer;
   transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
 }
-.sb-turn-chip:hover { color: var(--fg-text); border-color: var(--fg-border-strong); background: var(--fg-surface-2); }
+.sb-turn-chip:hover { color: var(--fg-text); border-color: color-mix(in srgb, var(--sb-brand) 36%, var(--fg-border)); background: var(--fg-surface-2); }
 .sb-turn-chip.is-selected {
-  color: var(--fg-accent);
-  border-color: color-mix(in srgb, var(--fg-accent) 52%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface));
+  color: var(--sb-brand);
+  border-color: color-mix(in srgb, var(--sb-brand) 48%, var(--fg-border));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--sb-blue) 11%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet) 12%, var(--fg-surface)));
 }
 .sb-turn-chip .turn-src { font-family: var(--fg-sans); font-size: 10px; font-weight: 500; opacity: 0.88; }
 .sb-turn-chip .turn-st { font-size: 10px; }
-.sb-turn-chip.st-running .turn-st { color: var(--fg-accent); animation: sb-pulse 1.4s ease-in-out infinite; }
-.sb-turn-chip.st-ok .turn-st { color: var(--fg-ok); }
+.sb-turn-chip.st-running .turn-st { color: var(--sb-blue); animation: sb-pulse 1.4s ease-in-out infinite; }
+.sb-turn-chip.st-ok .turn-st { color: var(--sb-emerald); }
 .sb-turn-chip.st-err .turn-st { color: var(--fg-err); }
 
-/* Borderless refined prompt subtitle */
+/* Borderless refined prompt subtitle with logo blue->violet accent rail */
 .sb-prompt-quote {
-  padding: 1px 0 1px 9px;
-  border-left: 2px solid color-mix(in srgb, var(--sb-brand) 34%, var(--fg-border));
+  position: relative;
+  padding: 1px 0 1px 10px;
   min-width: 0;
+}
+.sb-prompt-quote::before {
+  content: "";
+  position: absolute; left: 0; top: 2px; bottom: 2px; width: 2.5px; border-radius: 999px;
+  background: linear-gradient(180deg, var(--sb-blue), var(--sb-violet));
+  opacity: 0.72;
 }
 .sb-prompt-text {
   font-size: 11.5px; line-height: 1.5; color: var(--fg-muted);
@@ -1165,10 +1311,10 @@ body {
   overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
 }
 
-/* Execution result markdown card (Focal Surface 2) */
+/* Execution result markdown card (Focal Surface 2, unified Blue -> Violet frosted accent) */
 .session-result {
-  background: color-mix(in srgb, var(--sb-brand) 3.5%, var(--fg-surface));
-  border: 1px solid color-mix(in srgb, var(--sb-brand) 16%, var(--fg-border));
+  background: linear-gradient(150deg, color-mix(in srgb, var(--sb-blue) 4%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet) 4.8%, var(--fg-surface)));
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 20%, var(--fg-border));
   border-radius: 11px;
   padding: 9px 11px 10px;
   color: var(--fg-text);
@@ -1182,7 +1328,7 @@ body {
   display: inline-flex; align-items: center; gap: 5px;
   margin: 0; font-size: 12px; font-weight: 650; line-height: 18px; color: var(--fg-text);
 }
-.result-title svg { color: var(--sb-brand); width: 13.5px; height: 13.5px; flex: none; }
+.result-title svg { color: var(--sb-violet); width: 13.5px; height: 13.5px; flex: none; }
 .result-copy {
   height: 22px; padding: 0 7px; border-radius: 6px;
   font-size: 11px; gap: 3.5px; color: var(--fg-muted);
@@ -1199,7 +1345,7 @@ body {
 .result-body .md-h { font-size: 12.5px; }
 .result-fade {
   position: absolute; inset: auto 0 0 0; height: 40px;
-  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--sb-brand) 4%, var(--fg-surface)) 84%);
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--sb-violet) 5%, var(--fg-surface)) 84%);
   pointer-events: none;
 }
 .result-body:not(.is-collapsed) .result-fade { display: none; }
@@ -1328,6 +1474,7 @@ type HotSidebarState = {
   sessionKey: string | null;
   hostBoundSessionKey?: string | null;
   sessionBindingMode?: "explicit" | "auto_restored" | "unbound";
+  autoCreatedTempKey?: string | null;
   pendingConfigSync?: PendingConfigSyncState;
   profileCreatorDraft?: ProfileCreatorDraftState;
   agentCreatorDraft?: AgentCreatorDraftState;
@@ -1598,6 +1745,10 @@ let tiboDismissInFlight = 0;
 let tiboChecking = false;
 let tiboPendingRefresh = false;
 let tiboPendingForce = false;
+let sidebarUpdateStatus: UpdateStatusPayload | null = null;
+let sidebarUpdateCheckedOnce = false;
+let sidebarUpdateApplying = false;
+let sidebarDismissedUpdateKey = "";
 let prefsData: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let draftPrefs: UserPrefsPayload = structuredClone(DEFAULT_PREFS);
 let modelList: ModelListPayload["models"] = [];
@@ -1739,6 +1890,12 @@ let pendingAnonToolInputGen: number | null = null;
 let viewPersistInFlight = false;
 let viewPersistQueuedMode: TelemetryViewMode | null = null;
 let pendingConfigSync: PendingConfigSyncState = hotState?.pendingConfigSync ?? null;
+let autoEnableOnOpenAttempted = Boolean(hotState?.reloaded);
+let userManuallyToggledCodex = false;
+let autoCreatedTempKey: string | null =
+  hotState?.autoCreatedTempKey ?? (hostBoundSessionKey?.startsWith("conv-auto-") ? hostBoundSessionKey : null);
+let bootAutoEnablePending = !hotState?.reloaded;
+let prefsLastFetchFailed = false;
 let profileCreatorDraft: ProfileCreatorDraftState = hotState?.profileCreatorDraft ?? null;
 let agentCreatorDraft: AgentCreatorDraftState = hotState?.agentCreatorDraft ?? null;
 let sbAccOpen = { model: false, exhausted: false, profiles: false, rules: false, pi: false };
@@ -1939,20 +2096,20 @@ function syncCodexQuotaUnavailableBoundary(): void {
   }
 }
 
-function generateSessionKey(): string {
+function generateSessionKey(prefix = "conv-"): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `conv-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    return `${prefix}${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
   }
-  return `conv-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+  return `${prefix}${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
 }
 
-function ensureSessionKeyForWrite(): string {
+function ensureSessionKeyForWrite(opts: { syntheticAuto?: boolean } = {}): string {
   if (hostBoundSessionKey) return hostBoundSessionKey;
   if (currentSessionKey && currentSessionKey.startsWith("conv-")) {
     hostBoundSessionKey = currentSessionKey;
     return hostBoundSessionKey;
   }
-  const fresh = generateSessionKey();
+  const fresh = generateSessionKey(opts.syntheticAuto ? "conv-auto-" : "conv-");
   hostBoundSessionKey = fresh;
   currentSessionKey = fresh;
   draftSessionKey = fresh;
@@ -2600,11 +2757,107 @@ function renderTopCodexToggle(): void {
   );
 }
 
+function renderSidebarUpdateBanner(): void {
+  const host = document.getElementById("sb-update-alert-host");
+  if (!host) return;
+  const dismissedKey = sidebarDismissedUpdateKey || prefsData.dismissed_update_version || "";
+  if (!shouldShowUpdateReminder(sidebarUpdateStatus, dismissedKey) || !sidebarUpdateStatus) {
+    setElementHtmlIfChanged(host, "");
+    return;
+  }
+  const st = sidebarUpdateStatus;
+  const latestVer = (st.latest_version || "").trim().replace(/^v/i, "");
+  const curVer = (st.current_version || APP_VERSION).trim().replace(/^v/i, "");
+  const hasNewerVer = Boolean(latestVer && latestVer !== curVer);
+  const title = hasNewerVer
+    ? t("updBannerTitleVer", { ver: latestVer })
+    : t("updBannerTitleCommits", { n: st.behind_count || 1 });
+  const meta = hasNewerVer
+    ? t("updBannerMetaVer", { cur: curVer, ver: latestVer })
+    : t("updBannerMetaCommits", { cur: curVer, n: st.behind_count || 1 });
+  const defaultReleasesUrl = `${GITHUB_REPO_URL}/releases`;
+  const rawHref = st.release_url || defaultReleasesUrl;
+  const safeHref = /^https:\/\//.test(rawHref) ? rawHref : defaultReleasesUrl;
+  const actionBtn = st.can_fast_forward
+    ? `<button type="button" class="btn btn-update-brand" id="sb-update-apply" ${sidebarUpdateApplying ? "disabled" : ""}>${ICONS.download}<span>${escapeHtml(sidebarUpdateApplying ? t("updUpdating") : t("updApplyBtn"))}</span></button>`
+    : `<button type="button" class="btn btn-update-brand" id="sb-update-release" data-open-url="${escapeHtml(safeHref)}">${ICONS.externalLink}<span>${escapeHtml(t("updReleaseLink"))}</span></button>`;
+  setElementHtmlIfChanged(
+    host,
+    `<div class="sb-update-alert" role="status">
+      <div class="sb-update-head">
+        <span class="sb-update-title"><span class="sb-update-dot" aria-hidden="true"></span><span>${escapeHtml(title)}</span></span>
+        <button type="button" class="sb-update-close" id="sb-update-dismiss" title="${escapeHtml(t("updBannerDismissTitle"))}" aria-label="${escapeHtml(t("updBannerDismissTitle"))}">×</button>
+      </div>
+      <div class="sb-update-meta mono tabular">${escapeHtml(meta)}</div>
+      <div class="sb-update-actions">${actionBtn}</div>
+    </div>`,
+  );
+}
+
+async function checkSidebarPluginUpdate(): Promise<void> {
+  if (
+    lifecycleAbort.signal.aborted ||
+    sidebarUpdateCheckedOnce ||
+    !prefsLoaded ||
+    prefsLoadFailed ||
+    prefsLastFetchFailed ||
+    prefsData.auto_check_update === false
+  ) {
+    return;
+  }
+  sidebarUpdateCheckedOnce = true;
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_CHECK_UPDATE,
+      arguments: { fetch: true, force: false },
+    });
+    if (lifecycleAbort.signal.aborted) return;
+    const data = extractStructuredPayload<UpdateStatusPayload>(res);
+    if (data && !res?.isError) {
+      sidebarUpdateStatus = data;
+      renderSidebarUpdateBanner();
+    }
+  } catch {
+    // Non-fatal background update check.
+  }
+}
+
+async function applySidebarPluginUpdate(): Promise<void> {
+  if (sidebarUpdateApplying) return;
+  sidebarUpdateApplying = true;
+  renderSidebarUpdateBanner();
+  try {
+    const res = await app.callServerTool({
+      name: MCP_TOOLS.APP_APPLY_UPDATE,
+      arguments: {},
+    });
+    const data = extractStructuredPayload<UpdateStatusPayload>(res);
+    if (data) {
+      sidebarUpdateStatus = data;
+      if (data.ok && data.updated) {
+        showToast(
+          data.restart_required
+            ? t("updSuccessRestart", { prev: data.previous_commit || "-", curr: data.local_commit || "-" })
+            : t("updSuccessUiOnly", { prev: data.previous_commit || "-", curr: data.local_commit || "-" }),
+        );
+      } else if (!data.ok && data.error) {
+        showToast(t("updFailed", { err: data.error.slice(0, 60) }), true);
+      }
+    }
+  } catch (err) {
+    showToast(t("updFailed", { err: String(err).slice(0, 60) }), true);
+  } finally {
+    sidebarUpdateApplying = false;
+    renderSidebarUpdateBanner();
+  }
+}
+
 function renderHeaderPills(): void {
   renderTopCodexToggle();
   renderAgyTopBar();
   renderAccountTopBar();
   renderEffectiveStatusBar();
+  renderSidebarUpdateBanner();
   renderAgyCollapsedAlertBanner();
   renderQuotaGuardBanner();
 }
@@ -3159,6 +3412,7 @@ function mountShell(): void {
       </div>
       <div id="sb-drawer-host"></div>
       <div class="sb-scroll-body" id="sb-scroll-body">
+        <div id="sb-update-alert-host"></div>
         <div id="sb-agy-alert-host"></div>
         <div id="sb-tibo-alert-host"></div>
         <div id="sb-quota-guard-host"></div>
@@ -4990,6 +5244,56 @@ async function fetchTiboStatus(force = false): Promise<void> {
   }
 }
 
+function maybeAutoEnableCodexOnOpen(): boolean {
+  if (lifecycleAbort.signal.aborted) return false;
+  const autoEnableDecision = decideSidebarAutoEnableOnOpen({
+    alreadyAttempted: autoEnableOnOpenAttempted,
+    isHotReload: Boolean(hotState?.reloaded),
+    hasPendingToolInput: pendingToolInputGensByKey.size > 0 || pendingAnonToolInputGen !== null,
+    userManuallyToggled: userManuallyToggledCodex,
+    inFlightSave: Boolean(inFlightSessionSave),
+    codexQuotaUnavailable: isSidebarCodexQuotaUnavailable(),
+    hostBoundSessionKey,
+    prefsLoaded,
+    prefs: prefsData,
+  });
+  if (autoEnableDecision.kind === "enable_temp") {
+    autoEnableOnOpenAttempted = true;
+    const tempKey = ensureSessionKeyForWrite({ syntheticAuto: true });
+    autoCreatedTempKey = tempKey;
+    void savePrefs({ session_key: tempKey, codex_enabled: true }, { isAutoEnable: true });
+    return true;
+  }
+  if (autoEnableDecision.kind === "enable_bound") {
+    autoEnableOnOpenAttempted = true;
+    if (autoEnableDecision.forceContextNotice && !autoEnableDecision.sessionKey.startsWith("conv-")) {
+      pendingConfigSync = {
+        sessionKey: autoEnableDecision.sessionKey,
+        baseline: { ...captureConfigSyncSnapshot(prefsData), codex_enabled: false },
+      };
+    }
+    void savePrefs({ session_key: autoEnableDecision.sessionKey, codex_enabled: true }, { isAutoEnable: true });
+    return true;
+  }
+  if (prefsLoaded) {
+    autoEnableOnOpenAttempted = true;
+  }
+  return false;
+}
+
+function discardSyntheticAutoTempKey(tempKey: string): void {
+  if (autoCreatedTempKey !== tempKey) {
+    return;
+  }
+  autoCreatedTempKey = null;
+  void app
+    .callServerTool({
+      name: MCP_TOOLS.APP_SET_PREFS,
+      arguments: { session_key: tempKey, reset_session_override: true },
+    })
+    .catch(() => {});
+}
+
 async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promise<void> {
   if (!resetDraft && !opts?.force && inFlightSessionSave) {
     return;
@@ -5013,6 +5317,7 @@ async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promi
       name: MCP_TOOLS.APP_GET_PREFS,
       arguments: sessionKey ? { session_key: sessionKey } : {},
     });
+    if (lifecycleAbort.signal.aborted) return;
     if (seq !== prefsReqSeq || gen !== bindingGeneration || sessionKey !== hostBoundSessionKey) return;
     const data = extractStructuredPayload<UserPrefsPayload>(res);
     const returnedKey =
@@ -5029,6 +5334,7 @@ async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promi
       const prevEnabled = prefsData.codex_enabled;
       prefsLoaded = true;
       prefsLoadFailed = false;
+      prefsLastFetchFailed = false;
       prefsData = normalizePrefs(data);
       let switchedDefaultView = false;
       if (!hasAppliedDefaultView && !hasUserToggledView) {
@@ -5062,24 +5368,28 @@ async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promi
       ) {
         void fetchModels(false);
       }
-      if (switchedDefaultView || prefsData.codex_enabled !== prevEnabled) {
-        renderState(true);
-        if (switchedDefaultView) {
-          void fetchTelemetry(true);
+      if (!bootAutoEnablePending) {
+        if (switchedDefaultView || prefsData.codex_enabled !== prevEnabled) {
+          renderState(true);
+          if (switchedDefaultView) {
+            void fetchTelemetry(true);
+          }
+        } else if (!snapshot) {
+          void fetchTelemetry(false);
         }
-      } else if (!snapshot) {
-        void fetchTelemetry(false);
+        void syncConversationContext(prefsData);
       }
-      void syncConversationContext(prefsData);
-    } else if (resetDraft) {
-      prefsLoadFailed = true;
+    } else {
+      prefsLastFetchFailed = true;
+      if (resetDraft) prefsLoadFailed = true;
     }
   } catch {
-    if (seq === prefsReqSeq && resetDraft) {
-      prefsLoadFailed = true;
+    if (!lifecycleAbort.signal.aborted && seq === prefsReqSeq) {
+      prefsLastFetchFailed = true;
+      if (resetDraft) prefsLoadFailed = true;
     }
   } finally {
-    if (seq === prefsReqSeq) {
+    if (!lifecycleAbort.signal.aborted && seq === prefsReqSeq) {
       prefsLoading = false;
       if (activeDrawer) {
         if (!syncedDraftFromServer && !resetDraft && !prefsLoadFailed) syncDraftFromDom();
@@ -5146,14 +5456,26 @@ async function fetchModels(forceForEnable = false): Promise<void> {
 
 async function savePrefs(
   payload: Record<string, unknown>,
-  options: { accountOnly?: boolean; strategyOnly?: boolean; exhaustedOnly?: boolean; toastOnSuccess?: string } = {},
+  options: {
+    accountOnly?: boolean;
+    dismissUpdateOnly?: boolean;
+    isAutoEnable?: boolean;
+    strategyOnly?: boolean;
+    exhaustedOnly?: boolean;
+    toastOnSuccess?: string;
+  } = {},
 ): Promise<boolean> {
-  const seq = options.accountOnly ? prefsReqSeq : ++prefsReqSeq;
+  if (lifecycleAbort.signal.aborted) return false;
+  const isAccountScoped = Boolean(options.accountOnly || options.dismissUpdateOnly);
+  const seq = isAccountScoped ? prefsReqSeq : ++prefsReqSeq;
   const gen = bindingGeneration;
-  const saveId = options.accountOnly ? 0 : ++latestSessionSaveId;
+  const saveId = isAccountScoped ? 0 : ++latestSessionSaveId;
   const prevConfigSnapshot = captureConfigSyncSnapshot(prefsData);
   const targetKey = typeof payload.session_key === "string" && payload.session_key.trim() ? payload.session_key.trim() : null;
-  const saveRecord = options.accountOnly ? null : { saveId, payload: structuredClone(payload), options, targetKey };
+  if (!isAccountScoped && !options.isAutoEnable && targetKey && autoCreatedTempKey === targetKey) {
+    autoCreatedTempKey = null;
+  }
+  const saveRecord = isAccountScoped ? null : { saveId, payload: structuredClone(payload), options, targetKey };
   if (saveRecord) {
     inFlightSessionSave = saveRecord;
     if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
@@ -5163,13 +5485,16 @@ async function savePrefs(
     if (saveRecord && inFlightSessionSave === saveRecord) {
       inFlightSessionSave = null;
     }
-    if (!options.accountOnly && (seq !== prefsReqSeq || gen !== bindingGeneration)) {
+    if (lifecycleAbort.signal.aborted) return false;
+    if (!isAccountScoped && (seq !== prefsReqSeq || gen !== bindingGeneration)) {
       if (
         saveRecord &&
         saveRecord.saveId === latestSessionSaveId &&
         !saveRecord.payload.reset_session_override &&
+        !options.isAutoEnable &&
         targetKey &&
-        targetKey.startsWith("conv-")
+        targetKey.startsWith("conv-") &&
+        targetKey !== autoCreatedTempKey
       ) {
         const boundTarget = pendingTempAdoptTargetByTempKey.get(targetKey);
         pendingTempAdoptTargetByTempKey.delete(targetKey);
@@ -5186,6 +5511,9 @@ async function savePrefs(
           flushPendingInvocationAfterSave();
           return adoptedOk && !res?.isError;
         }
+      } else if (options.isAutoEnable && targetKey && targetKey.startsWith("conv-")) {
+        pendingTempAdoptTargetByTempKey.delete(targetKey);
+        discardSyntheticAutoTempKey(targetKey);
       }
       if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
       flushPendingInvocationAfterSave();
@@ -5195,9 +5523,17 @@ async function savePrefs(
     if (data && !res?.isError) {
       const normalized = normalizePrefs(data);
       let contextSynced = true;
-      if (options.accountOnly) {
+      if (options.dismissUpdateOnly) {
+        prefsData.dismissed_update_version = normalized.dismissed_update_version;
+        draftPrefs.dismissed_update_version = normalized.dismissed_update_version;
+        renderSidebarUpdateBanner();
+      } else if (options.accountOnly) {
         prefsData.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
         draftPrefs.reset_credit_policy = structuredClone(normalized.reset_credit_policy);
+        prefsData.auto_check_update = normalized.auto_check_update;
+        draftPrefs.auto_check_update = normalized.auto_check_update;
+        prefsData.dismissed_update_version = normalized.dismissed_update_version;
+        draftPrefs.dismissed_update_version = normalized.dismissed_update_version;
         prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
         draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
         prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
@@ -5206,6 +5542,7 @@ async function savePrefs(
         draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
         prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
+        renderSidebarUpdateBanner();
         void fetchQuota(false);
         void fetchTiboStatus(false);
         void fetchAccountPool();
@@ -5289,6 +5626,7 @@ async function savePrefs(
           void fetchModels(true);
         }
       }
+      if (lifecycleAbort.signal.aborted) return false;
       renderHeaderPills();
       renderDrawer();
       renderState(true);
@@ -5297,30 +5635,38 @@ async function savePrefs(
         flushPendingInvocationAfterSave();
         return false;
       }
-      showToast(options.toastOnSuccess || t("sbSavedToast"));
+      if (!options.isAutoEnable) {
+        showToast(options.toastOnSuccess || t("sbSavedToast"));
+      }
       flushPendingInvocationAfterSave();
       return true;
     } else {
+      if (lifecycleAbort.signal.aborted) return false;
       const errText = Array.isArray(res?.content)
         ? String((res.content[0] as { text?: string } | undefined)?.text || "")
         : "";
       if (activeDrawer === "model" || activeDrawer === "quota") renderDrawer();
-      showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+      if (!options.isAutoEnable) {
+        showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
+      }
       flushPendingInvocationAfterSave();
       return false;
     }
   } catch (err) {
     if (saveRecord && inFlightSessionSave === saveRecord) {
       inFlightSessionSave = null;
-      if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
+      if (!lifecycleAbort.signal.aborted && (activeDrawer === "model" || activeDrawer === "accounts")) renderDrawer();
     }
+    if (lifecycleAbort.signal.aborted) return false;
     flushPendingInvocationAfterSave();
-    if (!options.accountOnly && seq !== prefsReqSeq) return false;
+    if (!isAccountScoped && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
       ? `${t("sbSaveFailed")} (${t("sbSaveNeedPluginReload")})`
       : msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed");
-    showToast(hint);
+    if (!options.isAutoEnable) {
+      showToast(hint);
+    }
     return false;
   }
 }
@@ -6035,6 +6381,7 @@ root.addEventListener("click", async (event) => {
             sessionKey: currentSessionKey,
             hostBoundSessionKey,
             sessionBindingMode,
+            autoCreatedTempKey,
             pendingConfigSync,
             profileCreatorDraft,
             agentCreatorDraft,
@@ -6196,6 +6543,9 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.accPin === "sb" || button.dataset.accUnpin === "sb") {
     if (!currentSessionKey) return;
+    if (autoCreatedTempKey === currentSessionKey) {
+      autoCreatedTempKey = null;
+    }
     const nextAccId = button.dataset.accPin === "sb" ? (button.dataset.accId || "").trim() : "";
     if (button.dataset.accPin === "sb" && !nextAccId) return;
     accountBusy = true;
@@ -6480,6 +6830,34 @@ root.addEventListener("click", async (event) => {
     }
     return;
   }
+  if (button.id === "sb-update-apply") {
+    void applySidebarPluginUpdate();
+    return;
+  }
+  if (button.id === "sb-update-dismiss") {
+    const key = resolveUpdateReminderKey(sidebarUpdateStatus);
+    if (key) {
+      const prevDismissed = sidebarDismissedUpdateKey;
+      const prevPrefsDismissed = prefsData.dismissed_update_version || "";
+      sidebarDismissedUpdateKey = key;
+      prefsData.dismissed_update_version = key;
+      draftPrefs.dismissed_update_version = key;
+      renderSidebarUpdateBanner();
+      const saved = await savePrefs(
+        { dismissed_update_version: key },
+        { dismissUpdateOnly: true, toastOnSuccess: t("updBannerDismissedToast") },
+      );
+      if (!saved && !lifecycleAbort.signal.aborted) {
+        sidebarDismissedUpdateKey = prevDismissed;
+        prefsData.dismissed_update_version = prevPrefsDismissed;
+        draftPrefs.dismissed_update_version = prevPrefsDismissed;
+        renderSidebarUpdateBanner();
+      }
+    } else {
+      renderSidebarUpdateBanner();
+    }
+    return;
+  }
   if (button.id === "sb-agy-alert-open") {
     if (!(await confirmDiscardSidebarChanges())) return;
     activeDrawer = "agy";
@@ -6553,6 +6931,8 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-codex-toggle" || button.id === "sb-quick-enable-codex") {
     if (inFlightSessionSave) return;
+    autoEnableOnOpenAttempted = true;
+    userManuallyToggledCodex = true;
     const quotaUnavailable = isSidebarCodexQuotaUnavailable();
     const nextEnabled = button.id === "sb-quick-enable-codex" ? true : prefsData.codex_enabled !== true;
     if (quotaUnavailable && nextEnabled) {
@@ -7054,6 +7434,7 @@ lifecycleAbort.signal.addEventListener("abort", () => {
 });
 
 async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: string): Promise<boolean> {
+  if (lifecycleAbort.signal.aborted) return false;
   const seq = ++prefsReqSeq;
   const gen = bindingGeneration;
   try {
@@ -7061,6 +7442,7 @@ async function adoptTempOverrideOntoPermanent(tempKey: string, permanentKey: str
       name: MCP_TOOLS.APP_ADOPT_SESSION,
       arguments: { session_key: permanentKey, adopt_session_key: tempKey },
     });
+    if (lifecycleAbort.signal.aborted) return false;
     if (seq !== prefsReqSeq || gen !== bindingGeneration) return false;
     if (hostBoundSessionKey && !hostBoundSessionKey.startsWith("conv-") && hostBoundSessionKey !== permanentKey) {
       return false;
@@ -7134,12 +7516,17 @@ app.ontoolinput = (params) => {
       Boolean(prefsData.has_session_override || inFlightSessionSave?.targetKey === currentSessionKey)
         ? currentSessionKey
         : null;
+    const isSyntheticAutoTemp = Boolean(prevLiveTempKey && prevLiveTempKey === autoCreatedTempKey);
     const keyChanged = commitSessionKey(rawKey, "explicit", { isHostConfirmed: true });
     if (prevLiveTempKey) {
-      pendingTempAdoptionByKey.set(rawKey, prevLiveTempKey);
-      if (pendingTempAdoptionByKey.size > 16) {
-        const oldestKey = pendingTempAdoptionByKey.keys().next().value;
-        if (oldestKey) pendingTempAdoptionByKey.delete(oldestKey);
+      if (isSyntheticAutoTemp) {
+        discardSyntheticAutoTempKey(prevLiveTempKey);
+      } else {
+        pendingTempAdoptionByKey.set(rawKey, prevLiveTempKey);
+        if (pendingTempAdoptionByKey.size > 16) {
+          const oldestKey = pendingTempAdoptionByKey.keys().next().value;
+          if (oldestKey) pendingTempAdoptionByKey.delete(oldestKey);
+        }
       }
     }
     if (typeof args?.enable_codex === "boolean" && !rawKey.startsWith("conv-")) {
@@ -7190,6 +7577,7 @@ app.ontoolresult = (result) => {
   >(result);
   if (!rawData) return;
   const data = normalizeTelemetrySnapshot(rawData);
+  autoEnableOnOpenAttempted = true;
   if (data.account_pool) {
     accountPoolReqSeq += 1;
     const activeChanged = applyCommittedCodexAccountChange(data.account_pool.active_account_id, data.account_pool);
@@ -7310,11 +7698,14 @@ app.ontoolresult = (result) => {
     pendingTempAdoptionByKey.delete(incomingKey);
   }
   const candidateTempKey =
-    prevKey && prevKey.startsWith("conv-") && prevHadOverride
+    prevKey && prevKey.startsWith("conv-") && prevHadOverride && prevKey !== autoCreatedTempKey
       ? prevKey
-      : stashedTempKey && stashedTempKey.startsWith("conv-")
+      : stashedTempKey && stashedTempKey.startsWith("conv-") && stashedTempKey !== autoCreatedTempKey
         ? stashedTempKey
         : null;
+  if (prevKey && prevKey === autoCreatedTempKey && incomingKey && incomingKey !== prevKey) {
+    discardSyntheticAutoTempKey(prevKey);
+  }
 
   let shouldRepollAll = false;
   if (incomingKey) {
@@ -7439,13 +7830,20 @@ function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
       : currentSessionKey && currentSessionKey.startsWith("conv-")
         ? currentSessionKey
         : null;
+  const prevTempIsSyntheticAuto = Boolean(prevTemp && prevTemp === autoCreatedTempKey);
   const prevTempHasWork = Boolean(
     prevTemp &&
+      !prevTempIsSyntheticAuto &&
       (prefsData.has_session_override || inFlightSessionSave?.targetKey === prevTemp),
   );
   hostContextSessionKey = hostKey;
   if (!commitSessionKey(hostKey, "explicit", { isHostConfirmed: true })) return;
   bumpBindingGeneration(telemetryViewMode === "session");
+  if (prevTempIsSyntheticAuto && prevTemp && !hostKey.startsWith("conv-")) {
+    discardSyntheticAutoTempKey(prevTemp);
+    // Allow auto-enable policy to re-evaluate cleanly against the newly bound permanent session's real overrides.
+    autoEnableOnOpenAttempted = false;
+  }
   if (prevTemp && prevTempHasWork && !hostKey.startsWith("conv-")) {
     if (inFlightSessionSave?.targetKey === prevTemp) {
       pendingTempAdoptTargetByTempKey.set(prevTemp, { permanentKey: hostKey, gen: bindingGeneration });
@@ -7468,7 +7866,12 @@ function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
     pendingTempAdoptionByKey.set(hostKey, prevTemp);
   }
   if (deferFetch) return;
-  void fetchPrefs(false);
+  void fetchPrefs(false).then(() => {
+    if (lifecycleAbort.signal.aborted) return;
+    if (!bootAutoEnablePending && !autoEnableOnOpenAttempted) {
+      maybeAutoEnableCodexOnOpen();
+    }
+  });
   if (hasAppliedDefaultView || prefsLoaded) {
     void fetchTelemetry();
     refreshQuotaDecisionsScoped(true);
@@ -7492,18 +7895,25 @@ applyHostConversationKey(initialHostCtx, true);
 orb?.redraw();
 renderState(true);
 void agyCtrl.fetchOverview(true);
-void fetchPrefs().then(() => {
+void Promise.allSettled([fetchPrefs(), fetchQuota(false), fetchAccountPool()]).then(() => {
+  if (lifecycleAbort.signal.aborted) return;
+  const didAutoEnable = maybeAutoEnableCodexOnOpen();
+  bootAutoEnablePending = false;
   void fetchSidebarProfiles();
   void fetchSidebarPiAgentStatus();
   void fetchSidebarGlobalRules();
   if ((hasAppliedDefaultView || prefsLoaded) && !snapshot) {
     void fetchTelemetry(true);
   }
+  if (!didAutoEnable && prefsLoaded) {
+    void syncConversationContext(prefsData);
+  }
   refreshQuotaDecisionsScoped(true);
-  void fetchQuota(false);
-  void fetchAccountPool();
-  if (prefsData.tibo_monitor_enabled !== false) {
+  if (prefsLoaded && !prefsLoadFailed && prefsData.tibo_monitor_enabled !== false) {
     void fetchTiboStatus(false);
+  }
+  if (prefsLoaded && !prefsLoadFailed && !prefsLastFetchFailed && prefsData.auto_check_update !== false) {
+    void checkSidebarPluginUpdate();
   }
 });
 if (hotState?.reloaded) {

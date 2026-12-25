@@ -211,6 +211,88 @@ class TestUpdater(unittest.TestCase):
         self.assertTrue(checked["ok"])
         self.assertEqual(checked["current_version"], "9.9.9")
 
+    def test_update_key_cache_and_invalidation_on_apply(self) -> None:
+        from unittest.mock import patch
+
+        from codex_mcp import updater as upd_mod
+        from codex_mcp.updater import clear_update_cache
+
+        clear_update_cache()
+        ver_dir = self.seed / "codex_mcp"
+        ver_dir.mkdir(parents=True, exist_ok=True)
+        (ver_dir / "__version__.py").write_text('__version__ = "9.10.0"\n', encoding="utf-8")
+        _git(self.seed, "add", "codex_mcp/__version__.py")
+        _git(self.seed, "commit", "-m", "release v9.10.0")
+        self._advance_remote()
+
+        real_run_git = upd_mod._run_git
+        fetch_calls = 0
+
+        def _counting_run_git(repo_root, args, *, timeout_sec=20):
+            nonlocal fetch_calls
+            if args and args[0] == "fetch":
+                fetch_calls += 1
+            return real_run_git(repo_root, args, timeout_sec=timeout_sec)
+
+        with patch.object(upd_mod, "_run_git", side_effect=_counting_run_git):
+            first = check_for_updates(self.local, fetch=True, force=False)
+            self.assertTrue(first["ok"])
+            self.assertTrue(first["has_update"])
+            self.assertEqual(first["latest_version"], "9.10.0")
+            self.assertEqual(first["update_key"], f"v9.10.0@{first['remote_commit']}")
+            self.assertEqual(fetch_calls, 1)
+
+            # Cached background read returns the same result WITHOUT calling git fetch again
+            cached = check_for_updates(self.local, fetch=True, force=False)
+            self.assertEqual(cached["update_key"], first["update_key"])
+            self.assertEqual(fetch_calls, 1)
+
+            # force=True bypasses cache and fetches fresh
+            forced = check_for_updates(self.local, fetch=True, force=True)
+            self.assertEqual(forced["update_key"], first["update_key"])
+            self.assertEqual(fetch_calls, 2)
+
+            # Same remote version (9.10.0) with a newer commit produces a distinct update_key
+            (self.seed / "README.md").write_text("hotfix under 9.10.0\n", encoding="utf-8")
+            _git(self.seed, "add", "README.md")
+            _git(self.seed, "commit", "-m", "fix: hotfix under 9.10.0")
+            self._advance_remote()
+
+            second = check_for_updates(self.local, fetch=True, force=True)
+            self.assertTrue(second["ok"])
+            self.assertEqual(second["latest_version"], "9.10.0")
+            self.assertNotEqual(second["remote_commit"], first["remote_commit"])
+            self.assertEqual(second["update_key"], f"v9.10.0@{second['remote_commit']}")
+            self.assertNotEqual(second["update_key"], first["update_key"])
+
+        # Concurrent invalidation: if clear_update_cache() runs mid-check, stale result is NOT cached
+        clear_update_cache()
+        injected = False
+
+        def _interleaving_run_git(repo_root, args, *, timeout_sec=20):
+            nonlocal injected
+            res = real_run_git(repo_root, args, timeout_sec=timeout_sec)
+            if not injected and args and args[0] == "fetch":
+                injected = True
+                clear_update_cache()
+            return res
+
+        with patch.object(upd_mod, "_run_git", side_effect=_interleaving_run_git):
+            stale_race = check_for_updates(self.local, fetch=True, force=False)
+            self.assertTrue(stale_race["has_update"])
+        self.assertEqual(upd_mod._UPDATE_CHECK_CACHE, {})
+
+        # Applying clears the cache so subsequent cached checks reflect up-to-date state
+        applied = apply_update(self.local)
+        self.assertTrue(applied["ok"])
+        self.assertTrue(applied["updated"])
+        self.assertEqual(applied["update_key"], "")
+
+        after = check_for_updates(self.local, fetch=True, force=False)
+        self.assertTrue(after["ok"])
+        self.assertFalse(after["has_update"])
+        self.assertEqual(after["update_key"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

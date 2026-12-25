@@ -1425,6 +1425,7 @@ export interface UserPrefsPayload {
   };
   block_high_cost_models: boolean;
   auto_check_update?: boolean;
+  dismissed_update_version?: string;
   slim_codex_runtime?: boolean;
   sidebar_default_view?: "all" | "session";
   quota_guard_5h_min_remaining_percent?: number;
@@ -1553,6 +1554,7 @@ export interface UpdateStatusPayload {
   ahead_count?: number;
   behind_count?: number;
   has_update?: boolean;
+  update_key?: string;
   can_fast_forward?: boolean;
   commits?: UpdateCommitItem[];
   changed_files?: string[];
@@ -4160,6 +4162,32 @@ export function resolvePhaseTitle(phase: OrbState, elapsed: string): string {
   }
 }
 
+export function resolveUpdateReminderKey(status: UpdateStatusPayload | null | undefined): string {
+  if (!status || !status.ok || !status.has_update || status.updated) return "";
+  if (typeof status.update_key === "string" && status.update_key.trim()) {
+    return status.update_key.trim();
+  }
+  const latest = (status.latest_version || "").trim().replace(/^v/i, "");
+  const current = (status.current_version || "").trim().replace(/^v/i, "");
+  const commit = (status.remote_commit || "").trim();
+  if (commit) {
+    if (latest && latest !== current) return `v${latest}@${commit}`;
+    return `git:${commit}`;
+  }
+  if (latest) return `v${latest}`;
+  return "";
+}
+
+export function shouldShowUpdateReminder(
+  status: UpdateStatusPayload | null | undefined,
+  dismissedVersion?: string | null,
+): boolean {
+  const key = resolveUpdateReminderKey(status);
+  if (!key) return false;
+  const dismissed = typeof dismissedVersion === "string" ? dismissedVersion.trim() : "";
+  return dismissed !== key;
+}
+
 export function normalizeSharedUserPrefs(
   raw: Partial<UserPrefsPayload> | null | undefined,
   defaults: UserPrefsPayload,
@@ -4190,7 +4218,9 @@ export function normalizeSharedUserPrefs(
       review: stg?.review || defaults.auto_effort_by_stage.review,
     },
     block_high_cost_models: src.block_high_cost_models ?? false,
-    auto_check_update: Boolean(src.auto_check_update),
+    auto_check_update: src.auto_check_update !== undefined ? Boolean(src.auto_check_update) : (defaults.auto_check_update ?? true),
+    dismissed_update_version:
+      typeof src.dismissed_update_version === "string" ? src.dismissed_update_version.trim() : "",
     slim_codex_runtime: src.slim_codex_runtime !== false,
     sidebar_default_view: src.sidebar_default_view === "session" ? "session" : "all",
     quota_guard_5h_min_remaining_percent: Number(src.quota_guard_5h_min_remaining_percent ?? 5),

@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import threading
+import time
 from typing import Any
 import urllib.error
 import urllib.request
@@ -19,6 +21,49 @@ DEFAULT_RELEASES_URL = f"{DEFAULT_REPO_URL}/releases"
 GITHUB_LATEST_RELEASE_API = "https://api.github.com/repos/Dabuguo9jiaru/agy-codex-hub/releases/latest"
 GITHUB_LATEST_RELEASE_WEB = f"{DEFAULT_RELEASES_URL}/latest"
 _VERSION_ASSIGN_RE = re.compile(r"""^\s*__version__\s*=\s*["']([^"']+)["']""", re.MULTILINE)
+_UPDATE_CACHE_LOCK = threading.Lock()
+_UPDATE_CHECK_CACHE: dict[tuple[str, bool], tuple[float, dict[str, Any]]] = {}
+_UPDATE_CACHE_GENERATION = 0
+_DEFAULT_UPDATE_CACHE_TTL_SEC = 1800.0
+
+
+def clear_update_cache() -> None:
+    """Clear in-process update check cache and advance generation to reject in-flight stale writes."""
+    global _UPDATE_CACHE_GENERATION
+    with _UPDATE_CACHE_LOCK:
+        _UPDATE_CACHE_GENERATION += 1
+        _UPDATE_CHECK_CACHE.clear()
+
+
+def _compute_update_key(
+    *,
+    has_update: bool,
+    current_version: str,
+    latest_version: str = "",
+    remote_commit: str = "",
+) -> str:
+    if not has_update:
+        return ""
+    lv = latest_version.strip().lstrip("vV")
+    cv = current_version.strip().lstrip("vV")
+    rc = remote_commit.strip()
+    if rc:
+        if lv and lv != cv:
+            return f"v{lv}@{rc}"
+        return f"git:{rc}"
+    if lv:
+        return f"v{lv}"
+    return ""
+
+
+def _read_git_ref_version(repo_root: Path, ref: str) -> str:
+    """Read codex_mcp/__version__.py from a local git ref (zero network)."""
+    rc, text, _ = _run_git(repo_root, ["show", f"{ref}:codex_mcp/__version__.py"], timeout_sec=5)
+    if rc == 0 and text:
+        match = _VERSION_ASSIGN_RE.search(text)
+        if match and match.group(1).strip():
+            return match.group(1).strip()
+    return ""
 
 
 def _read_disk_version(repo_root: Path) -> str:
@@ -265,8 +310,19 @@ def check_for_updates(
     *,
     fetch: bool = True,
     timeout_sec: int = 20,
+    force: bool = True,
+    cache_ttl_sec: float = _DEFAULT_UPDATE_CACHE_TTL_SEC,
 ) -> dict[str, Any]:
     """Check whether upstream has newer commits without modifying the working tree."""
+    cache_key = (str(repo_root.resolve()), bool(fetch))
+    with _UPDATE_CACHE_LOCK:
+        cache_gen = _UPDATE_CACHE_GENERATION
+        if not force and cache_ttl_sec > 0:
+            now = time.monotonic()
+            cached = _UPDATE_CHECK_CACHE.get(cache_key)
+            if cached and (now - cached[0]) < cache_ttl_sec:
+                return dict(cached[1])
+
     current_version = _read_disk_version(repo_root)
     info = _read_repo_status(repo_root)
     base: dict[str, Any] = {
@@ -274,6 +330,7 @@ def check_for_updates(
         "current_version": current_version,
         "supported": info.get("supported", False),
         "has_update": False,
+        "update_key": "",
         "behind_count": 0,
         "ahead_count": 0,
         "commits": [],
@@ -291,16 +348,25 @@ def check_for_updates(
                     timeout_sec=min(timeout_sec, 10),
                 )
                 if rel.get("ok"):
+                    has_upd = bool(rel["has_update"])
                     base.update(
                         {
                             "ok": True,
                             "latest_version": rel["latest_version"],
                             "release_url": rel["release_url"],
                             "published_at": rel.get("published_at", ""),
-                            "has_update": bool(rel["has_update"]),
+                            "has_update": has_upd,
+                            "update_key": _compute_update_key(
+                                has_update=has_upd,
+                                current_version=current_version,
+                                latest_version=str(rel["latest_version"]),
+                            ),
                             "error": "",
                         }
                     )
+                    with _UPDATE_CACHE_LOCK:
+                        if _UPDATE_CACHE_GENERATION == cache_gen:
+                            _UPDATE_CHECK_CACHE[cache_key] = (time.monotonic(), dict(base))
                 else:
                     base["error"] = str(rel.get("error") or base.get("error") or "")
         return base
@@ -351,7 +417,9 @@ def check_for_updates(
     behind = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
 
     commits: list[dict[str, str]] = []
+    latest_version = ""
     if behind > 0:
+        latest_version = _read_git_ref_version(repo_root, compare_ref)
         rc_log, log_out, _ = _run_git(
             repo_root,
             ["log", "--max-count=8", "--format=%h%x1f%cs%x1f%s", f"HEAD..{compare_ref}"],
@@ -362,23 +430,35 @@ def check_for_updates(
                 if len(segs) == 3:
                     commits.append({"sha": segs[0], "date": segs[1], "subject": segs[2]})
 
+    has_upd = behind > 0
     base.update(
         {
             "ok": True,
             "remote_commit": remote_short,
             "ahead_count": ahead,
             "behind_count": behind,
-            "has_update": behind > 0,
-            "can_fast_forward": behind > 0 and ahead == 0 and not info["dirty"],
+            "has_update": has_upd,
+            "latest_version": latest_version or current_version,
+            "update_key": _compute_update_key(
+                has_update=has_upd,
+                current_version=current_version,
+                latest_version=latest_version,
+                remote_commit=remote_short,
+            ),
+            "can_fast_forward": has_upd and ahead == 0 and not info["dirty"],
             "commits": commits,
         }
     )
+    with _UPDATE_CACHE_LOCK:
+        if _UPDATE_CACHE_GENERATION == cache_gen:
+            _UPDATE_CHECK_CACHE[cache_key] = (time.monotonic(), dict(base))
     return base
 
 
 def apply_update(repo_root: Path, *, timeout_sec: int = 30) -> dict[str, Any]:
     """Safely fast-forward the repository when the worktree is completely clean."""
-    check = check_for_updates(repo_root, fetch=True, timeout_sec=timeout_sec)
+    clear_update_cache()
+    check = check_for_updates(repo_root, fetch=True, timeout_sec=timeout_sec, force=True)
     if not check.get("supported"):
         return {
             **check,
@@ -445,6 +525,7 @@ def apply_update(repo_root: Path, *, timeout_sec: int = 30) -> dict[str, Any]:
     backend_updated = any(f.endswith(".py") for f in changed_files)
     examples_updated = any(f.startswith("examples/") for f in changed_files)
 
+    clear_update_cache()
     return {
         "ok": True,
         "updated": True,
@@ -457,6 +538,7 @@ def apply_update(repo_root: Path, *, timeout_sec: int = 30) -> dict[str, Any]:
         "local_commit": new_head_short if rc_ns == 0 else check.get("remote_commit", ""),
         "remote_commit": new_head_short if rc_ns == 0 else check.get("remote_commit", ""),
         "has_update": False,
+        "update_key": "",
         "behind_count": 0,
         "ahead_count": 0,
         "dirty": False,

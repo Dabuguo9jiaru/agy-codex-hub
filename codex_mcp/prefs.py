@@ -47,7 +47,8 @@ DEFAULT_PREFS = {
     "auto_review_model": "",
     "auto_effort_by_stage": {"plan": "medium", "execute": "high", "review": "medium"},
     "block_high_cost_models": False,
-    "auto_check_update": False,
+    "auto_check_update": True,
+    "dismissed_update_version": "",
     "sidebar_default_view": "all",
     "sidebar_engine_visibility": {"mode": "all", "ids": []},
     "quota_guard_5h_min_remaining_percent": 5,
@@ -100,6 +101,7 @@ SESSION_PREF_FIELDS = {
 ACCOUNT_PREF_FIELDS = {
     "reset_credit_policy",
     "auto_check_update",
+    "dismissed_update_version",
     "sidebar_default_view",
     "sidebar_engine_visibility",
     "quota_guard_5h_min_remaining_percent",
@@ -244,6 +246,7 @@ PREFS_UPDATE_SCHEMA = {
         },
         "block_high_cost_models": {"type": "boolean"},
         "auto_check_update": {"type": "boolean"},
+        "dismissed_update_version": {"type": "string", "maxLength": 64},
         "sidebar_default_view": {"type": "string", "enum": ["all", "session"]},
         "sidebar_engine_visibility": _SIDEBAR_ENGINE_VISIBILITY_SCHEMA,
         "quota_guard_5h_min_remaining_percent": {"type": "number", "minimum": 0, "maximum": 50},
@@ -334,6 +337,7 @@ _V1_PREFS_SCHEMA = {
                 "profile_model_overrides",
                 "sidebar_default_view",
                 "sidebar_engine_visibility",
+                "dismissed_update_version",
                 "quota_guard_5h_min_remaining_percent",
                 "handback_wrapup_owner",
                 "codex_wrapup_reserve_percent",
@@ -758,6 +762,8 @@ def adopt_session_override(
                         f"CODEX_ACCOUNT_BINDING_CONFLICT: Permanent session {target_key!r} is already pinned to "
                         f"{dst_acc!r}, conflicting with temporary session binding {src_acc!r}."
                     )
+                if source_key.startswith("conv-auto-") and "codex_enabled" in merged_target:
+                    migrated.pop("codex_enabled", None)
                 _overlay_session(merged_target, migrated, enforce_limit=True)
                 overrides.pop(source_key)
                 overrides[target_key] = merged_target

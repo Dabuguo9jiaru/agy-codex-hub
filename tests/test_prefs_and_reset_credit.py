@@ -537,6 +537,7 @@ class TestPreferences(ClientTestCase):
         original = self.prefs_path.read_bytes()
         for updates, controls in (
             ({"auto_check_update": False}, {"session_key": "chat:one"}),
+            ({"dismissed_update_version": "v2.9.5"}, {"session_key": "chat:one"}),
             ({"sidebar_default_view": "session"}, {"session_key": "chat:one"}),
             ({"reset_credit_policy": {}}, {"session_key": "chat:one"}),
             ({}, {"reset_session_override": True}),
@@ -556,6 +557,19 @@ class TestPreferences(ClientTestCase):
         self.assertTrue(result["codex_enabled"])
         self.assertEqual(result["orchestration_note"], "KeepMe")
         self.assertFalse(self.client.get_prefs("conv-toggle")["has_session_override"])
+
+    def test_adopt_synthetic_auto_temp_preserves_explicit_permanent_disable(self) -> None:
+        self.client.set_prefs({"codex_enabled": True})
+        self.client.set_prefs({"codex_enabled": False, "orchestration_note": "StayOff"}, session_key="chat:explicit-off")
+        self.client.set_prefs({"codex_enabled": True}, session_key="conv-auto-123456")
+        existing = self.client.adopt_session_override("conv-auto-123456", "chat:explicit-off")
+        self.assertIs(existing["codex_enabled"], False)
+        self.assertEqual(existing["orchestration_note"], "StayOff")
+
+        # Adopting onto a brand-new conversation with no override still enables Codex
+        self.client.set_prefs({"codex_enabled": True}, session_key="conv-auto-654321")
+        fresh = self.client.adopt_session_override("conv-auto-654321", "chat:brand-new")
+        self.assertIs(fresh["codex_enabled"], True)
 
     def test_adopt_legacy_snapshot_merges_only_differences_and_toggle(self) -> None:
         snapshot = {k: DEFAULT_PREFS[k] for k in SESSION_PREF_FIELDS}

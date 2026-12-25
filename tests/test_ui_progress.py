@@ -43,7 +43,7 @@ async function loadBundle(entry) {
 const entryCode = `
 export * from ${JSON.stringify(process.env.PROGRESS_UI_SRC)};
 export { setLang, getLang } from ${JSON.stringify(process.env.I18N_SRC)};
-export { cacheHitRate } from ${JSON.stringify(process.env.SHARED_SRC)};
+export { cacheHitRate, resolveUpdateReminderKey, shouldShowUpdateReminder } from ${JSON.stringify(process.env.SHARED_SRC)};
 `;
 const built = await esbuild.build({
   stdin: { contents: entryCode, resolveDir: uiDir, loader: "ts" },
@@ -67,6 +67,8 @@ const {
   formatTokensWithScope,
   resolveHonestActionCount,
   cacheHitRate,
+  resolveUpdateReminderKey,
+  shouldShowUpdateReminder,
 } = mod;
 
 // 1. Structured step display in ZH and EN preserves original targets & metadata
@@ -374,6 +376,22 @@ assert.equal(Math.round(cacheHitRate({ input_tokens: 72000, cached_input_tokens:
 assert.equal(Math.round(cacheHitRate({ input_tokens: 80000, cached_input_tokens: 20000, output_tokens: 5000 }, "pi")), 20);
 assert.equal(Math.round(cacheHitRate({ input_tokens: 100000, cached_input_tokens: 20000, output_tokens: 5000 }, "codex")), 20);
 assert.ok(cacheHitRate({ input_tokens: 10, cached_input_tokens: 9999, output_tokens: 1 }, "codex") <= 100);
+
+// Update reminder key & dismissal logic
+const relUpd = { ok: true, has_update: true, current_version: "2.9.4", latest_version: "2.9.5" };
+assert.equal(resolveUpdateReminderKey(relUpd), "v2.9.5");
+assert.equal(shouldShowUpdateReminder(relUpd, ""), true);
+assert.equal(shouldShowUpdateReminder(relUpd, "v2.9.5"), false);
+assert.equal(shouldShowUpdateReminder({ ...relUpd, latest_version: "2.9.6" }, "v2.9.5"), true);
+const gitUpd = { ok: true, has_update: true, current_version: "2.9.4", latest_version: "2.9.4", remote_commit: "abc1234" };
+assert.equal(resolveUpdateReminderKey(gitUpd), "git:abc1234");
+assert.equal(shouldShowUpdateReminder(gitUpd, "git:abc1234"), false);
+assert.equal(shouldShowUpdateReminder({ ...gitUpd, updated: true }, ""), false);
+const gitVerUpdA = { ok: true, has_update: true, current_version: "2.9.4", latest_version: "2.9.5", remote_commit: "aaa1111" };
+const gitVerUpdB = { ok: true, has_update: true, current_version: "2.9.4", latest_version: "2.9.5", remote_commit: "bbb2222" };
+assert.equal(resolveUpdateReminderKey(gitVerUpdA), "v2.9.5@aaa1111");
+assert.equal(shouldShowUpdateReminder(gitVerUpdA, "v2.9.5@aaa1111"), false);
+assert.equal(shouldShowUpdateReminder(gitVerUpdB, "v2.9.5@aaa1111"), true);
 
 console.log("ALL_PROGRESS_UI_TESTS_OK");
 """

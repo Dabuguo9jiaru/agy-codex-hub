@@ -224,8 +224,9 @@ export const PROGRESS_UI_CSS = `
 .prog-sec-count {
   font-size: 10.5px; font-weight: var(--fg-w-semibold);
   border-radius: 5px; padding: 0 5px; line-height: 16px;
-  background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 10%, var(--fg-surface));
-  color: var(--sb-brand, var(--fg-accent));
+  background: linear-gradient(115deg, color-mix(in srgb, var(--sb-blue, #2563eb) 11%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet, #7c3aed) 12%, var(--fg-surface)));
+  border: 1px solid color-mix(in srgb, var(--sb-brand, #4f46e5) 18%, transparent);
+  color: var(--sb-brand, #4f46e5);
 }
 .prog-sec-stats {
   font-size: 10.5px; font-weight: var(--fg-w-medium); color: var(--fg-subtle);
@@ -246,10 +247,10 @@ export const PROGRESS_UI_CSS = `
   top: 22px;
   bottom: -4px;
   width: 1px;
-  background: color-mix(in srgb, var(--fg-ok) 26%, var(--fg-border));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--sb-blue, #2563eb) 28%, var(--fg-border)), color-mix(in srgb, var(--sb-violet, #7c3aed) 22%, var(--fg-border)));
 }
 .prog-step-item.is-active {
-  background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface-2));
+  background: linear-gradient(105deg, color-mix(in srgb, var(--sb-blue, #2563eb) 8%, var(--fg-surface-2)), color-mix(in srgb, var(--sb-violet, #7c3aed) 6%, var(--fg-surface-2)));
   color: var(--fg-text);
   font-weight: var(--fg-w-medium);
 }
@@ -282,13 +283,13 @@ export const PROGRESS_UI_CSS = `
   font-size: 11.5px; font-weight: var(--fg-w-semibold); line-height: 1.4;
   color: var(--fg-muted);
 }
-.prog-step-list.is-compact-rows .prog-step-verb.tone-read { color: color-mix(in srgb, var(--fg-info) 78%, var(--fg-muted)); }
-.prog-step-list.is-compact-rows .prog-step-verb.tone-edit { color: color-mix(in srgb, var(--fg-ok) 82%, var(--fg-muted)); }
-.prog-step-list.is-compact-rows .prog-step-verb.tone-cmd { color: color-mix(in srgb, var(--fg-warn) 82%, var(--fg-muted)); }
-.prog-step-list.is-compact-rows .prog-step-verb.tone-tool { color: color-mix(in srgb, var(--fg-accent) 80%, var(--fg-muted)); }
-.prog-step-list.is-compact-rows .prog-step-verb.tone-think { color: color-mix(in srgb, #7c3aed 78%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-read { color: color-mix(in srgb, var(--sb-blue, #2563eb) 84%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-edit { color: color-mix(in srgb, var(--sb-emerald, #10b981) 82%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-cmd { color: color-mix(in srgb, var(--fg-warn) 84%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-tool { color: color-mix(in srgb, var(--sb-violet, #7c3aed) 84%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-think { color: color-mix(in srgb, var(--sb-brand, #4f46e5) 84%, var(--fg-muted)); }
 .prog-step-list.is-compact-rows .prog-step-verb.tone-err { color: var(--fg-err); }
-.prog-step-list.is-compact-rows .prog-step-item.is-active .prog-step-verb { color: var(--fg-accent); }
+.prog-step-list.is-compact-rows .prog-step-item.is-active .prog-step-verb { color: var(--sb-brand, #4f46e5); }
 .prog-step-list.is-compact-rows .prog-step-target {
   display: block; flex: 1 1 auto;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
@@ -336,20 +337,20 @@ export const PROGRESS_UI_CSS = `
 .prog-role-chip {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: var(--fg-w-semibold);
-  color: var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
-  border: 1px solid color-mix(in srgb, var(--fg-accent) 26%, transparent);
+  color: var(--sb-brand, #4f46e5);
+  background: linear-gradient(115deg, color-mix(in srgb, var(--sb-blue, #2563eb) 10%, var(--fg-surface)), color-mix(in srgb, var(--sb-violet, #7c3aed) 11%, var(--fg-surface)));
+  border: 1px solid color-mix(in srgb, var(--sb-brand, #4f46e5) 26%, transparent);
   white-space: nowrap;
 }
 .prog-role-chip.is-review {
-  color: #8b5cf6;
-  background: color-mix(in srgb, #8b5cf6 11%, var(--fg-surface));
-  border-color: color-mix(in srgb, #8b5cf6 26%, transparent);
+  color: var(--sb-violet, #7c3aed);
+  background: color-mix(in srgb, var(--sb-violet, #7c3aed) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--sb-violet, #7c3aed) 28%, transparent);
 }
 .prog-role-chip.is-exec {
-  color: var(--fg-ok);
-  background: color-mix(in srgb, var(--fg-ok) 10%, var(--fg-surface));
-  border-color: color-mix(in srgb, var(--fg-ok) 25%, transparent);
+  color: var(--sb-blue, #2563eb);
+  background: color-mix(in srgb, var(--sb-blue, #2563eb) 10%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--sb-blue, #2563eb) 26%, transparent);
 }
 `;
 
