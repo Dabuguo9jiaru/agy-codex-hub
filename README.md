@@ -43,7 +43,7 @@
 
 ### 5. 零依赖模块化架构 & 0 Token 侧边栏
 - **模块化服务端与严格 CSP 构建**：后端按 `codex_mcp/server/`、`account_runtime.py`、`account_routing.py`、`fs_utils.py` 清晰分层；前端单文件 Bundle 通过 Zod 语料裁剪、CSS 压缩与 `ui/csp-gate.mjs` 严格校验。
-- **0 Token 自动跟随对话**：配合 `PreInvocation` Hook 自动同步侧边栏跟随当前对话；支持 140s 软超时无损后台交接、最新任务动态置顶、深浅主题自适应与中英文即时切换。
+- **自动跟随与真源同步**：配合 `PreInvocation` Hook 自动同步侧边栏跟随当前对话，并在全局/单对话开关或编排策略变化时按需幂等同步配置（有效偏好未变化及新对话首次默认关闭时静默零注入）；支持 140s 软超时无损后台交接、最新任务动态置顶、深浅主题自适应与中英文即时切换。
 
 ---
 
@@ -104,7 +104,7 @@ git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git
 - **Rule**：复制 [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
 - **Skills**：将 `examples/skills/` 下的 `codex`、`codex-orchestration`、`codex-profile` 复制到 `~/.gemini/config/skills/`
 - **Hooks（推荐）**：合并 [examples/hooks/hooks.json](./examples/hooks/hooks.json) 到 `~/.gemini/config/hooks.json`：
-  - `PreInvocation`（`track_conversation.py`）：每次发消息时 0 Token 自动同步侧边栏跟随当前对话
+  - `PreInvocation`（`track_conversation.py`）：自动同步侧边栏跟随当前对话，并在有效开关或编排策略变化时幂等注入真源配置（有效偏好未变化及新对话首次默认关闭时静默零注入）
   - `PreToolUse`（`inject_session_key.py`）：自动补全工具调用的 `session_key`
 
 ### 4. 自检与更新命令

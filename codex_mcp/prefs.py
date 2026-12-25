@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
+import errno
 import json
 import math
 import os
@@ -10,10 +11,10 @@ from pathlib import Path
 import re
 import tempfile
 import threading
+import time
 from typing import Any
 
-from codex_mcp.fs_utils import atomic_write_json, interprocess_lock
-from codex_mcp.git_audit import _git_root
+from codex_mcp.fs_utils import atomic_write_json, derive_temp_lock_path, interprocess_lock
 
 
 DEFAULT_PRIMARY_MODEL = "gpt-6.2-sol"
@@ -520,7 +521,14 @@ def effective_codex_guard_threshold(
     return effective, base, reserve
 
 
+_git_root = None
+
+
 def normalize_project_key(cwd: str) -> str:
+    global _git_root
+    if _git_root is None:
+        from codex_mcp.git_audit import _git_root
+
     directory = _resolve_project_directory(cwd)
     root = _git_root(str(directory))
     if root:
@@ -539,9 +547,54 @@ def validate_session_key(session_key: str) -> str:
 
 
 @contextmanager
-def _locked_prefs(path: Path) -> Iterator[None]:
-    # Keep the lock stable across replacements of the data file.
-    with interprocess_lock(path, prefix="codex-mcp-prefs", thread_lock=_PREFS_LOCK):
+def _timed_interprocess_lock(lock_path: Path, thread_lock: Any, timeout_sec: float) -> Iterator[None]:
+    """Share one deadline across thread and process contention for hook reads and writes."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + timeout_sec
+    if not thread_lock.acquire(timeout=max(0.0, timeout_sec)):
+        raise TimeoutError(f"Timed out locking {lock_path}")
+    try:
+        with lock_path.open("a+b") as lock:
+            if os.name == "nt":
+                import msvcrt
+                lock.seek(0)
+            else:
+                import fcntl
+            while True:
+                try:
+                    if os.name == "nt":
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    else:
+                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Timed out locking {lock_path}") from exc
+                    time.sleep(min(0.01, remaining))
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    lock.seek(0)
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+    finally:
+        thread_lock.release()
+
+
+@contextmanager
+def _locked_prefs(path: Path, timeout_sec: float | None = None) -> Iterator[None]:
+    # Both paths must use the same stable lock across replacements of the data file.
+    prefix = "codex-mcp-prefs"
+    if timeout_sec is None:
+        lock = interprocess_lock(path, prefix=prefix, thread_lock=_PREFS_LOCK)
+    else:
+        lock = _timed_interprocess_lock(derive_temp_lock_path(path, prefix=prefix), _PREFS_LOCK, timeout_sec)
+    with lock:
         yield
 
 
@@ -702,13 +755,15 @@ def _effective_prefs(prefs: dict[str, Any], session_key: str | None) -> dict[str
     }
 
 
-def read_prefs(path: Path, *, session_key: str | None = None) -> dict[str, Any]:
+def read_prefs(
+    path: Path, *, session_key: str | None = None, timeout_sec: float | None = None,
+) -> dict[str, Any]:
     key = validate_session_key(session_key) if session_key is not None else None
     try:
         path.stat()
     except FileNotFoundError:
         return _effective_prefs(DEFAULT_PREFS, key)
-    with _locked_prefs(path):
+    with _locked_prefs(path, timeout_sec=timeout_sec):
         return _effective_prefs(_load_prefs(path), key)
 
 

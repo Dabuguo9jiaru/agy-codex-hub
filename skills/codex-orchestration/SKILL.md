@@ -20,8 +20,13 @@ description: >-
 1. **永久主键绑定（`session_key` = `Conversation ID`）**：
    - 必须向以下 **13 个会话工具**透传 `session_key="<conversation-id>"`：`codex-route`、`codex-list-models`、`codex-ask`、`codex-run-task`、`codex-start-task`、`codex-dispatch-wave`、`codex-review`、`codex-generate-image`、`agy-codex-open-status`、`agy-codex-resolve-quota-decision`、`agy-codex-build-decision-card`、`agy-codex-profiles`、`agy-codex-agents`。（严禁传给 `codex-task-status`、`codex-wave-status`、`codex-cancel-task`、`codex-manage-threads`。）
    - 若上下文存在临时 `conv-*` 会话键，优先调用一次 `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-...>")` 完成原子迁移。
-2. **开关与 Low 短路**：
-   - 默认全局 `codex_enabled=false`；未开启（或反重力处于 Low 档位且用户未显式点名调用）时严禁调用任何 Codex 执行工具。
+2. **开关真源与四级优先级 / Low 短路**：
+   - `codex_enabled` 以 `codex-mcp-dev-prefs.json`（全局开关 + 单对话覆写）为唯一真源，严格按以下 **四级优先级** 裁定：
+     1. **本轮手动 `conv-*` 临时便利贴**：先调用 `agy-codex-open-status(session_key="<conversation-id>", adopt_session_key="<conv-...>")` 完成迁移，以返回的有效偏好为准（高于同轮 `source=hook` 提示）；
+     2. **`PreInvocation` Hook（`source=hook`）**：`[Codex Session Config | source=hook | session_key=<conversation-id> | ...]` 代表本轮开始时的磁盘真源快照，**严格高于**同轮或更早的永久会话侧边栏贴片（保留侧边栏附带的配额告警行）；
+     3. **侧边栏永久会话贴片**：未出现更优先的 `source=hook` 快照时，采用永久会话 `[Codex Session Config]`；
+     4. **尚未出现任何配置标记**：非琐碎任务**严禁盲猜关闭**，先调一次 `<5ms`、零启动的 `codex-route(session_key="<conversation-id>", ...)` 查明真实 `codex_enabled` 与路由。
+   - 确认有效 `codex_enabled=false`（或反重力处于 Low 档位且用户未显式点名调用）时严禁调用任何 Codex 执行工具。
    - 双侧配额护栏与耗尽处置严格遵循工具返回的 `quota_disposition` / `agy_quota_disposition`（`retry_on_rotated_account` / `wait_rotation` / `handback_local` / `wait_for_reset` / `ask_user_choice` / `switch_secondary_pool`）。
 
 ---

@@ -21,6 +21,7 @@ codex-mcp-tibo-cache.json
 codex-mcp-account-pool.json
 codex-mcp-quota-decisions.db*
 codex-mcp-sidebar-state.json
+codex-mcp-hook-state.json
 codex-mcp-warmup-state.json
 codex-mcp-warmup-launch.pyw
 codex-mcp-playbooks.json

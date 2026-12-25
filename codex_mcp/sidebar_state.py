@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
-import errno
 import json
 import math
 import os
@@ -16,6 +15,7 @@ from typing import Any
 
 
 _STATE_FILE = "codex-mcp-sidebar-state.json"
+_PREFS_FILE = "codex-mcp-dev-prefs.json"
 _KNOWN_SERVER_NAMES = frozenset({
     "agy-codex-hub", "agy_codex_hub", "agy-codex-hub_hub", "agy_codex_hub_hub",
     "codex", "codex-dev", "codex-mcp",
@@ -135,12 +135,12 @@ def _is_background_automation_turn(conversation_id: str, payload: dict[str, Any]
         return False
 
 
-def extract_user_invocation_session_key(
+def inspect_user_invocation(
     payload: Any,
     *,
     flush_retry_delays: tuple[float, ...] = _DEFAULT_FLUSH_RETRY_DELAYS,
-) -> str | None:
-    """Return permanent ``conversationId`` only for genuine foreground user-initiated turns.
+) -> tuple[str, bool] | None:
+    """Return (conversation_id, has_prior_model_turn) only for foreground user turns.
 
     Filters out follow-up model calls (``invocationNum != 0``), subagents, background scheduled
     automations, and background reactive wakeups (timers, background tasks, subagent replies,
@@ -164,6 +164,7 @@ def extract_user_invocation_session_key(
 
     raw_initial = payload.get("initialNumSteps")
     initial_num_steps = raw_initial if type(raw_initial) is int and raw_initial >= 0 else None
+    prior_steps = initial_num_steps is not None and initial_num_steps > 2
 
     raw_transcript = payload.get("transcriptPath")
     if raw_transcript is None or (isinstance(raw_transcript, str) and not raw_transcript.strip()):
@@ -172,7 +173,7 @@ def extract_user_invocation_session_key(
             return None
         if _is_background_automation_turn(conversation_id, payload):
             return None
-        return conversation_id
+        return conversation_id, prior_steps
     if not isinstance(raw_transcript, str):
         return None
 
@@ -187,17 +188,26 @@ def extract_user_invocation_session_key(
         if status == "user":
             if _is_background_automation_turn(conversation_id, payload):
                 return None
-            return conversation_id
+            return conversation_id, saw_model
         if status == "non_user":
             return None
 
     # Transcript not yet flushed on Turn 0: allow only when there is no prior model turn and non-empty user input.
-    if not saw_model and non_empty_last_input and (initial_num_steps is None or initial_num_steps <= 2):
+    if not saw_model and non_empty_last_input and not prior_steps:
         if _is_background_automation_turn(conversation_id, payload):
             return None
-        return conversation_id
+        return conversation_id, False
     # Fail closed on subsequent turns so background reactive wakeups cannot hijack the sidebar.
     return None
+
+
+def extract_user_invocation_session_key(
+    payload: Any,
+    *,
+    flush_retry_delays: tuple[float, ...] = _DEFAULT_FLUSH_RETRY_DELAYS,
+) -> str | None:
+    turn = inspect_user_invocation(payload, flush_retry_delays=flush_retry_delays)
+    return turn[0] if turn else None
 
 
 def _normalize_event(raw: Any, timestamp: str) -> dict[str, Any] | None:
@@ -281,47 +291,36 @@ def resolve_sidebar_state_path(
     return (Path.home() / ".gemini" / "config" / _STATE_FILE).resolve()
 
 
+def resolve_prefs_path(
+    state_path: Path, *, explicit_state_file: str | Path | None = None,
+    explicit_prefs_file: str | Path | None = None,
+    config_paths: Iterable[str | Path] | None = None,
+) -> Path:
+    if explicit_prefs_file:
+        return Path(explicit_prefs_file).expanduser().resolve()
+    telemetry = os.environ.get("CODEX_TELEMETRY_FILE", "").strip()
+    if telemetry:
+        return Path(telemetry).expanduser().resolve().parent / _PREFS_FILE
+    if explicit_state_file:
+        return Path(explicit_state_file).expanduser().resolve().with_name(_PREFS_FILE)
+    if config_paths is None:
+        config_paths = [Path.home() / ".gemini" / "config" / "mcp_config.json"]
+    for config in config_paths:
+        configured = _configured_telemetry_path(Path(config).expanduser())
+        if configured is not None:
+            return configured.parent / _PREFS_FILE
+    return (Path.home() / ".gemini" / "config" / _PREFS_FILE).resolve()
+
+
 @contextmanager
 def locked_state_file(path: Path, *, timeout_sec: float = 2.0) -> Iterator[None]:
-    """Share one deadline across thread and process contention. Keep the lock inode stable."""
+    from .prefs import _timed_interprocess_lock
+
     path = path.resolve()
     lock_path = path.with_name(path.name + ".lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
     local = _PATH_LOCKS.setdefault(path, threading.RLock())
-    deadline = time.monotonic() + timeout_sec
-    if not local.acquire(timeout=max(0.0, timeout_sec)):
-        raise TimeoutError(f"Timed out locking {path}")
-    try:
-        with lock_path.open("a+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-                lock.seek(0)
-            else:
-                import fcntl
-            while True:
-                try:
-                    if os.name == "nt":
-                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                    else:
-                        fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except OSError as exc:
-                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                        raise
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        raise TimeoutError(f"Timed out locking {path}") from exc
-                    time.sleep(min(0.01, remaining))
-            try:
-                yield
-            finally:
-                if os.name == "nt":
-                    lock.seek(0)
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-    finally:
-        local.release()
+    with _timed_interprocess_lock(lock_path, local, timeout_sec):
+        yield
 
 
 def _reject_json_constant(value: str) -> None:
@@ -344,6 +343,145 @@ def _write_atomic(path: Path, state: dict[str, Any]) -> None:
     from .fs_utils import atomic_write_json
 
     atomic_write_json(path, state, indent=2, ensure_ascii=False, allow_nan=False, trailing_newline=True, fsync=True)
+
+
+def _encode_json_line(value: Any, *, sort_keys: bool = False) -> str:
+    return (
+        json.dumps(value, sort_keys=sort_keys, ensure_ascii=False)
+        .replace("\u0085", "\\u0085")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _compact_accounts_for_fingerprint(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        out.append({
+            "id": item.get("id"),
+            "enabled": bool(item.get("enabled", True)),
+            "priority": item.get("priority"),
+            "auto_rotate": bool(item.get("auto_rotate", True)),
+        })
+    return out
+
+
+def build_hook_session_sync_payload(
+    payload: dict[str, Any], *, conversation_id: str, has_prior_model_turn: bool,
+    state_path: Path, prefs_path: Path,
+) -> dict[str, Any]:
+    """Emit effective preferences only when this conversation needs a new snapshot."""
+    from .prefs import read_prefs
+
+    try:
+        if not prefs_path.is_file():
+            return {}
+        prefs = read_prefs(prefs_path, session_key=conversation_id, timeout_sec=0.35)
+        enabled = prefs["codex_enabled"]
+        scope = "session" if "codex_enabled" in prefs["session_override_keys"] else "global"
+        snapshot: dict[str, Any] = {"codex_enabled": enabled}
+        if enabled:
+            # read_prefs already validates stage names and overlays sparse session policies.
+            snapshot.update(
+                scope=scope,
+                execution_engine=prefs["execution_engine"],
+                stage_bindings=prefs["stage_bindings"],
+                mode=prefs["mode"],
+                auto_primary_model=prefs["auto_primary_model"],
+                auto_review_model=prefs["auto_review_model"],
+                auto_effort_by_stage=prefs["auto_effort_by_stage"],
+                manual_model=prefs["manual_model"],
+                manual_reasoning_effort=prefs["manual_reasoning_effort"],
+                profile_model_overrides=prefs["profile_model_overrides"],
+                block_high_cost_models=prefs["block_high_cost_models"],
+                codex_account_id=prefs.get("codex_account_id"),
+                codex_accounts=_compact_accounts_for_fingerprint(prefs.get("codex_accounts")),
+                handback_wrapup_owner=prefs["handback_wrapup_owner"],
+                codex_wrapup_reserve_percent=prefs["codex_wrapup_reserve_percent"],
+                quota_guard_5h_min_remaining_percent=prefs["quota_guard_5h_min_remaining_percent"],
+                default_profile=prefs["default_profile"],
+                collaboration_intensity=prefs["collaboration_intensity"],
+                default_autonomy=prefs["default_autonomy"],
+                quota_elasticity=prefs["quota_elasticity"],
+                quota_exhausted_behavior=prefs["quota_exhausted_behavior"],
+                orchestration_note=prefs["orchestration_note"].strip(),
+            )
+        fp = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+        dedup_path = state_path.with_name("codex-mcp-hook-state.json")
+        with locked_state_file(dedup_path, timeout_sec=0.35):
+            state = read_sidebar_state(dedup_path)
+            if state is None:
+                return {}
+            raw_entries = state.get("entries")
+            if raw_entries is None:
+                entries: dict[str, Any] = {}
+            elif isinstance(raw_entries, dict):
+                entries = dict(raw_entries)
+            else:
+                return {}
+            raw_prev = entries.get(conversation_id)
+            previous = raw_prev if isinstance(raw_prev, dict) else {}
+            prev_fp = previous.get("fingerprint")
+            if prev_fp == fp:
+                return {}
+
+            entries[conversation_id] = {
+                "fingerprint": fp,
+                "codex_enabled": enabled,
+                "at": int(time.time()),
+            }
+            if len(entries) > 200:
+                valid_items = [
+                    (k, v) for k, v in entries.items()
+                    if isinstance(v, dict) and type(v.get("at")) is int
+                ]
+                entries = dict(sorted(valid_items, key=lambda item: item[1]["at"])[-200:])
+            _write_atomic(dedup_path, {"schema_version": 1, "entries": entries})
+            if prev_fp is None and not enabled and not has_prior_model_turn:
+                return {}
+    except (OSError, ValueError, TypeError, KeyError, RecursionError):
+        return {}
+
+    lines = [
+        f"[Codex Session Config | source=hook | session_key={conversation_id} | "
+        f"codex_enabled={str(enabled).lower()} | scope={scope}]"
+    ]
+    if enabled:
+        elasticity = snapshot["quota_elasticity"]
+        summary_parts = [
+            f"engine={snapshot['execution_engine']}",
+            f"mode={snapshot['mode']}",
+            f"profile={snapshot['default_profile']}",
+            f"intensity={snapshot['collaboration_intensity']}",
+            f"autonomy={snapshot['default_autonomy']}",
+            f"elasticity={str(elasticity['enabled']).lower()}:{elasticity['mode']}",
+            f"exhausted={snapshot['quota_exhausted_behavior']}",
+        ]
+        if snapshot["mode"] == "manual":
+            summary_parts.append(
+                f"manual_model_json={_encode_json_line(snapshot['manual_model'] or 'default')} "
+                f"manual_effort={snapshot['manual_reasoning_effort']}"
+            )
+        lines.append(" ".join(summary_parts))
+        if snapshot["stage_bindings"]:
+            lines.append("stage_bindings=" + _encode_json_line(snapshot["stage_bindings"], sort_keys=True))
+        if snapshot["profile_model_overrides"]:
+            lines.append(
+                "profile_model_overrides="
+                + _encode_json_line(snapshot["profile_model_overrides"], sort_keys=True)
+            )
+        if snapshot["orchestration_note"]:
+            lines.append("orchestration_note_json=" + _encode_json_line(snapshot["orchestration_note"]))
+    lines.append(
+        "If this turn also attaches a manual [Codex Session Config | session_key=conv-...] pill, "
+        f'adopt it via agy-codex-open-status(session_key="{conversation_id}", adopt_session_key="<conv-...>") '
+        "and honor the returned effective preferences instead."
+    )
+    return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
 
 
 def _record(

@@ -9,7 +9,6 @@ import {
   composeModelContextBlocks,
   decideModelContextAction,
   decideSidebarActivationSync,
-  decideSidebarAutoEnableOnOpen,
   decideSidebarStatusSync,
   isAgentCreatorDraftActive,
   isCodexQuotaKnownUnavailable,
@@ -1474,7 +1473,6 @@ type HotSidebarState = {
   sessionKey: string | null;
   hostBoundSessionKey?: string | null;
   sessionBindingMode?: "explicit" | "auto_restored" | "unbound";
-  autoCreatedTempKey?: string | null;
   pendingConfigSync?: PendingConfigSyncState;
   profileCreatorDraft?: ProfileCreatorDraftState;
   agentCreatorDraft?: AgentCreatorDraftState;
@@ -1890,11 +1888,6 @@ let pendingAnonToolInputGen: number | null = null;
 let viewPersistInFlight = false;
 let viewPersistQueuedMode: TelemetryViewMode | null = null;
 let pendingConfigSync: PendingConfigSyncState = hotState?.pendingConfigSync ?? null;
-let autoEnableOnOpenAttempted = Boolean(hotState?.reloaded);
-let userManuallyToggledCodex = false;
-let autoCreatedTempKey: string | null =
-  hotState?.autoCreatedTempKey ?? (hostBoundSessionKey?.startsWith("conv-auto-") ? hostBoundSessionKey : null);
-let bootAutoEnablePending = !hotState?.reloaded;
 let prefsLastFetchFailed = false;
 let profileCreatorDraft: ProfileCreatorDraftState = hotState?.profileCreatorDraft ?? null;
 let agentCreatorDraft: AgentCreatorDraftState = hotState?.agentCreatorDraft ?? null;
@@ -2096,20 +2089,20 @@ function syncCodexQuotaUnavailableBoundary(): void {
   }
 }
 
-function generateSessionKey(prefix = "conv-"): string {
+function generateSessionKey(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `${prefix}${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
+    return `conv-${crypto.randomUUID().replaceAll("-", "").slice(0, 12)}`;
   }
-  return `${prefix}${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
+  return `conv-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 8)}`;
 }
 
-function ensureSessionKeyForWrite(opts: { syntheticAuto?: boolean } = {}): string {
+function ensureSessionKeyForWrite(): string {
   if (hostBoundSessionKey) return hostBoundSessionKey;
   if (currentSessionKey && currentSessionKey.startsWith("conv-")) {
     hostBoundSessionKey = currentSessionKey;
     return hostBoundSessionKey;
   }
-  const fresh = generateSessionKey(opts.syntheticAuto ? "conv-auto-" : "conv-");
+  const fresh = generateSessionKey();
   hostBoundSessionKey = fresh;
   currentSessionKey = fresh;
   draftSessionKey = fresh;
@@ -5244,56 +5237,6 @@ async function fetchTiboStatus(force = false): Promise<void> {
   }
 }
 
-function maybeAutoEnableCodexOnOpen(): boolean {
-  if (lifecycleAbort.signal.aborted) return false;
-  const autoEnableDecision = decideSidebarAutoEnableOnOpen({
-    alreadyAttempted: autoEnableOnOpenAttempted,
-    isHotReload: Boolean(hotState?.reloaded),
-    hasPendingToolInput: pendingToolInputGensByKey.size > 0 || pendingAnonToolInputGen !== null,
-    userManuallyToggled: userManuallyToggledCodex,
-    inFlightSave: Boolean(inFlightSessionSave),
-    codexQuotaUnavailable: isSidebarCodexQuotaUnavailable(),
-    hostBoundSessionKey,
-    prefsLoaded,
-    prefs: prefsData,
-  });
-  if (autoEnableDecision.kind === "enable_temp") {
-    autoEnableOnOpenAttempted = true;
-    const tempKey = ensureSessionKeyForWrite({ syntheticAuto: true });
-    autoCreatedTempKey = tempKey;
-    void savePrefs({ session_key: tempKey, codex_enabled: true }, { isAutoEnable: true });
-    return true;
-  }
-  if (autoEnableDecision.kind === "enable_bound") {
-    autoEnableOnOpenAttempted = true;
-    if (autoEnableDecision.forceContextNotice && !autoEnableDecision.sessionKey.startsWith("conv-")) {
-      pendingConfigSync = {
-        sessionKey: autoEnableDecision.sessionKey,
-        baseline: { ...captureConfigSyncSnapshot(prefsData), codex_enabled: false },
-      };
-    }
-    void savePrefs({ session_key: autoEnableDecision.sessionKey, codex_enabled: true }, { isAutoEnable: true });
-    return true;
-  }
-  if (prefsLoaded) {
-    autoEnableOnOpenAttempted = true;
-  }
-  return false;
-}
-
-function discardSyntheticAutoTempKey(tempKey: string): void {
-  if (autoCreatedTempKey !== tempKey) {
-    return;
-  }
-  autoCreatedTempKey = null;
-  void app
-    .callServerTool({
-      name: MCP_TOOLS.APP_SET_PREFS,
-      arguments: { session_key: tempKey, reset_session_override: true },
-    })
-    .catch(() => {});
-}
-
 async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promise<void> {
   if (!resetDraft && !opts?.force && inFlightSessionSave) {
     return;
@@ -5368,17 +5311,15 @@ async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promi
       ) {
         void fetchModels(false);
       }
-      if (!bootAutoEnablePending) {
-        if (switchedDefaultView || prefsData.codex_enabled !== prevEnabled) {
-          renderState(true);
-          if (switchedDefaultView) {
-            void fetchTelemetry(true);
-          }
-        } else if (!snapshot) {
-          void fetchTelemetry(false);
+      if (switchedDefaultView || prefsData.codex_enabled !== prevEnabled) {
+        renderState(true);
+        if (switchedDefaultView) {
+          void fetchTelemetry(true);
         }
-        void syncConversationContext(prefsData);
+      } else if (!snapshot) {
+        void fetchTelemetry(false);
       }
+      void syncConversationContext(prefsData);
     } else {
       prefsLastFetchFailed = true;
       if (resetDraft) prefsLoadFailed = true;
@@ -5459,7 +5400,6 @@ async function savePrefs(
   options: {
     accountOnly?: boolean;
     dismissUpdateOnly?: boolean;
-    isAutoEnable?: boolean;
     strategyOnly?: boolean;
     exhaustedOnly?: boolean;
     toastOnSuccess?: string;
@@ -5472,9 +5412,6 @@ async function savePrefs(
   const saveId = isAccountScoped ? 0 : ++latestSessionSaveId;
   const prevConfigSnapshot = captureConfigSyncSnapshot(prefsData);
   const targetKey = typeof payload.session_key === "string" && payload.session_key.trim() ? payload.session_key.trim() : null;
-  if (!isAccountScoped && !options.isAutoEnable && targetKey && autoCreatedTempKey === targetKey) {
-    autoCreatedTempKey = null;
-  }
   const saveRecord = isAccountScoped ? null : { saveId, payload: structuredClone(payload), options, targetKey };
   if (saveRecord) {
     inFlightSessionSave = saveRecord;
@@ -5491,10 +5428,8 @@ async function savePrefs(
         saveRecord &&
         saveRecord.saveId === latestSessionSaveId &&
         !saveRecord.payload.reset_session_override &&
-        !options.isAutoEnable &&
         targetKey &&
-        targetKey.startsWith("conv-") &&
-        targetKey !== autoCreatedTempKey
+        targetKey.startsWith("conv-")
       ) {
         const boundTarget = pendingTempAdoptTargetByTempKey.get(targetKey);
         pendingTempAdoptTargetByTempKey.delete(targetKey);
@@ -5511,9 +5446,6 @@ async function savePrefs(
           flushPendingInvocationAfterSave();
           return adoptedOk && !res?.isError;
         }
-      } else if (options.isAutoEnable && targetKey && targetKey.startsWith("conv-")) {
-        pendingTempAdoptTargetByTempKey.delete(targetKey);
-        discardSyntheticAutoTempKey(targetKey);
       }
       if (activeDrawer === "model" || activeDrawer === "accounts") renderDrawer();
       flushPendingInvocationAfterSave();
@@ -5635,9 +5567,7 @@ async function savePrefs(
         flushPendingInvocationAfterSave();
         return false;
       }
-      if (!options.isAutoEnable) {
-        showToast(options.toastOnSuccess || t("sbSavedToast"));
-      }
+      showToast(options.toastOnSuccess || t("sbSavedToast"));
       flushPendingInvocationAfterSave();
       return true;
     } else {
@@ -5646,9 +5576,7 @@ async function savePrefs(
         ? String((res.content[0] as { text?: string } | undefined)?.text || "")
         : "";
       if (activeDrawer === "model" || activeDrawer === "quota") renderDrawer();
-      if (!options.isAutoEnable) {
-        showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
-      }
+      showToast(errText ? `${t("sbSaveFailed")}: ${errText.slice(0, 80)}` : t("sbSaveFailed"));
       flushPendingInvocationAfterSave();
       return false;
     }
@@ -5664,9 +5592,7 @@ async function savePrefs(
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
       ? `${t("sbSaveFailed")} (${t("sbSaveNeedPluginReload")})`
       : msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed");
-    if (!options.isAutoEnable) {
-      showToast(hint);
-    }
+    showToast(hint);
     return false;
   }
 }
@@ -6381,7 +6307,6 @@ root.addEventListener("click", async (event) => {
             sessionKey: currentSessionKey,
             hostBoundSessionKey,
             sessionBindingMode,
-            autoCreatedTempKey,
             pendingConfigSync,
             profileCreatorDraft,
             agentCreatorDraft,
@@ -6543,9 +6468,6 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.accPin === "sb" || button.dataset.accUnpin === "sb") {
     if (!currentSessionKey) return;
-    if (autoCreatedTempKey === currentSessionKey) {
-      autoCreatedTempKey = null;
-    }
     const nextAccId = button.dataset.accPin === "sb" ? (button.dataset.accId || "").trim() : "";
     if (button.dataset.accPin === "sb" && !nextAccId) return;
     accountBusy = true;
@@ -6931,8 +6853,6 @@ root.addEventListener("click", async (event) => {
   }
   if (button.id === "sb-codex-toggle" || button.id === "sb-quick-enable-codex") {
     if (inFlightSessionSave) return;
-    autoEnableOnOpenAttempted = true;
-    userManuallyToggledCodex = true;
     const quotaUnavailable = isSidebarCodexQuotaUnavailable();
     const nextEnabled = button.id === "sb-quick-enable-codex" ? true : prefsData.codex_enabled !== true;
     if (quotaUnavailable && nextEnabled) {
@@ -7516,17 +7436,12 @@ app.ontoolinput = (params) => {
       Boolean(prefsData.has_session_override || inFlightSessionSave?.targetKey === currentSessionKey)
         ? currentSessionKey
         : null;
-    const isSyntheticAutoTemp = Boolean(prevLiveTempKey && prevLiveTempKey === autoCreatedTempKey);
     const keyChanged = commitSessionKey(rawKey, "explicit", { isHostConfirmed: true });
     if (prevLiveTempKey) {
-      if (isSyntheticAutoTemp) {
-        discardSyntheticAutoTempKey(prevLiveTempKey);
-      } else {
-        pendingTempAdoptionByKey.set(rawKey, prevLiveTempKey);
-        if (pendingTempAdoptionByKey.size > 16) {
-          const oldestKey = pendingTempAdoptionByKey.keys().next().value;
-          if (oldestKey) pendingTempAdoptionByKey.delete(oldestKey);
-        }
+      pendingTempAdoptionByKey.set(rawKey, prevLiveTempKey);
+      if (pendingTempAdoptionByKey.size > 16) {
+        const oldestKey = pendingTempAdoptionByKey.keys().next().value;
+        if (oldestKey) pendingTempAdoptionByKey.delete(oldestKey);
       }
     }
     if (typeof args?.enable_codex === "boolean" && !rawKey.startsWith("conv-")) {
@@ -7577,7 +7492,6 @@ app.ontoolresult = (result) => {
   >(result);
   if (!rawData) return;
   const data = normalizeTelemetrySnapshot(rawData);
-  autoEnableOnOpenAttempted = true;
   if (data.account_pool) {
     accountPoolReqSeq += 1;
     const activeChanged = applyCommittedCodexAccountChange(data.account_pool.active_account_id, data.account_pool);
@@ -7698,14 +7612,11 @@ app.ontoolresult = (result) => {
     pendingTempAdoptionByKey.delete(incomingKey);
   }
   const candidateTempKey =
-    prevKey && prevKey.startsWith("conv-") && prevHadOverride && prevKey !== autoCreatedTempKey
+    prevKey && prevKey.startsWith("conv-") && prevHadOverride
       ? prevKey
-      : stashedTempKey && stashedTempKey.startsWith("conv-") && stashedTempKey !== autoCreatedTempKey
+      : stashedTempKey && stashedTempKey.startsWith("conv-")
         ? stashedTempKey
         : null;
-  if (prevKey && prevKey === autoCreatedTempKey && incomingKey && incomingKey !== prevKey) {
-    discardSyntheticAutoTempKey(prevKey);
-  }
 
   let shouldRepollAll = false;
   if (incomingKey) {
@@ -7830,20 +7741,13 @@ function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
       : currentSessionKey && currentSessionKey.startsWith("conv-")
         ? currentSessionKey
         : null;
-  const prevTempIsSyntheticAuto = Boolean(prevTemp && prevTemp === autoCreatedTempKey);
   const prevTempHasWork = Boolean(
     prevTemp &&
-      !prevTempIsSyntheticAuto &&
       (prefsData.has_session_override || inFlightSessionSave?.targetKey === prevTemp),
   );
   hostContextSessionKey = hostKey;
   if (!commitSessionKey(hostKey, "explicit", { isHostConfirmed: true })) return;
   bumpBindingGeneration(telemetryViewMode === "session");
-  if (prevTempIsSyntheticAuto && prevTemp && !hostKey.startsWith("conv-")) {
-    discardSyntheticAutoTempKey(prevTemp);
-    // Allow auto-enable policy to re-evaluate cleanly against the newly bound permanent session's real overrides.
-    autoEnableOnOpenAttempted = false;
-  }
   if (prevTemp && prevTempHasWork && !hostKey.startsWith("conv-")) {
     if (inFlightSessionSave?.targetKey === prevTemp) {
       pendingTempAdoptTargetByTempKey.set(prevTemp, { permanentKey: hostKey, gen: bindingGeneration });
@@ -7866,12 +7770,7 @@ function applyHostConversationKey(ctx: unknown, deferFetch = false): void {
     pendingTempAdoptionByKey.set(hostKey, prevTemp);
   }
   if (deferFetch) return;
-  void fetchPrefs(false).then(() => {
-    if (lifecycleAbort.signal.aborted) return;
-    if (!bootAutoEnablePending && !autoEnableOnOpenAttempted) {
-      maybeAutoEnableCodexOnOpen();
-    }
-  });
+  void fetchPrefs(false);
   if (hasAppliedDefaultView || prefsLoaded) {
     void fetchTelemetry();
     refreshQuotaDecisionsScoped(true);
@@ -7897,15 +7796,13 @@ renderState(true);
 void agyCtrl.fetchOverview(true);
 void Promise.allSettled([fetchPrefs(), fetchQuota(false), fetchAccountPool()]).then(() => {
   if (lifecycleAbort.signal.aborted) return;
-  const didAutoEnable = maybeAutoEnableCodexOnOpen();
-  bootAutoEnablePending = false;
   void fetchSidebarProfiles();
   void fetchSidebarPiAgentStatus();
   void fetchSidebarGlobalRules();
   if ((hasAppliedDefaultView || prefsLoaded) && !snapshot) {
     void fetchTelemetry(true);
   }
-  if (!didAutoEnable && prefsLoaded) {
+  if (prefsLoaded) {
     void syncConversationContext(prefsData);
   }
   refreshQuotaDecisionsScoped(true);
