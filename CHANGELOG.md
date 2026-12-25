@@ -4,6 +4,37 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.9.4] - 2026-12-25
+
+### Codex 任务细节执行前端重构与全链路缓存命中率口径统一
+- **极简双焦点任务执行面板 (`ui/src/sidebar.ts`, `ui/src/session-wave.ts`)**：
+  - 全新升级侧边栏任务执行面板：顶部压缩为单行「项目 / 会话」面包屑与角色/引擎标签；引入按阶段着色的 Hero 信号卡 + 动态波纹 SVG（运行中柔和飘动）+ 模型/推理强度胶囊，移除与顶部固定栏重复的 5h 配额条及运行期轮播提示，建立「Hero 状态卡 + 执行结果卡」双焦点极简层次。
+  - 新增会话级多轮切换栏（`#sb-turn-strip`），展示最近轮次汇总耗时与去重总 Token（排除 `thread` 级重复计入），支持一键回看历史轮次、跨并发轮询稳定锚定已选轮次，以及查看历史时保持 1s 实时轮询并提供 `● 返回进行中` 快捷跳回。
+  - 新增侧边栏「✦ 执行结果」Markdown 卡片（星标标题、一键复制、靛紫色行内代码/文件胶囊、超长渐变折叠与展开）并置于「执行过程」时间轴下方；将底部指标区重构为清爽的发丝线三列指标底栏（总 Token / 缓存命中 / 输出）。
+- **去噪垂直时间轴与可复制详情浮层 (`ui/src/progress-ui.ts`, `ui/src/dashboard.ts`, `ui/src/sidebar.ts`)**：
+  - 将共享步骤列表升级为按时间正序、带 1px 垂直连线与圆形状态节点的「执行过程」时间轴，已完成非计划任务将操作统计（读/搜/改/失败）收纳至标题栏右侧，紧凑行动词改为无底色语义排版；已停止任务的未完成步骤改为中性历史图标与「已中止」标识。
+  - 新增支持鼠标悬停与键盘聚焦的可复制详情浮层（`#sb-step-tip`），以 `item_id` + 目标/详情确保重绘后唯一安全重挂，并在热重载时完整清理监听与 DOM；中控台同步启用正序时间轴并保留原生 `title` 提示。
+- **状态机稳健性与 Pi / Codex 缓存命中率统一 (`codex_mcp/telemetry.py`, `ui/src/shared.ts`, `ui/src/card.ts`, `ui/src/sidebar.ts`)**：
+  - 修复同会话 `ontoolresult` 递增请求序号未释放 `telemetryInFlightKey` 导致的自动轮询停滞、视图切换绕过 WeakMap 缓存导致的轮次栏空白，以及「复位」未清选轮状态的问题。
+  - 统一侧栏、内联卡片（含 Token 分布条）与后端 Dashboard 聚合统计对 Pi/Claude（独立输入）与 Codex（包含缓存输入）的缓存命中率分母口径，彻底消除 `>100%` 显示异常。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Refined Codex Task Execution Panel & Unified Provider Cache-Hit Accounting
+- **Refined Dual-Focus Task Execution UI (`ui/src/sidebar.ts`, `ui/src/session-wave.ts`)**:
+  - Redesigned the sidebar task execution panel with a single-line session/project breadcrumb, a phase-tinted Hero Signal Card with animated SVG wave artwork and model/effort pills, and removed duplicate 5h quota bars and rotating running tips so Hero and Execution Result serve as the two clean focal surfaces.
+  - Added a flat multi-turn switcher strip (`#sb-turn-strip`) with accurate non-double-counted turn token totals, stable explicit turn pinning across concurrent polls, continuous 1s background polling while inspecting history, and a one-click `● Live` return control.
+  - Added a Markdown **Result** card (`#sb-summary`) beneath the **Activity** timeline with copy feedback, indigo-tinted inline code/file pills, gradient fade collapse/expand, and a quiet 3-column metrics footer (Total / Cached / Output).
+- **De-Noised Vertical Timeline & Copyable Popover (`ui/src/progress-ui.ts`, `ui/src/dashboard.ts`, `ui/src/sidebar.ts`)**:
+  - Upgraded shared execution steps into a chronological vertical connected timeline with circular status nodes, borderless semantic verbs on compact rows, inline header activity stats on completed non-plan runs, and muted `Interrupted` badges/tooltips for unfinished steps on stopped runs.
+  - Added a hover/keyboard-accessible copyable detail popover (`#sb-step-tip`) with unique `item_id`-based reattachment and hot-reload cleanup, while keeping native `title` tooltips on Dashboard.
+- **State-Machine & Cache-Hit Accounting Fixes (`codex_mcp/telemetry.py`, `ui/src/shared.ts`, `ui/src/card.ts`, `ui/src/sidebar.ts`)**:
+  - Fixed polling stalls when same-session `ontoolresult` bumps `telemetryReqSeq` without clearing `telemetryInFlightKey`, blank turn strip recovery across `session ↔ all` view toggles via `setElementHtmlIfChanged`, and clearing pinned turn state on dismiss.
+  - Unified provider-aware cache hit rate and token vial accounting across Sidebar, Card, and backend Dashboard aggregation for exclusive-input (Pi/Claude) vs. inclusive-input (Codex) engines, eliminating `>100%` cache hit displays.
+
+</details>
+
 ## [2.9.3] - 2026-12-25
 
 ### Tibo 重置信号分级、多源抓取与 OpenAI Status 多源研判
