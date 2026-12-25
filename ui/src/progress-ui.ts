@@ -207,41 +207,104 @@ export const PROGRESS_UI_CSS = `
 .prog-stat-chip.is-mcp { color: var(--fg-accent); background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-accent) 24%, transparent); }
 .prog-stat-chip.is-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 10%, var(--fg-surface)); border-color: color-mix(in srgb, var(--fg-err) 24%, transparent); }
 
-/* Rich action step timeline */
-.prog-step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
+/* Rich action step timeline (vertical connected nodes) */
+.prog-sec-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 3px; min-width: 0;
+}
+.prog-sec-label {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin: 0; font-size: 12px; font-weight: 650; line-height: 18px;
+  color: var(--fg-text); flex: none;
+}
+.prog-sec-label svg {
+  color: var(--sb-brand, var(--fg-accent));
+  width: 13.5px; height: 13.5px; flex: none;
+}
+.prog-sec-count {
+  font-size: 10.5px; font-weight: var(--fg-w-semibold);
+  border-radius: 5px; padding: 0 5px; line-height: 16px;
+  background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 10%, var(--fg-surface));
+  color: var(--sb-brand, var(--fg-accent));
+}
+.prog-sec-stats {
+  font-size: 10.5px; font-weight: var(--fg-w-medium); color: var(--fg-subtle);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.prog-step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0; }
 .prog-step-item {
-  display: flex; align-items: flex-start; gap: 6px; min-width: 0;
-  padding: 4.5px 7px; border-radius: 7px;
-  font-size: var(--fg-fs-xs); line-height: 1.42; color: var(--fg-muted);
+  position: relative;
+  display: flex; align-items: flex-start; gap: 8px; min-width: 0;
+  padding: 4.5px 4px; border-radius: 7px;
+  font-size: 12px; line-height: 17px; color: var(--fg-text);
   transition: background 150ms ease, color 150ms ease;
 }
+.prog-step-item:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  left: 12px;
+  top: 22px;
+  bottom: -4px;
+  width: 1px;
+  background: color-mix(in srgb, var(--fg-ok) 26%, var(--fg-border));
+}
 .prog-step-item.is-active {
-  background: color-mix(in srgb, var(--fg-accent) 8%, var(--fg-surface-2));
+  background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface-2));
   color: var(--fg-text);
-  border: 1px solid color-mix(in srgb, var(--fg-accent) 20%, transparent);
+  font-weight: var(--fg-w-medium);
 }
 .prog-step-item.is-failed {
   background: color-mix(in srgb, var(--fg-err) 7%, var(--fg-surface));
   color: var(--fg-text);
 }
 .prog-step-icon {
-  width: 14px; height: 14px; flex: none; display: grid; place-items: center; margin-top: 2px;
+  position: relative; z-index: 1;
+  width: 17px; height: 17px; flex: none; border-radius: 50%;
+  display: grid; place-items: center; margin-top: 0.5px;
+  background: color-mix(in srgb, currentColor 12%, var(--fg-surface));
 }
-.prog-step-icon.is-pulse { animation: prog-pulse 1.4s ease-in-out infinite; }
+.prog-step-icon svg { width: 10.5px; height: 10.5px; stroke-width: 2.1; }
+.prog-step-icon.is-pulse {
+  animation: prog-radiate 1.9s ease-out infinite;
+}
+@keyframes prog-radiate {
+  0% { box-shadow: 0 0 0 0 color-mix(in srgb, currentColor 32%, transparent); }
+  100% { box-shadow: 0 0 0 6px transparent; }
+}
 .prog-step-body {
-  flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 5px;
+  flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: baseline; gap: 3px 5px;
+}
+.prog-step-list.is-compact-rows .prog-step-body {
+  flex-wrap: nowrap; align-items: center; gap: 6px;
+}
+.prog-step-list.is-compact-rows .prog-step-verb {
+  padding: 0; border-radius: 0; background: transparent;
+  font-size: 11.5px; font-weight: var(--fg-w-semibold); line-height: 1.4;
+  color: var(--fg-muted);
+}
+.prog-step-list.is-compact-rows .prog-step-verb.tone-read { color: color-mix(in srgb, var(--fg-info) 78%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-edit { color: color-mix(in srgb, var(--fg-ok) 82%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-cmd { color: color-mix(in srgb, var(--fg-warn) 82%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-tool { color: color-mix(in srgb, var(--fg-accent) 80%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-think { color: color-mix(in srgb, #7c3aed 78%, var(--fg-muted)); }
+.prog-step-list.is-compact-rows .prog-step-verb.tone-err { color: var(--fg-err); }
+.prog-step-list.is-compact-rows .prog-step-item.is-active .prog-step-verb { color: var(--fg-accent); }
+.prog-step-list.is-compact-rows .prog-step-target {
+  display: block; flex: 1 1 auto;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  -webkit-line-clamp: unset;
 }
 .prog-step-verb {
   flex: none; font-size: 10.5px; font-weight: var(--fg-w-semibold);
   padding: 0 5px; border-radius: 4px; line-height: 1.5;
   color: var(--fg-text-2); background: var(--fg-surface-3, rgba(128,128,128,0.13));
 }
-.prog-step-verb.tone-read { color: var(--fg-info); background: color-mix(in srgb, var(--fg-info) 12%, transparent); }
-.prog-step-verb.tone-edit { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 12%, transparent); }
-.prog-step-verb.tone-cmd { color: var(--fg-warn); background: color-mix(in srgb, var(--fg-warn) 14%, transparent); }
-.prog-step-verb.tone-tool { color: var(--fg-accent); background: color-mix(in srgb, var(--fg-accent) 13%, transparent); }
-.prog-step-verb.tone-think { color: #8b5cf6; background: color-mix(in srgb, #8b5cf6 12%, transparent); }
-.prog-step-verb.tone-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 13%, transparent); }
+.prog-step-verb.tone-read { color: var(--fg-info); background: color-mix(in srgb, var(--fg-info) 11%, transparent); }
+.prog-step-verb.tone-edit { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 11%, transparent); }
+.prog-step-verb.tone-cmd { color: var(--fg-warn); background: color-mix(in srgb, var(--fg-warn) 13%, transparent); }
+.prog-step-verb.tone-tool { color: var(--fg-accent); background: color-mix(in srgb, var(--fg-accent) 12%, transparent); }
+.prog-step-verb.tone-think { color: #7c3aed; background: color-mix(in srgb, #7c3aed 11%, transparent); }
+.prog-step-verb.tone-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, transparent); }
 
 .prog-step-target {
   flex: 1 1 120px; min-width: 0;
@@ -249,25 +312,26 @@ export const PROGRESS_UI_CSS = `
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
 }
-.prog-step-target.is-mono { font-family: var(--fg-font-mono); font-size: 11px; }
+.prog-step-target.is-mono { font-family: var(--fg-font-mono, var(--fg-mono)); font-size: 11.5px; }
 .prog-step-badge {
-  flex: none; font-size: 10.5px; padding: 0 4px; border-radius: 4px;
-  font-family: var(--fg-font-mono); white-space: nowrap;
+  flex: none; font-size: 10px; padding: 0 4px; border-radius: 4px;
+  font-family: var(--fg-font-mono, var(--fg-mono)); white-space: nowrap;
 }
 .prog-step-badge.is-diff { color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 10%, transparent); }
 .prog-step-badge.is-err { color: var(--fg-err); background: color-mix(in srgb, var(--fg-err) 12%, transparent); }
+.prog-step-badge.is-interrupted { color: var(--fg-muted); background: color-mix(in srgb, var(--fg-muted) 12%, transparent); }
 .prog-step-meta {
   flex: none; display: inline-flex; align-items: center; gap: 4px;
-  white-space: nowrap; font-size: 10.5px; color: var(--fg-subtle); margin-top: 2px;
+  white-space: nowrap; font-size: 11px; color: var(--fg-subtle); margin-top: 1px;
 }
-.prog-step-dur { color: var(--fg-muted); }
+.prog-step-dur { color: var(--fg-muted); font-size: 10.5px; }
 
 .prog-expand-btn {
-  justify-self: start; background: none; border: none; padding: 2px 4px;
-  font-size: 11px; font-weight: var(--fg-w-medium); color: var(--fg-accent);
+  justify-self: start; background: none; border: none; padding: 3px 5px; margin-top: 2px;
+  font-size: 11px; font-weight: var(--fg-w-medium); color: var(--sb-brand, var(--fg-accent));
   cursor: pointer; border-radius: 5px;
 }
-.prog-expand-btn:hover { background: color-mix(in srgb, var(--fg-accent) 10%, transparent); }
+.prog-expand-btn:hover { background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 10%, transparent); }
 
 .prog-role-chip {
   display: inline-flex; align-items: center; gap: 4px;
@@ -577,6 +641,21 @@ export function resolveHonestActionCount(rec: Pick<ProgressRecordLike, "activity
   return rec.steps?.length || 0;
 }
 
+export function formatInlineActivitySummary(stats: ActivityStats | null | undefined): string {
+  if (!stats) return "";
+  const parts: string[] = [];
+  if (stats.reads > 0) parts.push(t("progStatReads", { n: stats.reads }));
+  if (stats.searches > 0) parts.push(t("progStatSearches", { n: stats.searches }));
+  if (stats.files_touched > 0 || stats.edits > 0) {
+    parts.push(t("progStatEdits", { n: stats.files_touched > 0 ? stats.files_touched : stats.edits }));
+  }
+  if (stats.commands > 0) parts.push(t("progStatCommands", { n: stats.commands }));
+  if (stats.mcp_tools > 0) parts.push(t("progStatMcp", { n: stats.mcp_tools }));
+  if (stats.web_searches > 0) parts.push(t("progStatWeb", { n: stats.web_searches }));
+  if (stats.failed_actions > 0) parts.push(t("progStatFailed", { n: stats.failed_actions }));
+  return parts.join(" · ");
+}
+
 function renderActivityStatsRow(
   stats: ActivityStats | null | undefined,
   rec: Pick<ProgressRecordLike, "token_usage" | "token_usage_scope">,
@@ -803,6 +882,11 @@ export interface StepsRenderOptions {
   defaultVisible?: number;
   expanded?: boolean;
   allowToggle?: boolean;
+  showHeader?: boolean;
+  headerRightText?: string;
+  order?: "desc" | "asc";
+  compactRows?: boolean;
+  useNativeTitle?: boolean;
 }
 
 export function compactDisplaySteps(steps: CallStep[], isRunning: boolean): CallStep[] {
@@ -852,34 +936,81 @@ export function renderCallStepsBlock(
   if (!steps.length) return "";
   const defaultVisible = opts.defaultVisible ?? (opts.isRunning ? 4 : 3);
   const expanded = Boolean(opts.expanded);
-  const orderedSteps = steps.slice().reverse();
-  const shown = expanded ? orderedSteps : orderedSteps.slice(0, defaultVisible);
-  const hiddenCount = Math.max(0, orderedSteps.length - defaultVisible);
+  const order = opts.order ?? "desc";
+  const shown =
+    order === "asc"
+      ? expanded
+        ? steps
+        : steps.slice(-defaultVisible)
+      : (() => {
+          const orderedSteps = steps.slice().reverse();
+          return expanded ? orderedSteps : orderedSteps.slice(0, defaultVisible);
+        })();
+  const hiddenCount = Math.max(0, steps.length - defaultVisible);
   const hasMore = Boolean(opts.allowToggle && hiddenCount > 0);
 
   const rowsHtml = shown
     .map((step, idx) => {
-      const isLatest = idx === 0;
+      const isLatest = order === "asc" ? idx === shown.length - 1 : idx === 0;
       const isLiveStep =
         opts.isRunning && (step.status === "in_progress" || (!step.status && isLatest));
       const d = formatStepDisplay(step, isLiveStep);
       const isFailed = d.status === "failed" || d.status === "declined";
+      const isInterrupted = !opts.isRunning && d.status === "in_progress";
+      const hasRawTarget = Boolean(step.target && String(step.target).trim());
+      const displayTarget =
+        isInterrupted &&
+        !hasRawTarget &&
+        (d.target === t("stepStatusRunning") || d.target === t("stepReasoningActive"))
+          ? t("stepStatusInterrupted")
+          : d.target;
+      const interruptedBadge = isInterrupted && displayTarget !== t("stepStatusInterrupted") ? t("stepStatusInterrupted") : "";
+      const stepTooltip = isInterrupted
+        ? [
+            `${d.verb}${displayTarget ? `: ${displayTarget}` : ""}`,
+            interruptedBadge ? `[${interruptedBadge}]` : "",
+            step.detail && String(step.detail).trim() !== displayTarget ? String(step.detail).trim() : "",
+            d.durationText ? `(${d.durationText})` : "",
+          ]
+            .filter(Boolean)
+            .join("\n")
+        : d.tooltip;
       const iconHtml = isLiveStep
         ? stepKindIcon(step.kind, step.action)
         : isFailed
           ? ICONS.xCircle
-          : stepKindIcon(step.kind, step.action);
-      const iconColor = isLiveStep ? opts.tone : isFailed ? "var(--fg-err)" : "var(--fg-ok)";
+          : isInterrupted
+            ? ICONS.history
+            : ICONS.check;
+      const iconColor = isLiveStep
+        ? opts.tone
+        : isFailed
+          ? "var(--fg-err)"
+          : isInterrupted
+            ? "var(--fg-muted)"
+            : "var(--fg-ok)";
       const rowCls = isLiveStep ? "is-active" : isFailed ? "is-failed" : "";
       const timeText = formatClockTime(step.ts);
+      const stepKey = JSON.stringify([
+        rec.call_id,
+        step.item_id || "",
+        step.ts,
+        step.kind,
+        step.action || "",
+        step.target || step.label || "",
+        step.detail || "",
+      ]);
+      const useNativeTitle = opts.useNativeTitle ?? !opts.compactRows;
+      const rowTitleAttr = useNativeTitle ? ` title="${escapeHtml(stepTooltip)}"` : "";
 
-      return `<div class="prog-step-item ${rowCls}" title="${escapeHtml(d.tooltip)}">
+      return `<div class="prog-step-item ${rowCls}"${rowTitleAttr}>
         <span class="prog-step-icon ${isLiveStep ? "is-pulse" : ""}" style="color:${iconColor};">${iconHtml}</span>
         <span class="prog-step-body">
           <span class="prog-step-verb tone-${d.tone}">${escapeHtml(d.verb)}</span>
-          <span class="prog-step-target ${d.monoTarget ? "is-mono" : ""}">${escapeHtml(d.target)}</span>
+          <span class="prog-step-target ${d.monoTarget ? "is-mono" : ""}" tabindex="0" data-step-tip="${escapeHtml(stepTooltip)}" data-step-key="${escapeHtml(stepKey)}">${escapeHtml(displayTarget)}</span>
           ${d.diffBadge ? `<span class="prog-step-badge is-diff">${escapeHtml(d.diffBadge)}</span>` : ""}
           ${d.exitBadge ? `<span class="prog-step-badge is-err">${escapeHtml(d.exitBadge)}</span>` : ""}
+          ${interruptedBadge ? `<span class="prog-step-badge is-interrupted">${escapeHtml(interruptedBadge)}</span>` : ""}
         </span>
         <span class="prog-step-meta mono tabular">
           ${d.durationText ? `<span class="prog-step-dur">${escapeHtml(d.durationText)}</span>` : ""}
@@ -889,6 +1020,12 @@ export function renderCallStepsBlock(
     })
     .join("");
 
+  const headerHtml = opts.showHeader
+    ? `<div class="prog-sec-head"><h3 class="prog-sec-label">${ICONS.chart}<span>${escapeHtml(t("sbActivityTitle"))}</span><span class="prog-sec-count mono tabular">${steps.length}</span></h3>${
+        opts.headerRightText ? `<span class="prog-sec-stats">${escapeHtml(opts.headerRightText)}</span>` : ""
+      }</div>`
+    : "";
+
   const toggleBtn = hasMore
     ? `<button type="button" class="prog-expand-btn" data-toggle-steps-expand="${escapeHtml(rec.call_id)}">${escapeHtml(
         expanded
@@ -897,7 +1034,8 @@ export function renderCallStepsBlock(
       )}</button>`
     : "";
 
-  return `<div class="prog-step-list">${rowsHtml}</div>${toggleBtn}`;
+  const listCls = opts.compactRows ? "prog-step-list is-compact-rows" : "prog-step-list";
+  return `${headerHtml}<div class="${listCls}">${rowsHtml}</div>${toggleBtn}`;
 }
 
 export function renderCompactPlanBadge(rec: Pick<CodexCallPayload, "plan_done" | "plan_total" | "current_stage">): string {

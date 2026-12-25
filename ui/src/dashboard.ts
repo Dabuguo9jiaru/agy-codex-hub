@@ -1808,7 +1808,7 @@ function renderLive(calls: TelemetryRecord[]): string {
         </div>
         ${promptDisp.text ? `<p title="${escapeHtml(promptDisp.tooltip)}">${escapeHtml(promptDisp.text)}</p>` : ""}
         ${renderCallProgressBlock(call, { isRunning: true, tone: callTone, planExpanded: false, compact: true, showTokensInline: true })}
-        ${call.steps?.length ? renderCallStepsBlock(call, { isRunning: true, tone: callTone, defaultVisible: 4, allowToggle: false }) : ""}
+        ${call.steps?.length ? renderCallStepsBlock(call, { isRunning: true, tone: callTone, defaultVisible: 4, allowToggle: false, showHeader: true, order: "asc", compactRows: true, useNativeTitle: true }) : ""}
       </article>`;
       })
       .join("")}</div>
@@ -2102,6 +2102,10 @@ function updateOrbHero(snap: TelemetrySnapshot): void {
           defaultVisible: 5,
           expanded: primaryStepsExpanded,
           allowToggle: true,
+          showHeader: true,
+          order: "asc",
+          compactRows: true,
+          useNativeTitle: true,
         }),
       );
     }
@@ -2468,7 +2472,7 @@ function renderTimeline(): void {
           </summary>
           <div class="hist-body">
             ${histHasProgress ? renderCallProgressBlock(rec, { isRunning: false, tone: histTone, planExpanded: expandedPlanCallIds.has(rec.call_id) }) : ""}
-            ${rec.steps?.length ? renderCallStepsBlock(rec, { isRunning: false, tone: histTone, defaultVisible: 10, expanded: true, allowToggle: false }) : ""}
+            ${rec.steps?.length ? renderCallStepsBlock(rec, { isRunning: false, tone: histTone, defaultVisible: 10, expanded: true, allowToggle: false, showHeader: true, order: "asc" }) : ""}
             ${rec.changed_files?.length ? renderFileChips(rec.changed_files, rec.changed_files_total) : ""}
             ${rec.summary_preview ? renderLightMarkdown(rec.summary_preview) : ""}
             ${rec.diff_stat ? renderColorizedDiff(rec.diff_stat) : ""}

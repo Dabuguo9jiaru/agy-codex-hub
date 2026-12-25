@@ -27,6 +27,8 @@ import {
 import { QUOTA_DECISIONS_CSS, QuotaDecisionsController } from "./quota-decisions.js";
 import { onLangChange, t, toggleLang } from "./i18n.js";
 import { ICONS } from "./icons.js";
+import { renderLightMarkdown } from "./markdown.js";
+import { sessionWave } from "./session-wave.js";
 import {
   ORCH_UI_CSS,
   formatSessionContextText,
@@ -42,6 +44,7 @@ import {
   PROGRESS_UI_CSS,
   computeProgressSignature,
   formatDisplayPrompt,
+  formatInlineActivitySummary,
   formatTokensWithScope,
   renderCallProgressBlock,
   renderCallStepsBlock,
@@ -53,6 +56,7 @@ import {
   APP_VERSION,
   applyThemeFromContext,
   assembleVerifiedHotReloadBundle,
+  cacheHitRate,
   clampQuotaRaw,
   confirmDialog,
   collectWarmupDraftFromDom,
@@ -130,6 +134,7 @@ import {
   syncResetScenariosFromDom,
   triggerButtonSpin,
   type AccountPoolPayload,
+  type ChangedFile,
   type ConsumeResetCreditPayload,
   type DailyWarmupConfig,
   type DomainProfilePayload,
@@ -263,6 +268,8 @@ body {
 #sb-view-banner-host:empty,
 #sb-progress:empty,
 #sb-steps:empty,
+#sb-summary:empty,
+#sb-prompt:empty,
 #sb-files:empty,
 #sb-err:empty {
   display: none;
@@ -976,70 +983,235 @@ body {
   border-color: transparent;
 }
 
-.sb-hero { display: flex; align-items: flex-start; gap: 11px; min-width: 0; }
-.sb-orb { width: 38px; height: 38px; flex: none; display: grid; place-items: center; margin-top: 1px; }
-.sb-info { flex: 1; min-width: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; }
-.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 2px 8px; min-width: 0; }
-.sb-title { font-size: var(--fg-fs-md); font-weight: var(--fg-w-semibold); color: var(--fg-text); letter-spacing: -0.01em; }
-.sb-meta { font-size: var(--fg-fs-xs); color: var(--fg-muted); flex: none; white-space: nowrap; }
-.sb-prompt {
-  font-size: var(--fg-fs-sm); line-height: 1.5; color: var(--fg-muted);
-  display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical;
-  overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
-}
-
-.dot-progress { display: flex; align-items: center; gap: 8px; padding: 2px 0; min-width: 0; }
-.dot-pill {
-  height: 6px; border-radius: 999px; background: var(--fg-text); opacity: 0.78;
-  transition: width 280ms cubic-bezier(.22,1,.36,1), background 200ms ease;
-}
-.dot-pill.is-done { background: var(--fg-ok); opacity: 0.86; }
-.dot-pill.is-handback { background: var(--fg-info); opacity: 0.86; }
-.dot-pill.is-waiting { background: var(--fg-warn); opacity: 0.86; }
-.dot-pill.is-failed { background: var(--fg-err); opacity: 0.86; }
-.dot-ticks { display: flex; flex: 1; justify-content: space-between; align-items: center; gap: 4px; }
-.dot-tick { width: 3.5px; height: 3.5px; border-radius: 50%; background: var(--fg-border-strong); }
-.dot-progress-num {
-  flex: none; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-muted); white-space: nowrap;
-}
 .sb-exec-panel {
+  --sb-brand: #6254d8;
+  --sb-success: #087960;
+  --sb-phase: #758391;
+  --sb-signal: color-mix(in srgb, var(--sb-phase) 70%, var(--fg-text));
+  --sb-tint: color-mix(in srgb, var(--sb-phase) 10%, var(--fg-surface));
   flex: 0 0 auto; display: flex; flex-direction: column; gap: 8px;
-  padding: 10px 11px; border-radius: 10px;
-  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  padding: 10px 11px; border-radius: 12px;
+  border: 1px solid var(--fg-border);
+  background: linear-gradient(165deg, color-mix(in srgb, var(--sb-brand) 4%, var(--fg-surface)), transparent 150px), var(--fg-surface);
   min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+[data-theme="dark"] .sb-exec-panel {
+  --sb-brand: #b4a9ff;
+  --sb-success: #56dbba;
+  --sb-signal: color-mix(in srgb, var(--sb-phase) 62%, #ffffff);
+  --sb-tint: color-mix(in srgb, var(--sb-phase) 16%, var(--fg-surface));
 }
 .sb-exec-head {
   display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
-  gap: 6px 8px; padding-bottom: 8px; border-bottom: 1px solid var(--fg-border);
+  gap: 6px 8px; padding-bottom: 7px; border-bottom: 1px solid var(--fg-border);
 }
 .sb-exec-head-left { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.sb-exec-head-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-left: auto; }
+.sb-exec-head-right { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-left: auto; }
 .sb-exec-head .btn {
-  height: 23px; padding: 0 8px; border-radius: 999px; font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  height: 22px; padding: 0 7px; border-radius: 6px; font-size: 11px; font-weight: var(--fg-w-medium);
 }
-.sb-exec-title { font-size: var(--fg-fs-base); font-weight: var(--fg-w-semibold); color: var(--fg-text); }
-.sb-task-tags { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.sb-exec-title { font-size: 12.5px; font-weight: var(--fg-w-semibold); color: var(--fg-muted); letter-spacing: 0.01em; }
+.sb-task-tags {
+  display: flex; align-items: center; flex-wrap: nowrap; gap: 5px;
+  margin-top: -2px; min-width: 0;
+}
 .sb-task-tags:empty { display: none; }
-
-.step-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
-.step-item {
-  display: flex; align-items: flex-start; gap: 7px; min-width: 0;
-  padding: 5px 7px; border-radius: 7px;
-  font-size: var(--fg-fs-sm); line-height: 1.45; color: var(--fg-muted);
-  transition: background 160ms ease, color 160ms ease;
+.sb-session-crumb {
+  flex: 1 1 0;
+  display: inline-flex; align-items: center; gap: 5px; min-width: 0;
+  font-size: 11.5px; font-weight: var(--fg-w-medium); color: var(--fg-muted);
 }
-.step-item.is-active { background: var(--fg-surface-2); color: var(--fg-text); font-weight: var(--fg-w-medium); }
-.step-icon { width: 14px; height: 14px; flex: none; display: grid; place-items: center; margin-top: 2px; }
-.step-icon.is-pulse { animation: sb-pulse 1.5s ease-in-out infinite; }
-@keyframes sb-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
-.step-label {
+.sb-session-crumb-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--sb-brand);
+}
+.sb-session-crumb-dot.is-ok { background: var(--fg-ok); }
+.sb-session-crumb-dot.is-warn { background: var(--fg-warn); }
+.sb-session-crumb-dot.is-err { background: var(--fg-err); }
+.sb-session-crumb-dot.is-muted { background: var(--fg-muted); }
+.sb-session-crumb-text {
+  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
+/* Upstream v5-inspired tinted Hero Signal Card + Session Wave (Focal Surface 1) */
+.sb-hero.signal-row {
+  position: relative;
+  display: flex; flex-direction: column;
+  overflow: hidden;
+  border-radius: 12px;
+  color: var(--sb-signal);
+  background: linear-gradient(108deg, var(--sb-tint), color-mix(in srgb, var(--sb-tint) 38%, var(--fg-surface)) 58%, var(--sb-tint));
+  border: 1px solid color-mix(in srgb, var(--sb-phase) 20%, transparent);
+  min-width: 0;
+}
+.signal-row .session-wave {
+  position: absolute; top: 0; right: 0;
+  height: 100%; width: 62%;
+  pointer-events: none; z-index: 0; opacity: 0.65;
+  color: color-mix(in srgb, var(--sb-phase) 74%, var(--sb-signal));
+  mask-image: linear-gradient(90deg, transparent, black 48%);
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 48%);
+}
+[data-theme="dark"] .signal-row .session-wave { opacity: 0.48; }
+.signal-main {
+  position: relative; z-index: 1;
+  display: flex; align-items: center; gap: 9px;
+  padding: 9px 11px 9px 9px; min-height: 44px; min-width: 0;
+}
+.sb-orb {
+  width: 34px; height: 34px; flex: none;
+  display: grid; place-items: center; border-radius: 50%;
+  background: radial-gradient(circle, var(--fg-surface) 44%, transparent 56%);
+}
+[data-theme="dark"] .sb-orb canvas { filter: brightness(1.22); }
+.signal-body {
   flex: 1; min-width: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5px;
+}
+.sb-title-row { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; min-width: 0; }
+.sb-title.signal-title {
+  font-size: 13px; line-height: 1.25; font-weight: 650;
+  letter-spacing: 0.01em; color: inherit;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sb-meta {
+  font-size: 11px; font-weight: var(--fg-w-semibold);
+  color: color-mix(in srgb, var(--fg-text) 72%, var(--sb-signal));
+  flex: none; white-space: nowrap;
+}
+.signal-model-row {
+  display: flex; align-items: center; gap: 5px; min-width: 0;
+  font-size: 11px; line-height: 1.25;
+}
+.signal-model-name {
+  font-weight: 600;
+  color: color-mix(in srgb, var(--fg-text) 86%, var(--sb-signal));
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.signal-effort-pill {
+  flex: none; font-size: 10px; line-height: 1; font-weight: 600;
+  padding: 2px 6px; border-radius: 999px;
+  color: var(--sb-signal);
+  background: color-mix(in srgb, var(--fg-surface) 74%, transparent);
+  border: 1px solid color-mix(in srgb, var(--sb-phase) 26%, transparent);
+  white-space: nowrap;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .signal-row[data-live="true"] .session-wave g:first-child {
+    animation: sb-wave-drift 4.5s ease-in-out infinite alternate;
+  }
+  .signal-row[data-live="true"] .session-wave g:last-child {
+    animation: sb-wave-drift 3s ease-in-out infinite alternate-reverse;
+  }
+}
+@keyframes sb-wave-drift { to { transform: translateX(-21px); } }
+
+/* Flat, unboxed multi-turn round switcher strip */
+.sb-turn-strip {
+  display: grid; gap: 6px;
+  padding: 2px 0 8px;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg-border) 82%, transparent);
+  min-width: 0;
+}
+.sb-turn-strip[hidden] { display: none !important; }
+.sb-turn-meta {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 4px 8px; font-size: 11px; color: var(--fg-muted);
+}
+.sb-turn-meta-right {
+  display: inline-flex; align-items: center; gap: 6px; margin-left: auto;
+}
+.sb-return-live {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 1.5px 7px; border-radius: 999px;
+  font: 600 10.5px/1.25 var(--fg-sans);
+  color: var(--fg-accent);
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--fg-accent) 32%, transparent);
+  cursor: pointer;
+}
+.sb-return-live:hover { background: color-mix(in srgb, var(--fg-accent) 18%, var(--fg-surface)); }
+.sb-turn-chips { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.sb-turn-chip {
+  display: inline-flex; align-items: center; gap: 3.5px;
+  padding: 2px 7px; border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--fg-border) 90%, transparent);
+  background: transparent; color: var(--fg-muted);
+  font: 600 11px/1.3 var(--fg-mono); cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+.sb-turn-chip:hover { color: var(--fg-text); border-color: var(--fg-border-strong); background: var(--fg-surface-2); }
+.sb-turn-chip.is-selected {
+  color: var(--fg-accent);
+  border-color: color-mix(in srgb, var(--fg-accent) 52%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface));
+}
+.sb-turn-chip .turn-src { font-family: var(--fg-sans); font-size: 10px; font-weight: 500; opacity: 0.88; }
+.sb-turn-chip .turn-st { font-size: 10px; }
+.sb-turn-chip.st-running .turn-st { color: var(--fg-accent); animation: sb-pulse 1.4s ease-in-out infinite; }
+.sb-turn-chip.st-ok .turn-st { color: var(--fg-ok); }
+.sb-turn-chip.st-err .turn-st { color: var(--fg-err); }
+
+/* Borderless refined prompt subtitle */
+.sb-prompt-quote {
+  padding: 1px 0 1px 9px;
+  border-left: 2px solid color-mix(in srgb, var(--sb-brand) 34%, var(--fg-border));
+  min-width: 0;
+}
+.sb-prompt-text {
+  font-size: 11.5px; line-height: 1.5; color: var(--fg-muted);
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
   overflow: hidden; overflow-wrap: anywhere; word-break: break-word;
 }
-.step-time { flex: none; white-space: nowrap; font-size: var(--fg-fs-xs); margin-top: 2px; }
 
-.sb-files { display: grid; gap: 6px; padding-top: 2px; }
+/* Execution result markdown card (Focal Surface 2) */
+.session-result {
+  background: color-mix(in srgb, var(--sb-brand) 3.5%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--sb-brand) 16%, var(--fg-border));
+  border-radius: 11px;
+  padding: 9px 11px 10px;
+  color: var(--fg-text);
+  min-width: 0;
+}
+.result-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  margin-bottom: 6px;
+}
+.result-title {
+  display: inline-flex; align-items: center; gap: 5px;
+  margin: 0; font-size: 12px; font-weight: 650; line-height: 18px; color: var(--fg-text);
+}
+.result-title svg { color: var(--sb-brand); width: 13.5px; height: 13.5px; flex: none; }
+.result-copy {
+  height: 22px; padding: 0 7px; border-radius: 6px;
+  font-size: 11px; gap: 3.5px; color: var(--fg-muted);
+}
+.result-copy svg { width: 11px; height: 11px; }
+.result-body { position: relative; overflow: hidden; min-width: 0; }
+.result-body.is-collapsed { max-height: 148px; }
+.result-body .md-body {
+  padding: 0; border: 0; background: transparent;
+  font-size: 12px; line-height: 1.56; gap: 5px;
+}
+.result-body .md-body p { margin: 0; color: var(--fg-text); }
+.result-body .md-body ul { margin: 0; padding-left: 15px; display: grid; gap: 4px; color: var(--fg-text-2, var(--fg-text)); }
+.result-body .md-h { font-size: 12.5px; }
+.result-fade {
+  position: absolute; inset: auto 0 0 0; height: 40px;
+  background: linear-gradient(to bottom, transparent, color-mix(in srgb, var(--sb-brand) 4%, var(--fg-surface)) 84%);
+  pointer-events: none;
+}
+.result-body:not(.is-collapsed) .result-fade { display: none; }
+.result-expand {
+  margin-top: 6px; width: 100%; padding: 4px 8px; border-radius: 7px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--sb-brand); font: 600 11.5px/1.2 var(--fg-sans); cursor: pointer;
+  transition: background 140ms ease;
+}
+.result-expand:hover { background: var(--fg-surface-2); }
+
+.sb-files { display: grid; gap: 6px; padding-top: 2px; min-width: 0; }
 .sb-files-title { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-subtle); }
 .sb-err {
   padding: 8px 10px; border-radius: var(--fg-radius-sm);
@@ -1065,15 +1237,77 @@ body {
 }
 .sb-state-note.is-handback .sb-state-note-head { color: var(--fg-info); }
 .sb-state-note.is-waiting .sb-state-note-head { color: var(--fg-warn); }
+
+/* Quiet top-bordered 3-column metrics footer */
 .sb-foot {
   margin-top: 2px;
-  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
-  padding-top: 8px; border-top: 1px solid var(--fg-border);
-  font-size: var(--fg-fs-xs); color: var(--fg-subtle); min-width: 0;
+  display: grid; gap: 7px;
+  padding: 9px 2px 1px;
+  border-top: 1px solid color-mix(in srgb, var(--fg-border) 88%, transparent);
+  font-family: var(--fg-sans); font-size: 11px; color: var(--fg-muted); min-width: 0;
 }
 #sb-foot:empty { display: none; }
-.sb-foot .btn { height: 24px; padding: 0 9px; font-size: var(--fg-fs-xs); }
+.foot-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; flex-wrap: wrap; }
+.foot-left { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; min-width: 0; }
+.foot-right { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.foot-clock {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 11.5px; font-weight: 650; color: var(--fg-text);
+}
+.foot-clock svg { width: 12px; height: 12px; color: var(--fg-muted); flex: none; }
+.foot-pill {
+  font-size: 10px; line-height: 1.25; padding: 1.5px 6px; border-radius: 999px;
+  border: 1px solid var(--fg-border); background: var(--fg-surface);
+  color: var(--fg-muted); white-space: nowrap;
+}
+.foot-cancel {
+  height: 21px; padding: 0 8px; font-size: 10.5px; font-weight: 600; line-height: 1;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--fg-err) 36%, transparent);
+  background: color-mix(in srgb, var(--fg-err) 9%, transparent);
+  color: var(--fg-err); cursor: pointer;
+}
+.foot-cancel:hover:not(:disabled) { background: color-mix(in srgb, var(--fg-err) 15%, transparent); }
+.foot-grid {
+  display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+  padding: 2px 0;
+}
+.foot-stat { min-width: 0; display: grid; gap: 1px; }
+.foot-stat-k { font-size: 10px; color: var(--fg-subtle); line-height: 1.15; }
+.foot-stat-v {
+  font-size: 11.5px; font-weight: 650; color: var(--fg-text); line-height: 1.25;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.foot-stat-v.is-ok { color: var(--fg-ok); }
+.foot-stat-sub { font-size: 10px; font-weight: 500; opacity: 0.78; margin-left: 3px; }
+.foot-ctx {
+  font-size: 10.5px; color: var(--fg-subtle);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0;
+}
+.sb-foot .btn { height: 22px; padding: 0 8px; font-size: 10.5px; border-radius: 6px; }
 .sb-foot-cwd { min-width: 0; overflow-wrap: anywhere; text-align: right; }
+
+/* Floating copyable step/detail hover popover */
+#sb-step-tip {
+  position: fixed; z-index: 1000; box-sizing: border-box;
+  max-width: min(300px, calc(100vw - 24px));
+  max-height: min(240px, calc(100vh - 24px));
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 8px 10px; color: var(--fg-text);
+  background: var(--fg-surface);
+  border: 1px solid var(--fg-border-strong);
+  border-radius: var(--fg-radius-sm);
+  box-shadow: 0 6px 22px rgba(0, 0, 0, 0.18);
+  font-size: 11.5px; line-height: 1.45; user-select: text;
+  visibility: hidden; opacity: 0; transform: scale(0.98);
+  transition: opacity 120ms ease, transform 120ms ease, visibility 120ms;
+}
+#sb-step-tip[data-open] { visibility: visible; opacity: 1; transform: scale(1); }
+#sb-step-tip-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+#sb-step-tip button { margin-bottom: 5px; height: 21px; padding: 0 7px; font-size: 10.5px; }
+@media (prefers-reduced-motion: reduce) {
+  #sb-step-tip { transition: none; }
+}
 .sb-scope-select {
   max-width: 145px; height: 24px; padding: 0 6px; border-radius: 999px;
   border: 1px solid var(--fg-border); background: var(--fg-surface);
@@ -1153,6 +1387,162 @@ const agyCtrl = new AgyAccountsController({
 });
 const lifecycleTimers: number[] = [];
 const lifecycleAbort = new AbortController();
+
+// Floating copyable hover popover for truncated steps, model names, prompts, and token details.
+document.getElementById("sb-step-tip")?.remove();
+const stepTipEl = document.createElement("div");
+stepTipEl.id = "sb-step-tip";
+stepTipEl.innerHTML = `<button type="button" class="btn btn-subtle">${ICONS.copy}<span></span></button><div id="sb-step-tip-text"></div>`;
+document.body.append(stepTipEl);
+const stepTipTextEl = stepTipEl.querySelector<HTMLDivElement>("#sb-step-tip-text")!;
+const stepTipCopyBtn = stepTipEl.querySelector<HTMLButtonElement>("button")!;
+const STEP_TIP_SELECTOR = ".signal-model-name, .prog-step-target, .md-file-pill, .foot-grid, .foot-ctx, .sb-prompt-quote";
+let tipAnchor: HTMLElement | null = null;
+let tipOpenTimer = 0;
+let tipCloseTimer = 0;
+
+function getStepTipDetail(anchor: HTMLElement): string {
+  const label = anchor.textContent?.trim() || "";
+  const detail = anchor.dataset.stepTip?.trim() || label;
+  return detail !== label || anchor.scrollWidth > anchor.clientWidth || anchor.scrollHeight > anchor.clientHeight
+    ? detail
+    : "";
+}
+
+function hideStepTip(): void {
+  window.clearTimeout(tipOpenTimer);
+  window.clearTimeout(tipCloseTimer);
+  tipAnchor = null;
+  stepTipEl.removeAttribute("data-open");
+}
+
+function positionStepTip(anchor: HTMLElement): void {
+  const rect = anchor.getBoundingClientRect();
+  const width = stepTipEl.offsetWidth;
+  const height = stepTipEl.offsetHeight;
+  const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
+  const below = rect.bottom + 6;
+  const top = below + height <= window.innerHeight - 12 ? below : rect.top - height - 6;
+  stepTipEl.style.left = `${left}px`;
+  stepTipEl.style.top = `${Math.max(12, Math.min(top, window.innerHeight - height - 12))}px`;
+}
+
+function refreshStepTip(): void {
+  if (!tipAnchor) return;
+  if (!tipAnchor.isConnected) {
+    const oldId = tipAnchor.id || "";
+    const oldKey = tipAnchor.dataset.stepKey || "";
+    if (!oldId && !oldKey) {
+      hideStepTip();
+      return;
+    }
+    const matches = Array.from(root.querySelectorAll<HTMLElement>(STEP_TIP_SELECTOR)).filter((anchor) =>
+      oldKey ? anchor.dataset.stepKey === oldKey : Boolean(oldId) && anchor.id === oldId,
+    );
+    tipAnchor = matches.length === 1 ? matches[0] : null;
+  }
+  if (!tipAnchor || !getStepTipDetail(tipAnchor)) {
+    hideStepTip();
+  } else if (stepTipEl.hasAttribute("data-open")) {
+    const detail = getStepTipDetail(tipAnchor);
+    if (stepTipTextEl.textContent !== detail) stepTipTextEl.textContent = detail;
+    positionStepTip(tipAnchor);
+  }
+}
+
+function queueStepTipClose(): void {
+  window.clearTimeout(tipOpenTimer);
+  window.clearTimeout(tipCloseTimer);
+  tipCloseTimer = window.setTimeout(hideStepTip, 130);
+}
+
+function openStepTipForAnchor(anchor: HTMLElement, delayMs: number): void {
+  if (!getStepTipDetail(anchor)) return;
+  window.clearTimeout(tipCloseTimer);
+  if (tipAnchor === anchor && stepTipEl.hasAttribute("data-open")) return;
+  hideStepTip();
+  tipAnchor = anchor;
+  tipOpenTimer = window.setTimeout(() => {
+    if (!tipAnchor) return;
+    const detail = getStepTipDetail(tipAnchor);
+    if (!detail) return;
+    stepTipTextEl.textContent = detail;
+    if (stepTipCopyBtn.lastElementChild) {
+      stepTipCopyBtn.lastElementChild.textContent = t("sbCopyShort");
+    }
+    positionStepTip(tipAnchor);
+    stepTipEl.setAttribute("data-open", "");
+  }, delayMs);
+}
+
+root.addEventListener(
+  "mouseover",
+  (event) => {
+    const anchor = event.target instanceof Element ? event.target.closest<HTMLElement>(STEP_TIP_SELECTOR) : null;
+    if (anchor) openStepTipForAnchor(anchor, 180);
+  },
+  { signal: lifecycleAbort.signal },
+);
+
+root.addEventListener(
+  "focusin",
+  (event) => {
+    const anchor = event.target instanceof Element ? event.target.closest<HTMLElement>(STEP_TIP_SELECTOR) : null;
+    if (anchor) openStepTipForAnchor(anchor, 80);
+  },
+  { signal: lifecycleAbort.signal },
+);
+
+root.addEventListener(
+  "focusout",
+  (event) => {
+    if (!tipAnchor) return;
+    if (event.relatedTarget instanceof Node && (stepTipEl.contains(event.relatedTarget) || tipAnchor.contains(event.relatedTarget))) {
+      return;
+    }
+    queueStepTipClose();
+  },
+  { signal: lifecycleAbort.signal },
+);
+
+root.addEventListener(
+  "mouseout",
+  (event) => {
+    if (!tipAnchor || !(event.target instanceof Element)) return;
+    const anchor = event.target.closest(STEP_TIP_SELECTOR);
+    if (!anchor || (anchor !== tipAnchor && anchor.isConnected)) return;
+    if (event.relatedTarget instanceof Node && anchor.contains(event.relatedTarget)) return;
+    if (tipAnchor.matches(":hover")) return;
+    queueStepTipClose();
+  },
+  { signal: lifecycleAbort.signal },
+);
+
+stepTipEl.addEventListener("mouseenter", () => window.clearTimeout(tipCloseTimer), { signal: lifecycleAbort.signal });
+stepTipEl.addEventListener("mouseleave", queueStepTipClose, { signal: lifecycleAbort.signal });
+stepTipCopyBtn.addEventListener(
+  "click",
+  async () => {
+    await copyWithFeedback(stepTipTextEl.textContent || "", t("sbDetailsLabel"));
+    flashCopyButton(stepTipCopyBtn);
+  },
+  { signal: lifecycleAbort.signal },
+);
+document.addEventListener(
+  "keydown",
+  (event) => {
+    if (event.key === "Escape") hideStepTip();
+  },
+  { signal: lifecycleAbort.signal },
+);
+document.addEventListener(
+  "scroll",
+  (event) => {
+    if (!(event.target instanceof Node) || !stepTipEl.contains(event.target)) hideStepTip();
+  },
+  { capture: true, signal: lifecycleAbort.signal },
+);
+window.addEventListener("resize", () => hideStepTip(), { signal: lifecycleAbort.signal });
 const quotaDecisionsCtrl = new QuotaDecisionsController({
   app,
   getSessionKey: () => (telemetryViewMode === "session" ? currentSessionKey : hostBoundSessionKey),
@@ -1181,6 +1571,12 @@ function cleanupSidebarLifecycle(): void {
     window.clearInterval(loginPollTimer);
     loginPollTimer = null;
   }
+  if (telemetryPollTimer !== null) {
+    window.clearTimeout(telemetryPollTimer);
+    telemetryPollTimer = null;
+  }
+  hideStepTip();
+  stepTipEl?.remove();
   lifecycleAbort.abort();
   orb?.destroy();
   orb = null;
@@ -1269,7 +1665,12 @@ let prefsInFlightPromise: Promise<void> | null = null;
 const quotaInFlightByKey = new Map<string, Promise<void>>();
 let liveStartMono: number | null = null;
 let liveCallId: string | null = null;
+let hasActiveExecution = false;
 let stickyLiveCallId: string | null = null;
+let selectedTurnCallId: string | null = null;
+let pinnedTurnRecord: TelemetryRecord | null = null;
+let expandedResultCallId = "";
+let currentSummaryText = "";
 const expandedPlanCallIds = new Set<string>();
 const expandedStepsCallIds = new Set<string>();
 let telemetryPollTimer: number | null = null;
@@ -1374,12 +1775,18 @@ function clearDisplayedExecutionState(): void {
   currentThreadId = "";
   liveCallId = null;
   liveStartMono = null;
+  hasActiveExecution = false;
   stickyLiveCallId = null;
+  selectedTurnCallId = null;
+  pinnedTurnRecord = null;
+  expandedResultCallId = "";
+  currentSummaryText = "";
 }
 
 function bumpBindingGeneration(clearDisplay = true): number {
   bindingGeneration += 1;
   telemetryReqSeq += 1;
+  telemetryInFlightKey = null;
   lastTelemetryRevision = null;
   if (clearDisplay) clearDisplayedExecutionState();
   return bindingGeneration;
@@ -2773,21 +3180,30 @@ function mountShell(): void {
           </div>
           <div id="sb-view-banner-host"></div>
           <div class="sb-task-tags" id="sb-task-tags"></div>
-          <div class="sb-hero">
-            <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
-            <div class="sb-info">
-              <div class="sb-title-row">
-                <span class="sb-title" id="sb-title">${escapeHtml(t("orbIdle"))}</span>
-                <span class="sb-meta mono tabular" id="sb-meta"></span>
+          <div class="sb-hero signal-row" id="sb-hero">
+            ${sessionWave}
+            <div class="signal-main">
+              <div class="sb-orb"><canvas id="sb-orb-canvas" aria-hidden="true"></canvas></div>
+              <div class="signal-body">
+                <div class="sb-title-row">
+                  <span class="sb-title signal-title" id="sb-title" role="status">${escapeHtml(t("orbIdle"))}</span>
+                  <span class="sb-meta mono tabular" id="sb-meta"></span>
+                </div>
+                <div class="signal-model-row" id="sb-hero-model" hidden>
+                  <span class="signal-model-name" id="sb-hero-model-name"></span>
+                  <span class="signal-effort-pill" id="sb-hero-effort" hidden></span>
+                </div>
               </div>
-              <div class="sb-prompt" id="sb-prompt">${escapeHtml(t("orbIdleSub"))}</div>
             </div>
           </div>
+          <div class="sb-turn-strip" id="sb-turn-strip" hidden></div>
+          <div class="sb-prompt-quote" id="sb-prompt">${escapeHtml(t("orbIdleSub"))}</div>
+          <div id="sb-err"></div>
           <div id="sb-progress"></div>
           <div id="sb-steps"></div>
+          <div id="sb-summary"></div>
           <div id="sb-files"></div>
-          <div id="sb-err"></div>
-          <div class="sb-foot mono tabular" id="sb-foot"></div>
+          <div class="sb-foot tabular" id="sb-foot"></div>
         </div>
       </div>
     </section>`;
@@ -2795,7 +3211,7 @@ function mountShell(): void {
   const canvas = document.getElementById("sb-orb-canvas") as HTMLCanvasElement | null;
   if (canvas) {
     try {
-      orb = new ParticleOrb(canvas, 36, 26);
+      orb = new ParticleOrb(canvas, 32, 26);
     } catch {
       orb = null;
     }
@@ -2819,28 +3235,13 @@ const RUNNING_TIP_KEYS = [
   "sbRunningTip9",
 ] as const;
 
-function renderStatusBanner(isRunning: boolean): void {
+function renderStatusBanner(_isRunning: boolean): void {
+  // Keep execution panel focused on live status, plan, and steps without rotating promo tips.
   const bannerHost = document.getElementById("sb-view-banner-host");
-  if (!bannerHost) return;
-  const sig = isRunning ? `run:${runningTipIndex}` : "idle";
-  if (sig === lastBannerSig) return;
-  lastBannerSig = sig;
-
-  if (!isRunning) {
+  if (bannerHost && bannerHost.innerHTML) {
     bannerHost.innerHTML = "";
-    return;
   }
-
-  const idx = ((runningTipIndex % RUNNING_TIP_KEYS.length) + RUNNING_TIP_KEYS.length) % RUNNING_TIP_KEYS.length;
-  const tipText = t(RUNNING_TIP_KEYS[idx]);
-  bannerHost.innerHTML = `<button type="button" class="sb-view-banner is-running" data-next-tip="1" title="${escapeHtml(t("sbRunningTipTitle"))}">
-    <span class="sb-view-banner-main">
-      <span class="sb-chip-dot sb-dot-pulse" style="color:var(--fg-accent);"></span>
-      <span class="sb-tip-tag">${escapeHtml(t("sbRunningTipPrefix"))}</span>
-      <span>${escapeHtml(tipText)}</span>
-    </span>
-    <span class="sb-tip-idx mono tabular">${idx + 1}/${RUNNING_TIP_KEYS.length}</span>
-  </button>`;
+  lastBannerSig = "clean";
 }
 
 function renderSourceTagChip(rec: TelemetryRecord | null, isOwnedByCurrentSession: boolean): string {
@@ -2887,7 +3288,88 @@ function isSidebarQuotaFailureRecovered(rec: TelemetryRecord | null): boolean {
   return isQuotaFailureRecovered(rec, quotaData, Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5));
 }
 
-function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = false, recoveredQuota = false): void {
+interface ScopedTurnItem extends TelemetryRecord {
+  _isRunning: boolean;
+}
+
+interface ScopedTurnBundle {
+  turns: ScopedTurnItem[];
+  totalDurationMs: number;
+  totalTokens: number;
+  hasMixedEngines: boolean;
+  hasActiveTurn: boolean;
+  latestCallId: string;
+  allChangedFiles: ChangedFile[];
+}
+
+function shortTurnEngineTag(rec: TelemetryRecord): string {
+  return engineShortBadgeLabel(rec.engine, sbEnginesData) || "Codex";
+}
+
+function collectScopedTurns(
+  anchor: TelemetryRecord | null,
+  activeCalls: TelemetryRecord[],
+  historyCalls: TelemetryRecord[],
+): ScopedTurnBundle {
+  const seen = new Set<string>();
+  const completedDesc: ScopedTurnItem[] = [];
+  const runningAsc: ScopedTurnItem[] = [];
+
+  const matchesScope = (r: TelemetryRecord): boolean => {
+    if (telemetryViewMode === "session") {
+      return Boolean(currentSessionKey && r.session_key === currentSessionKey);
+    }
+    if (!anchor) return false;
+    if (anchor.session_key && r.session_key) return r.session_key === anchor.session_key;
+    if (anchor.thread_id && r.thread_id) return r.thread_id === anchor.thread_id;
+    return r.call_id === anchor.call_id;
+  };
+
+  for (const r of activeCalls) {
+    if (!r.call_id || seen.has(r.call_id) || !matchesScope(r)) continue;
+    seen.add(r.call_id);
+    runningAsc.push({ ...r, _isRunning: true });
+  }
+  for (const r of historyCalls) {
+    if (!r.call_id || seen.has(r.call_id) || !matchesScope(r)) continue;
+    seen.add(r.call_id);
+    completedDesc.push({ ...r, _isRunning: false });
+  }
+  runningAsc.sort((a, b) => (b.elapsed_ms || 0) - (a.elapsed_ms || 0));
+  const turns = [...completedDesc.reverse(), ...runningAsc];
+
+  let totalDurationMs = 0;
+  let totalTokens = 0;
+  const engines = new Set<string>();
+  const fileMap = new Map<string, ChangedFile>();
+  for (const turn of turns) {
+    totalDurationMs += turn._isRunning ? turn.elapsed_ms || 0 : turn.duration_ms || 0;
+    if (turn.token_usage_scope !== "thread") {
+      totalTokens += turn.token_usage?.total_tokens || 0;
+    }
+    engines.add(shortTurnEngineTag(turn));
+    for (const cf of turn.changed_files || []) {
+      fileMap.set(cf.path, cf);
+    }
+  }
+  return {
+    turns,
+    totalDurationMs,
+    totalTokens,
+    hasMixedEngines: engines.size > 1,
+    hasActiveTurn: runningAsc.length > 0,
+    latestCallId: turns[turns.length - 1]?.call_id || anchor?.call_id || "",
+    allChangedFiles: [...fileMap.values()],
+  };
+}
+
+function renderRecord(
+  rec: TelemetryRecord | null,
+  isRunning: boolean,
+  force = false,
+  recoveredQuota = false,
+  turnBundle: ScopedTurnBundle | null = null,
+): void {
   renderStatusBanner(isRunning);
   const canMessage = Boolean(app.getHostCapabilities()?.message);
   const isOwnedByCurrentSession = Boolean(rec && currentSessionKey && rec.session_key === currentSessionKey);
@@ -2896,6 +3378,10 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   const recSessionTitle = rec?.session_key ? snapshot?.session_titles?.[rec.session_key] || "" : "";
   const planExpanded = rec ? expandedPlanCallIds.has(rec.call_id) : false;
   const stepsExpanded = rec ? expandedStepsCallIds.has(rec.call_id) : false;
+  const resultExpanded = rec ? expandedResultCallId === rec.call_id : false;
+  const turnsSig = turnBundle
+    ? turnBundle.turns.map((x) => [x.call_id, x._isRunning ? "running" : x.status, x.engine || "codex", x.duration_ms || 0, x.token_usage?.total_tokens || 0])
+    : [];
   const sig = rec
     ? JSON.stringify([
         telemetryViewMode,
@@ -2906,6 +3392,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         isRunning,
         rec.call_id,
         rec.tool || "",
+        rec.engine || "",
         rec.profile_id || "",
         rec.review_round ?? "",
         activeOrdered.length,
@@ -2915,6 +3402,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         rec.reasoning_effort,
         rec.duration_ms,
         rec.progress_note,
+        rec.summary_preview || "",
         rec.error,
         rec.wrapup_summary || "",
         rec.wrapup_owner || "",
@@ -2922,7 +3410,10 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         computeProgressSignature(rec),
         planExpanded,
         stepsExpanded,
+        resultExpanded,
+        turnsSig,
         rec.changed_files?.length || 0,
+        turnBundle?.allChangedFiles.length || 0,
       ])
     : JSON.stringify([
         "empty",
@@ -2948,6 +3439,11 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   lastRenderSig = sig;
 
   const cardEl = document.getElementById("sb-exec-panel") || document.getElementById("sb-card");
+  const heroEl = document.getElementById("sb-hero");
+  const heroModelEl = document.getElementById("sb-hero-model");
+  const heroModelNameEl = document.getElementById("sb-hero-model-name");
+  const heroEffortEl = document.getElementById("sb-hero-effort");
+  const turnStripEl = document.getElementById("sb-turn-strip");
   const countEl = document.getElementById("sb-count");
   const phaseEl = document.getElementById("sb-phase");
   const copyBtn = document.getElementById("sb-copy-thread") as HTMLButtonElement | null;
@@ -2957,6 +3453,7 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   const promptEl = document.getElementById("sb-prompt");
   const progEl = document.getElementById("sb-progress");
   const stepsEl = document.getElementById("sb-steps");
+  const summaryEl = document.getElementById("sb-summary");
   const filesEl = document.getElementById("sb-files");
   const errEl = document.getElementById("sb-err");
   const footEl = document.getElementById("sb-foot");
@@ -2969,15 +3466,48 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     cardEl?.classList.toggle("is-unbound", telemetryViewMode === "session" && !currentSessionKey);
     liveStartMono = null;
     liveCallId = null;
+    hasActiveExecution = false;
     currentCwd = "";
     currentThreadId = "";
+    currentSummaryText = "";
     if (copyBtn) copyBtn.hidden = true;
     if (countEl) {
       countEl.hidden = true;
       countEl.textContent = "";
     }
-    const isGuardPaused = Boolean(prefsData.codex_enabled && quotaData?.quota_guard?.paused);
+    const matchedLiveQ = getMatchedLiveCodexQuota();
+    const guardInfo = matchedLiveQ?.quota_guard;
+    const isGuardPaused = Boolean(
+      prefsData.codex_enabled &&
+        guardInfo?.paused &&
+        !isCodexWindowResetStale(guardInfo.resets_at, matchedLiveQ?.fetched_at),
+    );
     const isUnboundDefaultOff = !currentSessionKey && !prefsData.codex_enabled;
+    const idleTone = isUnboundDefaultOff
+      ? "var(--fg-muted)"
+      : !prefsData.codex_enabled
+        ? "var(--fg-warn)"
+        : isGuardPaused
+          ? "var(--fg-err)"
+          : "var(--fg-ok)";
+    cardEl?.style.setProperty("--sb-phase", idleTone);
+    if (heroEl) {
+      heroEl.dataset.phase = "idle";
+      heroEl.dataset.live = "false";
+    }
+    if (heroModelEl) heroModelEl.hidden = true;
+    if (heroModelNameEl) {
+      heroModelNameEl.textContent = "";
+      heroModelNameEl.removeAttribute("data-step-tip");
+    }
+    if (heroEffortEl) {
+      heroEffortEl.textContent = "";
+      heroEffortEl.hidden = true;
+    }
+    if (turnStripEl) {
+      turnStripEl.hidden = true;
+      setElementHtmlIfChanged(turnStripEl, "");
+    }
     if (phaseEl) {
       phaseEl.hidden = false;
       if (isUnboundDefaultOff) {
@@ -3010,21 +3540,21 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
     if (metaEl) metaEl.textContent = "";
     if (promptEl) {
       promptEl.title = "";
-      if (isUnboundDefaultOff) {
-        promptEl.textContent = t("sbSessionUnboundDefaultDesc");
-      } else if (!prefsData.codex_enabled) {
-        promptEl.textContent = t("sbCodexDisabledDesc");
-      } else if (isGuardPaused) {
-        promptEl.textContent = t("orbGuardPausedSub");
-      } else if (recoveredQuota && typeof quotaData?.primary?.remaining_percent === "number") {
-        promptEl.textContent = t("sbQuotaRecoveredIdle", { pct: quotaData.primary.remaining_percent });
-      } else if (telemetryViewMode === "all") {
-        promptEl.textContent = t("sbAllIdleNoCall");
-      } else if (currentSessionKey) {
-        promptEl.textContent = t("sbSessionIdleNoCall");
-      } else {
-        promptEl.textContent = t("sbSessionReadyUnboundHint");
-      }
+      promptEl.removeAttribute("data-step-tip");
+      const idleMsg = isUnboundDefaultOff
+        ? t("sbSessionUnboundDefaultDesc")
+        : !prefsData.codex_enabled
+          ? t("sbCodexDisabledDesc")
+          : isGuardPaused
+            ? t("orbGuardPausedSub")
+            : recoveredQuota && typeof quotaData?.primary?.remaining_percent === "number"
+              ? t("sbQuotaRecoveredIdle", { pct: quotaData.primary.remaining_percent })
+              : telemetryViewMode === "all"
+                ? t("sbAllIdleNoCall")
+                : currentSessionKey
+                  ? t("sbSessionIdleNoCall")
+                  : t("sbSessionReadyUnboundHint");
+      setElementHtmlIfChanged(promptEl, idleMsg ? `<span class="sb-prompt-text">${escapeHtml(idleMsg)}</span>` : "");
     }
     setElementHtmlIfChanged(tagsEl, renderSourceTagChip(null, false));
     setElementHtmlIfChanged(progEl, "");
@@ -3040,14 +3570,16 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
         busy: Boolean(inFlightSessionSave),
       }),
     );
+    setElementHtmlIfChanged(summaryEl, "");
     setElementHtmlIfChanged(filesEl, "");
     setElementHtmlIfChanged(errEl, "");
     setElementHtmlIfChanged(
       footEl,
       telemetryViewMode === "session" && !currentSessionKey && canMessage
-        ? `<span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button>`
+        ? `<div class="foot-top"><span></span><button type="button" class="btn btn-subtle" id="sb-sync-session" title="${escapeHtml(t("sbSyncSessionTitle"))}">${ICONS.refresh}<span>${escapeHtml(t("sbSyncSessionBtn"))}</span></button></div>`
         : "",
     );
+    refreshStepTip();
     return;
   }
 
@@ -3057,52 +3589,54 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   if (copyBtn) copyBtn.hidden = !currentThreadId;
 
   const steps = rec.steps || [];
-  const phase = resolveOrbPhase(isRunning, rec.status, steps, rec.current_stage);
-  const tone = phaseColor(phase);
+  const isCancelled = !isRunning && rec.status === "cancelled";
+  const phase = isCancelled ? "idle" : resolveOrbPhase(isRunning, rec.status, steps, rec.current_stage);
+  const tone = isCancelled ? "var(--fg-muted)" : phaseColor(phase);
   livePhase = phase;
   orb?.setState(phase);
   cardEl?.classList.toggle("fg-live-glow", isRunning);
   cardEl?.classList.remove("is-unbound");
+  cardEl?.style.setProperty("--sb-phase", tone);
+  if (heroEl) {
+    heroEl.dataset.phase = isCancelled ? "cancelled" : phase;
+    heroEl.dataset.live = String(isRunning);
+  }
 
   if (countEl) {
-    const stepCount = resolveHonestActionCount(rec);
-    countEl.hidden = !isRunning || stepCount <= 0;
-    countEl.textContent = isRunning && stepCount > 0 ? t("sbStepsCount", { n: stepCount }) : "";
+    countEl.hidden = true;
+    countEl.textContent = "";
   }
   if (phaseEl) {
-    phaseEl.hidden = false;
-    phaseEl.textContent = phaseBadgeLabel(phase);
-    phaseEl.style.color = tone;
-    phaseEl.style.background = `color-mix(in srgb, ${tone} 13%, transparent)`;
+    phaseEl.hidden = true;
   }
 
   if (tagsEl) {
     const tagParts: string[] = [];
+    const proj = projectBasename(rec.cwd);
+    const sessionTitle =
+      recSessionTitle ||
+      (isOwnedByCurrentSession ? getBoundSessionDisplayLabel() || currentSessionTitle : "") ||
+      "";
+    const crumbLabel = [proj, sessionTitle && sessionTitle !== proj ? sessionTitle : ""]
+      .filter(Boolean)
+      .join(" / ") || (telemetryViewMode === "session" ? t("sbSourceThisChatTag") : t("sbSourceOtherChatTag"));
+    const dotCls = isRunning
+      ? ""
+      : rec.status === "completed"
+        ? "is-ok"
+        : rec.status === "waiting_reset"
+          ? "is-warn"
+          : rec.status === "cancelled" || rec.status === "handed_back"
+            ? "is-muted"
+            : "is-err";
+    tagParts.push(
+      `<span class="sb-session-crumb" title="${escapeHtml(rec.cwd || crumbLabel)}"><span class="sb-session-crumb-dot ${dotCls}" aria-hidden="true"></span><span class="sb-session-crumb-text">${escapeHtml(crumbLabel)}</span></span>`,
+    );
     const roleChip = renderTaskRoleChip(rec);
     if (roleChip) tagParts.push(roleChip);
-    if (rec.engine === "pi") {
-      tagParts.push(`<span class="sb-chip is-mode-auto mono">Pi</span>`);
-    }
-    const sourceChip = renderSourceTagChip(rec, isOwnedByCurrentSession);
-    if (sourceChip) tagParts.push(sourceChip);
-    if (rec.model) {
-      tagParts.push(`<span class="sb-chip is-custom mono">${escapeHtml(rec.model)}</span>`);
-    }
-    if (rec.reasoning_effort) {
-      const effortKey = rec.reasoning_effort.trim().toLowerCase();
-      const effortCls = effortToneClass(effortKey);
-      const effortIdx = (DEFAULT_REASONING_EFFORTS as readonly string[]).indexOf(effortKey) + 1;
-      const barLevel = effortIdx > 0
-        ? Math.min(4, effortIdx)
-        : (effortKey === "max" || effortKey === "ultra" || effortKey === "persistent" ? 4 : 0);
-      const bars = barLevel
-        ? `<span class="effort-bars" aria-hidden="true">${[1, 2, 3, 4]
-            .map((i) => `<i class="${i <= barLevel ? "on" : ""}" style="height:${4 + i * 2}px"></i>`)
-            .join("")}</span>`
-        : "";
-      tagParts.push(
-        `<span class="sb-chip sb-chip-effort${effortCls ? ` ${effortCls}` : ""}">${escapeHtml(t("sbTaskEffortPrefix"))} <span class="mono">${escapeHtml(rec.reasoning_effort)}</span>${bars}</span>`,
-      );
+    const engBadge = engineShortBadgeLabel(rec.engine, sbEnginesData);
+    if (engBadge) {
+      tagParts.push(`<span class="sb-chip is-mode-auto mono">${escapeHtml(engBadge)}</span>`);
     }
     setElementHtmlIfChanged(tagsEl, tagParts.join(""));
   }
@@ -3116,47 +3650,127 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   } else {
     liveStartMono = null;
     liveCallId = null;
-    if (titleEl) titleEl.textContent = phaseTitle(phase, "");
+    if (titleEl) titleEl.textContent = isCancelled ? t("phaseCancelled") : phaseBadgeLabel(phase);
     if (metaEl) metaEl.textContent = formatDuration(rec.duration_ms);
   }
 
-  setElementHtmlIfChanged(
-    progEl,
-    renderCallProgressBlock(rec, {
-      isRunning,
-      tone,
-      planExpanded,
-    }),
-  );
+  const modelLabel = rec.model && rec.model !== "unknown" ? rec.model : "default";
+  const effortLabel = rec.reasoning_effort && rec.reasoning_effort !== "unknown" ? rec.reasoning_effort : "";
+  if (heroModelEl && heroModelNameEl && heroEffortEl) {
+    heroModelEl.hidden = false;
+    heroModelNameEl.textContent = modelLabel;
+    heroModelNameEl.setAttribute("data-step-tip", effortLabel ? `${modelLabel} · ${effortLabel}` : modelLabel);
+    heroEffortEl.textContent = effortLabel;
+    heroEffortEl.hidden = !effortLabel;
+  }
+
+  if (turnStripEl) {
+    if (turnBundle && turnBundle.turns.length > 1) {
+      turnStripEl.hidden = false;
+      const summaryLeft = t("sbSessionTotals", {
+        turns: turnBundle.turns.length,
+        dur: formatDuration(turnBundle.totalDurationMs),
+      });
+      const summaryRight = turnBundle.totalTokens > 0 ? formatTokens(turnBundle.totalTokens) : "";
+      const returnLiveBtn =
+        hasActiveExecution && !isRunning
+          ? `<button type="button" class="sb-return-live" data-return-live="1">● ${escapeHtml(t("sbReturnLiveBtn"))}</button>`
+          : "";
+      const chips = turnBundle.turns
+        .map((turn, idx) => {
+          const selected = turn.call_id === rec.call_id;
+          const stClass = turn._isRunning
+            ? "st-running"
+            : turn.status === "completed"
+              ? "st-ok"
+              : turn.status === "cancelled" || turn.status === "handed_back" || turn.status === "waiting_reset"
+                ? ""
+                : "st-err";
+          const stSymbol = turn._isRunning
+            ? "●"
+            : turn.status === "completed"
+              ? "✓"
+              : turn.status === "cancelled" || turn.status === "handed_back" || turn.status === "waiting_reset"
+                ? "–"
+                : "×";
+          const srcLabel = shortTurnEngineTag(turn);
+          const srcPart = turnBundle.hasMixedEngines
+            ? `<span class="turn-src">${escapeHtml(srcLabel)}</span>`
+            : "";
+          const tip = turn.prompt_preview
+            ? `${t("sbTurnTitlePrefix", { n: idx + 1 })} (${srcLabel}): ${turn.prompt_preview}`
+            : `${t("sbTurnTitlePrefix", { n: idx + 1 })} (${srcLabel})`;
+          return `<button type="button" class="sb-turn-chip ${stClass} ${selected ? "is-selected" : ""}" data-turn-call="${escapeHtml(turn.call_id)}" title="${escapeHtml(tip)}">
+            <span>${escapeHtml(t("sbTurnChip", { n: idx + 1 }))}</span>${srcPart}
+            <span class="turn-st">${stSymbol}</span>
+          </button>`;
+        })
+        .join("");
+      setElementHtmlIfChanged(
+        turnStripEl,
+        `<div class="sb-turn-meta">
+          <span>${escapeHtml(summaryLeft)}</span>
+          <span class="sb-turn-meta-right">
+            ${returnLiveBtn}
+            ${summaryRight ? `<span class="mono tabular">${escapeHtml(summaryRight)}</span>` : ""}
+          </span>
+        </div>
+        <div class="sb-turn-chips">${chips}</div>`,
+      );
+    } else {
+      turnStripEl.hidden = true;
+      setElementHtmlIfChanged(turnStripEl, "");
+    }
+  }
 
   if (promptEl) {
     const promptDisp = formatDisplayPrompt(rec);
-    promptEl.textContent = promptDisp.text || shortCwd(rec.cwd);
-    promptEl.title = promptDisp.tooltip || rec.cwd || "";
+    const promptText = promptDisp.text || "";
+    setElementHtmlIfChanged(promptEl, promptText ? `<span class="sb-prompt-text">${escapeHtml(promptText)}</span>` : "");
+    promptEl.removeAttribute("title");
+    if (promptText) {
+      promptEl.setAttribute("data-step-tip", promptDisp.tooltip || promptText);
+    } else {
+      promptEl.removeAttribute("data-step-tip");
+    }
   }
 
+  // Only show progress block when running OR when a real plan exists (skip redundant static bar on completed non-plan runs).
+  const hasRealPlan = Boolean((rec.plan_total && rec.plan_total > 0) || (rec.plan && rec.plan.length > 0));
+  const showProgressBlock = Boolean(isRunning || hasRealPlan);
+  setElementHtmlIfChanged(
+    progEl,
+    showProgressBlock
+      ? renderCallProgressBlock(rec, {
+          isRunning,
+          tone,
+          planExpanded,
+        })
+      : "",
+  );
+
+  const inlineStatsSummary = !showProgressBlock ? formatInlineActivitySummary(rec.activity_stats) : "";
   setElementHtmlIfChanged(
     stepsEl,
     renderCallStepsBlock(rec, {
       isRunning,
       tone,
-      defaultVisible: isRunning ? 4 : 3,
+      defaultVisible: 6,
       expanded: stepsExpanded,
       allowToggle: true,
+      showHeader: true,
+      headerRightText: inlineStatsSummary,
+      order: "asc",
+      compactRows: true,
     }),
   );
 
-  setElementHtmlIfChanged(
-    filesEl,
-    !isRunning && rec.changed_files?.length
-      ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files, rec.changed_files_total)}</div>`
-      : "",
-  );
-
   let statusNoteHtml = "";
+  let handbackRenderedSummary = false;
   if (rec.status === "handed_back") {
     const headLabel = rec.wrapup_owner === "codex" ? t("sbWrapupCardTitleCodex") : t("sbWrapupCardTitleAgy");
     const bodySummary = rec.wrapup_summary || rec.summary_preview || "";
+    handbackRenderedSummary = Boolean(bodySummary);
     statusNoteHtml = `<div class="sb-state-note is-handback">
       <div class="sb-state-note-head"><span>${escapeHtml(headLabel)}</span></div>
       ${bodySummary ? `<div>${escapeHtml(bodySummary)}</div>` : ""}
@@ -3177,29 +3791,158 @@ function renderRecord(rec: TelemetryRecord | null, isRunning: boolean, force = f
   }
   setElementHtmlIfChanged(errEl, statusNoteHtml);
 
+  if (summaryEl) {
+    currentSummaryText =
+      !isRunning && !handbackRenderedSummary && rec.summary_preview ? rec.summary_preview.trim() : "";
+    const summaryMarkup = currentSummaryText
+      ? `<div class="sb-summary session-result">
+          <div class="result-head">
+            <h3 class="result-title">${ICONS.spark}<span>${escapeHtml(t("sbResultTitle"))}</span></h3>
+            <button type="button" class="btn btn-subtle result-copy" id="sb-copy-result">${ICONS.copy}<span>${escapeHtml(t("sbCopyShort"))}</span></button>
+          </div>
+          <div class="result-body" id="sb-result-body">
+            ${renderLightMarkdown(currentSummaryText)}
+            <div class="result-fade"></div>
+          </div>
+          <button type="button" class="result-expand" id="sb-result-toggle" hidden></button>
+        </div>`
+      : "";
+    setElementHtmlIfChanged(summaryEl, summaryMarkup);
+    const bodyEl = summaryEl.querySelector<HTMLElement>("#sb-result-body");
+    const toggleBtn = summaryEl.querySelector<HTMLButtonElement>("#sb-result-toggle");
+    if (bodyEl && toggleBtn) {
+      bodyEl.classList.remove("is-collapsed");
+      const overflowing = bodyEl.scrollHeight > 152;
+      const expanded = expandedResultCallId === rec.call_id;
+      bodyEl.classList.toggle("is-collapsed", overflowing && !expanded);
+      toggleBtn.hidden = !overflowing && !expanded;
+      toggleBtn.textContent = expanded ? t("sbCollapseShort") : t("sbExpandAll");
+    }
+  }
+
+  const sessionFiles = turnBundle && turnBundle.turns.length > 1 ? turnBundle.allChangedFiles : [];
+  setElementHtmlIfChanged(
+    filesEl,
+    !isRunning && (rec.changed_files?.length || rec.changed_files_total)
+      ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sidebarFilesLabel"))}</span>${renderFileChips(rec.changed_files, rec.changed_files_total)}</div>`
+      : !isRunning && sessionFiles.length
+        ? `<div class="sb-files"><span class="sb-files-title">${escapeHtml(t("sbSessionFilesLabel", { n: sessionFiles.length }))}</span>${renderFileChips(sessionFiles)}</div>`
+        : "",
+  );
+
   if (footEl) {
-    const tokText = formatTokensWithScope(rec.token_usage, rec.token_usage_scope);
-    const left = [rec.sandbox, tokText]
+    const sbNorm = String(rec.sandbox || "").toLowerCase();
+    const sandboxLabel =
+      sbNorm === "workspace-write" || sbNorm === "workspacewrite"
+        ? t("sbSandboxWrite")
+        : sbNorm === "read-only" || sbNorm === "readonly"
+          ? t("sbSandboxReadOnly")
+          : rec.sandbox && rec.sandbox !== "unknown"
+            ? rec.sandbox
+            : "";
+    const actionCount = resolveHonestActionCount(rec);
+    const pills = [
+      sandboxLabel ? `<span class="foot-pill">${escapeHtml(sandboxLabel)}</span>` : "",
+      actionCount > 0 ? `<span class="foot-pill mono tabular">${escapeHtml(t("sbStepsCount", { n: actionCount }))}</span>` : "",
+    ]
       .filter(Boolean)
-      .join(" · ");
+      .join("");
+
     const cycleBtn =
       telemetryViewMode === "all" && isRunning && activeOrdered.length > 1 && activeCycleIdx >= 0
-        ? `<button type="button" class="btn btn-subtle" data-cycle-live="1" title="${escapeHtml(t("sbSwitchLiveTaskTitle"))}" style="height:23px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(t("sbSwitchLiveTask", { i: activeCycleIdx + 1, n: activeOrdered.length }))}</button>`
+        ? `<button type="button" class="btn btn-subtle" data-cycle-live="1" title="${escapeHtml(t("sbSwitchLiveTaskTitle"))}">${escapeHtml(t("sbSwitchLiveTask", { i: activeCycleIdx + 1, n: activeOrdered.length }))}</button>`
         : "";
-    const right =
+    const canDismiss = !isRunning && (!turnBundle || rec.call_id === turnBundle.latestCallId);
+    const rightAction =
       telemetryViewMode === "session" && isRunning && rec.job_id && isOwnedByCurrentSession
-        ? `<button type="button" class="btn btn-danger" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
-        : !isRunning
-          ? `<div style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;">
-              <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
-              <button type="button" class="btn btn-subtle" data-dismiss-record="${escapeHtml(rec.call_id)}" title="${escapeHtml(t("sbDismissRecordTitle"))}" style="height:23px;padding:0 8px;font-size:var(--fg-fs-xs);">${escapeHtml(t("sbDismissRecordBtn"))}</button>
-            </div>`
-          : `<div style="display:inline-flex;align-items:center;gap:6px;margin-left:auto;">
-              ${cycleBtn}
-              <span class="sb-foot-cwd">${escapeHtml(shortCwd(rec.cwd))}</span>
-            </div>`;
-    setElementHtmlIfChanged(footEl, `<span>${escapeHtml(left || formatPublicToolName(rec.tool))}</span>${right}`);
+        ? `<button type="button" class="foot-cancel" data-cancel="${escapeHtml(rec.job_id)}">${escapeHtml(t("cancel"))}</button>`
+        : canDismiss
+          ? `<button type="button" class="btn btn-subtle" data-dismiss-record="${escapeHtml(rec.call_id)}" title="${escapeHtml(t("sbDismissRecordTitle"))}">${escapeHtml(t("sbDismissRecordBtn"))}</button>`
+          : cycleBtn;
+
+    let gridHtml = "";
+    const u = rec.token_usage;
+    if (u && (u.total_tokens > 0 || u.input_tokens > 0 || u.output_tokens > 0)) {
+      const hitRate = Math.round(cacheHitRate(u, rec.engine));
+      const tipDetail = [
+        `${t("tokensTotal")} ${Number(u.total_tokens ?? 0).toLocaleString()}`,
+        `${t("tokensInput")} ${Number(u.input_tokens ?? 0).toLocaleString()}`,
+        `${t("tokensCached")} ${Number(u.cached_input_tokens ?? 0).toLocaleString()} (${hitRate}%)`,
+        `${t("tokensOutput")} ${Number(u.output_tokens ?? 0).toLocaleString()}`,
+        u.reasoning_output_tokens ? `${t("tokensReasoning")} ${Number(u.reasoning_output_tokens).toLocaleString()}` : "",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      const scopeHint = formatTokensWithScope(u, rec.token_usage_scope);
+      const hasScopeTag = scopeHint.includes("(");
+      gridHtml = `<div class="foot-grid" tabindex="0" data-step-tip="${escapeHtml(tipDetail)}">
+        <div class="foot-stat">
+          <span class="foot-stat-k">${escapeHtml(t("sbFootTotalTokens"))}</span>
+          <span class="foot-stat-v mono tabular">${escapeHtml(formatTokens(u.total_tokens))}${hasScopeTag ? `<span class="foot-stat-sub">${escapeHtml(scopeHint.slice(scopeHint.indexOf("(")))}</span>` : ""}</span>
+        </div>
+        <div class="foot-stat">
+          <span class="foot-stat-k">${escapeHtml(t("sbFootCached"))}</span>
+          <span class="foot-stat-v mono tabular ${hitRate > 0 ? "is-ok" : ""}">${hitRate}%${u.cached_input_tokens ? `<span class="foot-stat-sub">${escapeHtml(formatTokens(u.cached_input_tokens))}</span>` : ""}</span>
+        </div>
+        <div class="foot-stat">
+          <span class="foot-stat-k">${escapeHtml(t("sbFootOutput"))}</span>
+          <span class="foot-stat-v mono tabular">${escapeHtml(formatTokens(u.output_tokens))}${u.reasoning_output_tokens ? `<span class="foot-stat-sub">R:${escapeHtml(formatTokens(u.reasoning_output_tokens))}</span>` : ""}</span>
+        </div>
+      </div>`;
+    }
+
+    const toolLabel = formatPublicToolName(rec.tool);
+    const ctxShort = [toolLabel, shortCwd(rec.cwd)].filter(Boolean).join(" · ");
+    const ctxFull = [toolLabel, rec.cwd].filter(Boolean).join(" · ");
+    const topLeftHtml = isRunning
+      ? `<span class="foot-clock mono tabular">${ICONS.clock}<span id="sb-elapsed">${escapeHtml(formatDuration(rec.elapsed_ms || 0))}</span></span>${pills}`
+      : pills;
+    setElementHtmlIfChanged(
+      footEl,
+      `${topLeftHtml || rightAction ? `<div class="foot-top"><div class="foot-left">${topLeftHtml}</div>${rightAction ? `<div class="foot-right">${rightAction}</div>` : ""}</div>` : ""}
+      ${gridHtml}
+      ${ctxShort ? `<div class="foot-ctx mono" tabindex="0" data-step-tip="${escapeHtml(ctxFull)}">${escapeHtml(ctxShort)}</div>` : ""}`,
+    );
   }
+  refreshStepTip();
+}
+
+function resolveDisplayedTurn(
+  defaultRec: TelemetryRecord,
+  defaultRunning: boolean,
+  activeCalls: TelemetryRecord[],
+  historyCalls: TelemetryRecord[],
+): { rec: TelemetryRecord; isRunning: boolean; bundle: ScopedTurnBundle } {
+  const effectiveHistory =
+    selectedTurnCallId &&
+    pinnedTurnRecord &&
+    pinnedTurnRecord.call_id === selectedTurnCallId &&
+    !activeCalls.some((r) => r.call_id === selectedTurnCallId) &&
+    !historyCalls.some((r) => r.call_id === selectedTurnCallId)
+      ? [...historyCalls, pinnedTurnRecord]
+      : historyCalls;
+  const pinnedAnchor = selectedTurnCallId
+    ? activeCalls.find((r) => r.call_id === selectedTurnCallId) ||
+      effectiveHistory.find((r) => r.call_id === selectedTurnCallId) ||
+      null
+    : null;
+  const bundle = collectScopedTurns(pinnedAnchor || defaultRec, activeCalls, effectiveHistory);
+  hasActiveExecution =
+    bundle.hasActiveTurn ||
+    defaultRunning ||
+    (telemetryViewMode === "all"
+      ? activeCalls.length > 0
+      : Boolean(currentSessionKey && activeCalls.some((r) => r.session_key === currentSessionKey)));
+  if (selectedTurnCallId) {
+    const picked = bundle.turns.find((x) => x.call_id === selectedTurnCallId);
+    if (picked) {
+      pinnedTurnRecord = picked;
+      return { rec: picked, isRunning: picked._isRunning, bundle };
+    }
+    selectedTurnCallId = null;
+    pinnedTurnRecord = null;
+  }
+  return { rec: defaultRec, isRunning: defaultRunning, bundle };
 }
 
 function renderState(force = false): void {
@@ -3232,7 +3975,8 @@ function renderState(force = false): void {
 
     const scopedActive = activeCalls.find((r) => r.session_key === currentSessionKey);
     if (scopedActive) {
-      renderRecord(scopedActive, true, force);
+      const resolved = resolveDisplayedTurn(scopedActive, true, activeCalls, historyCalls);
+      renderRecord(resolved.rec, resolved.isRunning, force, false, resolved.bundle);
       return;
     }
     const scopedLatest = historyCalls.find((r) => r.session_key === currentSessionKey) || null;
@@ -3240,7 +3984,12 @@ function renderState(force = false): void {
       renderRecord(null, false, force, isSidebarQuotaFailureRecovered(scopedLatest));
       return;
     }
-    renderRecord(scopedLatest, false, force);
+    if (scopedLatest) {
+      const resolved = resolveDisplayedTurn(scopedLatest, false, activeCalls, historyCalls);
+      renderRecord(resolved.rec, resolved.isRunning, force, false, resolved.bundle);
+      return;
+    }
+    renderRecord(null, false, force);
     return;
   }
 
@@ -3276,7 +4025,8 @@ function renderState(force = false): void {
       selected = activeCalls[0];
       stickyLiveCallId = selected.call_id;
     }
-    renderRecord(selected, true, force);
+    const resolved = resolveDisplayedTurn(selected, true, activeCalls, historyCalls);
+    renderRecord(resolved.rec, resolved.isRunning, force, false, resolved.bundle);
     return;
   }
   stickyLiveCallId = null;
@@ -3290,13 +4040,19 @@ function renderState(force = false): void {
       (r) => r.call_id !== dismissedRecordId && !isSidebarQuotaFailureRecovered(r),
     );
     if (fallbackRecent) {
-      renderRecord(fallbackRecent, false, force);
+      const resolved = resolveDisplayedTurn(fallbackRecent, false, activeCalls, historyCalls);
+      renderRecord(resolved.rec, resolved.isRunning, force, false, resolved.bundle);
       return;
     }
     renderRecord(null, false, force, true);
     return;
   }
-  renderRecord(latest, false, force);
+  if (latest) {
+    const resolved = resolveDisplayedTurn(latest, false, activeCalls, historyCalls);
+    renderRecord(resolved.rec, resolved.isRunning, force, false, resolved.bundle);
+    return;
+  }
+  renderRecord(null, false, force);
 }
 
 function scheduleSidebarTelemetryPoll(fastRetry = false): void {
@@ -3305,9 +4061,8 @@ function scheduleSidebarTelemetryPoll(fastRetry = false): void {
     telemetryPollTimer = null;
   }
   if (document.hidden || lifecycleAbort.signal.aborted) return;
-  // Keep 1s real-time polling while a task is running even when the iframe loses focus
-  // (e.g., user typing in the Antigravity chat composer). Slow down only when idle.
-  const delayMs = liveCallId || fastRetry ? 1000 : sbWindowFocused ? 3500 : 8000;
+  // Keep 1s real-time polling while ANY task in scope is running even when inspecting history or unfocused.
+  const delayMs = hasActiveExecution || liveCallId || fastRetry ? 1000 : sbWindowFocused ? 3500 : 8000;
   telemetryPollTimer = window.setTimeout(() => {
     telemetryPollTimer = null;
     if (!document.hidden && !lifecycleAbort.signal.aborted) {
@@ -4282,6 +5037,7 @@ async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promi
         if (desired !== telemetryViewMode) {
           telemetryViewMode = desired;
           ++telemetryReqSeq;
+          telemetryInFlightKey = null;
           snapshot = null;
           displayedRecord = null;
           currentCwd = "";
@@ -6080,6 +6836,36 @@ root.addEventListener("click", async (event) => {
     flashCopyButton(button);
     return;
   }
+  if (button.id === "sb-copy-result" && currentSummaryText) {
+    await copyWithFeedback(currentSummaryText, t("sbResultTitle"));
+    flashCopyButton(button);
+    return;
+  }
+  if (button.id === "sb-result-toggle" && displayedRecord) {
+    expandedResultCallId = expandedResultCallId === displayedRecord.call_id ? "" : displayedRecord.call_id;
+    const bodyEl = document.getElementById("sb-result-body");
+    if (bodyEl) {
+      const expanded = expandedResultCallId === displayedRecord.call_id;
+      bodyEl.classList.toggle("is-collapsed", !expanded);
+      button.textContent = expanded ? t("sbCollapseShort") : t("sbExpandAll");
+    }
+    return;
+  }
+  if (button.dataset.turnCall) {
+    selectedTurnCallId = button.dataset.turnCall;
+    const allRecs = [...(snapshot?.active_calls || []), ...(snapshot?.history || [])];
+    pinnedTurnRecord = allRecs.find((r) => r.call_id === selectedTurnCallId) || pinnedTurnRecord;
+    hideStepTip();
+    renderState(true);
+    return;
+  }
+  if (button.dataset.returnLive) {
+    selectedTurnCallId = null;
+    pinnedTurnRecord = null;
+    hideStepTip();
+    renderState(true);
+    return;
+  }
   if (button.dataset.file) {
     await openFileInAuxPane(app, currentCwd, button.dataset.file);
     return;
@@ -6115,6 +6901,8 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.dismissRecord) {
     dismissedRecordId = button.dataset.dismissRecord;
+    selectedTurnCallId = null;
+    pinnedTurnRecord = null;
     saveSessionStorageKey("codex_mcp_dismissed_record_id", dismissedRecordId);
     renderState(true);
     return;
@@ -6189,10 +6977,11 @@ onLangChange(() => {
 lifecycleTimers.push(
   window.setInterval(() => {
     if (document.hidden || liveStartMono === null || !liveCallId) return;
-    const titleEl = document.getElementById("sb-title");
-    if (!titleEl) return;
     const elapsed = formatDuration(performance.now() - liveStartMono);
-    titleEl.textContent = phaseTitle(livePhase, elapsed);
+    const titleEl = document.getElementById("sb-title");
+    if (titleEl) titleEl.textContent = phaseTitle(livePhase, elapsed);
+    const clockEl = document.getElementById("sb-elapsed");
+    if (clockEl) clockEl.textContent = elapsed;
   }, 250),
   window.setInterval(() => {
     if (document.hidden || !liveCallId) return;
@@ -6502,6 +7291,7 @@ app.ontoolresult = (result) => {
     if (!hasUserToggledView && incomingDefaultView !== telemetryViewMode) {
       telemetryViewMode = incomingDefaultView;
       ++telemetryReqSeq;
+      telemetryInFlightKey = null;
       if (telemetryViewMode === "session" && !incomingKey && !currentSessionKey) {
         snapshot = null;
         displayedRecord = null;
@@ -6546,6 +7336,7 @@ app.ontoolresult = (result) => {
       bumpBindingGeneration(telemetryViewMode === "session");
     } else {
       ++telemetryReqSeq;
+      telemetryInFlightKey = null;
     }
     syncSessionMetadataFromSnapshot(data);
     if (telemetryViewMode === "session") {

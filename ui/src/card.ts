@@ -288,10 +288,10 @@ function renderResult(result: Parameters<NonNullable<App["ontoolresult"]>>[0]): 
     ${
       usage
         ? `<div class="vial-row">
-      ${renderTokenVial(usage)}
+      ${renderTokenVial(usage, data.engine)}
       <span class="mono tabular vial-total">${formatTokens(usage.total_tokens)}</span>
       ${tokenScopeBadge ? `<span class="pill">${escapeHtml(tokenScopeBadge)}</span>` : ""}
-      <span class="pill">${escapeHtml(t("cacheHitShort", { rate: cacheHitRate(usage).toFixed(0) }))}</span>
+      <span class="pill">${escapeHtml(t("cacheHitShort", { rate: cacheHitRate(usage, data.engine).toFixed(0) }))}</span>
     </div>`
         : ""
     }

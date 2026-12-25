@@ -43,6 +43,7 @@ async function loadBundle(entry) {
 const entryCode = `
 export * from ${JSON.stringify(process.env.PROGRESS_UI_SRC)};
 export { setLang, getLang } from ${JSON.stringify(process.env.I18N_SRC)};
+export { cacheHitRate } from ${JSON.stringify(process.env.SHARED_SRC)};
 `;
 const built = await esbuild.build({
   stdin: { contents: entryCode, resolveDir: uiDir, loader: "ts" },
@@ -57,6 +58,7 @@ const {
   setLang,
   formatStepDisplay,
   formatDisplayPrompt,
+  formatInlineActivitySummary,
   renderCallProgressBlock,
   renderCallStepsBlock,
   compactDisplaySteps,
@@ -64,6 +66,7 @@ const {
   computeProgressSignature,
   formatTokensWithScope,
   resolveHonestActionCount,
+  cacheHitRate,
 } = mod;
 
 // 1. Structured step display in ZH and EN preserves original targets & metadata
@@ -316,6 +319,62 @@ assert.ok(collapsedHtml.indexOf("Final verdict ready") < collapsedHtml.indexOf("
 assert.ok(expandedHtml.indexOf("Final verdict ready") < expandedHtml.indexOf("Checked MCP profile rules"));
 assert.ok(expandedHtml.indexOf("Checked MCP profile rules") > expandedHtml.indexOf("05:17:22"));
 
+// 13. Upstream v5 chronological timeline header + compact rows + inline stats + interrupted step + cacheHitRate
+const inlineStats = formatInlineActivitySummary({
+  total_actions: 12, completed_actions: 11, failed_actions: 1,
+  reads: 6, searches: 4, commands: 1, edits: 1, files_touched: 1,
+  mcp_tools: 0, web_searches: 0, reasoning: 0,
+});
+assert.ok(inlineStats.includes("读 6") && inlineStats.includes("搜 4") && inlineStats.includes("失败 1"));
+
+const ascStepsHtml = renderCallStepsBlock(
+  {
+    call_id: "c_asc",
+    steps: [
+      ...legacySteps,
+      { ts: "2026-12-21T05:18:10+08:00", kind: "commandExecution", action: "run_tests", status: "in_progress", target: "pytest", label: "pytest" },
+    ],
+  },
+  { isRunning: false, tone: "#16a34a", defaultVisible: 5, expanded: false, allowToggle: true, showHeader: true, headerRightText: inlineStats, order: "asc", compactRows: true },
+);
+assert.ok(ascStepsHtml.includes('class="prog-sec-head"'));
+assert.ok(ascStepsHtml.includes("执行过程"));
+assert.ok(ascStepsHtml.includes('class="prog-sec-stats"'));
+assert.ok(ascStepsHtml.includes("读 6"));
+assert.ok(ascStepsHtml.includes('class="prog-step-list is-compact-rows"'));
+assert.ok(ascStepsHtml.includes("data-step-tip="));
+// Chronological order (asc): earlier step renders BEFORE later step
+assert.ok(ascStepsHtml.indexOf("Checked MCP profile rules") < ascStepsHtml.indexOf("Final verdict ready"));
+// Stopped run with an unfinished in_progress step renders muted history icon + Interrupted badge & tooltip (NOT Running!)
+assert.ok(ascStepsHtml.includes('style="color:var(--fg-muted);"'));
+assert.ok(ascStepsHtml.includes('class="prog-step-badge is-interrupted">已中止</span>'));
+assert.ok(ascStepsHtml.includes('[已中止]'));
+// Compact sidebar rows omit competing native title by default; Dashboard opt-in keeps native title
+assert.ok(!ascStepsHtml.includes('class="prog-step-item " title='));
+const nativeTitleHtml = renderCallStepsBlock(
+  {
+    call_id: "c_dup",
+    steps: [
+      { ts: "2026-12-21T05:18:10+08:00", item_id: "it-1", kind: "commandExecution", action: "run_command", status: "completed", target: "foo.py", detail: "head -n 20 foo.py", label: "run" },
+      { ts: "2026-12-21T05:18:10+08:00", item_id: "it-2", kind: "commandExecution", action: "run_command", status: "completed", target: "foo.py", detail: "tail -n 20 foo.py", label: "run" },
+      { ts: "2026-12-21T05:18:11+08:00", item_id: "it-3", kind: "commandExecution", action: "run_command", status: "in_progress", label: "" },
+    ],
+  },
+  { isRunning: false, tone: "#16a34a", defaultVisible: 5, order: "asc", compactRows: true, useNativeTitle: true },
+);
+assert.ok(nativeTitleHtml.includes('title="'));
+const stepKeys = [...nativeTitleHtml.matchAll(/data-step-key="([^"]+)"/g)].map((m) => m[1]);
+assert.equal(stepKeys.length, 3);
+assert.notEqual(stepKeys[0], stepKeys[1], "same-second steps with distinct item_id/detail must have distinct step keys");
+assert.ok(nativeTitleHtml.includes("已中止"), "unfinished stopped step without target must show Interrupted text");
+assert.ok(!nativeTitleHtml.includes("执行中…"), "stopped unfinished step tooltip/title must not claim In progress");
+
+// 14. Provider-aware cacheHitRate: Pi exclusive input vs Codex inclusive input
+assert.equal(Math.round(cacheHitRate({ input_tokens: 72000, cached_input_tokens: 255200, output_tokens: 7000 }, "pi")), 78);
+assert.equal(Math.round(cacheHitRate({ input_tokens: 80000, cached_input_tokens: 20000, output_tokens: 5000 }, "pi")), 20);
+assert.equal(Math.round(cacheHitRate({ input_tokens: 100000, cached_input_tokens: 20000, output_tokens: 5000 }, "codex")), 20);
+assert.ok(cacheHitRate({ input_tokens: 10, cached_input_tokens: 9999, output_tokens: 1 }, "codex") <= 100);
+
 console.log("ALL_PROGRESS_UI_TESTS_OK");
 """
 
@@ -328,6 +387,7 @@ class TestUiProgress(unittest.TestCase):
             "UI_DIR": str(UI_DIR),
             "PROGRESS_UI_SRC": str(PROGRESS_UI_SRC),
             "I18N_SRC": str(I18N_SRC),
+            "SHARED_SRC": str(UI_DIR / "src" / "shared.ts"),
         }
         proc = subprocess.run(
             ["node", "--input-type=module", "-e", _NODE_TEST_DRIVER],
@@ -339,6 +399,50 @@ class TestUiProgress(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}")
         self.assertIn("ALL_PROGRESS_UI_TESTS_OK", proc.stdout)
+
+    def test_mixed_provider_telemetry_cache_hit_rate_aggregation(self) -> None:
+        from datetime import date
+        from codex_mcp.telemetry import TelemetryStore
+
+        today = date(2026, 12, 25)
+        # Single Pi record with exclusive input_tokens (72K uncached + 255.2K cached => 78.0%, never 354%)
+        pi_only = TelemetryStore._aggregate_history_stats(
+            [
+                {
+                    "date": "2026-12-25",
+                    "status": "completed",
+                    "engine": "pi",
+                    "token_usage": {
+                        "input_tokens": 72000,
+                        "cached_input_tokens": 255200,
+                        "output_tokens": 7256,
+                        "total_tokens": 334456,
+                    },
+                }
+            ],
+            today,
+        )
+        self.assertEqual(pi_only["cache_hit_rate"], 78.0)
+
+        # Mixed Pi (exclusive: 80k + 20k = 100k eff) + Codex (inclusive: 100k eff, 40k cached) => 60k / 200k = 30.0%
+        mixed = TelemetryStore._aggregate_history_stats(
+            [
+                {
+                    "date": "2026-12-25",
+                    "status": "completed",
+                    "engine": "pi",
+                    "token_usage": {"input_tokens": 80000, "cached_input_tokens": 20000, "output_tokens": 5000, "total_tokens": 105000},
+                },
+                {
+                    "date": "2026-12-25",
+                    "status": "completed",
+                    "engine": "codex",
+                    "token_usage": {"input_tokens": 100000, "cached_input_tokens": 40000, "output_tokens": 5000, "total_tokens": 105000},
+                },
+            ],
+            today,
+        )
+        self.assertEqual(mixed["cache_hit_rate"], 30.0)
 
 
 if __name__ == "__main__":

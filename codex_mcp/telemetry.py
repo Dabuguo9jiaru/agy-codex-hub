@@ -644,6 +644,7 @@ class TelemetryStore:
         total_duration_ms = 0
         total_tokens = 0
         input_tokens = 0
+        effective_input_tokens = 0
         cached_input_tokens = 0
         output_tokens = 0
         reasoning_output_tokens = 0
@@ -683,6 +684,9 @@ class TelemetryStore:
             r_tok = int(tu.get("reasoning_output_tokens") or 0)
             total_tokens += t_tok
             input_tokens += i_tok
+            rec_eng = str(rec.get("engine") or "").strip().lower()
+            is_exclusive_in = rec_eng in ("pi", "claude-code", "anthropic")
+            effective_input_tokens += (i_tok + c_tok) if (is_exclusive_in or c_tok > i_tok) else i_tok
             cached_input_tokens += c_tok
             output_tokens += o_tok
             reasoning_output_tokens += r_tok
@@ -780,7 +784,11 @@ class TelemetryStore:
             "top_blocker_categories": top_blocker_categories,
         }
 
-        cache_hit_rate = round((cached_input_tokens / input_tokens) * 100, 1) if input_tokens > 0 else 0.0
+        cache_hit_rate = (
+            min(100.0, round((cached_input_tokens / effective_input_tokens) * 100, 1))
+            if effective_input_tokens > 0
+            else 0.0
+        )
         avg_duration_ms = int(total_duration_ms / total_calls) if total_calls else 0
         p95_duration_ms = sorted(durations)[math.ceil(0.95 * total_calls) - 1] if durations else 0
         return {

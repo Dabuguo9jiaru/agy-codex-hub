@@ -93,6 +93,7 @@ export interface TelemetryDay {
 
 export interface CodexCallPayload {
   tool?: string;
+  engine?: ExecutionEngine | null;
   status?: string;
   job_id?: string;
   thread_id?: string;
@@ -3876,13 +3877,21 @@ export function renderColorizedDiff(diffStat: string): string {
 
 type VialUsage = Pick<TokenUsage, "input_tokens" | "cached_input_tokens" | "output_tokens">;
 
-export function cacheHitRate(usage: VialUsage): number {
-  return usage.input_tokens > 0 ? (100 * usage.cached_input_tokens) / usage.input_tokens : 0;
+export function cacheHitRate(usage: VialUsage, engine?: string | null): number {
+  const cached = Math.max(0, usage.cached_input_tokens || 0);
+  const input = Math.max(0, usage.input_tokens || 0);
+  const eng = (engine || "").trim().toLowerCase();
+  const isExclusiveInput = eng === "pi" || eng === "claude-code" || eng === "anthropic";
+  const denom = isExclusiveInput || cached > input ? input + cached : input;
+  return denom > 0 ? Math.min(100, (100 * cached) / denom) : 0;
 }
 
-export function renderTokenVial(usage: VialUsage): string {
+export function renderTokenVial(usage: VialUsage, engine?: string | null): string {
   const cached = Math.max(0, usage.cached_input_tokens || 0);
-  const input = Math.max(0, (usage.input_tokens || 0) - cached);
+  const rawInput = Math.max(0, usage.input_tokens || 0);
+  const eng = (engine || "").trim().toLowerCase();
+  const isExclusiveInput = eng === "pi" || eng === "claude-code" || eng === "anthropic";
+  const input = isExclusiveInput || cached > rawInput ? rawInput : Math.max(0, rawInput - cached);
   const output = Math.max(0, usage.output_tokens || 0);
   const total = Math.max(1, cached + input + output);
   const label = `${t("tokensCached")} ${formatTokens(cached)} · ${t("tokensInput")} ${formatTokens(input)} · ${t("tokensOutput")} ${formatTokens(output)}`;
@@ -4622,23 +4631,26 @@ html, body {
 .md-body ul { padding-left: 18px; display: grid; gap: 3px; color: var(--fg-muted); }
 .md-h { font-weight: var(--fg-w-semibold); font-size: var(--fg-fs-base); color: var(--fg-text); }
 .md-code {
-  font-family: var(--fg-mono); font-size: var(--fg-fs-sm);
+  font-family: var(--fg-mono); font-size: var(--fg-fs-xs);
   padding: 1px 5px; border-radius: 5px;
-  background: var(--fg-surface); border: 1px solid var(--fg-border);
+  color: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 82%, var(--fg-text));
+  background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 8%, var(--fg-surface));
+  border: 1px solid color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 20%, var(--fg-border));
 }
 .md-file-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 1px 7px; margin: 0 1px; border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--fg-accent) 30%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 9%, var(--fg-surface));
-  color: var(--fg-accent);
+  padding: 0 6px; margin: 0 1px; border-radius: 5px;
+  border: 1px solid color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 26%, transparent);
+  background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 9%, var(--fg-surface));
+  color: var(--sb-brand, var(--fg-accent));
   font-family: var(--fg-mono); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
-  line-height: 1.45; cursor: pointer; vertical-align: baseline;
+  line-height: 1.5; cursor: pointer; vertical-align: baseline;
+  max-width: 100%; overflow-wrap: anywhere; text-align: left;
   transition: background 140ms ease, border-color 140ms ease;
 }
 .md-file-pill:hover {
-  background: color-mix(in srgb, var(--fg-accent) 16%, var(--fg-surface));
-  border-color: color-mix(in srgb, var(--fg-accent) 48%, var(--fg-border));
+  background: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 16%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--sb-brand, var(--fg-accent)) 45%, transparent);
 }
 .md-link {
   color: var(--fg-accent); text-decoration: underline;
