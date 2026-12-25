@@ -115,9 +115,11 @@ import {
   resolvePhaseTitle,
   formatCountdownShort,
   formatShortDateTime,
+  formatTiboMatchExcerpt,
   renderTiboInsightsCard,
   renderTiboLastResetBadge,
   renderTiboSaysBadge,
+  sanitizeTiboExternalUrl,
   resolveQuotaTone,
   saveScopedPendingRedeemKey,
   setElementHtmlIfChanged,
@@ -322,6 +324,10 @@ body {
   border-color: color-mix(in srgb, var(--fg-ok) 45%, var(--fg-border));
   background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface));
 }
+.sb-tibo-alert.is-signal {
+  border-color: color-mix(in srgb, var(--fg-warn) 48%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 9%, var(--fg-surface));
+}
 .sb-tibo-head {
   display: flex; align-items: center; justify-content: space-between; gap: 6px;
 }
@@ -330,6 +336,7 @@ body {
   font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-accent);
 }
 .sb-tibo-alert.is-inferred .sb-tibo-tag { color: var(--fg-ok); }
+.sb-tibo-alert.is-signal .sb-tibo-tag { color: var(--fg-warn); }
 .sb-tibo-age { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .sb-tibo-time {
   font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text);
@@ -1190,6 +1197,8 @@ let accountBusy = false;
 let loginPollTimer: number | null = null;
 let lastNotifiedLoginTs: number | null = null;
 let tiboData: TiboMonitorPayload | null = null;
+let tiboReqSeq = 0;
+let tiboDismissInFlight = 0;
 let tiboChecking = false;
 let tiboPendingRefresh = false;
 let tiboPendingForce = false;
@@ -2235,31 +2244,84 @@ function renderQuotaGuardBanner(): void {
 function renderTiboAlertBanner(): void {
   const host = document.getElementById("sb-tibo-alert-host");
   if (!host) return;
-  if (!tiboData?.enabled || !tiboData.has_alert) {
+  if (!tiboData?.enabled) {
     setElementHtmlIfChanged(host, "");
     return;
   }
   const cards: string[] = [];
   const plan = tiboData.active_plan;
-  if (plan && !plan.dismissed && plan.scheduled_at && plan.scheduled_at > Date.now() / 1000) {
-    const dtStr = formatShortDateTime(plan.scheduled_at);
-    const eta = formatCountdownShort(plan.scheduled_at);
-    const timeLine =
-      plan.time_precision === "approximate"
-        ? t("tiboAlertTimeApprox", { time: dtStr, eta })
-        : t("tiboAlertTimeExact", { time: dtStr, eta });
-    const age = formatRelativeAge(plan.published_at);
-    cards.push(`<div class="sb-tibo-alert" role="status">
+  const unconfirmed = tiboData.unconfirmed_plan;
+  const tease = tiboData.tease_signal;
+  const hasActivePlan = Boolean(plan && plan.scheduled_at && plan.scheduled_at > Date.now() / 1000);
+  if (hasActivePlan && plan) {
+    if (!plan.dismissed && plan.scheduled_at) {
+      const dtStr = formatShortDateTime(plan.scheduled_at);
+      const eta = formatCountdownShort(plan.scheduled_at);
+      const timeLine =
+        plan.time_precision === "approximate"
+          ? t("tiboAlertTimeApprox", { time: dtStr, eta })
+          : t("tiboAlertTimeExact", { time: dtStr, eta });
+      const age = formatRelativeAge(plan.published_at);
+      const safePlanUrl = sanitizeTiboExternalUrl(plan.url) || "https://x.com/thsottiaux";
+      cards.push(`<div class="sb-tibo-alert" role="status">
       <div class="sb-tibo-head">
         <span class="sb-tibo-tag">${ICONS.bell}<span>${escapeHtml(t("tiboAlertTag"))}</span></span>
         ${age ? `<span class="sb-tibo-age mono tabular">${escapeHtml(age)}</span>` : ""}
       </div>
       <div class="sb-tibo-time mono tabular">${escapeHtml(timeLine)}</div>
       <div class="sb-tibo-hint">${escapeHtml(t("tiboAlertConsumeHint"))}</div>
-      <div class="sb-tibo-text">${escapeHtml(plan.text)}</div>
+      <div class="sb-tibo-text">${escapeHtml(formatTiboMatchExcerpt(plan.text, plan.evidence))}</div>
       <div class="sb-tibo-actions">
-        <button type="button" class="btn btn-primary" data-open-url="${escapeHtml(plan.url)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>
+        <button type="button" class="btn btn-primary" data-open-url="${escapeHtml(safePlanUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>
         <button type="button" class="btn btn-subtle" data-tibo-dismiss="${escapeHtml(plan.id)}">${escapeHtml(t("tiboDismiss"))}</button>
+      </div>
+    </div>`);
+    }
+  } else if (unconfirmed) {
+    if (!unconfirmed.dismissed) {
+      const age = formatRelativeAge(unconfirmed.published_at);
+      const excerpt = formatTiboMatchExcerpt(unconfirmed.text, unconfirmed.evidence);
+      const safeUnconfirmedUrl = sanitizeTiboExternalUrl(unconfirmed.url) || "https://x.com/thsottiaux";
+      cards.push(`<div class="sb-tibo-alert is-signal" role="status">
+      <div class="sb-tibo-head">
+        <span class="sb-tibo-tag">${ICONS.bell}<span>${escapeHtml(t("tiboUnconfirmedAlertTag"))}</span></span>
+        ${age ? `<span class="sb-tibo-age mono tabular">${escapeHtml(age)}</span>` : ""}
+      </div>
+      <div class="sb-tibo-hint">${escapeHtml(t("tiboUnconfirmedHint"))}</div>
+      ${excerpt ? `<div class="sb-tibo-text">${escapeHtml(excerpt)}</div>` : ""}
+      <div class="sb-tibo-actions">
+        <button type="button" class="btn btn-subtle" data-open-url="${escapeHtml(safeUnconfirmedUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>
+        <button type="button" class="btn btn-subtle" data-tibo-dismiss="${escapeHtml(unconfirmed.id)}">${escapeHtml(t("tiboDismiss"))}</button>
+      </div>
+    </div>`);
+    }
+  } else if (tease && !tease.dismissed) {
+    const age = formatRelativeAge(tease.published_at);
+    const excerpt = formatTiboMatchExcerpt(tease.text, tease.matched_keywords || tease.evidence);
+    const adv = tiboData.reset_advisory;
+    const corroborating = adv?.level === "high" ? adv.latest_incident : null;
+    const safeTeaseUrl = sanitizeTiboExternalUrl(tease.url) || "https://x.com/thsottiaux";
+    const safeIncidentUrl = sanitizeTiboExternalUrl(corroborating?.url);
+    cards.push(`<div class="sb-tibo-alert is-signal" role="status">
+      <div class="sb-tibo-head">
+        <span class="sb-tibo-tag">${ICONS.bell}<span>${escapeHtml(t("tiboTeasedAlertTag"))}</span></span>
+        ${age ? `<span class="sb-tibo-age mono tabular">${escapeHtml(age)}</span>` : ""}
+      </div>
+      <div class="sb-tibo-hint">${escapeHtml(t("tiboTeasedHint"))}</div>
+      ${
+        corroborating
+          ? `<div class="sb-tibo-hint">${escapeHtml(t("tiboAdvisoryCorroboration", { name: corroborating.name }))}</div>`
+          : ""
+      }
+      ${excerpt ? `<div class="sb-tibo-text">${escapeHtml(excerpt)}</div>` : ""}
+      <div class="sb-tibo-actions">
+        <button type="button" class="btn btn-subtle" data-open-url="${escapeHtml(safeTeaseUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>
+        ${
+          safeIncidentUrl
+            ? `<button type="button" class="btn btn-subtle" data-open-url="${escapeHtml(safeIncidentUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboAdvisoryIncidentLink"))}</span></button>`
+            : ""
+        }
+        <button type="button" class="btn btn-subtle" data-tibo-dismiss="${escapeHtml(tease.id)}">${escapeHtml(t("tiboDismiss"))}</button>
       </div>
     </div>`);
   }
@@ -2450,13 +2512,15 @@ function renderDrawer(): void {
         ? ""
         : tiboData?.checked_at
           ? `${t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" })} · ${
-              tiboData.active_plan && !tiboData.active_plan.dismissed
+              tiboData.active_plan?.scheduled_at && tiboData.active_plan.scheduled_at > Date.now() / 1000
                 ? t("tiboAlertTag")
-                : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
+                : tiboData.inferred_reset
                   ? t("tiboInferredAlertTag")
                   : tiboData.unconfirmed_plan
                     ? t("tiboUnconfirmedNotice")
-                    : tiboData.ok
+                    : tiboData.tease_signal
+                      ? t("tiboTeasedNotice")
+                      : tiboData.ok
                       ? tiboData.scanned_recent_count
                         ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
                         : t("tiboNoAlert")
@@ -4142,17 +4206,18 @@ async function runSidebarPiAgentAction(
 }
 
 async function fetchTiboStatus(force = false): Promise<void> {
-  if (tiboChecking) {
+  if (tiboChecking || tiboDismissInFlight > 0) {
     tiboPendingRefresh = true;
     tiboPendingForce = tiboPendingForce || force;
     return;
   }
+  const reqSeq = ++tiboReqSeq;
   tiboChecking = true;
   if (activeDrawer === "quota") renderDrawer();
   try {
     const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_STATUS, arguments: { force } });
     const data = extractStructuredPayload<TiboMonitorPayload>(res);
-    if (data) {
+    if (data && reqSeq === tiboReqSeq) {
       tiboData = data;
       renderTiboAlertBanner();
     }
@@ -4161,7 +4226,7 @@ async function fetchTiboStatus(force = false): Promise<void> {
   } finally {
     tiboChecking = false;
     if (activeDrawer === "quota" && !isEditingDrawer()) renderDrawer();
-    if (tiboPendingRefresh) {
+    if (tiboPendingRefresh && tiboDismissInFlight === 0) {
       const nextForce = tiboPendingForce;
       tiboPendingRefresh = false;
       tiboPendingForce = false;
@@ -4497,7 +4562,7 @@ async function savePrefs(
     if (!options.accountOnly && seq !== prefsReqSeq) return false;
     const msg = err instanceof Error ? err.message : String(err || "");
     const hint = msg.toLowerCase().includes("unknown tool") || msg.toLowerCase().includes("not found")
-      ? `${t("sbSaveFailed")} (请先刷新/重启 MCP Servers)`
+      ? `${t("sbSaveFailed")} (${t("sbSaveNeedPluginReload")})`
       : msg ? `${t("sbSaveFailed")}: ${msg.slice(0, 80)}` : t("sbSaveFailed");
     showToast(hint);
     return false;
@@ -5521,14 +5586,24 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.tiboDismiss) {
     const postId = button.dataset.tiboDismiss;
+    const reqSeq = ++tiboReqSeq;
+    tiboDismissInFlight += 1;
     try {
       const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_DISMISS, arguments: { post_id: postId } });
       const data = extractStructuredPayload<TiboMonitorPayload>(res);
-      if (data) tiboData = data;
+      if (data && reqSeq === tiboReqSeq) tiboData = data;
       renderTiboAlertBanner();
       if (activeDrawer === "quota") renderDrawer();
     } catch {
       showToast(t("refreshFailed"));
+    } finally {
+      tiboDismissInFlight = Math.max(0, tiboDismissInFlight - 1);
+      if (tiboDismissInFlight === 0 && !tiboChecking && tiboPendingRefresh) {
+        const nextForce = tiboPendingForce;
+        tiboPendingRefresh = false;
+        tiboPendingForce = false;
+        void fetchTiboStatus(nextForce);
+      }
     }
     return;
   }

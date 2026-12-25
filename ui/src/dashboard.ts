@@ -1671,13 +1671,15 @@ function renderOrchestration(): void {
                         ${
                           tiboData?.checked_at
                             ? `<p class="cockpit-micro-desc">${escapeHtml(t("tiboLastChecked", { time: formatRelativeAge(tiboData.checked_at) || "0s" }))} · ${escapeHtml(
-                                tiboData.active_plan && !tiboData.active_plan.dismissed
+                                tiboData.active_plan?.scheduled_at && tiboData.active_plan.scheduled_at > Date.now() / 1000
                                   ? t("tiboAlertTag")
-                                  : tiboData.inferred_reset && !tiboData.inferred_reset.dismissed
+                                  : tiboData.inferred_reset
                                     ? t("tiboInferredAlertTag")
                                     : tiboData.unconfirmed_plan
                                       ? t("tiboUnconfirmedNotice")
-                                      : tiboData.ok
+                                      : tiboData.tease_signal
+                                        ? t("tiboTeasedNotice")
+                                        : tiboData.ok
                                         ? tiboData.scanned_recent_count
                                           ? t("tiboScannedNoAlert", { n: tiboData.scanned_recent_count })
                                           : t("tiboNoAlert")

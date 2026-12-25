@@ -1010,6 +1010,9 @@ export interface TiboResetPost {
   text: string;
   published_at?: number | null;
   published_iso?: string | null;
+  kind?: string;
+  scope?: string;
+  evidence?: string[] | string;
   matched_keywords?: string[];
   is_recent?: boolean;
   dismissed?: boolean;
@@ -1047,6 +1050,37 @@ export interface TiboInferredReset {
   dismissed: boolean;
 }
 
+export interface TiboStatusIncident {
+  id: string;
+  name: string;
+  status: string;
+  impact: "none" | "minor" | "major" | "critical" | string;
+  created_at: number;
+  created_iso?: string | null;
+  resolved_at?: number | null;
+  resolved_iso?: string | null;
+  url: string;
+}
+
+export interface TiboAdvisoryFactor {
+  kind: "active_plan" | "unconfirmed_plan" | "tease_signal" | "active_incident" | "recent_incident" | string;
+  weight: "confirmed" | "high" | "medium" | "low" | string;
+  title: string;
+  url?: string | null;
+  at?: number | null;
+}
+
+export interface TiboResetAdvisory {
+  level: "confirmed" | "high" | "medium" | "low" | "none" | string;
+  basis?: "multi_signal" | string;
+  status_ok?: boolean;
+  status_checked_at?: number | null;
+  active_incident_count?: number;
+  recent_incident_count?: number;
+  latest_incident?: TiboStatusIncident | null;
+  factors?: TiboAdvisoryFactor[];
+}
+
 export interface TiboMonitorPayload {
   enabled: boolean;
   handle: string;
@@ -1061,10 +1095,11 @@ export interface TiboMonitorPayload {
   scanned_recent_count?: number;
   has_alert: boolean;
   has_recent_reset?: boolean;
-  tibo_says?: "scheduled" | "inferred_reset" | "unconfirmed" | "quiet" | "offline" | "disabled" | string;
-  plan_status?: "scheduled" | "inferred_reset" | "unconfirmed" | "quiet" | "offline" | "disabled" | string;
+  tibo_says?: "scheduled" | "inferred_reset" | "unconfirmed" | "teased" | "quiet" | "offline" | "disabled" | string;
+  plan_status?: "scheduled" | "inferred_reset" | "unconfirmed" | "teased" | "quiet" | "offline" | "disabled" | string;
   active_plan?: TiboResetPlan | null;
   unconfirmed_plan?: TiboResetPlan | null;
+  tease_signal?: TiboResetPost | null;
   inferred_reset?: TiboInferredReset | null;
   last_inferred_reset?: TiboInferredReset | null;
   last_official_reset?: (TiboResetPost & { reset_at?: number | null; reset_iso?: string | null; dismissed?: boolean }) | null;
@@ -1075,6 +1110,7 @@ export interface TiboMonitorPayload {
   last_reset_text?: string | null;
   last_reset_url?: string | null;
   last_reset_source?: "official_post" | "inferred_quota" | null;
+  reset_advisory?: TiboResetAdvisory | null;
   avg_interval_days?: number | null;
   predicted_next_reset_at?: number | null;
   predicted_next_reset_iso?: string | null;
@@ -1788,8 +1824,8 @@ function normalizeToolErrorMessage(raw: string): string {
   const notFound = text.match(/tool\s+[\\"]?([a-zA-Z0-9_:-]+)[\\"]?\s+not found on mcp server/i);
   if (notFound) {
     return getLang() === "zh"
-      ? `后端尚未加载新工具「${notFound[1]}」，请先在桌面端 Antigravity 的 MCP Servers 中 Refresh / 重启 Codex MCP Server 后再试。`
-      : `MCP server has not loaded "${notFound[1]}" yet. Refresh/restart the Codex MCP server in Desktop Antigravity MCP Servers and retry.`;
+      ? `后端尚未加载新工具「${notFound[1]}」，请先在 Antigravity 插件页停用并重新启用「AGY-Codex Hub」插件后再试。`
+      : `The plugin backend has not loaded "${notFound[1]}" yet. Disable and re-enable the AGY-Codex Hub plugin in Antigravity and retry.`;
   }
   return text;
 }
@@ -3327,15 +3363,70 @@ export function renderTiboLastResetBadge(tibo: TiboMonitorPayload | null | undef
   return `<span class="pill pill-info mono tabular" title="${escapeHtml(tip)}">${escapeHtml(t("tiboLastResetChip", { time: dt, age }))}</span>`;
 }
 
+export function formatTiboMatchExcerpt(
+  text: string | null | undefined,
+  cues?: string[] | string | null,
+  maxLen = 140,
+): string {
+  const clean = String(text || "").replace(/\s+/g, " ").trim();
+  if (!clean || clean.length <= maxLen) return clean;
+  const cueList = Array.isArray(cues) ? cues : typeof cues === "string" && cues ? [cues] : [];
+  const lower = clean.toLowerCase();
+  let matchIdx = -1;
+  let matchLen = 0;
+  for (const rawCue of cueList) {
+    const cue = String(rawCue || "").trim().toLowerCase();
+    if (!cue) continue;
+    const idx = lower.indexOf(cue);
+    if (idx !== -1 && (matchIdx === -1 || cue.length > matchLen)) {
+      matchIdx = idx;
+      matchLen = cue.length;
+    }
+  }
+  if (matchIdx === -1) {
+    const fallback = /\breset(?:\s+button|s|ting)?\b/i.exec(clean);
+    if (fallback) {
+      matchIdx = fallback.index;
+      matchLen = fallback[0].length;
+    }
+  }
+  if (matchIdx === -1) {
+    return `${clean.slice(0, maxLen - 1).trimEnd()}…`;
+  }
+  const center = matchIdx + Math.floor(matchLen / 2);
+  let start = Math.max(0, center - Math.floor(maxLen / 2));
+  let end = Math.min(clean.length, start + maxLen);
+  if (end === clean.length) {
+    start = Math.max(0, end - maxLen);
+  }
+  if (start > 0) {
+    const nextSpace = clean.indexOf(" ", start);
+    if (nextSpace !== -1 && nextSpace < matchIdx && nextSpace - start <= 18) {
+      start = nextSpace + 1;
+    }
+  }
+  if (end < clean.length) {
+    const prevSpace = clean.lastIndexOf(" ", end);
+    if (prevSpace > matchIdx + matchLen && end - prevSpace <= 18) {
+      end = prevSpace;
+    }
+  }
+  const prefix = start > 0 ? "…" : "";
+  const suffix = end < clean.length ? "…" : "";
+  return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
+}
+
 export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined): string {
   const plan = tibo?.active_plan;
   const inferred = tibo?.inferred_reset;
   const unconfirmed = tibo?.unconfirmed_plan;
+  const tease = tibo?.tease_signal;
   const status = tibo?.plan_status || tibo?.tibo_says || (tibo?.ok ? "quiet" : "offline");
   const isScheduled = Boolean(plan?.scheduled_at && plan.scheduled_at > Date.now() / 1000);
-  const isInferred = !isScheduled && Boolean(inferred && status === "inferred_reset");
+  const isInferred = !isScheduled && Boolean(inferred);
   const isUnconfirmed = !isScheduled && !isInferred && Boolean(unconfirmed || status === "unconfirmed");
-  const isQuiet = !isScheduled && !isInferred && !isUnconfirmed && (status === "quiet" || Boolean(tibo?.ok));
+  const isTeased = !isScheduled && !isInferred && !isUnconfirmed && Boolean(tease || status === "teased");
+  const isQuiet = !isScheduled && !isInferred && !isUnconfirmed && !isTeased && (status === "quiet" || Boolean(tibo?.ok));
 
   let label = t("tiboSaysOffline");
   let tip = t("tiboSaysOfflineTip");
@@ -3365,18 +3456,49 @@ export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined)
     label = t("tiboSaysUnconfirmed");
     tip = t("tiboSaysUnconfirmedTip");
     url = unconfirmed?.url || url;
-    cls = "tibo-says-pill is-quiet";
+    cls = "tibo-says-pill is-signal";
+    liveDot = true;
+  } else if (isTeased) {
+    label = t("tiboSaysTeased");
+    tip = t("tiboSaysTeasedTip");
+    url = tease?.url || url;
+    cls = "tibo-says-pill is-signal";
+    liveDot = true;
   } else if (isQuiet) {
     label = t("tiboSaysQuiet");
     tip = t("tiboSaysQuietTip");
     cls = "tibo-says-pill is-quiet";
   }
 
-  return `<button type="button" class="${cls}" data-open-url="${escapeHtml(url)}" title="${escapeHtml(tip)}">
+  const safeUrl = sanitizeTiboExternalUrl(url) || "https://x.com/thsottiaux";
+  return `<button type="button" class="${cls}" data-open-url="${escapeHtml(safeUrl)}" title="${escapeHtml(tip)}">
     ${ICONS.tiboSays}
     <span>${escapeHtml(label)}</span>
     ${liveDot ? `<span class="tibo-says-dot" aria-hidden="true"></span>` : ""}
   </button>`;
+}
+
+export function sanitizeTiboExternalUrl(raw: string | null | undefined): string | null {
+  const value = String(raw || "").trim();
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:") return null;
+    const host = parsed.hostname.toLowerCase();
+    if (
+      host === "x.com" ||
+      host === "www.x.com" ||
+      host === "twitter.com" ||
+      host === "www.twitter.com" ||
+      host === "bsky.app" ||
+      host === "status.openai.com"
+    ) {
+      return parsed.toString();
+    }
+  } catch {
+    return null;
+  }
+  return null;
 }
 
 export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefined): string {
@@ -3384,13 +3506,14 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
   const explain =
     lang === "zh"
       ? tibo?.reset_explanation_zh ||
-        "重置提醒分为两部分：① Tibo (@thsottiaux) 官方发文公告的重置计划/重置记录；② 未公告且未按一周（7 天）周期提前发生的静默重置（按账号周额度突变自动推断）。本提醒仅告知重置时间，不是真实重置卡，不会发放或消耗重置额度。"
+        "重置提醒分为三部分：① Tibo (@thsottiaux) 官方发文公告的重置计划、疑似信号与重置记录；② 未公告且未按一周（7 天）周期提前发生的静默重置（按账号周额度突变自动推断）；③ 综合 @thsottiaux 动态与 OpenAI Status 故障上下文的多源信号研判。本提醒仅告知重置动态，不是真实重置卡，不会发放或消耗重置额度。"
       : tibo?.reset_explanation_en ||
-        "Reset reminders have two parts: (1) official @thsottiaux announcements (upcoming schedules & recent resets), and (2) unannounced off-cycle silent resets detected when weekly quota refills before its 7-day cycle ends. Reminder only — not a real reset card.";
+        "Reset reminders have three parts: (1) official @thsottiaux announcements, soft reset signals & recent resets, (2) unannounced off-cycle silent resets detected when weekly quota refills before its 7-day cycle ends, and (3) a multi-signal advisory combining @thsottiaux posts with OpenAI Status incidents. Reminder only — not a real reset card.";
 
   // Part 1: Official @thsottiaux announcement (upcoming schedule + recent official reset history)
   const plan = tibo?.active_plan;
   const unconfirmed = tibo?.unconfirmed_plan;
+  const tease = tibo?.tease_signal;
   let planVal = t("tiboNoPlanYet");
   let planSub = "";
   let planUrl: string | null = null;
@@ -3404,8 +3527,12 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
     planUrl = plan.url || null;
   } else if (unconfirmed) {
     planVal = t("tiboUnconfirmedNotice");
-    planSub = unconfirmed.text || "";
+    planSub = formatTiboMatchExcerpt(unconfirmed.text, unconfirmed.evidence);
     planUrl = unconfirmed.url || null;
+  } else if (tease) {
+    planVal = t("tiboTeasedNotice");
+    planSub = formatTiboMatchExcerpt(tease.text, tease.matched_keywords || tease.evidence);
+    planUrl = tease.url || null;
   }
 
   const lastOfficial = tibo?.last_official_reset;
@@ -3439,6 +3566,37 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
       })
     : t("tiboSilentNoHistoryHint");
 
+  // Part 3: Transparent multi-signal reset advisory (@thsottiaux + OpenAI Status incidents)
+  const adv = tibo?.reset_advisory;
+  const advLevel = adv?.level || "none";
+  const advLevelLabel =
+    advLevel === "confirmed"
+      ? t("tiboAdvisoryLevelConfirmed")
+      : advLevel === "high"
+        ? t("tiboAdvisoryLevelHigh")
+        : advLevel === "medium"
+          ? t("tiboAdvisoryLevelMedium")
+          : advLevel === "low"
+            ? t("tiboAdvisoryLevelLow")
+            : t("tiboAdvisoryLevelNone");
+  const advPillCls =
+    advLevel === "confirmed"
+      ? "tibo-adv-pill is-confirmed"
+      : advLevel === "high" || advLevel === "medium"
+        ? "tibo-adv-pill is-signal"
+        : advLevel === "low"
+          ? "tibo-adv-pill is-low"
+          : "tibo-adv-pill";
+  const advStatusLine = adv?.status_ok
+    ? t("tiboAdvisoryStatusOk", {
+        active: adv.active_incident_count ?? 0,
+        recent: adv.recent_incident_count ?? 0,
+      })
+    : t("tiboAdvisoryStatusUnavailable");
+  const advFactors = Array.isArray(adv?.factors) ? adv.factors.slice(0, 3) : [];
+  const advIncidentUrl = sanitizeTiboExternalUrl(adv?.latest_incident?.url);
+  const safePlanUrl = sanitizeTiboExternalUrl(planUrl || officialResetUrl);
+
   return `<div class="tibo-insight-card">
     <div class="tibo-insight-row">
       <span class="tibo-insight-k">${escapeHtml(t("tiboExplainLabel"))}</span>
@@ -3451,8 +3609,8 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
         ${planSub ? `<span class="tibo-insight-sub">${escapeHtml(planSub)}</span>` : ""}
         <span class="tibo-insight-sub">${escapeHtml(officialHistoryLine)}</span>
         ${
-          planUrl || officialResetUrl
-            ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(planUrl || officialResetUrl || "")}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>`
+          safePlanUrl
+            ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(safePlanUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>`
             : ""
         }
       </div>
@@ -3460,6 +3618,35 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
         <span class="tibo-insight-k">${escapeHtml(t("tiboPartSilentLabel"))}</span>
         <span class="tibo-insight-val">${escapeHtml(silentHeadline)}</span>
         <span class="tibo-insight-sub">${escapeHtml(silentSub)}</span>
+      </div>
+      <div class="tibo-insight-stat tibo-insight-advisory">
+        <div class="tibo-adv-head">
+          <span class="tibo-insight-k">${escapeHtml(t("tiboPartAdvisoryLabel"))}</span>
+          <span class="${advPillCls}">${escapeHtml(advLevelLabel)}</span>
+        </div>
+        <span class="tibo-insight-sub">${escapeHtml(advStatusLine)}</span>
+        ${
+          advFactors.length
+            ? `<ul class="tibo-adv-factors">${advFactors
+                .map((f) => {
+                  const age = f.at ? formatRelativeAge(f.at) : "";
+                  const safeFactorUrl = sanitizeTiboExternalUrl(f.url);
+                  const factorText = formatTiboMatchExcerpt(f.title, undefined, 130);
+                  return `<li><span>${escapeHtml(factorText)}${age ? ` (${escapeHtml(age)})` : ""}</span>${
+                    safeFactorUrl
+                      ? ` <button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(safeFactorUrl)}">${ICONS.externalLink}</button>`
+                      : ""
+                  }</li>`;
+                })
+                .join("")}</ul>`
+            : ""
+        }
+        <span class="tibo-insight-sub">${escapeHtml(t("tiboAdvisoryCycleNote"))}</span>
+        ${
+          advIncidentUrl
+            ? `<button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(advIncidentUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboAdvisoryIncidentLink"))}</span></button>`
+            : ""
+        }
       </div>
     </div>
   </div>`;
@@ -4698,6 +4885,12 @@ html, body {
   background: color-mix(in srgb, var(--fg-ok) 13%, var(--fg-surface));
   color: var(--fg-ok);
 }
+.tibo-says-pill.is-signal {
+  border-style: solid;
+  border-color: color-mix(in srgb, var(--fg-warn) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 13%, var(--fg-surface));
+  color: var(--fg-warn);
+}
 .tibo-says-pill.is-quiet {
   border-style: solid;
   border-color: var(--fg-border);
@@ -4725,6 +4918,30 @@ html, body {
   border: 1px solid color-mix(in srgb, var(--fg-border) 78%, transparent);
   background: color-mix(in srgb, var(--fg-surface-2) 45%, transparent);
 }
+.tibo-insight-advisory { grid-column: 1 / -1; }
+.tibo-adv-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+.tibo-adv-pill {
+  display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px;
+  font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold);
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-muted);
+}
+.tibo-adv-pill.is-confirmed {
+  border-color: color-mix(in srgb, var(--fg-ok) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 13%, var(--fg-surface)); color: var(--fg-ok);
+}
+.tibo-adv-pill.is-signal {
+  border-color: color-mix(in srgb, var(--fg-warn) 55%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-warn) 13%, var(--fg-surface)); color: var(--fg-warn);
+}
+.tibo-adv-pill.is-low {
+  border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface)); color: var(--fg-accent);
+}
+.tibo-adv-factors {
+  margin: 2px 0; padding-left: 16px; display: grid; gap: 2px;
+  font-size: var(--fg-fs-xs); line-height: 1.45; color: var(--fg-text);
+}
+.tibo-adv-factors li { display: list-item; }
 .tibo-insight-val { font-size: var(--fg-fs-sm); font-weight: var(--fg-w-semibold); color: var(--fg-text); line-height: 1.45; overflow-wrap: anywhere; }
 .tibo-insight-sub { font-size: var(--fg-fs-xs); color: var(--fg-subtle); line-height: 1.45; }
 .tibo-link-btn {

@@ -1,8 +1,7 @@
 """Monitor Thibault Sottiaux (@thsottiaux / Tibo) X posts for Codex rate-limit reset announcements.
 
-Zero external dependencies (stdlib only). Supports X syndication timeline, RSS/Atom bridges,
-and optional custom feed URLs via `CODEX_TIBO_FEED_URLS`, with disk-backed SWR caching and
-per-post dismissal persistence.
+Stdlib-only monitor using verified Bluesky mirrors, FxEmbed, legacy feed bridges and
+OpenAI Status, with disk-backed caching and cross-source dismissal persistence.
 """
 
 from __future__ import annotations
@@ -10,6 +9,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from hashlib import sha256
 import html
 import json
 import os
@@ -26,6 +26,14 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
 TIBO_HANDLE = "thsottiaux"
+TIBO_X_USER_ID = "1953337039510003712"
+TIBO_BLUESKY_MIRROR_DIDS = {
+    "did:plc:rcaom2u2hfsm3aqab5dfvhxs": ("selfhosted", "thsottiaux-mirr.selfhosted.social"),
+    "did:plc:rcelwndiefenpjvnm6uood4t": ("eurosky", "thsottiaux-bot.eurosky.social"),
+}
+DEFAULT_OPENAI_STATUS_URL = "https://status.openai.com/api/v2/incidents.json"
+_STATUS_FRESH_MAX_AGE_SEC = 6 * 3600
+_INCIDENT_RECENT_WINDOW_SEC = 48 * 3600
 TIBO_DISPLAY_NAME = "Tibo (@thsottiaux)"
 TIBO_PROFILE_URL = f"https://x.com/{TIBO_HANDLE}"
 DEFAULT_CACHE_TTL_SEC = 30 * 60
@@ -35,17 +43,22 @@ OFFICIAL_RESET_HISTORY_MAX_AGE_SEC = OFFICIAL_RESET_HISTORY_MAX_AGE_DAYS * 86400
 MAX_DISMISSED_IDS = 50
 
 RESET_EXPLANATION_ZH = (
-    "重置提醒分为两部分：① Tibo (@thsottiaux) 官方发文公告的重置计划/重置记录；"
-    "② 未公告且未按一周（7 天）周期提前发生的静默重置（按账号周额度突变自动推断）。"
-    "本提醒仅告知重置时间，不是真实重置卡，不会发放或消耗重置额度。"
+    "重置提醒分为三部分：① Tibo (@thsottiaux) 官方发文公告的重置计划、疑似信号与重置记录；"
+    "② 未公告且未按一周（7 天）周期提前发生的静默重置（按账号周额度突变自动推断）；"
+    "③ 综合 @thsottiaux 动态与 OpenAI Status 故障上下文的多源信号研判。"
+    "本提醒仅告知重置动态，不是真实重置卡，不会发放或消耗重置额度。"
 )
 RESET_EXPLANATION_EN = (
-    "Reset reminders have two parts: (1) official @thsottiaux announcements (upcoming schedules & recent resets), "
-    "and (2) unannounced off-cycle silent resets detected when weekly quota refills before its 7-day cycle ends. "
+    "Reset reminders have three parts: (1) official @thsottiaux announcements, soft reset signals & recent resets, "
+    "(2) unannounced off-cycle silent resets detected when weekly quota refills before its 7-day cycle ends, "
+    "and (3) a multi-signal advisory combining @thsottiaux posts with OpenAI Status incidents. "
     "Reminder only — not a real reset card and cannot grant or redeem credits."
 )
 
 DEFAULT_FEED_URLS: tuple[str, ...] = (
+    *(f"https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor={urllib.parse.quote(did)}&limit=25"
+      for did in TIBO_BLUESKY_MIRROR_DIDS),
+    f"https://api.fxtwitter.com/2/profile/id:{TIBO_X_USER_ID}/statuses?count=25",
     f"https://r.jina.ai/https://x.com/{TIBO_HANDLE}",
     f"https://nitter.poast.org/{TIBO_HANDLE}/rss",
     f"https://xcancel.com/{TIBO_HANDLE}/rss",
@@ -62,18 +75,20 @@ _STATUS_ID_RE = re.compile(r"/status/(\d+)")
 
 
 def _clean_text(raw: str) -> str:
-    no_tags = _HTML_TAG_RE.sub(" ", raw or "")
+    # Strip quoted posts before flattening feed markup into the author's own words.
+    raw = re.sub(r"<blockquote\b[^>]*>.*?</blockquote>", " ", raw or "", flags=re.I | re.S)
+    no_tags = _HTML_TAG_RE.sub(" ", raw)
     unescaped = html.unescape(no_tags)
     return " ".join(unescaped.split()).strip()
 
 
 def _parse_timestamp(raw: Any) -> int | None:
-    if raw is None:
+    if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
         return int(raw) if 0 < raw < 253402300800 else None
     text = str(raw).strip()
-    if text.isdigit() and len(text) == 10:
+    if text.isdecimal() and len(text) == 10:
         return int(text)
     if not text:
         return None
@@ -260,7 +275,40 @@ _FUTURE = re.compile(
     r"we're doing|we are doing|soon|later|tonight|tomorrow|eod)\b"
 )
 _FUTURE_PASSIVE = re.compile(r"\b(?:will|going to) be (?:completed|done|live)\b")
-_BACK_TO_FULL = re.compile(r"\bback\s+to\s+100%(?!\w)", re.I)
+_BUTTON = re.compile(r"\breset buttons?\b", re.I)
+_NON_QUOTA = (r"(?:factory|hardware|router|device|phone|pc|laptop|console|controller|ui|app|settings|password|"
+              r"cache|session|git|branch|repo|workspace|game|dev|browser|modal|dialog|form|software)")
+_NON_QUOTA_BUTTON = re.compile(
+    rf"\b{_NON_QUOTA}(?:'s)?[ -]reset buttons?\b|"
+    rf"\breset buttons? (?:on|in|for|of) (?:(?:a|the|my|your|our|this|that) )?{_NON_QUOTA}\b|"
+    rf"(?:^|[\s,(])(?:in|on|inside|within) (?:(?:a|the|my|your|our|this|that) )?{_NON_QUOTA}\b|"
+    r"\b(?:add(?:ed|ing)?|ship(?:ped|ping)?|build(?:ing)?|built|created?|design(?:ed)?|put(?:ting)?|"
+    r"included?|fix(?:ed)?|removed?) (?:a|the|an) reset buttons?\b"
+)
+_BUTTON_PREP = re.compile(
+    r"\b(?:generating|making|polishing|warming|dusting|hovering|eyeing|testing|prepping|preparing|reaching|"
+    r"finger on|ready to|tempted to|thinking about|about to|itch(?:ing|y)? to|glowing|calling|tuning|upgrading|"
+    r"sound\b.*\bfor)\b"
+)
+_PRESSED = r"(?:pressed|hit|pushed|slammed|clicked|triggered|smashed)"
+_BUTTON_DONE = re.compile(
+    rf"\b(?:i|we)(?:'ve| have)? (?:just |already )?{_PRESSED} (?:my|the) reset buttons?\b|"
+    rf"\breset buttons? (?:was |were |has been |have been |is |are )?(?:just |already )?{_PRESSED}\b"
+)
+_BUTTON_INTENT = re.compile(
+    r"\b(?:(?:will|we'll|i'll|going to|gonna) (?:press|hit|push|slam|trigger|click|smash)|"
+    r"pressing|hitting|pushing|slamming|triggering|clicking|smashing) (?:my|the) reset buttons?\b"
+)
+_BACK_TO_FULL = re.compile(
+    r"(?:^|[.!?;]\s+)(?:(?:Tibo )?@thsottiaux )?"
+    r"(?:(?:we['’]re|we are|everyone['’]s|everyone is|all users are|codex is|you['’]re|you are)\s+|"
+    r"(?:(?:all|your|our|everyone['’]s|codex|weekly|usage|rate)\s+){0,3}"
+    r"(?:rate[ -]?limits?|usage(?: limits?)?|quotas?|limits?)(?:\s+(?:are|is))?\s+)?"
+    r"back to 100%"
+    r"(?=$|[.!?;,)]|\s+(?:for\s+(?:everyone|all|codex|plus|pro|users?)|again|now|on\s+codex|limits?|quotas?|usage)\b)",
+    re.I,
+)
+_TEASE_TTL_SEC = 48 * 3600
 _DEADLINE_PHRASE = re.compile(r"\bby\b", re.I)
 _OFFICIAL_EARLY_ROLLOUT_SEC = 6 * 3600
 _OFFICIAL_POST_ROLLOUT_SEC = 12 * 3600
@@ -275,7 +323,36 @@ def extract_reset_event(post: dict[str, Any]) -> dict[str, Any]:
         r"(?:,\s+|\s+and\s+)(?=(?:and )?(?:with |share )?(?:more )?(?:details|updates)\b)",
         raw, flags=re.I,
     )
-    raw = " ".join(clause for clause in clauses if _RESET.search(clause.lower()))
+    # Keep button chatter (especially "right now") out of announcement timing.
+    announcements, buttons = [], []
+    for clause in clauses:
+        if not _RESET.search(clause.lower()):
+            continue
+        if _BUTTON.search(clause):
+            subclauses = re.split(r"(?:,\s*(?:and|but|while|so)\s+|,\s+|\s+(?:and|but|while)\s+)", clause, flags=re.I)
+            if len(subclauses) > 1 and any(_RESET.search(sub.lower()) and not _BUTTON.search(sub) for sub in subclauses):
+                non_button = [sub for sub in subclauses if not _BUTTON.search(sub)]
+                button_parts = [sub for sub in subclauses if _BUTTON.search(sub)]
+                if non_button:
+                    announcements.append(", ".join(non_button))
+                buttons.extend(button_parts)
+                continue
+            buttons.append(clause)
+        else:
+            announcements.append(clause)
+    event = _extract_reset_clause(" ".join(announcements), post)
+    if event["scope"] in {"weekly", "global"} and event["kind"] in {"scheduled", "completed", "cancelled"}:
+        return event
+    for clause in buttons:
+        button = _extract_reset_clause(clause, post)
+        if button["kind"] in {"scheduled", "completed"}:
+            return button
+        if button["kind"] != "irrelevant" and event["kind"] != "tease":
+            event = button
+    return event
+
+
+def _extract_reset_clause(raw: str, post: dict[str, Any]) -> dict[str, Any]:
     text = raw.lower().replace("’", "'").replace("‑", "-")
     reset = _RESET.search(text)
     event = dict(kind="irrelevant", scope="unknown", evidence=[], scheduled_at=None,
@@ -297,14 +374,20 @@ def extract_reset_event(post: dict[str, Any]) -> dict[str, Any]:
     # Relative delays are independent of the quota window.
     scope_text = re.sub(r"\bin\s+(?:" + _APPROX + r")?\d+\s*(?:hours?|hrs?|h)\b", "", text)
     five = _FIVE.search(scope_text)
+    excluded = excluded_weekly or re.search(
+        r"\b(?:daily|hourly|monthly|yearly|24[- ]?(?:hours?|h)|1[- ]?(?:day|d))\b", scope_text
+    )
     target = _TARGET.search(text)
-    if weekly:
+    button = _BUTTON.search(text)
+    if button:
+        if (five or excluded or _NON_QUOTA_BUTTON.search(text)
+                or re.search(r"\b(?:no|not|never|cannot|\w+n't)\b", text)):
+            return event
+    elif weekly:
         event["scope"] = "weekly"
     elif five:
         event["scope"] = "five_hour"
-    elif excluded_weekly or re.search(
-        r"\b(?:daily|hourly|monthly|yearly|24[- ]?(?:hours?|h)|1[- ]?(?:day|d))\b", scope_text
-    ):
+    elif excluded:
         return event
     elif target or _CANCEL.search(text) or re.search(r"\bwe(?:'ll| will)? reset\b", text):
         event["scope"] = "global"
@@ -313,6 +396,23 @@ def extract_reset_event(post: dict[str, Any]) -> dict[str, Any]:
         event["kind"] = "banked_credit"
     elif "?" in text or re.search(r"\b(?:if|unless|either|might|maybe|could|would|should|considering)\b", text):
         event["kind"] = "conditional"
+    elif button:
+        prep = _BUTTON_PREP.search(text)
+        if prep or re.search(r"\bmy reset buttons?\b", text):
+            event["kind"] = "tease"
+        intent = bool(_BUTTON_INTENT.search(text))
+        if not prep and (intent or _BUTTON_DONE.search(text)):
+            published = _parse_timestamp(post.get("published_at"))
+            timing = _schedule_time(raw, published, future=intent)
+            if intent:
+                if timing["time_phrase"] or re.search(r"\b(?:soon|later)\b", text):
+                    event.update(timing, kind="scheduled")
+            elif not (_FUTURE.search(text) or re.search(r"\b(?:i'll|gonna|next)\b|\bin (?:" + _APPROX + r")?\d", text)
+                      or (timing["scheduled_at"] or 0) > (published or 0)):
+                event["kind"] = "completed"
+        if event["kind"] != "irrelevant":
+            event.update(scope="global", evidence=[button[0]])
+        return event
     elif _CANCEL.search(text):
         event["kind"] = "cancelled"
     elif event["scope"] != "unknown":
@@ -341,6 +441,8 @@ def classify_reset_post(text: str) -> list[str]:
 
 
 _STATUS_AUTHOR = re.compile(r"/([A-Za-z0-9_]+)/status/\d+", re.I)
+_STATUS_HOSTS = {"x.com", "www.x.com", "twitter.com", "www.twitter.com", "nitter.net", "nitter.poast.org", "xcancel.com"}
+_MIRROR_STATUS_LINK = re.compile(rf"https://(?:www\.)?(?:x|twitter)\.com/{TIBO_HANDLE}/status/([0-9]+)")
 _AUTHOR_PREFIX = re.compile(r"^(?:RT|Retweeted|Reposted)\s+(?:by\s+)?@(\w{1,15})\b", re.I)
 _TIMELINE_HEADER = re.compile(
     r"^[\w .'-]{1,40}\s+@(\w{1,15})\b(?=\s*(?:$|·|\d+[smhd]\b|[A-Z][a-z]{2}\s+\d))", re.I,
@@ -373,11 +475,16 @@ def _normalize_post(
 ) -> dict[str, Any] | None:
     cleaned = _clean_text(text)
     url = str(url or "").strip()
-    status = _STATUS_ID_RE.search(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return None
+    status = _STATUS_ID_RE.search(parts.path)
     pid = status[1] if status else str(post_id or "").strip()
     if not pid or not cleaned:
         return None
-    path = _STATUS_AUTHOR.search(url)
+    trusted = parts.scheme in {"http", "https"} and parts.hostname in _STATUS_HOSTS
+    path = _STATUS_AUTHOR.match(parts.path) if trusted else None
     prefix = _AUTHOR_PREFIX.match(cleaned)
     handles = [_author_name(author) for author in authors]
     if path:
@@ -496,13 +603,96 @@ def parse_rss_or_atom(body: str) -> list[dict[str, Any]]:
     return posts
 
 
+def parse_bluesky_feed(data: dict[str, Any]) -> list[dict[str, Any]]:
+    posts = []
+    for item in data["feed"]:
+        if not isinstance(item, dict) or item.get("reason"):
+            continue
+        raw = item.get("post")
+        if not isinstance(raw, dict) or not isinstance(raw.get("author"), dict):
+            continue
+        did = raw["author"].get("did")
+        if not isinstance(did, str) or did not in TIBO_BLUESKY_MIRROR_DIDS:
+            continue
+        uri = raw.get("uri")
+        prefix = f"at://{did}/app.bsky.feed.post/"
+        if not isinstance(uri, str) or not uri.startswith(prefix):
+            continue
+        rkey = uri[len(prefix):]
+        record = raw.get("record")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", rkey) or not isinstance(record, dict):
+            continue
+        created = _parse_timestamp(record.get("createdAt"))
+        if not created or not isinstance(record.get("text"), str):
+            continue
+
+        tag, handle = TIBO_BLUESKY_MIRROR_DIDS[did]
+        pid = f"bsky:{tag}:{rkey}"
+        url = f"https://bsky.app/profile/{handle}/post/{rkey}"
+        published = created
+        links = []
+        facets = record.get("facets")
+        if isinstance(facets, list):
+            for facet in facets:
+                if isinstance(facet, dict) and isinstance(facet.get("features"), list):
+                    links.extend(f.get("uri") for f in facet["features"] if isinstance(f, dict))
+        embed = record.get("embed")
+        if isinstance(embed, dict) and isinstance(embed.get("external"), dict):
+            links.append(embed["external"].get("uri"))
+        for link in links:
+            match = _MIRROR_STATUS_LINK.fullmatch(link) if isinstance(link, str) else None
+            if match:
+                ts = _snowflake_timestamp(match[1])
+                if ts is not None and abs(ts - created) <= 120:
+                    pid, published = match[1], ts
+                    url = f"{TIBO_PROFILE_URL}/status/{pid}"
+                    break
+        post = _normalize_post(post_id=pid, text=record["text"], url=url, published_at=published,
+                               authors=(TIBO_HANDLE,))
+        if post:
+            post["source_provenance"] = "bluesky_mirror"
+            posts.append(post)
+    return posts
+
+
+def parse_fxembed_feed(data: dict[str, Any]) -> list[dict[str, Any]]:
+    if data.get("code") != 200 or data.get("stale") is True or data.get("errors") is not None:
+        return []
+    posts = []
+    for raw in data["results"]:
+        if not isinstance(raw, dict) or raw.get("type") != "status" or raw.get("reposted_by") is not None:
+            continue
+        pid = str(raw.get("id") or "")
+        author = raw.get("author")
+        if (not re.fullmatch(r"\d+", pid) or not isinstance(author, dict)
+                or str(author.get("id") or "") != TIBO_X_USER_ID
+                or str(author.get("screen_name") or "").lower() != TIBO_HANDLE):
+            continue
+        raw_text = raw.get("raw_text")
+        text = raw_text.get("text") if isinstance(raw_text, dict) else None
+        if not isinstance(text, str):
+            text = raw.get("text")
+        if not isinstance(text, str):
+            continue
+        created = raw.get("created_timestamp")
+        published = _parse_timestamp(created if created is not None else raw.get("created_at"))
+        post = _normalize_post(post_id=pid, text=text, url=f"{TIBO_PROFILE_URL}/status/{pid}", published_at=published)
+        if post:
+            posts.append(post)
+    return posts
+
+
 def parse_json_feed(body: str) -> list[dict[str, Any]]:
-    """Extract posts from simple JSON feeds (list or `{items|tweets|posts: [...]}`)."""
+    """Extract posts from AT Protocol, FxEmbed or simple JSON feeds."""
     try:
         data = json.loads(body)
     except ValueError:
         return []
     if isinstance(data, dict):
+        if isinstance(data.get("feed"), list):
+            return parse_bluesky_feed(data)
+        if isinstance(data.get("results"), list):
+            return parse_fxembed_feed(data)
         data = data.get("items") or data.get("tweets") or data.get("posts")
     return _normalize_rows(data)
 
@@ -574,6 +764,7 @@ def parse_markdown_timeline(body: str) -> list[dict[str, Any]]:
             group["published"] = _parse_timestamp(label) or _snowflake_timestamp(pid) or _parse_relative_age(label)
         end = links[idx + 1].start() if idx + 1 < len(links) else len(body)
         snippet = re.split(r"\r?\n#{1,3}\s+", body[link.end():end], maxsplit=1)[0]
+        snippet = re.sub(r"(?m)^[ \t]*>.*", " ", snippet)
         snippet = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", snippet)
         snippet = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", snippet)
         snippet = _clean_text(snippet)
@@ -616,7 +807,7 @@ def _is_jina_reader_url(url: str) -> bool:
     return urllib.parse.urlsplit(url).netloc.lower() == "r.jina.ai"
 
 
-def _default_http_get(url: str, timeout_sec: float = 8.0) -> str:
+def _default_http_get(url: str, timeout_sec: float = 8.0, max_bytes: int = 512 * 1024) -> str:
     is_jina = _is_jina_reader_url(url)
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; AGYCodexHub/2.5; +https://github.com/Dabuguo9jiaru/agy-codex-hub)",
@@ -636,7 +827,7 @@ def _default_http_get(url: str, timeout_sec: float = 8.0) -> str:
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
-                raw = resp.read(512 * 1024)
+                raw = resp.read(max_bytes)
                 encoding = resp.headers.get_content_charset() or "utf-8"
                 return raw.decode(encoding, errors="replace")
         except urllib.error.HTTPError:
@@ -647,6 +838,151 @@ def _default_http_get(url: str, timeout_sec: float = 8.0) -> str:
                 raise
             time.sleep(0.5)
     raise last_exc or OSError("Request failed")
+
+
+def _cmp_revision(a: list[Any], b: list[Any]) -> int:
+    left, right = int(a[0]), int(b[0])
+    if left != right:
+        return (left > right) - (left < right)
+    # Mirror record keys from different repos and X snowflakes have no common within-second ordering.
+    x, y = a[1], b[1]
+    if x == y:
+        return 0
+    both_numeric = x.isascii() and x.isdigit() and y.isascii() and y.isdigit()
+    same_mirror = ":" in x and ":" in y and x.rsplit(":", 1)[0] == y.rsplit(":", 1)[0]
+    if not (both_numeric or same_mirror):
+        return 0
+    return (x > y) - (x < y)
+
+
+def _post_fingerprint(post: dict[str, Any]) -> dict[str, Any]:
+    text = " ".join(post["text"].casefold().split()).removeprefix(f"tibo @{TIBO_HANDLE} ")
+    return {"published_at": int(post["published_at"]), "hash": sha256(text.encode()).hexdigest()[:16]}
+
+
+def _is_dismissed(post: dict[str, Any], dismissed_ids: set[str], dismissed_fps: list[dict[str, Any]]) -> bool:
+    if post["id"] in dismissed_ids:
+        return True
+    if not dismissed_fps:
+        return False
+    fp = _post_fingerprint(post)
+    return any(other["hash"] == fp["hash"] and abs(other["published_at"] - fp["published_at"]) <= 120
+               for other in dismissed_fps)
+
+
+_CODEX_INCIDENT = re.compile(r"\b(?:codex|chatgpt\s+work|chatgpt\s+(?:plans?|plus|pro|team|business))\b", re.I)
+_LIMIT_INCIDENT = re.compile(r"\b(?:rate[ -]?limits?|usage[ -]?limits?|quotas?)\b", re.I)
+
+
+def _filter_incidents(active: list[dict[str, Any]], recent: list[dict[str, Any]], *,
+                      now: float, last_reset_at: int | None = None) -> dict[str, list[dict[str, Any]]]:
+    """Apply the same time and resolution rules at ingestion and on cached reads."""
+    seen = set()
+    groups = {"active_incidents": [], "recent_incidents": []}
+    for key, rows in (("active_incidents", active), ("recent_incidents", recent)):
+        for row in rows:
+            resolved = row.get("resolved_at")
+            unresolved = row["status"] not in {"resolved", "postmortem"} and resolved is None
+            if unresolved != (key == "active_incidents") or row["id"] in seen:
+                continue
+            at = resolved or row["created_at"]
+            if row["created_at"] > now + 300 or (resolved is not None and resolved < row["created_at"]):
+                continue
+            if last_reset_at and at <= last_reset_at:
+                continue
+            if not unresolved and not 0 <= now - at <= _INCIDENT_RECENT_WINDOW_SEC:
+                continue
+            seen.add(row["id"])
+            groups[key].append(row)
+        groups[key].sort(key=lambda row: row.get("resolved_at") or row["created_at"], reverse=True)
+        groups[key] = groups[key][:5]
+    return groups
+
+
+def parse_openai_status_incidents(body: str, now: int | float | None = None) -> dict[str, list[dict[str, Any]]]:
+    data = json.loads(body)
+    if not isinstance(data, dict) or not isinstance(data.get("incidents"), list):
+        raise ValueError("Expected an OpenAI Status incidents list")
+    now = time.time() if now is None else now
+    incidents = []
+    for raw in data["incidents"]:
+        if not isinstance(raw, dict):
+            continue
+        inc_id = raw.get("id")
+        if not isinstance(inc_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", inc_id):
+            continue
+        name = raw["name"] if isinstance(raw.get("name"), str) else ""
+        parts = [name]
+        for key, field in (("components", "name"), ("incident_updates", "body")):
+            rows = raw.get(key)
+            if isinstance(rows, list):
+                parts.extend(row[field] for row in rows if isinstance(row, dict) and isinstance(row.get(field), str))
+        text = "\n".join(parts)
+        if not (_CODEX_INCIDENT.search(text) or (re.search(r"\bchatgpt\b", text, re.I) and _LIMIT_INCIDENT.search(text))):
+            continue
+        created = _parse_timestamp(raw.get("created_at"))
+        resolved = _parse_timestamp(raw.get("resolved_at"))
+        if not created or created > now + 300:
+            continue
+        if raw.get("resolved_at") is not None and (not resolved or resolved > now + 300 or resolved < created):
+            continue
+        url = raw.get("shortlink")
+        if not isinstance(url, str) or not url.startswith("https://status.openai.com/"):
+            url = f"https://status.openai.com/incidents/{inc_id}"
+        incidents.append({
+            "id": inc_id, "name": name, "status": str(raw.get("status") or "").lower(),
+            "impact": str(raw.get("impact") or "none").lower(), "url": url,
+            "created_at": created, "created_iso": _iso(created),
+            "resolved_at": resolved, "resolved_iso": _iso(resolved),
+        })
+    return _filter_incidents(incidents, incidents, now=now)
+
+
+def _build_reset_advisory(*, active_plan: dict[str, Any] | None, unconfirmed_plan: dict[str, Any] | None,
+                          tease_signal: dict[str, Any] | None, status_context: dict[str, Any],
+                          last_reset_at: int | None, now: float, max_status_age_sec: int) -> dict[str, Any]:
+    checked = status_context.get("checked_at")
+    fresh = (bool(status_context.get("ok")) and isinstance(checked, (int, float))
+             and 0 <= now - checked <= max_status_age_sec)
+    active, recent = [], []
+    if fresh:
+        groups = _filter_incidents(status_context.get("active_incidents", []), status_context.get("recent_incidents", []),
+                                   now=now, last_reset_at=last_reset_at)
+        active, recent = groups["active_incidents"], groups["recent_incidents"]
+
+    factors = []
+    for kind, weight, post in (("active_plan", "confirmed", active_plan), ("unconfirmed_plan", "high", unconfirmed_plan),
+                               ("tease_signal", "medium", tease_signal)):
+        if post:
+            factors.append({"kind": kind, "weight": weight, "title": post.get("text"),
+                            "url": post.get("url"), "at": post.get("published_at")})
+    latest = None
+    major_active = False
+    for kind, rows in (("active_incident", active), ("recent_incident", recent)):
+        for row in rows:
+            if row["impact"] not in {"minor", "major", "critical"}:
+                continue
+            if latest is None:
+                latest = row
+            major = kind == "active_incident" and row["impact"] in {"major", "critical"}
+            major_active |= major
+            factors.append({"kind": kind, "weight": "medium" if major else "low", "title": row["name"],
+                            "url": row["url"], "at": row.get("resolved_at") or row["created_at"]})
+    if active_plan:
+        level = "confirmed"
+    elif unconfirmed_plan or (tease_signal and latest):
+        level = "high"
+    elif tease_signal or major_active:
+        level = "medium"
+    elif latest:
+        level = "low"
+    else:
+        level = "none"
+    return {
+        "level": level, "basis": "multi_signal", "status_ok": fresh, "status_checked_at": checked,
+        "active_incident_count": len(active), "recent_incident_count": len(recent),
+        "latest_incident": latest, "factors": factors,
+    }
 
 
 _CACHE_LOCK = threading.Lock()
@@ -671,9 +1007,15 @@ class TiboResetMonitor:
         fetcher: Callable[[str, float], str] | None = None,
         ttl_sec: int = DEFAULT_CACHE_TTL_SEC,
         lookback_hours: int | None = None,
+        status_fetcher: Callable[[str, float], str] | None = None,
+        status_url: str | None = None,
     ) -> None:
         self._cache_path = cache_path
         self._fetcher = fetcher or _default_http_get
+        self._status_url = status_url
+        self._status_fetcher = status_fetcher
+        if status_fetcher is None and fetcher is None:
+            self._status_fetcher = lambda url, timeout: _default_http_get(url, timeout_sec=timeout, max_bytes=2 * 1024 * 1024)
         self._ttl_sec = max(60, int(ttl_sec))
         self._lookback_hours = lookback_hours
         try:
@@ -705,13 +1047,19 @@ class TiboResetMonitor:
                 return custom
         return list(DEFAULT_FEED_URLS)
 
+    def _resolve_status_url(self) -> str:
+        return self._status_url or os.environ.get("CODEX_OPENAI_STATUS_URL", "").strip() or DEFAULT_OPENAI_STATUS_URL
+
     @staticmethod
     def _empty_state() -> dict[str, Any]:
         return {
             "schema_version": 2, "checked_at": None, "ok": False, "source": None, "error": None,
             "posts": [], "dismissed_ids": [], "last_known_reset": None, "active_plans": [],
             "unconfirmed_plan": None, "plan_revision": [0, ""], "quota_baselines": {}, "inferred_resets": [],
-            "baseline_epochs": {},
+            "baseline_epochs": {}, "tease_signal": None, "tease_revision": [0, ""],
+            "dismissed_fingerprints": [],
+            "status_context": {"checked_at": None, "ok": False, "error": None,
+                               "active_incidents": [], "recent_incidents": []},
         }
 
     def _load_disk_cache(self) -> dict[str, Any]:
@@ -726,6 +1074,31 @@ class TiboResetMonitor:
             for key in state:
                 if key in data and (state[key] is None or isinstance(data[key], type(state[key]))):
                     state[key] = data[key]
+            state["dismissed_fingerprints"] = [
+                fp for fp in state["dismissed_fingerprints"] if isinstance(fp, dict)
+                and isinstance(fp.get("hash"), str) and isinstance(fp.get("published_at"), int)
+            ][-MAX_DISMISSED_IDS:]
+            if state["dismissed_ids"]:
+                dismissed_set = set(state["dismissed_ids"])
+                fps = list(state["dismissed_fingerprints"])
+                for post in [*state["active_plans"], state["unconfirmed_plan"], state["tease_signal"], *state["posts"]]:
+                    if isinstance(post, dict) and post.get("id") in dismissed_set and post.get("published_at") and isinstance(post.get("text"), str):
+                        fp = _post_fingerprint(post)
+                        if fp not in fps:
+                            fps.append(fp)
+                state["dismissed_fingerprints"] = fps[-MAX_DISMISSED_IDS:]
+            context = state["status_context"]
+            if (type(context.get("checked_at")) not in (int, float, type(None))
+                    or not isinstance(context.get("ok"), bool)
+                    or not isinstance(context.get("error"), (str, type(None)))
+                    or not all(isinstance(context.get(key), list) for key in ("active_incidents", "recent_incidents"))):
+                context = state["status_context"] = self._empty_state()["status_context"]
+            for key in ("active_incidents", "recent_incidents"):
+                context[key] = [
+                    row for row in context[key] if isinstance(row, dict)
+                    and all(isinstance(row.get(k), str) for k in ("id", "name", "url", "status", "impact"))
+                    and type(row.get("created_at")) is int and type(row.get("resolved_at")) in (int, type(None))
+                ]
             return state
 
         # v1 synthesized Tibo URLs, even for unrelated authors. No post is trustworthy.
@@ -746,17 +1119,25 @@ class TiboResetMonitor:
                 if (local["checked_at"] or 0) > (disk["checked_at"] or 0):
                     for key in ("posts", "checked_at", "ok", "source", "error"):
                         disk[key] = local[key]
-                if local["plan_revision"] > disk["plan_revision"]:
+                if (local["status_context"].get("checked_at") or 0) > (disk["status_context"].get("checked_at") or 0):
+                    disk["status_context"] = local["status_context"]
+                if _cmp_revision(local["plan_revision"], disk["plan_revision"]) > 0:
                     for key in ("active_plans", "unconfirmed_plan", "plan_revision"):
                         disk[key] = local[key]
+                if _cmp_revision(local["tease_revision"], disk["tease_revision"]) > 0:
+                    disk["tease_signal"] = local["tease_signal"]
+                    disk["tease_revision"] = local["tease_revision"]
+                if disk["tease_signal"] and _cmp_revision(disk["plan_revision"], disk["tease_revision"]) >= 0:
+                    disk["tease_signal"] = None
+                    disk["tease_revision"] = disk["plan_revision"]
                 last = local["last_known_reset"]
                 last_ts = self._official_reset_ts(last)
                 disk_ts = self._official_reset_ts(disk["last_known_reset"])
                 if last and last_ts > disk_ts:
                     disk["last_known_reset"] = last
-                ids = disk["dismissed_ids"]
-                older = [pid for pid in local["dismissed_ids"] if pid not in ids]
-                disk["dismissed_ids"] = (older + ids)[-MAX_DISMISSED_IDS:]
+                for key in ("dismissed_ids", "dismissed_fingerprints"):
+                    older = [value for value in local[key] if value not in disk[key]]
+                    disk[key] = (older + disk[key])[-MAX_DISMISSED_IDS:]
                 events = {e["id"]: e for e in local["inferred_resets"] + disk["inferred_resets"]}
                 disk["inferred_resets"] = list(events.values())
                 for aid, baseline in local["quota_baselines"].items():
@@ -839,10 +1220,8 @@ class TiboResetMonitor:
     @classmethod
     def _record_posts(cls, state: dict[str, Any], posts: list[dict[str, Any]], now: int) -> None:
         state["posts"] = posts
-        ordered = sorted(
-            posts,
-            key=lambda p: (int(p.get("published_at") or 0), str(p.get("id") or "").zfill(20)),
-        )
+        ordered = sorted(posts, key=lambda p: int(p.get("published_at") or 0))
+        batch_tease = state["tease_signal"]
         for post in ordered:
             published = post["published_at"]
             if not post["author_verified"] or not published or published > now:
@@ -852,6 +1231,7 @@ class TiboResetMonitor:
                 # Tibo frequently confirms an announced global rollout with a terse "Back to 100%." follow-up.
                 last = state.get("last_known_reset")
                 pending = state.get("unconfirmed_plan")
+                tease = batch_tease
                 follows_plan = (
                     any(
                         (p.get("published_at") or 0) < published <= (p.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
@@ -862,6 +1242,10 @@ class TiboResetMonitor:
                         and (pending.get("published_at") or 0) < published <= (pending.get("published_at") or 0) + 48 * 3600
                     )
                     or (
+                        tease and tease.get("author_verified")
+                        and (tease.get("published_at") or 0) < published <= (tease.get("published_at") or 0) + _TEASE_TTL_SEC
+                    )
+                    or (
                         isinstance(last, dict)
                         and bool(last.get("scheduled_at"))
                         and (last.get("published_at") or 0) < published <= (last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
@@ -869,30 +1253,57 @@ class TiboResetMonitor:
                 )
                 if follows_plan:
                     event = {**event, "kind": "completed", "scope": "global", "evidence": ["back to 100%"]}
-            if event["scope"] not in {"weekly", "global"}:
+            if event["scope"] not in {"weekly", "global"} or now - published > OFFICIAL_RESET_HISTORY_MAX_AGE_SEC:
                 continue
             item = {**post, **event, "matched_keywords": event["evidence"]}
+            revision = [published, post["id"].zfill(20)]
+            plan_order = _cmp_revision(revision, state["plan_revision"])
+            batch_rev = [batch_tease["published_at"], batch_tease["id"].zfill(20)] if batch_tease else [0, ""]
+            if event["kind"] == "tease":
+                if plan_order <= 0:
+                    continue
+                if _cmp_revision(revision, batch_rev) >= 0:
+                    batch_tease = item
+                if _cmp_revision(revision, state["tease_revision"]) > 0:
+                    state["tease_signal"] = item
+                    state["tease_revision"] = revision
+                continue
             if event["kind"] == "completed":
-                if now - published <= OFFICIAL_RESET_HISTORY_MAX_AGE_SEC:
-                    completed = {**item, "reset_at": published, "reset_iso": _iso(published)}
-                    prev_last = state["last_known_reset"]
-                    supersedes_promoted_deadline = (
-                        isinstance(prev_last, dict)
-                        and bool(prev_last.get("scheduled_at"))
-                        and published > int(prev_last.get("published_at") or 0)
-                        and published <= int(prev_last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
-                    )
-                    if published > cls._official_reset_ts(prev_last) or supersedes_promoted_deadline:
-                        state["last_known_reset"] = completed
+                completed = {**item, "reset_at": published, "reset_iso": _iso(published)}
+                prev_last = state["last_known_reset"]
+                supersedes_promoted_deadline = (
+                    isinstance(prev_last, dict)
+                    and bool(prev_last.get("scheduled_at"))
+                    and published > int(prev_last.get("published_at") or 0)
+                    and published <= int(prev_last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
+                )
+                if published > cls._official_reset_ts(prev_last) or supersedes_promoted_deadline:
+                    state["last_known_reset"] = completed
             if event["kind"] in {"scheduled", "cancelled", "completed"}:
-                if now - published > OFFICIAL_RESET_HISTORY_MAX_AGE_SEC:
+                # Keep revisions after cancellation/expiry so stale mirrors cannot resurrect signals.
+                mixed_tie = plan_order == 0 and revision != state["plan_revision"]
+                already_resolved = (
+                    plan_order == 0
+                    and not state["active_plans"]
+                    and state["unconfirmed_plan"] is None
+                    and state["plan_revision"] != [0, ""]
+                )
+                if plan_order < 0 or (event["kind"] == "scheduled" and (mixed_tie or already_resolved)):
                     continue
-                # Keep the revision even after cancellation/expiry, so a stale mirror
-                # cannot resurrect a superseded schedule.
-                revision = [published, post["id"].zfill(20)]
-                if revision < state["plan_revision"]:
-                    continue
-                state["plan_revision"] = revision
+                cur_plan_id = str(state["plan_revision"][1])
+                rev_id = str(revision[1])
+                keep_canonical_plan_rev = (
+                    mixed_tie
+                    and cur_plan_id.isascii() and cur_plan_id.isdigit()
+                    and not (rev_id.isascii() and rev_id.isdigit())
+                )
+                effective_plan_rev = state["plan_revision"] if keep_canonical_plan_rev else revision
+                if _cmp_revision(effective_plan_rev, state["tease_revision"]) >= 0:
+                    state["tease_signal"] = None
+                    state["tease_revision"] = effective_plan_rev
+                if _cmp_revision(effective_plan_rev, batch_rev) >= 0:
+                    batch_tease = None
+                state["plan_revision"] = effective_plan_rev
                 state["active_plans"] = []
                 state["unconfirmed_plan"] = None
                 if event["kind"] == "scheduled":
@@ -930,6 +1341,10 @@ class TiboResetMonitor:
                     "reset_iso": _iso(int(sched)),
                 }
         self._state["active_plans"] = kept
+        tease = self._state["tease_signal"]
+        if tease and now - tease["published_at"] > _TEASE_TTL_SEC:
+            self._state["tease_signal"] = None
+            changed = True
         last = self._state.get("last_known_reset")
         if last is not None and not self._is_recent_official_history(last, now):
             self._state["last_known_reset"] = None
@@ -1026,22 +1441,40 @@ class TiboResetMonitor:
                 body = self._fetcher(url, 8.0)
                 parsed = parse_feed_payload(body)
                 if parsed:
-                    posts = parsed[:20]
+                    posts = parsed[:25]
                     used_source = url
                     break
                 errors.append(f"{url}: no posts parsed")
             except (OSError, urllib.error.URLError, ValueError, RuntimeError) as exc:
                 errors.append(f"{url}: {exc}")
 
-        now_ts = int(time.time())
+        feed_ts = int(time.time())
+        status_ts = feed_ts
+        context = None
+        if self._status_fetcher is not None:
+            try:
+                body = self._status_fetcher(self._resolve_status_url(), 8.0)
+                status_ts = int(time.time())
+                incidents = parse_openai_status_incidents(body, now=status_ts)
+                context = {"checked_at": status_ts, "ok": True, "error": None, **incidents}
+            except Exception as exc:
+                status_ts = int(time.time())
+                context = {"checked_at": status_ts, "ok": False, "error": str(exc),
+                           "active_incidents": [], "recent_incidents": []}
         with self._transaction():
-            if used_source is not None:
-                self._record_posts(self._state, posts, now_ts)
-                self._state.update(checked_at=now_ts, ok=True, source=used_source, error=None)
-            else:
-                self._state.update(checked_at=now_ts, ok=False,
-                                   error="; ".join(errors[:2]) or "Unable to reach @thsottiaux feed sources")
-            self._prune_plans(now_ts)
+            disk_checked = int(self._state.get("checked_at") or 0)
+            commit_now = max(int(time.time()), feed_ts, status_ts, disk_checked)
+            self._prune_plans(commit_now)
+            if context is not None and status_ts > (self._state["status_context"].get("checked_at") or 0):
+                self._state["status_context"] = context
+            if feed_ts >= disk_checked:
+                if used_source is not None:
+                    self._record_posts(self._state, posts, commit_now)
+                    self._state.update(checked_at=feed_ts, ok=True, source=used_source, error=None)
+                else:
+                    self._state.update(checked_at=feed_ts, ok=False,
+                                       error="; ".join(errors[:2]) or "Unable to reach @thsottiaux feed sources")
+            self._prune_plans(commit_now)
             self._save_disk_cache(self._state)
             return dict(self._state)
 
@@ -1050,6 +1483,7 @@ class TiboResetMonitor:
         lookback_hours = self._effective_lookback_hours()
         cutoff = now - lookback_hours * 3600
         dismissed = set(state["dismissed_ids"])
+        fingerprints = state["dismissed_fingerprints"]
         reset_posts = []
         scanned_recent_count = 0
         for post in state["posts"]:
@@ -1063,19 +1497,24 @@ class TiboResetMonitor:
             event = extract_reset_event(post)
             if event["kind"] in {"scheduled", "completed"} and event["scope"] in {"weekly", "global"}:
                 reset_posts.append({**post, **event, "matched_keywords": event["evidence"],
-                                    "is_recent": recent, "dismissed": post["id"] in dismissed})
+                                    "is_recent": recent, "dismissed": _is_dismissed(post, dismissed, fingerprints)})
         reset_posts.sort(key=lambda item: item["published_at"], reverse=True)
         recent_posts = [p for p in reset_posts if p["is_recent"]]
 
-        active = unconfirmed = None
+        signal_cutoff = now - _TEASE_TTL_SEC
+        unconfirmed_cutoff = now - max(lookback_hours * 3600, _TEASE_TTL_SEC)
+        active = unconfirmed = tease = None
+        signal = state["tease_signal"]
+        if signal and signal.get("author_verified") is True and signal_cutoff <= signal["published_at"] <= now:
+            tease = {**signal, "dismissed": _is_dismissed(signal, dismissed, fingerprints)}
         pending = state["unconfirmed_plan"]
-        if pending and pending.get("author_verified") and pending["published_at"] >= cutoff:
-            unconfirmed = {**pending, "dismissed": pending["id"] in dismissed}
+        if pending and pending.get("author_verified") and unconfirmed_cutoff <= pending["published_at"] <= now:
+            unconfirmed = {**pending, "dismissed": _is_dismissed(pending, dismissed, fingerprints)}
         for plan in state["active_plans"]:
             if (plan.get("author_verified") and plan.get("published_at") and plan["kind"] == "scheduled"
                     and plan["scope"] in {"weekly", "global"} and plan["time_precision"] in {"exact", "approximate"}
                     and plan["scheduled_at"] > now):
-                active = {**plan, "dismissed": plan["id"] in dismissed}
+                active = {**plan, "dismissed": _is_dismissed(plan, dismissed, fingerprints)}
                 break
 
         history = [
@@ -1097,7 +1536,7 @@ class TiboResetMonitor:
                 **last_post,
                 "reset_at": self._official_reset_ts(last_post),
                 "reset_iso": _iso(self._official_reset_ts(last_post)),
-                "dismissed": last_post.get("id") in dismissed,
+                "dismissed": _is_dismissed(last_post, dismissed, fingerprints),
             }
             if last_post
             else None
@@ -1109,6 +1548,11 @@ class TiboResetMonitor:
             last_source = "inferred_quota"
             last_post = None
 
+        advisory = _build_reset_advisory(
+            active_plan=active, unconfirmed_plan=unconfirmed, tease_signal=tease,
+            status_context=state["status_context"], last_reset_at=last_reset_at, now=now,
+            max_status_age_sec=_STATUS_FRESH_MAX_AGE_SEC,
+        )
         if not enabled:
             status = "disabled"
         elif active:
@@ -1117,6 +1561,8 @@ class TiboResetMonitor:
             status = "inferred_reset"
         elif unconfirmed:
             status = "unconfirmed"
+        elif tease:
+            status = "teased"
         else:
             status = "quiet" if state["ok"] else "offline"
 
@@ -1141,6 +1587,7 @@ class TiboResetMonitor:
             "plan_status": status,
             "active_plan": active,
             "unconfirmed_plan": unconfirmed,
+            "tease_signal": tease,
             "inferred_reset": inferred,
             "last_inferred_reset": latest,
             "last_official_reset": last_official,
@@ -1154,6 +1601,7 @@ class TiboResetMonitor:
             "avg_interval_days": None,
             "predicted_next_reset_at": None,
             "predicted_next_reset_iso": None,
+            "reset_advisory": advisory,
             "prediction_basis": "disabled",
             "prediction_overdue": False,
             "reset_explanation_zh": RESET_EXPLANATION_ZH,
@@ -1178,12 +1626,27 @@ class TiboResetMonitor:
         pid = str(post_id or "").strip()
         if not pid:
             raise ValueError("post_id must be a non-empty string.")
+        pre_candidates = [
+            *self._state.get("active_plans", []),
+            self._state.get("unconfirmed_plan"),
+            self._state.get("tease_signal"),
+            *self._state.get("posts", []),
+        ]
         with self._transaction():
             dismissed = list(self._state.get("dismissed_ids") or [])
             if pid not in dismissed:
                 dismissed.append(pid)
                 dismissed = dismissed[-MAX_DISMISSED_IDS:]
             self._state["dismissed_ids"] = dismissed
+            candidates = [*self._state["active_plans"], self._state["unconfirmed_plan"],
+                          self._state["tease_signal"], *self._state["posts"], *pre_candidates]
+            for post in candidates:
+                if isinstance(post, dict) and post.get("id") == pid and post.get("published_at") and isinstance(post.get("text"), str):
+                    fp = _post_fingerprint(post)
+                    fps = self._state["dismissed_fingerprints"]
+                    if fp not in fps:
+                        self._state["dismissed_fingerprints"] = [*fps, fp][-MAX_DISMISSED_IDS:]
+                    break
             snapshot = dict(self._state)
             self._save_disk_cache(snapshot)
         return self._build_response(snapshot, enabled=enabled)

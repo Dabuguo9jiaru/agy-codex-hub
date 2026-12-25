@@ -1501,6 +1501,790 @@ class TestTiboResetMonitor(ClientTestCase):
         self.feed.return_value = json.dumps(posts)
         return self.mon.get_status(force=True)
 
+    button_text = (
+        "Sound on. You can now generate sound for all your animation work, game dev, podcasts, videos, ... "
+        "or just for fun (generating one for my reset button right now). Things were weirdly silent before."
+    )
+    selfhosted = "did:plc:rcaom2u2hfsm3aqab5dfvhxs"
+    eurosky = "did:plc:rcelwndiefenpjvnm6uood4t"
+
+    def mirror(self, did=selfhosted, rkey="r_1-a", **record):
+        return {"post": {"author": {"did": did}, "uri": f"at://{did}/app.bsky.feed.post/{rkey}",
+                         "record": {"text": self.button_text, "createdAt": "2026-12-01T06:13:00Z", **record}}}
+
+    def test_bluesky_mirror_identity_record_and_repost_boundaries(self):
+        forged = self.mirror()
+        forged["post"]["author"]["did"] = self.eurosky
+        quote = self.mirror(text="Nice!", embed={"record": {"text": self.button_text}})
+        quote["post"]["embed"] = {"record": {"value": {"text": self.button_text}}}
+        rows = [self.mirror(), self.mirror(self.eurosky), quote, self.mirror(text="RT @other My reset button"),
+                self.mirror(text="Reposted @other My reset button"), forged, self.mirror("did:plc:attacker"),
+                {**self.mirror(), "reason": {"$type": "app.bsky.feed.defs#reasonRepost"}},
+                self.mirror(rkey=""), self.mirror(rkey="bad/path"), self.mirror(rkey="foo?bar"),
+                self.mirror(createdAt=None), self.mirror(createdAt="invalid"), self.mirror(text=None), None]
+        first, second, plain, rt, repost = tibo.parse_feed_payload(json.dumps({"feed": rows}))
+        for post, tag, handle in ((first, "selfhosted", "thsottiaux-mirr.selfhosted.social"),
+                                  (second, "eurosky", "thsottiaux-bot.eurosky.social")):
+            self.assertEqual(post["id"], f"bsky:{tag}:r_1-a")
+            self.assertEqual(post["url"], f"https://bsky.app/profile/{handle}/post/r_1-a")
+            self.assertTrue(post["author_verified"])
+            self.assertEqual(post["author_handle"], "thsottiaux")
+            self.assertEqual(post["source_provenance"], "bluesky_mirror")
+            self.assertEqual(post["published_at"], self.published)
+            self.assertEqual(post["text"], self.button_text)
+            self.assertEqual(tibo.extract_reset_event(post)["kind"], "tease")
+        self.assertEqual(plain["text"], "Nice!")
+        self.assertEqual(tibo.extract_reset_event(plain)["kind"], "irrelevant")
+        self.assertFalse(rt["author_verified"] or repost["author_verified"])
+
+    def test_bluesky_only_exact_time_correlated_status_links_are_canonical(self):
+        def link(delta):
+            sid = ((self.published + delta) * 1000 - 1288834974657) << 22
+            return f"https://x.com/thsottiaux/status/{sid}"
+
+        for uri in (link(-121), link(121), link(0) + "?s=1", link(0) + "/photo/1", link(0).replace("https", "http"),
+                    link(0).replace("x.com", "x.com.evil"), link(0).replace("thsottiaux", "other")):
+            with self.subTest(uri=uri):
+                item = self.mirror(facets=[{"features": [{"uri": uri}]}], text=link(0),
+                                   embed={"record": {"external": {"uri": link(0)}}})
+                post, = tibo.parse_bluesky_feed({"feed": [item]})
+                self.assertEqual((post["id"], post["published_at"]), ("bsky:selfhosted:r_1-a", self.published))
+        for delta, item in ((-120, self.mirror(facets=[{"features": [{"uri": link(500)}, {"uri": link(-120)}]}])),
+                            (120, self.mirror(embed={"external": {"uri": link(120).replace("x.com", "www.twitter.com")}}))):
+            post, = tibo.parse_bluesky_feed({"feed": [item]})
+            self.assertEqual(post["id"], link(delta).split("/")[-1])
+            self.assertEqual(post["url"], link(delta))
+            self.assertEqual(post["published_at"], self.published + delta)
+            self.assertEqual(post["published_iso"], tibo._iso(self.published + delta))
+
+    def test_fxembed_envelope_identity_and_raw_text(self):
+        author = {"id": 1953337039510003712, "screen_name": "ThSottiaux"}
+        raw = {"type": "status", "id": 2134162240869916889, "author": author, "created_timestamp": self.published,
+               "created_at": "2026-11-30T06:13:00Z", "text": self.noise, "raw_text": {"text": self.button_text},
+               "quote": {"text": "Global reset in 4 hours"}, "url": "https://evil.test/"}
+        payload = {"code": 200, "results": [raw]}
+        for error in ({"code": 500}, {"stale": True}, {"errors": []}):
+            self.assertEqual(tibo.parse_json_feed(json.dumps({**payload, **error})), [])
+        invalid = [{"type": "user"}, {"id": "123x"}, {"reposted_by": {}}, {"author": None},
+                   {"author": {**author, "id": "100"}}, {"author": {**author, "screen_name": "other"}}]
+        payload["results"].extend([None, *({**raw, **bad} for bad in invalid)])
+        post, = tibo.parse_feed_payload(json.dumps(payload))
+        self.assertEqual(post["text"], self.button_text)
+        self.assertTrue(post["author_verified"])
+        self.assertEqual(post["published_at"], self.published)
+        self.assertEqual(post["url"], "https://x.com/thsottiaux/status/2134162240869916889")
+        self.assertEqual(tibo.extract_reset_event(post)["kind"], "tease")
+        raw.update(raw_text={"text": None}, created_timestamp=None)
+        post, = tibo.parse_fxembed_feed(payload)
+        self.assertEqual((post["text"], post["published_at"]), (self.noise, self.published - 86400))
+        del raw["created_at"]
+        post, = tibo.parse_fxembed_feed(payload)
+        self.assertEqual(post["published_at"], tibo._snowflake_timestamp(post["id"]))
+
+    def test_only_trusted_permalink_hosts_authenticate_posts(self):
+        for base in ("https://evil.test", "https://x.com.evil.test", "https://x.com@evil.test", "ftp://x.com",
+                     "//twitter.com", "https://twitter.com/?target="):
+            row = self.post("Weekly reset in 2 hours", author_handle=None, url=base + "/thsottiaux/status/1")
+            self.assertFalse(tibo.parse_json_feed(json.dumps([row]))[0]["author_verified"], base)
+        for host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com", "nitter.net", "nitter.poast.org", "xcancel.com"):
+            row = self.post(self.noise, author_handle=None, url=f"http://{host}/thsottiaux/status/1")
+            self.assertTrue(tibo.parse_json_feed(json.dumps([row]))[0]["author_verified"], host)
+
+    def test_cross_source_dismissal_follows_text_and_time_not_new_ids(self):
+        self.feed.return_value = json.dumps({"feed": [self.mirror(text="Polishing my reset button")]})
+        signal = self.mon.get_status(force=True)["tease_signal"]
+        self.mon.dismiss(signal["id"])
+        fp = {"published_at": self.published, "hash": sha256(b"polishing my reset button").hexdigest()[:16]}
+        self.assertEqual(json.loads(self.path.read_text())["dismissed_fingerprints"], [fp])
+        self.reload()
+        self.clock.return_value += 60
+        item = self.mirror(self.eurosky, text="POLISHING  my reset button", createdAt=self.clock.return_value)
+        self.feed.return_value = json.dumps({"feed": [item]})
+        signal = self.mon.get_status(force=True)["tease_signal"]
+        self.assertEqual(signal["id"], "bsky:eurosky:r_1-a")
+        self.assertTrue(signal["dismissed"])
+        self.reload()
+        self.clock.return_value += 60
+        text = "Tibo @thsottiaux\nPolishing my RESET button"
+        signal = self.refresh(self.post(text, "2136000000000000000", published_at=self.clock.return_value))["tease_signal"]
+        self.assertEqual(signal["id"], "2136000000000000000")
+        self.assertTrue(signal["dismissed"])
+        self.clock.return_value += 1
+        self.assertFalse(self.refresh(self.post(text, "4", published_at=self.clock.return_value))["tease_signal"]["dismissed"])
+
+    def test_cross_source_plan_dismissal_survives_feed_eviction_and_cache_merge(self):
+        plan = self.post("Weekly reset in 2 hours", "bsky:selfhosted:abc")
+        self.refresh(plan)
+        self.refresh(self.post(self.noise, "3"))
+        self.mon.dismiss(plan["id"])
+        cache = json.loads(self.path.read_text())
+        cache["dismissed_ids"] = ["elsewhere"]
+        cache["dismissed_fingerprints"] = [tibo._post_fingerprint(self.post(self.noise))]
+        self.path.write_text(json.dumps(cache))
+        self.mon.dismiss("unrelated")
+        cache = json.loads(self.path.read_text())
+        self.assertEqual(len(cache["dismissed_fingerprints"]), 2)
+        self.reload()
+        self.clock.return_value += 10
+        status = self.refresh(self.post(plan["text"], "2136000000000000000", published_at=self.clock.return_value))
+        self.assertTrue(status["active_plan"]["dismissed"])
+        self.assertTrue(status["latest_reset_post"]["dismissed"])
+        self.assertFalse(status["has_alert"])
+
+    def test_mixed_revision_tie_cannot_resurrect_tease(self):
+        x, mirror = "2136000000000000000", "bsky:selfhosted:r_1-a"
+        for stopping in ("Weekly reset cancelled", "We just reset weekly limits", "Weekly reset in 2 hours"):
+            for tease_id, stop_id in ((mirror, x), (x, mirror)):
+                with self.subTest(stopping=stopping, tease_id=tease_id):
+                    self.path = self.root / f"tie-{stopping}-{stop_id == x}.json"
+                    self.reload()
+                    tease = self.post("Testing my reset button", tease_id)
+                    stop = self.post(stopping, stop_id)
+                    self.assertIsNotNone(self.refresh(tease)["tease_signal"])
+                    peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+                    self.assertIsNone(self.refresh(stop)["tease_signal"])
+                    self.assertIsNone(peer.dismiss("other")["tease_signal"])
+                    self.reload()
+                    self.assertIsNone(self.refresh(tease)["tease_signal"])
+                    cache = json.loads(self.path.read_text())
+                    self.assertEqual(cache["tease_revision"], [self.published, stop_id.zfill(20)])
+                    self.assertEqual(cache["plan_revision"], cache["tease_revision"])
+        self.assertGreater(tibo._cmp_revision([1, "bsky:z"], [1, "bsky:a"]), 0)
+        self.assertLess(tibo._cmp_revision([1, "9".zfill(20)], [1, "10".zfill(20)]), 0)
+        self.assertEqual(tibo._cmp_revision([1, "１２"], [1, "10"]), 0)
+
+    def test_same_second_mirror_plan_cannot_undo_x_cancellation_or_completion(self):
+        plan = self.post("Weekly reset in 2 hours", "bsky:selfhosted:r_1-a")
+        for i, text in enumerate(("Weekly reset cancelled", "We just reset weekly limits")):
+            with self.subTest(text=text):
+                self.path = self.root / f"revoked-{i}.json"
+                self.reload()
+                self.assertTrue(self.refresh(plan)["has_alert"])
+                peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+                stop = self.post(text, "2136000000000000000")
+                self.assertIsNone(self.refresh(stop)["active_plan"])
+                self.assertIsNone(peer.dismiss("other")["active_plan"])
+                self.reload()
+                self.assertIsNone(self.refresh(plan)["active_plan"])
+                self.assertIsNone(self.refresh(stop, plan)["active_plan"])
+
+    def incident(self, inc_id="inc_1", **overrides):
+        return {"id": inc_id, "name": "Codex degraded performance", "status": "investigating", "impact": "major",
+                "created_at": self.published - 60, "resolved_at": None, **overrides}
+
+    def test_status_filters_deduplicates_and_validates_links_and_times(self):
+        for body in ("not JSON", "[]", "{}", '{"incidents": {}}'):
+            with self.assertRaises(ValueError):
+                tibo.parse_openai_status_incidents(body)
+        boundary = self.published - 48 * 3600
+        good_link = "https://status.openai.com/incidents/work"
+        work = self.incident("work", name="Service disruption", components=[{"name": "ChatGPT Work"}],
+                             shortlink=good_link, created_at="2026-12-01T06:12:30Z")
+        rows = [
+            self.incident("api", name="High API quota and rate-limit errors"),
+            self.incident("support", name="ChatGPT support delays"), self.incident("other", name="ChatGPT profiles"),
+            self.incident("spoof", name="Codexyz"), self.incident("../bad"), self.incident("missing", created_at=None),
+            self.incident("future", created_at=self.published + 301), self.incident("invalid", resolved_at="oops"),
+            self.incident("invalid-time", resolved_at=self.published + 301), None,
+            self.incident("codex", shortlink="https://status.openai.com.evil.test/steal"), work, work,
+            self.incident("plus", name="ChatGPT Plus outage", created_at=self.published - 120),
+            self.incident("quota", name="ChatGPT errors", incident_updates=[{"body": "Usage limits impacted"}],
+                          created_at=self.published + 300),
+            self.incident("resolved", name="Login failure", incident_updates=[{"body": "Codex also affected"}],
+                          status="resolved", created_at=boundary - 500, resolved_at=boundary),
+            self.incident("stale", status="resolved", created_at=boundary - 1),
+            self.incident("post", status="postmortem", created_at=self.published - 100),
+            self.incident("ended", status="monitoring", resolved_at=self.published - 1),
+            self.incident("future-end", status="resolved", resolved_at=self.published + 1),
+            self.incident("work", status="resolved"),
+        ]
+        result = tibo.parse_openai_status_incidents(json.dumps({"incidents": rows}), now=self.published)
+        active, recent = result["active_incidents"], result["recent_incidents"]
+        self.assertEqual([r["id"] for r in active], ["quota", "work", "codex", "plus"])
+        self.assertEqual([r["id"] for r in recent], ["ended", "post", "resolved"])
+        self.assertEqual(active[1]["url"], good_link)
+        self.assertEqual(active[1]["created_at"], self.published - 30)
+        self.assertEqual(active[2]["url"], "https://status.openai.com/incidents/codex")
+        self.assertEqual(recent[-1]["resolved_iso"], tibo._iso(boundary))
+        self.assertEqual(set(active[0]), {"id", "name", "status", "impact", "created_at", "created_iso",
+                                          "resolved_at", "resolved_iso", "url"})
+        many = [self.incident(f"{status}-{i}", created_at=self.published - i, status=status)
+                for status in ("investigating", "resolved") for i in reversed(range(10))]
+        for group in tibo.parse_openai_status_incidents(json.dumps({"incidents": many})).values():
+            self.assertEqual([row["created_at"] for row in group], [self.published - i for i in range(5)])
+
+    def test_reset_advisory_levels_factors_and_non_alert_contract(self):
+        for index, (text, impact, resolved, expected) in enumerate((
+            (self.noise, "none", False, "none"), (self.noise, "minor", False, "low"),
+            (self.noise, "major", False, "medium"), (self.noise, "critical", False, "medium"),
+            (self.noise, "minor", True, "low"), (self.noise, "major", True, "low"),
+            (self.button_text, "none", False, "medium"), (self.button_text, "minor", False, "high"),
+            (self.button_text, "major", False, "high"), (self.button_text, "minor", True, "high"),
+            ("Weekly reset tomorrow", "none", False, "high"), ("Global reset in 3 hours", "minor", False, "confirmed"),
+        )):
+            with self.subTest(impact=impact, resolved=resolved, expected=expected):
+                incident = self.incident(impact=impact, status="resolved" if resolved else "investigating")
+                fetch = mock.Mock(return_value=json.dumps({"incidents": [incident]}))
+                self.mon = tibo.TiboResetMonitor(self.root / f"level-{index}.json", fetcher=self.feed, status_fetcher=fetch)
+                status = self.refresh(self.post(text))
+                advisory = status["reset_advisory"]
+                self.assertEqual(advisory["level"], expected)
+                self.assertEqual(advisory["basis"], "multi_signal")
+                self.assertTrue(advisory["status_ok"])
+                self.assertEqual(advisory["status_checked_at"], self.published)
+                self.assertEqual(advisory["active_incident_count"], int(not resolved))
+                self.assertEqual(advisory["recent_incident_count"], int(resolved))
+                self.assertEqual(bool(advisory["latest_incident"]), impact != "none")
+                self.assertEqual(len(advisory["factors"]), int(text != self.noise) + int(impact != "none"))
+                for factor in advisory["factors"]:
+                    self.assertEqual(set(factor), {"kind", "weight", "title", "url", "at"})
+                    self.assertIn(factor["title"], (text, incident["name"]))
+                self.assertEqual(status["has_alert"], expected == "confirmed")
+                disabled = self.mon.get_status(enabled=False, force=True)
+                self.assertEqual(disabled.keys(), status.keys())
+                self.assertFalse(disabled["has_alert"])
+                self.assertEqual(disabled["reset_advisory"], advisory)
+                self.assertEqual(status["prediction_basis"], "disabled")
+                self.assertFalse(status["prediction_overdue"])
+                for key in ("avg_interval_days", "predicted_next_reset_at", "predicted_next_reset_iso"):
+                    self.assertIsNone(status[key])
+                fetch.assert_called_once()
+
+    def test_advisory_rechecks_freshness_window_and_latest_contributing_incident(self):
+        boundary = self.published - 48 * 3600
+        rows = [self.incident("info", impact="none", created_at=self.published), self.incident("active"),
+                self.incident("recent", status="resolved", created_at=boundary - 100, resolved_at=self.published - 1),
+                self.incident("edge", status="resolved", created_at=boundary)]
+        fetch = mock.Mock(return_value=json.dumps({"incidents": rows}))
+        self.mon = tibo.TiboResetMonitor(self.path, fetcher=self.feed, status_fetcher=fetch)
+        advisory = self.refresh(self.post(self.noise))["reset_advisory"]
+        self.assertEqual(advisory["latest_incident"]["id"], "active")
+        self.assertEqual(advisory["recent_incident_count"], 2)
+        self.clock.return_value += 1
+        self.reload()
+        self.assertEqual(self.mon.get_status()["reset_advisory"]["recent_incident_count"], 1)
+        # A reset exactly at the active incident's creation suppresses it, not the later resolution.
+        status = self.refresh(self.post("We just reset weekly limits", published_at=self.published - 60))
+        advisory = status["reset_advisory"]
+        self.assertEqual(advisory["level"], "low")
+        self.assertEqual(advisory["latest_incident"]["id"], "recent")
+        self.assertEqual(advisory["factors"][0]["at"], self.published - 1)
+        status = self.refresh(self.post("We just reset weekly limits", "2"))
+        self.assertEqual(status["reset_advisory"]["level"], "none")
+        self.assertIsNone(status["reset_advisory"]["latest_incident"])
+        fetch.assert_called_once()
+
+    def test_stale_future_or_failed_status_cannot_elevate_advisory_or_break_feed(self):
+        fetch = mock.Mock(return_value=json.dumps({"incidents": [self.incident()]}))
+        self.mon = tibo.TiboResetMonitor(self.path, fetcher=self.feed, status_fetcher=fetch)
+        self.assertEqual(self.refresh(self.post(self.noise))["reset_advisory"]["level"], "medium")
+        for age, fresh in ((-1, False), (6 * 3600, True), (6 * 3600 + 1, False)):
+            self.clock.return_value = self.published + age
+            advisory = self.mon.get_status(enabled=False)["reset_advisory"]
+            self.assertEqual(advisory["status_ok"], fresh)
+            self.assertEqual(advisory["level"], "medium" if fresh else "none")
+        self.assertEqual(self.refresh(self.post(self.button_text))["reset_advisory"]["level"], "high")
+        self.clock.return_value += 1
+        fetch.side_effect = Exception("status unavailable")
+        status = self.refresh(self.post(self.button_text))
+        self.assertTrue(status["ok"])
+        self.assertIsNone(status["error"])
+        self.assertFalse(status["reset_advisory"]["status_ok"])
+        self.assertEqual(status["reset_advisory"]["level"], "medium")
+        self.assertIsNone(status["reset_advisory"]["latest_incident"])
+        context = json.loads(self.path.read_text())["status_context"]
+        self.assertEqual(context["checked_at"], self.clock.return_value)
+        self.assertEqual(context["error"], "status unavailable")
+        self.reload()
+        self.assertFalse(self.mon.get_status()["reset_advisory"]["status_ok"])
+
+    def test_status_disk_wins_on_concurrent_refresh_and_transaction_ties(self):
+        self.feed.return_value = json.dumps([self.post(self.noise)])
+        peer_fetch = mock.Mock(return_value=json.dumps({"incidents": [self.incident("peer")]}))
+        peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed, status_fetcher=peer_fetch)
+
+        def concurrent_fetch(url, timeout):
+            # Another writer commits while this status request is in flight, outside the lock.
+            peer.get_status(force=True)
+            return json.dumps({"incidents": [self.incident("late")]})
+
+        self.mon = tibo.TiboResetMonitor(self.path, fetcher=self.feed, status_fetcher=concurrent_fetch)
+        status = self.mon.get_status(force=True)
+        self.assertEqual(status["reset_advisory"]["latest_incident"]["id"], "peer")
+        self.mon._state["status_context"]["active_incidents"][0]["id"] = "local"
+        self.assertEqual(self.mon.dismiss("x")["reset_advisory"]["latest_incident"]["id"], "peer")
+        self.clock.return_value += 1
+        self.mon._state["status_context"]["checked_at"] = self.clock.return_value
+        self.mon._state["status_context"]["active_incidents"][0]["id"] = "newer"
+        self.mon.dismiss("y")
+        self.assertEqual(peer.get_status()["reset_advisory"]["latest_incident"]["id"], "newer")
+
+    def test_legacy_v2_and_invalid_status_context_do_not_break_cached_plan(self):
+        self.refresh(self.post("Global reset in 3 hours"))
+        cache = json.loads(self.path.read_text())
+        del cache["dismissed_fingerprints"], cache["status_context"]
+        for context in (None, {"ok": "yes", "checked_at": []},
+                        {"ok": True, "checked_at": self.published, "active_incidents": {}, "recent_incidents": []},
+                        {"ok": True, "checked_at": self.published, "active_incidents": [None, {"id": []}],
+                         "recent_incidents": [{"resolved_at": "bad"}]}):
+            if context is not None:
+                cache["status_context"] = context
+            self.path.write_text(json.dumps(cache))
+            self.reload()
+            status = self.mon.get_status()
+            self.assertTrue(status["has_alert"])
+            self.assertEqual(status["reset_advisory"]["level"], "confirmed")
+            self.assertIsNone(status["reset_advisory"]["latest_incident"])
+
+    def test_default_feed_order_limits_and_status_fetcher_isolation(self):
+        prefix = "https://public.api.bsky.app/xrpc/app.bsky.feed.getAuthorFeed?actor=did%3Aplc%3A"
+        self.assertEqual(tibo.DEFAULT_FEED_URLS[:3], (
+            prefix + "rcaom2u2hfsm3aqab5dfvhxs&limit=25", prefix + "rcelwndiefenpjvnm6uood4t&limit=25",
+            "https://api.fxtwitter.com/2/profile/id:1953337039510003712/statuses?count=25",
+        ))
+        with mock.patch.dict(os.environ, {"CODEX_TIBO_FEED_URLS": "", "CODEX_OPENAI_STATUS_URL": ""}), \
+                mock.patch.object(tibo, "_default_http_get") as http:
+            self.reload()
+            status = self.refresh(*(self.post(self.noise, str(i)) for i in range(30)))
+            self.assertEqual(status["scanned_recent_count"], 25)
+            self.feed.assert_called_once_with(tibo.DEFAULT_FEED_URLS[0], 8.0)
+            self.assertFalse(status["reset_advisory"]["status_ok"])
+            http.assert_not_called()
+            http.side_effect = [self.feed.return_value, '{"incidents": []}']
+            prod = tibo.TiboResetMonitor(self.path)
+            self.assertTrue(prod.get_status(force=True)["reset_advisory"]["status_ok"])
+            http.assert_called_with("https://status.openai.com/api/v2/incidents.json", timeout_sec=8.0, max_bytes=2 * 1024 * 1024)
+            os.environ["CODEX_OPENAI_STATUS_URL"] = "  https://test/status  "
+            self.assertEqual(prod._resolve_status_url(), "https://test/status")
+            custom = tibo.TiboResetMonitor(self.path, fetcher=self.feed, status_url="https://override/status")
+            self.assertEqual(custom._resolve_status_url(), "https://override/status")
+
+    def test_three_source_same_second_replay_cannot_resurrect_cancelled_plan(self):
+        # X numeric cancel -> eurosky mirror cancel -> selfhosted mirror stale schedule at the same second.
+        x_cancel = self.post("Weekly reset cancelled", "2134162240869916889", published_at=self.published)
+        eurosky_cancel = self.mirror(
+            did=self.eurosky,
+            rkey="3n5esyu44bo2j",
+            text="Weekly reset cancelled",
+            createdAt=tibo._iso(self.published),
+        )
+        selfhosted_plan = self.mirror(
+            did=self.selfhosted,
+            rkey="45lfxqnj2vm22",
+            text="Global reset in 2 hours",
+            createdAt=tibo._iso(self.published),
+        )
+        self.assertIsNone(self.refresh(x_cancel)["active_plan"])
+        self.feed.return_value = json.dumps({"feed": [eurosky_cancel]})
+        self.assertIsNone(self.mon.get_status(force=True)["active_plan"])
+        self.feed.return_value = json.dumps({"feed": [selfhosted_plan]})
+        after = self.mon.get_status(force=True)
+        self.assertIsNone(after["active_plan"])
+        self.assertFalse(after["has_alert"])
+        self.assertEqual(
+            json.loads(self.path.read_text())["plan_revision"],
+            [self.published, "2134162240869916889".zfill(20)],
+        )
+        self.assertEqual(
+            tibo._cmp_revision([self.published, "bsky:selfhosted:45lfxqnj2vm22"], [self.published, "bsky:eurosky:3n5esyu44bo2j"]),
+            0,
+        )
+
+        # Reverse order: X numeric plan -> same-second eurosky mirror cancel -> selfhosted replay with canonical X link.
+        self.path = self.root / "reverse-replay.json"
+        self.reload()
+        pid = str((self.published * 1000 - 1288834974657) << 22)
+        x_plan = self.post("Global reset in 2 hours", pid, published_at=self.published)
+        self.assertTrue(self.refresh(x_plan)["has_alert"])
+        self.feed.return_value = json.dumps({"feed": [eurosky_cancel]})
+        self.assertIsNone(self.mon.get_status(force=True)["active_plan"])
+        selfhosted_canonical = self.mirror(
+            did=self.selfhosted,
+            rkey="45lfxqnj2vm22",
+            text="Global reset in 2 hours",
+            createdAt=tibo._iso(self.published),
+            embed={"external": {"uri": f"https://x.com/thsottiaux/status/{pid}"}},
+        )
+        self.feed.return_value = json.dumps({"feed": [selfhosted_canonical]})
+        replayed = self.mon.get_status(force=True)
+        self.assertIsNone(replayed["active_plan"])
+        self.assertFalse(replayed["has_alert"])
+
+    def test_legacy_v2_dismissal_backfill_and_late_cross_instance_dismiss_survive_source_switch(self):
+        # 1. Legacy v2 cache with dismissed_ids but no dismissed_fingerprints migrates cleanly on load.
+        x_plan = self.post("Global reset in 3 hours", "2134162240869916889", published_at=self.published)
+        self.refresh(x_plan)
+        self.mon.dismiss("2134162240869916889")
+        cache = json.loads(self.path.read_text())
+        del cache["dismissed_fingerprints"]
+        self.path.write_text(json.dumps(cache))
+        self.reload()
+        self.clock.return_value = self.published + 20
+        bsky_copy = self.mirror(
+            did=self.selfhosted,
+            rkey="45lfxqnj2vm22",
+            text="Global reset in 3 hours",
+            createdAt=tibo._iso(self.published + 10),
+        )
+        self.feed.return_value = json.dumps({"feed": [bsky_copy]})
+        upgraded = self.mon.get_status(force=True)
+        self.assertFalse(upgraded["has_alert"])
+        self.assertTrue(upgraded["active_plan"]["dismissed"])
+
+        # 2. Peer switches source first; local instance clicks dismiss on the previous X ID -> stays dismissed.
+        self.path = self.root / "late-dismiss.json"
+        self.reload()
+        self.clock.return_value = self.published
+        self.refresh(x_plan)
+        peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        self.clock.return_value = self.published + 20
+        self.feed.return_value = json.dumps({"feed": [bsky_copy]})
+        self.assertTrue(peer.get_status(force=True)["has_alert"])
+        after_late_dismiss = self.mon.dismiss("2134162240869916889")
+        self.assertFalse(after_late_dismiss["has_alert"])
+        self.assertTrue(after_late_dismiss["active_plan"]["dismissed"])
+        self.assertFalse(peer.get_status()["has_alert"])
+
+    def test_cross_second_slow_status_refresh_preserves_newer_feed_and_official_reset(self):
+        # Instance A fetches old feed at T, waits for status; Instance B commits newer completion at T+1.
+        self.clock.return_value = self.published
+        old_feed = mock.Mock(return_value=json.dumps([self.post(self.noise, "1", published_at=self.published)]))
+        new_done = self.post("We have reset weekly limits", "2", published_at=self.published + 1)
+        peer_feed = mock.Mock(return_value=json.dumps([new_done]))
+        peer_status = mock.Mock(return_value=json.dumps({"incidents": [self.incident("inc-before", created_at=self.published - 600)]}))
+        peer = tibo.TiboResetMonitor(self.path, fetcher=peer_feed, status_fetcher=peer_status)
+
+        def slow_status(url, timeout):
+            self.clock.return_value = self.published + 1
+            peer.get_status(force=True)
+            return json.dumps({"incidents": [self.incident("inc-before", created_at=self.published - 600)]})
+
+        slow = tibo.TiboResetMonitor(self.path, fetcher=old_feed, status_fetcher=slow_status)
+        status = slow.get_status(force=True)
+        self.assertIsNotNone(status["last_official_reset"])
+        self.assertEqual(status["last_official_reset"]["id"], "2")
+        self.assertEqual(status["last_reset_at"], self.published + 1)
+        self.assertEqual(status["reset_advisory"]["level"], "none")
+        self.assertIsNone(status["reset_advisory"]["latest_incident"])
+        cache = json.loads(self.path.read_text())
+        self.assertEqual(cache["checked_at"], self.published + 1)
+        self.assertEqual([p["id"] for p in cache["posts"]], ["2"])
+
+        # Slow status request crossing a cached plan's deadline must still promote the plan to last_official_reset.
+        self.path = self.root / "slow-expiry-promote.json"
+        self.clock.return_value = self.published
+        plan_post = self.post("Global reset in 2 hours", "77", published_at=self.published)
+        plan_feed = mock.Mock(return_value=json.dumps([plan_post]))
+        self.mon = tibo.TiboResetMonitor(self.path, fetcher=plan_feed)
+        sched = self.mon.get_status(force=True)["active_plan"]["scheduled_at"]
+        self.clock.return_value = sched - 1
+
+        def cross_deadline_status(url, timeout):
+            self.clock.return_value = sched + 1
+            return json.dumps({"incidents": []})
+
+        crossing = tibo.TiboResetMonitor(self.path, fetcher=plan_feed, status_fetcher=cross_deadline_status)
+        promoted = crossing.get_status(force=True)
+        self.assertIsNone(promoted["active_plan"])
+        self.assertIsNotNone(promoted["last_official_reset"])
+        self.assertEqual(promoted["last_official_reset"]["reset_at"], sched)
+        self.assertEqual(promoted["last_reset_at"], sched)
+
+    def test_incident_with_resolved_before_created_is_rejected(self):
+        bad = self.incident(
+            "bad-order",
+            status="resolved",
+            created_at=self.published - 100,
+            resolved_at=self.published - 200,
+        )
+        parsed = tibo.parse_openai_status_incidents(json.dumps({"incidents": [bad]}), now=self.published)
+        self.assertEqual(parsed, {"active_incidents": [], "recent_incidents": []})
+        filtered = tibo._filter_incidents([], [
+            {"id": "cached-bad", "name": "Codex", "status": "resolved", "impact": "major",
+             "url": "https://status.openai.com/incidents/cached-bad",
+             "created_at": self.published - 100, "resolved_at": self.published - 200},
+        ], now=self.published)
+        self.assertEqual(filtered, {"active_incidents": [], "recent_incidents": []})
+
+    def test_sound_button_tease_across_feeds_and_dismissal(self):
+        text = self.button_text
+        self.assertEqual(tibo.classify_reset_post(text), [])
+        for pid, body in (
+            ("1", json.dumps([self.post(text)])),
+            ("2", f"<rss><channel><item><description>{text}</description><pubDate>{self.published}</pubDate>"
+                  "<link>https://nitter.net/thsottiaux/status/2</link></item></channel></rss>"),
+            ("3", f"[0s](https://x.com/thsottiaux/status/3) {text}"),
+        ):
+            with self.subTest(pid=pid):
+                self.feed.return_value = body
+                status = self.mon.get_status(force=True)
+                self.assertEqual(status["plan_status"], "teased")
+                self.assertEqual(status["tibo_says"], "teased")
+                signal = status["tease_signal"]
+                self.assertEqual((signal["id"], signal["text"]), (pid, text))
+                self.assertEqual((signal["kind"], signal["scope"]), ("tease", "global"))
+                self.assertIn("reset button", signal["evidence"])
+                # The RSS and Markdown copies inherit the first feed's dismissal.
+                self.assertEqual(signal["dismissed"], pid != "1")
+                self.assertEqual(signal["time_precision"], "unknown")
+                for key in ("scheduled_at", "scheduled_iso", "source_timezone", "time_phrase"):
+                    self.assertIsNone(signal[key])
+                self.assertFalse(status["has_alert"])
+                self.assertFalse(status["has_recent_reset"])
+                self.assertEqual(status["recent_reset_posts"], [])
+                for key in ("active_plan", "unconfirmed_plan", "latest_reset_post", "last_official_reset", "last_reset_at"):
+                    self.assertIsNone(status[key])
+                disabled = self.mon.get_status(enabled=False)
+                self.assertEqual(status.keys(), disabled.keys())
+                self.assertEqual(disabled["plan_status"], "disabled")
+                self.assertEqual(disabled["tease_signal"], signal)
+                self.assertTrue(self.mon.dismiss(pid)["tease_signal"]["dismissed"])
+                self.reload()
+                self.assertTrue(self.mon.get_status()["tease_signal"]["dismissed"])
+
+    def test_button_intent_requires_explicit_action_and_timing(self):
+        for text in (
+            "Ready to hit my reset button tomorrow", "Testing my reset button in 5 hours",
+            "My reset button right now", "Thinking about pressing the reset button at 5pm PT",
+            "Game dev sounds are fun, generating one for my reset button right now",
+            "Tempted to hit the reset button", "Finger on that reset button",
+        ):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual((event["kind"], event["scope"]), ("tease", "global"))
+                self.assertIsNone(event["scheduled_at"])
+                self.assertIsNone(event["time_phrase"])
+                self.assertFalse(tibo.classify_reset_post(text))
+        for text, iso in (
+            ("I will hit the reset button at 5pm PT", "2026-12-02T01:00:00+00:00"),
+            ("We’ll be pressing my reset button in 5 hours", "2026-12-01T11:13:00+00:00"),
+            ("Going to trigger the reset button tomorrow", None),
+        ):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual((event["kind"], event["scope"]), ("scheduled", "global"))
+                self.assertEqual(event["scheduled_iso"], iso)
+                self.assertTrue(tibo.classify_reset_post(text))
+        for text in ("I just pressed the reset button", "We already hit my reset button", "I've clicked the reset button",
+                     "Reset button has been triggered", "The reset button was just slammed!"):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual((event["kind"], event["scope"]), ("completed", "global"))
+                self.assertTrue(tibo.classify_reset_post(text))
+        for text in ("Hit the reset button!", "I hit my reset button tomorrow", "I just hit my reset button?",
+                     "If I pressed the reset button", "Pressing my reset button", "I might hit my reset button at 5pm"):
+            with self.subTest(text=text):
+                self.assertFalse(tibo.classify_reset_post(text))
+        for cue in ("in 5 hours", "at 10am UTC"):
+            event = tibo.extract_reset_event(self.post("I hit my reset button " + cue))
+            self.assertNotEqual(event["kind"], "completed")
+
+    def test_button_exclusions_and_negations_never_revoke_a_plan(self):
+        plan = self.refresh(self.post("Weekly reset in 2 hours"))["active_plan"]
+        excluded = [
+            "Reset button", "The reset button right now", "I added a reset button to the game",
+            "In my game, I just pressed the reset button.", "No reset buttons were pressed.",
+            "Factory reset button", "Testing the UI reset button", "I hit the reset button on my router",
+            "Shipping the reset button for testing", "I didn't press my reset button", "Haven't hit my reset button yet",
+            "Hasn’t pressed the reset button", "Not pressing my reset button", "Won't be pressing my reset button",
+            "My reset button, not yet",
+        ]
+        excluded.extend(f"Testing my {scope} reset button right now" for scope in (
+            "5h", "five-hour", "daily", "hourly", "monthly", "yearly", "24h", "1-day",
+        ))
+        for i, text in enumerate(excluded, 2):
+            with self.subTest(text=text):
+                post = self.post(text, str(i))
+                self.assertEqual(tibo.extract_reset_event(post)["kind"], "irrelevant")
+                status = self.refresh(post)
+                self.assertEqual(status["active_plan"], plan)
+                self.assertIsNone(status["tease_signal"])
+        for text in ("No reset tomorrow", "Weekly reset cancelled"):
+            self.assertEqual(tibo.extract_reset_event(self.post(text))["kind"], "cancelled")
+
+    def test_button_clause_cannot_override_a_confirmed_reset(self):
+        for text, kind in (("Weekly reset tomorrow", "scheduled"), ("Weekly reset tomorrow at 4pm PST", "scheduled"),
+                           ("Weekly reset cancelled", "cancelled"), ("We just reset weekly limits", "completed")):
+            with self.subTest(text=text):
+                expected = tibo.extract_reset_event(self.post(text))
+                self.assertEqual(expected["kind"], kind)
+                for mixed in (
+                    text + ". Polishing my reset button right now.",
+                    text + ", and I'm polishing my reset button right now.",
+                    "Testing my reset button right now... " + text,
+                ):
+                    self.assertEqual(tibo.extract_reset_event(self.post(mixed)), expected)
+        # Leading time modifier before comma must stay attached to the announcement clause.
+        leading = tibo.extract_reset_event(
+            self.post("Tomorrow at 4pm PST, we reset weekly limits, and I'm polishing my reset button.")
+        )
+        self.assertEqual((leading["kind"], leading["scope"]), ("scheduled", "weekly"))
+        self.assertEqual(leading["scheduled_iso"], "2026-12-02T00:00:00+00:00")
+
+    def test_pre_tease_v2_cache_preserves_plan_and_rejects_older_teases(self):
+        plan = self.refresh(self.post("Weekly reset in 2 hours", "10"))["active_plan"]
+        cache = json.loads(self.path.read_text())
+        del cache["tease_signal"], cache["tease_revision"]
+        self.path.write_text(json.dumps(cache))
+        self.reload()
+        status = self.refresh(self.post("My reset button", "9"))
+        self.assertEqual(status["active_plan"], plan)
+        self.assertIsNone(status["tease_signal"])
+        self.assertEqual(json.loads(self.path.read_text())["tease_revision"], [0, ""])
+        # A local newer signal and its revision must survive an older disk snapshot together.
+        self.refresh(self.post("My reset button", "11"))
+        self.path.write_text(json.dumps(cache))
+        self.assertEqual(self.mon.dismiss("11")["tease_signal"]["id"], "11")
+        self.assertEqual(json.loads(self.path.read_text())["tease_revision"], [self.published, "11".zfill(20)])
+
+    def test_tease_revision_is_independent_and_blocks_stale_mirrors(self):
+        old = self.post("My reset button", "9")
+        self.assertEqual(self.refresh(old)["plan_status"], "teased")
+        peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        # A delayed schedule is still actionable even when the tease is newer.
+        status = self.refresh(self.post("Weekly reset in 2 hours", "8"))
+        self.assertEqual(status["plan_status"], "scheduled")
+        self.assertEqual(status["tease_signal"]["id"], "9")
+        self.assertEqual(self.refresh(old)["active_plan"]["id"], "8")
+        for pid, text in (("10", "Weekly reset tomorrow"), ("12", "No reset tomorrow"),
+                          ("14", "I just pressed the reset button")):
+            with self.subTest(text=text):
+                self.assertIsNone(self.refresh(self.post(text, pid))["tease_signal"])
+                self.assertIsNone(peer.dismiss("unrelated")["tease_signal"])
+                cache = json.loads(self.path.read_text())
+                self.assertEqual(cache["tease_revision"], [self.published, pid.zfill(20)])
+                self.assertEqual(cache["plan_revision"], cache["tease_revision"])
+                self.assertIsNone(self.refresh(old, self.post("My reset button", pid))["tease_signal"])
+                old = self.post("My reset button", str(int(pid) + 1))
+                status = self.refresh(old)
+                self.assertEqual(peer.get_status()["tease_signal"]["id"], old["id"])
+                if pid == "10":
+                    self.assertEqual(status["plan_status"], "unconfirmed")
+                    self.assertEqual(status["unconfirmed_plan"]["id"], pid)
+
+    def test_tease_visibility_and_followup_windows(self):
+        self.refresh(self.post("Polishing my reset button"))
+        self.clock.return_value += 24 * 3600
+        battery = self.post("My battery is back to 100%", "2", published_at=self.clock.return_value)
+        battery_suffix = self.post("Back to 100% battery after charging.", "2b", published_at=self.clock.return_value)
+        self.assertEqual(self.refresh(battery, battery_suffix)["plan_status"], "teased")
+        # Stays visible across the full 48h signal window (e.g. 26.5h later) before expiring after 48h.
+        self.clock.return_value = self.published + 26 * 3600 + 1800
+        mid = self.refresh(self.post(self.noise, "3"))
+        self.assertEqual(mid["plan_status"], "teased")
+        self.assertEqual(mid["tease_signal"]["id"], "1")
+        self.assertEqual(mid["reset_advisory"]["level"], "medium")
+        self.reload()
+        self.clock.return_value = self.published + 48 * 3600
+        at_edge = self.mon.get_status()
+        self.assertEqual(at_edge["plan_status"], "teased")
+        status = self.refresh(self.post("Back to 100%.", "4", published_at=self.clock.return_value))
+        self.assertEqual(status["last_official_reset"]["id"], "4")
+        self.assertEqual(status["last_reset_at"], self.clock.return_value)
+        self.assertIsNone(json.loads(self.path.read_text())["tease_signal"])
+
+        # After 48h + 1s with no follow-up, both tease_signal and unconfirmed_plan expire cleanly.
+        exp_path = self.root / "signal-48h-expiry.json"
+        exp_mon = tibo.TiboResetMonitor(exp_path, fetcher=self.feed)
+        self.clock.return_value = self.published
+        self.feed.return_value = json.dumps([self.post("Polishing my reset button", "5", published_at=self.published)])
+        self.assertEqual(exp_mon.get_status(force=True)["plan_status"], "teased")
+        self.clock.return_value = self.published + 48 * 3600 + 1
+        expired = exp_mon.get_status()
+        self.assertEqual(expired["plan_status"], "quiet")
+        self.assertIsNone(expired["tease_signal"])
+        unconf_mon = tibo.TiboResetMonitor(self.root / "unconfirmed-48h-expiry.json", fetcher=self.feed)
+        self.clock.return_value = self.published
+        self.feed.return_value = json.dumps([self.post("Tomorrow, we reset again", "6", published_at=self.published)])
+        self.assertEqual(unconf_mon.get_status(force=True)["plan_status"], "unconfirmed")
+        self.clock.return_value = self.published + 30 * 3600
+        self.assertEqual(unconf_mon.get_status()["plan_status"], "unconfirmed")
+        self.clock.return_value = self.published + 48 * 3600 + 1
+        self.assertIsNone(unconf_mon.get_status()["unconfirmed_plan"])
+
+        # Delayed poll (>48h after tease) must still confirm a "Back to 100%." published within 48h,
+        # matching fresh-cache behavior even if the tease was already pruned from disk cache.
+        delayed_path = self.root / "delayed-followup.json"
+        delayed = tibo.TiboResetMonitor(delayed_path, fetcher=self.feed)
+        self.clock.return_value = self.published
+        tease_post = self.post("Polishing my reset button", "10", published_at=self.published)
+        self.feed.return_value = json.dumps([tease_post])
+        self.assertEqual(delayed.get_status(force=True)["plan_status"], "teased")
+        confirm_ts = self.published + 36 * 3600
+        confirm_post = self.post("Back to 100%.", "11", published_at=confirm_ts)
+        self.clock.return_value = self.published + 50 * 3600
+        self.feed.return_value = json.dumps([confirm_post, tease_post])
+        delayed_status = delayed.get_status(force=True)
+        self.assertIsNotNone(delayed_status["last_official_reset"])
+        self.assertEqual(delayed_status["last_official_reset"]["id"], "11")
+        self.assertEqual(delayed_status["last_reset_at"], confirm_ts)
+        self.assertIsNone(delayed_status["tease_signal"])
+
+        # Compound Codex-scoped confirmations (e.g. "Codex limits are back to 100%.") must close active plans.
+        scoped_path = self.root / "codex-limits-back-to-100.json"
+        scoped = tibo.TiboResetMonitor(scoped_path, fetcher=self.feed)
+        self.clock.return_value = self.published
+        plan_post = self.post("Weekly reset in 2 hours", "20", published_at=self.published)
+        self.feed.return_value = json.dumps([plan_post])
+        self.assertEqual(scoped.get_status(force=True)["plan_status"], "scheduled")
+        self.clock.return_value = self.published + 3600
+        done_post = self.post("Codex limits are back to 100%.", "21", published_at=self.clock.return_value)
+        self.feed.return_value = json.dumps([done_post, plan_post])
+        done_status = scoped.get_status(force=True)
+        self.assertIsNone(done_status["active_plan"])
+        self.assertEqual(done_status["plan_status"], "quiet")
+        self.assertEqual(done_status["last_official_reset"]["id"], "21")
+
+    def test_cancelled_or_expired_tease_cannot_confirm_a_refill(self):
+        for cancel in (True, False):
+            with self.subTest(cancel=cancel):
+                self.path = self.root / f"cancel-{cancel}.json"
+                self.reload()
+                self.clock.return_value = self.published
+                tease = self.post("My reset button")
+                self.refresh(tease)
+                peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+                if cancel:
+                    self.clock.return_value += 60
+                    self.refresh(self.post("No reset tomorrow", "2", published_at=self.clock.return_value))
+                else:
+                    self.clock.return_value += 48 * 3600
+                self.clock.return_value += 1
+                confirmation = self.post("We're back to 100%.", "3", published_at=self.clock.return_value)
+                self.assertIsNone(self.refresh(confirmation, tease)["last_official_reset"])
+                peer.dismiss("unrelated")
+                cache = json.loads(self.path.read_text())
+                self.assertIsNone(cache["tease_signal"])
+                self.assertEqual(cache["tease_revision"][0], self.published + (60 if cancel else 0))
+
+    def test_tease_does_not_suppress_silent_reset(self):
+        self.refresh(self.post("Testing my reset button right now"))
+        self.observe(40)
+        self.clock.return_value += 120
+        event = self.observe(100)
+        self.assertIsNotNone(event)
+        status = self.mon.get_status(force=True)
+        self.assertEqual(status["plan_status"], "inferred_reset")
+        self.assertEqual(status["inferred_reset"], event)
+        self.assertEqual(status["tease_signal"]["id"], "1")
+        self.assertTrue(status["has_alert"])
+        self.assertIsNone(status["last_official_reset"])
+
+    def test_quoted_button_is_not_a_tibo_signal(self):
+        quote = self.post("Polishing my reset button right now", "2", author_handle="other")
+        for body in (
+            json.dumps([self.post("Nice!", quoted_status=quote)]),
+            f"[1h](https://x.com/thsottiaux/status/1) Nice!\nQuote\n[2h](https://x.com/other/status/2) {quote['text']}",
+            f"[1h](https://x.com/thsottiaux/status/1) Nice!\n> @other: {quote['text']}",
+            f"<rss><channel><item><link>https://nitter.net/thsottiaux/status/1</link><pubDate>{self.published}</pubDate>"
+            f"<description><![CDATA[Nice! <blockquote>@other: {quote['text']}</blockquote>]]></description></item></channel></rss>",
+        ):
+            with self.subTest(body=body):
+                self.feed.return_value = body
+                status = self.mon.get_status(force=True)
+                self.assertEqual(status["plan_status"], "quiet")
+                self.assertIsNone(status["tease_signal"])
+
     def test_irrelevant_and_legacy_migration(self):
         noise = self.post(self.noise, "2106610099720720811")
         self.assertEqual(tibo.classify_reset_post(self.noise), [])
