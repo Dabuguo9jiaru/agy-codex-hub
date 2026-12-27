@@ -132,7 +132,11 @@ class AgyBridge:
             result, release_id = service.call(method, args)
         except Exception as exc:
             raise BridgeUnavailable("bridge_unavailable") from exc
-        release = RestartRelease(self._generation, release_id) if (method == "switch_account" and release_id) else None
+        release = (
+            RestartRelease(self._generation, release_id)
+            if (method in {"switch_account", "remote_switch"} and release_id)
+            else None
+        )
         return result, release
 
     def finish_restart(self, release: RestartRelease, *, go: bool) -> bool:

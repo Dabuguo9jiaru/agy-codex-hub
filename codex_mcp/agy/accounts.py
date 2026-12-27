@@ -106,7 +106,7 @@ def _empty_store() -> dict[str, Any]:
             "seamlessReloadEnabled": True,
             "remoteClientMode": DEFAULT_REMOTE_CLIENT_MODE,
             "mobileRemoteGuardEnabled": False,
-            "remotePreferFullRestart": True,
+            "remotePreferFullRestart": False,
         },
         "switchStatus": {
             "lastResult": None,
@@ -737,7 +737,7 @@ class NativeAccountsManager:
             "seamlessReloadEnabled": settings.get("seamlessReloadEnabled") is not False,
             "remoteClientMode": normalize_remote_client_mode(settings.get("remoteClientMode")),
             "mobileRemoteGuardEnabled": settings.get("mobileRemoteGuardEnabled") is True,
-            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is not False,
+            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is True,
         }
 
     def get_seamless_reload_enabled(self) -> bool:
@@ -790,7 +790,7 @@ class NativeAccountsManager:
                     "seamlessReloadEnabled": True,
                     "remoteClientMode": DEFAULT_REMOTE_CLIENT_MODE,
                     "mobileRemoteGuardEnabled": False,
-                    "remotePreferFullRestart": True,
+                    "remotePreferFullRestart": False,
                 }
             if isinstance(patch.get("directBackupQueryEnabled"), bool):
                 store["settings"]["directBackupQueryEnabled"] = patch["directBackupQueryEnabled"]
@@ -809,7 +809,7 @@ class NativeAccountsManager:
                 "seamlessReloadEnabled": store["settings"].get("seamlessReloadEnabled") is not False,
                 "remoteClientMode": normalize_remote_client_mode(store["settings"].get("remoteClientMode")),
                 "mobileRemoteGuardEnabled": store["settings"].get("mobileRemoteGuardEnabled") is True,
-                "remotePreferFullRestart": store["settings"].get("remotePreferFullRestart") is not False,
+                "remotePreferFullRestart": store["settings"].get("remotePreferFullRestart") is True,
             }
 
     def set_account_mobile_ready(self, email_or_id: str, mobile_ready: bool) -> dict[str, Any]:
@@ -1033,7 +1033,11 @@ class NativeAccountsManager:
         host_email = ""
         host_user_status: dict[str, Any] | None = None
         try:
-            client = self._connect_host()
+            # A pending restart can leave the sidecar pointing at the old host.
+            if pre_probe_epoch[2] is True and self._connect_host is connect_local_host:
+                client = connect_local_host(allow_env=False)
+            else:
+                client = self._connect_host()
             res = fetch_host_user_status(client)
             host_email = normalize_email(res.get("email"))
             host_user_status = res.get("userStatus")
@@ -1158,6 +1162,10 @@ class NativeAccountsManager:
                         "verifiedAtMs": now,
                         "observedEmail": host_email,
                     }
+                    if tx_id:
+                        store["switchStatus"]["lastVerifiedSwitchTxId"] = str(tx_id)
+                        if store["switchStatus"].get("lastFailedSwitchTxId") == str(tx_id):
+                            store["switchStatus"]["lastFailedSwitchTxId"] = None
                     store["switchStatus"]["lastError"] = None
                     self._save_store(store)
                 else:
@@ -1198,6 +1206,8 @@ class NativeAccountsManager:
                         "reason": reason,
                         "error": reason,
                     }
+                    if tx_id:
+                        store["switchStatus"]["lastFailedSwitchTxId"] = str(tx_id)
                     store["switchStatus"]["lastError"] = reason
                     self._save_store(store)
                     return {
@@ -1281,7 +1291,7 @@ class NativeAccountsManager:
             "seamlessReloadEnabled": settings.get("seamlessReloadEnabled") is not False,
             "remoteClientMode": normalize_remote_client_mode(settings.get("remoteClientMode")),
             "mobileRemoteGuardEnabled": settings.get("mobileRemoteGuardEnabled") is True,
-            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is not False,
+            "remotePreferFullRestart": settings.get("remotePreferFullRestart") is True,
         }
 
     def refresh_account_quota(
@@ -1676,7 +1686,7 @@ class NativeAccountsManager:
                 if not write_res.get("ok"):
                     rb = self.cred_store.restore_snapshot(pre_snap)
                     rolled_back = bool(rb.get("ok"))
-                    self._record_switch_failure(current_active, clean_target, now, trigger, "switch_failed", rolled_back)
+                    self._record_switch_failure(current_active, clean_target, now, trigger, "switch_failed", rolled_back, tx_id=tx_id)
                     return {"ok": False, "reason": "switch_failed", "rolledBack": rolled_back}
 
                 self._invalidate_os_cache()
@@ -1687,7 +1697,7 @@ class NativeAccountsManager:
                         rb = self.cred_store.restore_snapshot(pre_snap)
                         rolled_back = bool(rb.get("ok"))
                         reason = check.get("reason") or "auto_switch_aborted"
-                        self._record_switch_failure(current_active, clean_target, now, trigger, reason, rolled_back)
+                        self._record_switch_failure(current_active, clean_target, now, trigger, reason, rolled_back, tx_id=tx_id)
                         return {"ok": False, "deferred": bool(check.get("deferred")), "rolledBack": rolled_back, "reason": reason}
 
                 resolved_host_pid = host_pid if (isinstance(host_pid, int) and host_pid > 0) else self._get_host_pid()
@@ -1717,7 +1727,7 @@ class NativeAccountsManager:
                         rb = self.cred_store.restore_snapshot(pre_snap)
                         rolled_back = bool(rb.get("ok"))
                         reason = restart_res.get("reason") or "switch_failed"
-                        self._record_switch_failure(current_active, clean_target, now, trigger, reason, rolled_back)
+                        self._record_switch_failure(current_active, clean_target, now, trigger, reason, rolled_back, tx_id=tx_id)
                         return {"ok": False, "reason": reason, "rolledBack": rolled_back}
 
                 return {
@@ -1734,7 +1744,7 @@ class NativeAccountsManager:
                 if pre_snap is not None:
                     rb = self.cred_store.restore_snapshot(pre_snap)
                     rolled_back = bool(rb.get("ok"))
-                self._record_switch_failure(current_active, clean_target, now, trigger, "switch_failed", rolled_back)
+                self._record_switch_failure(current_active, clean_target, now, trigger, "switch_failed", rolled_back, tx_id=tx_id)
                 return {"ok": False, "reason": "switch_failed", "rolledBack": rolled_back}
             finally:
                 self._release_switch_lock()
@@ -1750,6 +1760,8 @@ class NativeAccountsManager:
         trigger: str,
         reason: str,
         rolled_back: bool,
+        *,
+        tx_id: str | None = None,
     ) -> None:
         with self._lock:
             store = self._load_store()
@@ -1764,6 +1776,9 @@ class NativeAccountsManager:
                 "rolledBack": rolled_back,
                 "reason": reason,
                 "error": reason,
+                **({"txId": str(tx_id)} if tx_id else {}),
             }
+            if tx_id:
+                store["switchStatus"]["lastFailedSwitchTxId"] = str(tx_id)
             store["switchStatus"]["lastError"] = reason
             self._save_store(store)

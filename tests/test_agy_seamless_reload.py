@@ -16,6 +16,7 @@ from codex_mcp.agy.credentials import (
     SystemCredentialStore, build_unified_oauth_token_topic_base64,
     build_unified_user_status_topic_base64, extract_credential_from_snapshot, inspect_cred_email,
 )
+from codex_mcp.agy.host_api import LocalHostClient
 from codex_mcp.agy.service import AgyService
 
 OLD = "old@example.test"
@@ -204,6 +205,350 @@ class SwitchTests(unittest.TestCase):
         path.write_text(json.dumps({"txId": self.last()["txId"], "outcome": outcome, "newServicePids": new,
                                     "replacedAtMs": self.now}), encoding="utf-8")
 
+    def test_commit_veto_restores_credentials_before_staging_worker(self):
+        veto = Mock(return_value=False)
+        result, release = self.service._perform_switch(NEW, trigger="auto", on_commit=veto)
+        veto.assert_called_once()
+        self.assertTrue(veto.call_args.args[0])
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["rollback"], "reported_restored")
+        self.assertIsNone(release)
+        self.assertFalse(self.service._staged_restarts)
+        self.cred.restore_snapshot.assert_called_once_with({})
+        self.service._reload_service.assert_not_called()
+        self.service._relaunch.assert_not_called()
+
+    def test_commit_accepts_legacy_callback_without_retrying_internal_type_error(self):
+        calls = []
+
+        def broken(tx_id=None):
+            calls.append(tx_id)
+            raise TypeError("inside commit")
+
+        result, release = self.service._perform_switch(NEW, trigger="auto", on_commit=broken)
+        self.assertEqual(result["rollback"], "reported_restored")
+        self.assertIsNone(release)
+        self.assertEqual(len(calls), 1)
+        result, release = self.service._perform_switch(NEW, trigger="auto", on_commit=lambda: True)
+        self.assertEqual(result["status"], "restart_scheduled")
+        self.service.finish_restart(release, go=False)
+
+    def test_pending_verification_bypasses_sidecar_only_for_default_connector(self):
+        _, release = self.stage()
+        self.service.finish_restart(release)
+        self.manager.detect_current_active_account()
+        self.manager._connect_host.assert_called_with()
+        with patch("codex_mcp.agy.accounts.connect_local_host") as connect:
+            self.manager._connect_host = connect
+            self.manager.detect_current_active_account()
+            connect.assert_called_once_with(allow_env=False)
+
+    def config(self):
+        return json.loads((self.root / "switcher-config.json").read_text("utf-8"))
+
+    def quota_switch(self, *, resume=True, worker_ok=True):
+        self.now = 1_800_000_000_000
+        store = self.manager._load_store()
+        for email, rec in store["accounts"].items():
+            rec["lastQuotaUpdatedAtMs"] = self.now
+            rec["quotaSnapshot"] = {"pools": [{"poolKey": "shared_gemini_main", "buckets": [
+                {"windowKey": "5h", "remainingPct": 0 if email == OLD else 80, "resetAtMs": self.now + 3600_000},
+                {"windowKey": "weekly", "remainingPct": 60, "resetAtMs": self.now + 86400_000},
+            ]}]}
+        self.manager._save_store(store)
+        self.source = dict(id="source", title="任务", projectId="proj", environmentId="env", updateTime="t1")
+        self.creates = []
+        self.worker_pending = []
+
+        def post(origin, path, body, csrf, timeout):
+            if path.endswith("/GetUserStatus"):
+                return {"userStatus": {"email": self.host_email}}
+            if path.endswith("/GetAllCascadeTrajectories"):
+                return {"trajectorySummaries": {"source": {"status": "ERROR", "lastModifiedMs": self.now,
+                                                           "model": "GEMINI_2_5_FLASH_LITE"}}}
+            if path.endswith("/GetCascadeTrajectorySteps"):
+                return {"steps": [{"userInput": {"text": "x" * 450}},
+                                  {"timestamp": self.now, "errorMessage": {"error": "RESOURCE_EXHAUSTED"}}]}
+            if path.endswith("/GetConversation"):
+                return {"conversation": self.source}
+            if path.endswith("/CreateConversation"):
+                self.creates.append((body, self.config()["pendingAutoResume"]))
+                return {"conversation": {"id": "new-chat"}}
+            raise AssertionError(path)
+
+        def worker(**kwargs):
+            self.worker_pending.append((kwargs["tx_id"], self.config()["pendingAutoResume"]))
+            return {"ok": worker_ok}
+
+        self.client = LocalHostClient("http://127.0.0.1:1", "t", post_fn=post)
+        self.service._connect_host = lambda: self.client
+        self.service._reload_service.side_effect = worker
+        ctrl = self.service.auto_switch
+        with patch.object(ctrl, "start"):
+            self.service.set_auto_switch({"enabled": True, **({} if resume else {"autoResumeAfterSwitch": False})})
+        ctrl.evaluate_once()
+        self.assertFalse(self.worker_pending)
+        ctrl.evaluate_once()
+        self.assertEqual(len(self.worker_pending), 1)
+
+    def test_real_quota_switch_resumes_once_after_restart_during_cooldown(self):
+        self.quota_switch()
+        tx_id, pending = self.worker_pending[0]
+        self.assertEqual(pending["txId"], self.last()["txId"])
+        self.assertEqual(pending["txId"], tx_id)
+        self.assertEqual(pending["sourceConversationId"], "source")
+        self.assertEqual(pending["lastUserPrompt"], "x" * 400)
+        self.assertEqual(pending["expiresAtMs"] - pending["createdAtMs"], 300_000)
+        self.service.close()
+        restarted = AgyService(data_dir=self.root, accounts_manager=self.manager, now_ms_fn=lambda: self.now,
+                               connect_host_fn=lambda: self.client)
+        self.addCleanup(restarted.close)
+        self.host_email = NEW
+        self.report(new=[31])
+        self.now += 1999
+        restarted.auto_switch.evaluate_once()
+        self.assertTrue(self.last()["verifiedEffective"])
+        self.assertFalse(self.creates)
+        self.now += 1
+        restarted.auto_switch.evaluate_once()
+        view = restarted.get_overview(include_auto_switch=True)
+        self.assertEqual(view["autoSwitch"]["status"], "cooldown")
+        self.assertEqual(view["autoSwitch"]["lastAutoResume"], {
+            "status": "dispatched", "sourceConversationId": "source", "resumedConversationId": "new-chat",
+            "targetEmail": NEW, "atMs": self.now, "reason": None,
+        })
+        self.assertNotIn("pendingAutoResume", view["autoSwitch"])
+        self.assertEqual(len(self.creates), 1)
+        body, at_create = self.creates[0]
+        self.assertIsNone(at_create)
+        self.assertEqual(body["projectId"], "proj")
+        self.assertEqual(body["environmentId"], "env")
+        self.assertEqual(body["title"], "续跑 · 任务")
+        self.assertEqual(body["tags"], ["agy-auto-resume"])
+        self.assertEqual(body["model"], "flash_lite")
+        prompt = body["prompt"][0]["text"]
+        self.assertIn("[原对话](conversation://source)", prompt)
+        self.assertIn("~/.gemini/antigravity/brain/source/.system_generated/logs/transcript.jsonl", prompt)
+        self.assertIn("x" * 400, prompt)
+        self.assertNotIn("x" * 401, prompt)
+
+    def test_resume_claim_respects_live_lock_and_recovers_stale_lock(self):
+        self.quota_switch()
+        other = AgyService(data_dir=self.root, accounts_manager=self.manager, now_ms_fn=lambda: self.now,
+                           connect_host_fn=lambda: self.client)
+        self.addCleanup(other.close)
+        self.host_email = NEW
+        self.report(new=[31])
+        self.now += 2000
+        lock_path = self.root / "switcher-config.lock"
+        with lock_path.open("a+b") as held:
+            if os.name == "nt":
+                import msvcrt
+
+                held.seek(0)
+                msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                with patch("codex_mcp.agy.auto_switch.time.sleep"):
+                    self.service.get_overview()
+                self.assertFalse(self.creates)
+                self.assertIsNotNone(self.config()["pendingAutoResume"])
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+
+                    held.seek(0)
+                    msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(held, fcntl.LOCK_UN)
+        other.get_overview()
+        self.service.auto_switch.evaluate_once()
+        self.assertEqual(len(self.creates), 1)
+        self.assertIsNone(self.config()["pendingAutoResume"])
+
+    def test_corrupt_config_update_fails_closed_without_overwriting(self):
+        cfg_path = self.root / "switcher-config.json"
+        corrupt = "{broken json"
+        cfg_path.write_text(corrupt, encoding="utf-8")
+        with self.assertRaises(RuntimeError):
+            self.service.auto_switch._store.update(lambda cur: {**cur, "enabled": True})
+        self.assertEqual(cfg_path.read_text(encoding="utf-8"), corrupt)
+
+    def test_rolled_back_switch_preserves_txid_and_blocks_residual_resume(self):
+        self.quota_switch(worker_ok=False)
+        failed = self.last()
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["txId"])
+        failed_tx = failed["txId"]
+        # Even after dismissing switch notice, lastFailedSwitchTxId must cancel residual pending resume.
+        self.manager.dismiss_switch_notice()
+        self.service.auto_switch._store.update(lambda cur: {
+            **cur,
+            "pendingAutoResume": {
+                "txId": failed_tx,
+                "sourceConversationId": "source",
+                "sourceUpdateTime": self.source["updateTime"],
+                "projectId": "proj",
+                "environmentId": "env",
+                "title": "任务",
+                "lastUserPrompt": "continue",
+                "model": "pro",
+                "targetEmail": NEW,
+                "createdAtMs": float(self.now),
+                "expiresAtMs": float(self.now + 300_000),
+            },
+        })
+        self.host_email = NEW
+        self.now += 5000
+        self.service.get_overview()
+        self.assertFalse(self.creates)
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertEqual(self.config()["lastAutoResume"]["status"], "cancelled")
+
+    def test_missing_txid_pending_resume_never_bypasses_switch_verification(self):
+        from codex_mcp.agy.host_api import LocalHostClient
+
+        creates: list[dict] = []
+
+        def post(origin, path, body, csrf, timeout):
+            if path.endswith("/GetUserStatus"):
+                return {"userStatus": {"email": self.host_email}}
+            if path.endswith("/GetConversation"):
+                return {"conversation": {"id": "source", "updateTime": "t1", "runState": "RUN_STATE_IDLE"}}
+            if path.endswith("/CreateConversation"):
+                creates.append(body)
+                return {"conversation": {"id": "should-not-happen"}}
+            return {}
+
+        client = LocalHostClient("http://127.0.0.1:1", "t", post_fn=post)
+        self.service._connect_host = lambda: client
+        with patch.object(self.service.auto_switch, "start"):
+            self.service.auto_switch.configure({"enabled": True, "autoResumeAfterSwitch": True})
+        self.service.auto_switch._store.update(lambda cur: {
+            **cur,
+            "pendingAutoResume": {
+                "txId": None,
+                "sourceConversationId": "source",
+                "sourceUpdateTime": "t1",
+                "projectId": "proj",
+                "environmentId": "env",
+                "title": "任务",
+                "lastUserPrompt": "continue",
+                "model": "pro",
+                "targetEmail": NEW,
+                "createdAtMs": float(self.now),
+                "expiresAtMs": float(self.now + 300_000),
+            },
+        })
+        self.host_email = NEW
+        self.now += 5000
+        self.service.get_overview()
+        self.service.auto_switch.evaluate_once()
+        self.assertEqual(len(creates), 0)
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertEqual(self.config()["lastAutoResume"]["status"], "cancelled")
+
+    def test_remote_status_and_preview_never_dispatch_auto_resume(self):
+        self.quota_switch()
+        self.host_email = NEW
+        self.report(new=[31])
+        self.now += 2000
+        # Read-only remote_status and remote_switch(confirm=False) must NOT trigger CreateConversation.
+        self.service.remote_status()
+        self.service.remote_switch(account_id=OLD, confirm=False)
+        self.assertFalse(self.creates)
+        self.assertIsNotNone(self.config()["pendingAutoResume"])
+        # Dismissing switch notice after verification still preserves lastVerifiedSwitchTxId for real dispatch.
+        self.manager.dismiss_switch_notice()
+        self.service.auto_switch.evaluate_once()
+        self.assertEqual(len(self.creates), 1)
+        self.assertIsNone(self.config()["pendingAutoResume"])
+
+    def test_auto_resume_rollback_cancels_pending_during_cooldown(self):
+        self.quota_switch()
+        self.now += 120_000
+        self.service.auto_switch.evaluate_once()
+        self.assertTrue(self.last()["rolledBack"])
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertEqual(self.config()["lastAutoResume"]["status"], "cancelled")
+        self.assertFalse(self.creates)
+
+    def test_auto_resume_worker_failure_cancels_immediately(self):
+        self.quota_switch(worker_ok=False)
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertEqual(self.config()["lastAutoResume"]["status"], "cancelled")
+        self.cred.restore_snapshot.assert_called_once_with({})
+
+    def test_auto_resume_expiration(self):
+        self.quota_switch()
+        self.host_email = NEW
+        self.report(new=[31])
+        self.now += 300_000
+        self.service.get_overview()
+        self.assertEqual(self.config()["lastAutoResume"]["status"], "expired")
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertFalse(self.creates)
+
+    def test_auto_resume_disabled_before_switch(self):
+        self.quota_switch(resume=False)
+        self.assertIsNone(self.worker_pending[0][1])
+        self.assertFalse(self.config()["autoResumeAfterSwitch"])
+
+    def test_auto_resume_disabled_after_switch(self):
+        self.quota_switch()
+        with patch.object(self.service.auto_switch, "start"):
+            self.service.set_auto_switch({"autoResumeAfterSwitch": False})
+        self.assertIsNone(self.config()["pendingAutoResume"])
+        self.assertEqual(self.config()["lastAutoResume"]["reason"], "disabled")
+
+    def test_manual_switch_does_not_capture_or_resume(self):
+        with patch.object(self.service.auto_switch, "start"):
+            self.service.set_auto_switch({"enabled": True})
+        with patch("codex_mcp.agy.service.get_conversation") as get:
+            _, release = self.stage()
+            self.service.finish_restart(release)
+            self.host_email = NEW
+            self.report(new=[31])
+            self.now += 2000
+            self.service.get_overview()
+            get.assert_not_called()
+        self.assertIsNone(self.config()["pendingAutoResume"])
+
+    def test_capture_requires_source_version_and_maps_model(self):
+        self.service._connect_host = Mock()
+        with patch("codex_mcp.agy.service.get_conversation") as get:
+            for source in (None, {"id": "source"}, {"updateTime": "t1"}):
+                get.return_value = source
+                self.assertIsNone(self.service._capture_resume_context({"cascadeId": "source"}))
+            get.return_value = {"id": "source", "updateTime": "t1", "summary": "a" * 200}
+            for model, expected in ((None, "pro"), ("gemini-pro", "pro"), ("gemini-flash", "flash"),
+                                    ("gemini-flash-lite", "flash_lite")):
+                ctx = self.service._capture_resume_context({"cascadeId": "source", "model": model})
+                self.assertEqual(ctx["title"], "a" * 120)
+                self.assertEqual(ctx["model"], expected)
+
+    def test_dispatch_checks_live_target_and_skips_changed_or_running_source(self):
+        pending = dict(targetEmail=NEW, sourceConversationId="source", sourceUpdateTime="t1", model="pro")
+        with patch("codex_mcp.agy.service.connect_local_host") as connect:
+            self.service._connect_host = connect
+            client = connect.return_value
+            client.rpc.return_value = {"userStatus": {"email": OLD}}
+            self.assertEqual(self.service._dispatch_auto_resume(pending)["status"], "skipped")
+            connect.assert_called_once_with(allow_env=False)
+            client.call_product_service.assert_not_called()
+            client.rpc.return_value = {"userStatus": {"email": NEW}}
+            for source in (None, dict(id="source", updateTime="t2"),
+                           dict(id="source", updateTime="t1", runState="RUN_STATE_RUNNING")):
+                client.call_product_service.return_value = {"conversation": source}
+                self.assertEqual(self.service._dispatch_auto_resume(pending),
+                                 {"status": "skipped", "reason": "already_resumed_or_changed"})
+            self.assertTrue(all(c.args[0].endswith("/GetConversation") for c in client.call_product_service.call_args_list))
+
     def test_cooldown_is_commit_only_and_independent_of_result(self):
         self.assertTrue(self.manager.get_seamless_reload_enabled())
         _, release = self.stage()
@@ -329,3 +674,46 @@ class SwitchTests(unittest.TestCase):
         self.manager._save_store(store)
         self.host_email = NEW
         self.assertTrue(self.manager.detect_current_active_account()["restartPending"])
+
+    def test_nested_get_conversation_and_last_auto_resume_projection(self):
+        from codex_mcp.agy.host_api import LocalHostClient, get_conversation
+
+        nested_payload = {
+            "id": "78984685-7d93-4eb8-aeed-8662cb4b7643",
+            "metadata": {
+                "projectId": "af1eff0a-bd9d-4647-9e7c-342b204e2f82",
+                "environmentId": "env-local-1",
+            },
+            "annotations": {"title": "Workspace Refactoring"},
+            "state": {
+                "summary": "Fallback summary",
+                "runState": "RUN_STATE_IDLE",
+                "updateTime": "2026-12-26T19:27:48.313775600Z",
+            },
+        }
+        client = LocalHostClient("http://127.0.0.1:57438", "csrf", post_fn=lambda *_a, **_kw: nested_payload)
+        parsed = get_conversation(client, "78984685-7d93-4eb8-aeed-8662cb4b7643")
+        self.assertEqual(parsed, {
+            "id": "78984685-7d93-4eb8-aeed-8662cb4b7643",
+            "projectId": "af1eff0a-bd9d-4647-9e7c-342b204e2f82",
+            "environmentId": "env-local-1",
+            "title": "Workspace Refactoring",
+            "summary": "Fallback summary",
+            "runState": "RUN_STATE_IDLE",
+            "updateTime": "2026-12-26T19:27:48.313775600Z",
+        })
+        for reason in ("ttl_expired", "already_resumed_or_changed", "dispatch_failed", "target_account_mismatch"):
+            projected = agy_tools._auto({
+                "enabled": True,
+                "autoResumeAfterSwitch": True,
+                "lastAutoResume": {
+                    "status": "skipped" if reason != "dispatch_failed" else "failed",
+                    "sourceConversationId": "78984685-7d93-4eb8-aeed-8662cb4b7643",
+                    "resumedConversationId": None,
+                    "targetEmail": NEW,
+                    "atMs": self.now,
+                    "reason": reason,
+                },
+            })
+            self.assertEqual(projected["lastAutoResume"]["reason"], reason)
+            self.assertEqual(projected["lastAutoResume"]["sourceConversationId"], "78984685-7d93-4eb8-aeed-8662cb4b7643")

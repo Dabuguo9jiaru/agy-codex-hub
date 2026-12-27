@@ -14,6 +14,10 @@ from unittest import mock
 
 import run_server
 from codex_mcp import CodexAppServerClient, agy_bridge, agy_tools
+from codex_mcp.agy.host_api import (
+    LocalHostClient, create_conversation_with_prompt, detect_quota_block, get_conversation,
+    resolve_sidecar_env_connection,
+)
 from codex_mcp.agy_bridge import AgyBridge
 
 
@@ -21,6 +25,151 @@ def message(tool, **args):
     return {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
         "name": f"agy-app-{tool}", "arguments": args,
     }}
+
+
+class TestHostConversation(unittest.TestCase):
+    def test_sidecar_prefers_ipv4_http_unless_scheme_specified(self):
+        for addr, origins in (
+            ("localhost:4567", ["http://127.0.0.1:4567", "https://127.0.0.1:4567"]),
+            ("https://localhost:4567", ["https://127.0.0.1:4567"]),
+            ("http://localhost:4567", ["http://127.0.0.1:4567"]),
+        ):
+            with self.subTest(addr=addr):
+                conn = resolve_sidecar_env_connection({"ANTIGRAVITY_LS_ADDRESS": addr, "ANTIGRAVITY_CSRF_TOKEN": "t"})
+                self.assertEqual(conn["origins"], origins)
+
+    def test_create_never_retries_ambiguous_failure_but_get_can_retry(self):
+        post = mock.Mock(side_effect=[
+            TimeoutError(),
+            TimeoutError(),
+            {"conversation": {"id": "source"}},
+            {"conversation": {"id": "resumed-1"}},
+        ])
+        client = LocalHostClient("http://127.0.0.1:1", "t", fallback_origin="https://127.0.0.1:2", post_fn=post)
+        self.assertFalse(create_conversation_with_prompt("continue", client=client)["launched"])
+        post.assert_called_once()
+        self.assertEqual(post.call_args.args[1], "/product.v1.ConversationService/CreateConversation")
+        self.assertEqual(get_conversation(client, "source")["id"], "source")
+        # Successful read fallback promotes working origin so subsequent non-retried CreateConversation succeeds.
+        self.assertEqual(client.origin, "https://127.0.0.1:2")
+        self.assertIsNone(client.fallback_origin)
+        created = create_conversation_with_prompt("continue", client=client)
+        self.assertTrue(created["launched"])
+        self.assertEqual(created["conversation_id"], "resumed-1")
+        self.assertEqual(
+            [c.args[0] for c in post.call_args_list],
+            ["http://127.0.0.1:1", "http://127.0.0.1:1", "https://127.0.0.1:2", "https://127.0.0.1:2"],
+        )
+
+    def test_rpc_fallback_promotes_origin_for_create_conversation(self):
+        post = mock.Mock(side_effect=[
+            ConnectionRefusedError(),
+            {"userStatus": {"email": "new@example.test"}},
+            {"conversation": {"id": "resumed-rpc"}},
+        ])
+        client = LocalHostClient("https://127.0.0.1:1", "t", fallback_origin="http://127.0.0.1:2", post_fn=post)
+        self.assertEqual(client.rpc("GetUserStatus", {})["userStatus"]["email"], "new@example.test")
+        self.assertEqual(client.origin, "http://127.0.0.1:2")
+        self.assertIsNone(client.fallback_origin)
+        created = create_conversation_with_prompt("continue", client=client)
+        self.assertTrue(created["launched"])
+        self.assertEqual(created["conversation_id"], "resumed-rpc")
+        self.assertEqual(
+            [c.args[0] for c in post.call_args_list],
+            ["https://127.0.0.1:1", "http://127.0.0.1:2", "http://127.0.0.1:2"],
+        )
+
+    def test_real_agy_bridge_wraps_restart_release_for_remote_switch(self):
+        finished: list[tuple[str, bool]] = []
+
+        class _FakeSvc:
+            def __init__(self, **_kw):
+                pass
+
+            def call(self, method, args):
+                self.last = (method, args)
+                return {
+                    "schemaVersion": 1,
+                    "status": "restart_scheduled",
+                    "reason": None,
+                    "targetEmail": "new@example.test",
+                    "targetAccountId": "acct_new",
+                    "targetMobileReady": True,
+                    "targetRemoteSupported": True,
+                    "remoteClientMode": "mobile_app",
+                    "mobileRemoteGuardEnabled": False,
+                    "expectedSwitchMode": "service_reload",
+                    "switchMode": "service_reload",
+                    "handoffUrl": "https://accounts.google.com/AccountChooser?Email=new%40example.test&continue=https%3A%2F%2Fantigravity.google.com%2F",
+                    "confirmationId": None,
+                    "rollback": "not_needed",
+                }, "rel-remote-1"
+
+            def finish_restart(self, release_id, *, go=True):
+                finished.append((release_id, go))
+                return True
+
+            def close(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = AgyBridge(busy=lambda: False, data_dir=Path(tmp), service_factory=_FakeSvc)
+            try:
+                reply, release = agy_tools.call_tool(
+                    "agy-remote-switch", {"accountId": "new@example.test", "confirm": True}, busy=False, bridge=bridge,
+                )
+                self.assertEqual(reply["structuredContent"]["status"], "restart_scheduled")
+                self.assertIsNotNone(release)
+                assert release is not None
+                self.assertEqual(release.release_id, "rel-remote-1")
+                self.assertTrue(bridge.finish_restart(release, go=True))
+                self.assertEqual(finished, [("rel-remote-1", True)])
+            finally:
+                bridge.close()
+
+    def test_environment_requires_project_and_nonempty_environment(self):
+        client = mock.Mock(spec=LocalHostClient)
+        client.call_product_service.return_value = {"conversation": {"id": "created"}}
+        for project, environment, env, extra in (
+            (None, "e", {}, {}), ("p", "  ", {}, {"projectId": "p"}),
+            ("p", " e ", {}, {"projectId": "p", "environmentId": "e"}),
+            (None, "e", {"ANTIGRAVITY_PROJECT_ID": "p"}, {"projectId": "p", "environmentId": "e"}),
+        ):
+            with self.subTest(project=project, environment=environment, env=env):
+                result = create_conversation_with_prompt(
+                    "continue", client=client, project_id=project, environment_id=environment, env=env,
+                )
+                self.assertEqual(result["conversation_id"], "created")
+                client.call_product_service.assert_called_with(
+                    "/product.v1.ConversationService/CreateConversation", {"prompt": [{"text": "continue"}], **extra},
+                    timeout_sec=8.0, retry_fallback=False,
+                )
+
+    def test_get_conversation_is_closed_and_requires_id(self):
+        client = mock.Mock(spec=LocalHostClient)
+        fields = dict(id="source", projectId="p", environmentId="e", title="title", summary="summary",
+                      updateTime="timestamp", runState="RUN_STATE_IDLE")
+        client.call_product_service.side_effect = [
+            {"conversation": {**fields, "private": "secret"}}, {"conversation": {"title": "unknown"}}, TimeoutError(),
+        ]
+        self.assertEqual(get_conversation(client, "source"), fields)
+        client.call_product_service.assert_called_once_with(
+            "/product.v1.ConversationService/GetConversation", {"conversationId": "source"}, timeout_sec=5.0,
+        )
+        self.assertIsNone(get_conversation(client, "source"))
+        self.assertIsNone(get_conversation(client, "source"))
+
+    def test_quota_block_reports_latest_user_step_and_absolute_error_index(self):
+        now = 1_800_000_000_000
+        traj = {"id": "source", "status": "ERROR", "stepOffset": 20, "lastModifiedMs": now, "steps": [
+            {"userInput": {"text": "old"}}, {"userInput": {"text": "x" * 401}},
+            {"timestamp": now, "errorMessage": {"error": {"code": "RESOURCE_EXHAUSTED", "model": "GEMINI_FLASH"}}},
+        ]}
+        observed = detect_quota_block([traj], now_ms=now, failure_window_ms=5000,
+                                      host_quota_exhausted=lambda: False, include_secondary=True)
+        self.assertEqual(observed, {"eventKey": "source:22", "cascadeId": "source", "stepIndex": 22,
+                                   "lastUserPrompt": "x" * 400, "model": "GEMINI_FLASH", "pool": "gemini",
+                                   "anyRunning": False, "idleVerified": True})
 
 
 class TestAvailability(unittest.TestCase):
@@ -230,6 +379,27 @@ class TestAvailability(unittest.TestCase):
                 self.assertNotIn("proactiveEarliestResetExplicit", state)
                 self.assertNotIn("manualPinnedEmail", state)
         self.assertFalse(agy_tools._auto({"enabled": True, "proactiveEarliestReset": 1})["proactiveEarliestReset"])
+
+    def test_resume_settings_and_result_project_without_pending_context(self):
+        bridge = mock.Mock()
+        args = {"autoResumeAfterSwitch": False}
+        result = dict(status="dispatched", sourceConversationId="source", resumedConversationId="new",
+                      targetEmail="new@example.test", atMs=1_800_000_000_000, reason=None)
+        bridge.call.return_value = ({**args, "autoSwitch": {
+            **args, "pendingAutoResume": {"lastUserPrompt": "private"},
+            "lastAutoResume": {**result, "lastUserPrompt": "private"},
+        }}, None)
+        reply, _ = agy_tools.call_tool("agy-app-set-auto-switch", args, busy=False, bridge=bridge)
+        bridge.call.assert_called_once_with("set_auto_switch", args)
+        data = reply["structuredContent"]
+        self.assertFalse(data["autoResumeAfterSwitch"])
+        self.assertFalse(data["autoSwitch"]["autoResumeAfterSwitch"])
+        self.assertEqual(data["autoSwitch"]["lastAutoResume"], result)
+        self.assertNotIn("private", json.dumps(data))
+        with self.assertRaises(ValueError):
+            agy_tools.call_tool("agy-app-set-auto-switch", {"autoResumeAfterSwitch": 1}, busy=False, bridge=bridge)
+        self.assertTrue(agy_tools._auto({})["autoResumeAfterSwitch"])
+        self.assertFalse(agy_tools._project("remote_status", {}, {}, False, None)["remotePreferFullRestart"])
 
     def test_set_auto_switch_accepts_direct_backup_query_alone_or_with_settings(self):
         for args in (

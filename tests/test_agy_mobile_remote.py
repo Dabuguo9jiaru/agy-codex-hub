@@ -130,7 +130,9 @@ class TestAgyMobileRemote(unittest.TestCase):
         ov = self.svc.get_overview(include_auto_switch=True)
         self.assertEqual(ov["remoteClientMode"], "mobile_app")
         self.assertFalse(ov["mobileRemoteGuardEnabled"])
-        self.assertTrue(ov["remotePreferFullRestart"])
+        self.assertFalse(ov["remotePreferFullRestart"])
+        self.assertTrue(ov["autoSwitch"]["autoResumeAfterSwitch"])
+        self.assertIsNone(ov["autoSwitch"]["lastAutoResume"])
         by_email = {a["email"]: a for a in ov["accounts"]}
         self.assertTrue(by_email["us-mobile@example.test"]["mobileReady"])
         self.assertTrue(by_email["us-mobile@example.test"]["remoteSupported"])
@@ -213,9 +215,25 @@ class TestAgyMobileRemote(unittest.TestCase):
         self.assertEqual(ctrl2.state()["status"], "blocked_no_candidates")
         self.assertEqual(ctrl2.state()["reasonCode"], "no_mobile_ready_candidates")
 
-    def test_remote_guard_full_restart_override_and_opt_out(self) -> None:
-        # Enable remote guard with default remotePreferFullRestart=True -> forces full_restart
-        self.svc.set_auto_switch({"mobileRemoteGuardEnabled": True, "remotePreferFullRestart": True})
+    def test_guard_scopes_surplus_to_mobile_standbys(self) -> None:
+        store = self.mgr._load_store()
+        store["accounts"]["us-mobile@example.test"]["quotaSnapshot"] = _quota_snapshot(90, 8, self.now)
+        self.mgr._save_store(store)
+        for guard, expected in ((False, "low_weekly_warning"), (True, "ready")):
+            self.svc.set_auto_switch({"mobileRemoteGuardEnabled": guard})
+            for view in (self.svc.get_overview(), self.svc._automation_view()):
+                mobile = next(a for a in view["accounts"] if a["email"] == "us-mobile@example.test")
+                self.assertEqual(mobile["switchGroup"], expected)
+
+    def test_remote_guard_full_restart_is_opt_in(self) -> None:
+        self.svc.set_auto_switch({"mobileRemoteGuardEnabled": True})
+        self.assertFalse(self.svc.remote_status()["remotePreferFullRestart"])
+        preview, release = self.svc.remote_switch(account_id="best")
+        self.assertIsNone(release)
+        self.assertEqual(preview["expectedSwitchMode"], "service_reload")
+        self.svc.set_auto_switch({"remotePreferFullRestart": True})
+        preview, _ = self.svc.remote_switch(account_id="best")
+        self.assertEqual(preview["expectedSwitchMode"], "full_restart")
         res, release_id = self.svc.switch_account(account_id="us-mobile@example.test")
         self.assertEqual(res["status"], "restart_scheduled")
         self.assertEqual(res["switchMode"], "full_restart")
@@ -282,7 +300,8 @@ class TestAgyMobileRemote(unittest.TestCase):
         self.assertIsNotNone(rel_ok)
         self.assertEqual(ok_reply["structuredContent"]["status"], "restart_scheduled")
         self.assertEqual(ok_reply["structuredContent"]["targetEmail"], "us-mobile@example.test")
-        self.assertEqual(ok_reply["structuredContent"]["switchMode"], "full_restart")
+        self.assertEqual(ok_reply["structuredContent"]["expectedSwitchMode"], "service_reload")
+        self.assertEqual(ok_reply["structuredContent"]["switchMode"], "service_reload")
         self.assertIn("手机原生 App 重连步骤", ok_reply["content"][0]["text"])
         proxy.finish_restart(rel_ok, go=False)
 
@@ -337,6 +356,9 @@ class TestAgyMobileRemote(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("no-store", resp.getheader("Cache-Control") or "")
             self.assertIn("AGY 移动切号台", html)
+            self.assertIn("toggle-auto-resume", html)
+            self.assertIn("周额预警", html)
+            self.assertNotIn("remotePreferFullRestart !== false", html)
         finally:
             conn.close()
 
@@ -355,7 +377,7 @@ class TestAgyMobileRemote(unittest.TestCase):
 
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         try:
-            patch_body = json.dumps({"mobileRemoteGuardEnabled": True}).encode("utf-8")
+            patch_body = json.dumps({"mobileRemoteGuardEnabled": True, "autoResumeAfterSwitch": False}).encode("utf-8")
             conn.request(
                 "POST",
                 "/api/settings",
@@ -370,6 +392,8 @@ class TestAgyMobileRemote(unittest.TestCase):
             data = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(resp.status, 200)
             self.assertTrue(data["mobileRemoteGuardEnabled"])
+            self.assertFalse(data["autoResumeAfterSwitch"])
+            self.assertFalse(data["autoSwitch"]["autoResumeAfterSwitch"])
         finally:
             conn.close()
 
@@ -403,6 +427,7 @@ class TestAgyMobileRemote(unittest.TestCase):
         # Explicit remote_switch into manual-only account is allowed, while implicit 'best' excludes it
         status_after, _ = agy_tools.call_tool("agy-remote-status", {"mobileOnly": True}, busy=False, bridge=proxy)
         self.assertIsNone(status_after["structuredContent"]["recommendedTarget"])
+        self.assertFalse(status_after["structuredContent"]["autoSwitch"]["autoResumeAfterSwitch"])
         explicit_res, explicit_rel = agy_tools.call_tool(
             "agy-remote-switch", {"accountId": "us-mobile@example.test", "confirm": True}, busy=False, bridge=proxy,
         )

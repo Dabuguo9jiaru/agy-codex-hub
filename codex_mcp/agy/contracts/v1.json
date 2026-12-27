@@ -82,6 +82,7 @@
             "active",
             "ready",
             "assumed_reset",
+            "low_weekly_warning",
             "tail_fallback",
             "five_hour_limited",
             "weekly_exhausted",
@@ -178,6 +179,22 @@
         "reasonCode": { "type": ["string", "null"] }
       }
     },
+    "autoSwitchLastAutoResume": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "required": ["status", "sourceConversationId", "resumedConversationId", "targetEmail", "atMs", "reason"],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": ["dispatched", "skipped", "failed", "expired", "cancelled"]
+        },
+        "sourceConversationId": { "type": ["string", "null"] },
+        "resumedConversationId": { "type": ["string", "null"] },
+        "targetEmail": { "type": ["string", "null"] },
+        "atMs": { "type": "number" },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
     "autoSwitchState": {
       "type": "object",
       "additionalProperties": false,
@@ -196,6 +213,7 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "proactiveEarliestReset": { "type": "boolean" },
+        "autoResumeAfterSwitch": { "type": "boolean" },
         "status": {
           "type": "string",
           "enum": [
@@ -214,7 +232,8 @@
         "nextCandidate": { "$ref": "#/definitions/autoSwitchCandidate" },
         "fallbackCandidate": { "$ref": "#/definitions/autoSwitchFallbackCandidate" },
         "upcomingReset": { "$ref": "#/definitions/autoSwitchUpcomingReset" },
-        "lastEvent": { "$ref": "#/definitions/autoSwitchLastEvent" }
+        "lastEvent": { "$ref": "#/definitions/autoSwitchLastEvent" },
+        "lastAutoResume": { "$ref": "#/definitions/autoSwitchLastAutoResume" }
       }
     },
     "warmupState": {
@@ -578,6 +597,7 @@
         "properties": {
           "enabled": { "type": "boolean" },
           "proactiveEarliestReset": { "type": "boolean" },
+          "autoResumeAfterSwitch": { "type": "boolean" },
           "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
           "directBackupQueryEnabled": { "type": "boolean" },
           "seamlessReloadEnabled": { "type": "boolean" },
@@ -603,6 +623,7 @@
         "properties": {
           "schemaVersion": { "const": 1 },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "autoResumeAfterSwitch": { "type": "boolean" },
           "directBackupQueryEnabled": { "type": "boolean" },
           "seamlessReloadEnabled": { "type": "boolean" },
           "remoteClientMode": {

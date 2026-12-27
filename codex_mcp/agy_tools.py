@@ -291,9 +291,13 @@ def _auto(value: Any, unavailable: str | None = None) -> dict:
     trigger = _field_enum("autoSwitchLastEvent", "trigger", event.get("trigger"))
     outcome = _field_enum("autoSwitchLastEvent", "outcome", event.get("outcome"))
     at = _number(event.get("atMs"))
+    resume = _object(value.get("lastAutoResume"))
+    resume_status = _field_enum("autoSwitchLastAutoResume", "status", resume.get("status"))
+    resume_at = _epoch_ms(resume.get("atMs"))
     return {
         "enabled": value.get("enabled") is True,
         "proactiveEarliestReset": value.get("proactiveEarliestReset") is True,
+        "autoResumeAfterSwitch": value.get("autoResumeAfterSwitch") is not False,
         "lowQuotaThresholdPct": threshold if threshold is not None and 0 <= threshold <= 50 else 10,
         "status": _field_enum("autoSwitchState", "status", value.get("status"), "error" if unavailable else "disabled"),
         "reasonCode": unavailable or _enum(value.get("reasonCode"), _REASONS),
@@ -307,6 +311,18 @@ def _auto(value: Any, unavailable: str | None = None) -> dict:
             "trigger": trigger, "outcome": outcome, "atMs": at, "targetEmail": _email(event.get("targetEmail")),
             "reasonCode": _enum(event.get("reasonCode"), _REASONS),
         } if trigger and outcome and at is not None else None,
+        "lastAutoResume": {
+            "status": resume_status,
+            "sourceConversationId": _account_id(resume.get("sourceConversationId")),
+            "resumedConversationId": _account_id(resume.get("resumedConversationId")),
+            "targetEmail": _email(resume.get("targetEmail")),
+            "atMs": resume_at,
+            "reason": _enum(resume.get("reason"), (
+                "disabled", "expired", "ttl_expired", "switch_failed", "switch_aborted", "host_unavailable",
+                "target_account_mismatch", "already_resumed_or_changed", "dispatch_failed",
+                "source_unavailable", "source_running", "source_changed", "create_conversation_failed",
+            )),
+        } if resume_status and resume_at is not None else None,
     }
 
 
@@ -435,7 +451,10 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         return result
     if method == "set_auto_switch":
         result["autoSwitch"] = _auto(data.get("autoSwitch"), unavailable)
-        for key in ("directBackupQueryEnabled", "seamlessReloadEnabled", "mobileRemoteGuardEnabled", "remotePreferFullRestart"):
+        for key in (
+            "directBackupQueryEnabled", "seamlessReloadEnabled", "mobileRemoteGuardEnabled", "remotePreferFullRestart",
+            "autoResumeAfterSwitch",
+        ):
             if isinstance(data.get(key), bool):
                 result[key] = data[key]
         remote_mode = _enum(data.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"))
@@ -480,7 +499,7 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
             "unavailableReason": reason,
             "remoteClientMode": _enum(view.get("remoteClientMode"), ("desktop_only", "web", "mobile_app"), "mobile_app"),
             "mobileRemoteGuardEnabled": view.get("mobileRemoteGuardEnabled") is True,
-            "remotePreferFullRestart": view.get("remotePreferFullRestart") is not False,
+            "remotePreferFullRestart": view.get("remotePreferFullRestart") is True,
             "seamlessReloadEnabled": view.get("seamlessReloadEnabled") is not False,
             "codexBusy": busy,
             "active": {

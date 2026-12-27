@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import threading
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .credentials import atomic_write_json, normalize_email
 from .host_api import detect_quota_block, trajectory_activity
 
 DEFAULT_LOW_QUOTA_THRESHOLD_PCT = 10.0
 TAIL_WEEKLY_THRESHOLD_PCT = 5.0
+LOW_WEEKLY_WARNING_PCT = 15.0
+ABUNDANT_WEEKLY_PCT = 50.0
+ABUNDANT_SURPLUS_MIN_COUNT = 2
 PROACTIVE_MIN_EARLIER_MS = 3600 * 1000
 WEEKLY_CYCLE_MS = 7 * 24 * 3600 * 1000
 RESET_CALIBRATION_GRACE_MS = 60_000
@@ -156,14 +160,29 @@ def _projected_or_future_weekly_reset(weekly: dict[str, Any] | None, now_ms: flo
     return fut if fut is not None else math.inf
 
 
+def _effective_five_hour_pct(five_hour: dict[str, Any] | None, now_ms: float, weekly_passed: bool) -> float | None:
+    window = five_hour if isinstance(five_hour, dict) else {}
+    pct = _finite(window.get("remainingPct"))
+    if _reset_passed(window, now_ms):
+        return 100.0
+    if weekly_passed and (pct is None or _finite(window.get("resetAtMs")) is None):
+        return 100.0
+    return pct
+
+
 def sort_accounts_by_switch_order(
     accounts: list[dict[str, Any]],
     active_email: str | None,
     now_ms: float,
     *,
     low_quota_threshold_pct: float = DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
+    require_mobile_ready: bool = False,
 ) -> list[dict[str, Any]]:
-    """Return accounts sorted in canonical 7-tier switch order with `switchRank` and `switchGroup`."""
+    """Return accounts in canonical switch order with `switchRank` and `switchGroup`."""
+    surplus = is_surplus_abundant_pool(
+        accounts, active_email, now_ms,
+        low_quota_threshold_pct=low_quota_threshold_pct, require_mobile_ready=require_mobile_ready,
+    )
     active_norm = normalize_email(active_email)
     annotated: list[tuple[tuple[Any, ...], str, dict[str, Any]]] = []
 
@@ -177,52 +196,47 @@ def sort_accounts_by_switch_order(
             continue
 
         if acc.get("switchable") is not True:
-            annotated.append(((7, acc_id), "unavailable", acc))
+            annotated.append(((8, acc_id), "unavailable", acc))
             continue
 
         if not _is_auto_switch_included(acc):
-            annotated.append(((6, normalize_email(acc.get("email")), acc_id), "manual_only", acc))
+            annotated.append(((7, normalize_email(acc.get("email")), acc_id), "manual_only", acc))
             continue
 
         pool = _gemini_pool(acc)
         weekly = (pool or {}).get("weekly") if isinstance(pool, dict) else None
         five_hour = (pool or {}).get("fiveHour") if isinstance(pool, dict) else None
         w_pct = _finite(weekly.get("remainingPct") if isinstance(weekly, dict) else None)
-        h_pct = _finite(five_hour.get("remainingPct") if isinstance(five_hour, dict) else None)
         weekly_passed = _reset_passed(weekly, now_ms)
-        five_hour_passed = _reset_passed(five_hour, now_ms)
+        eff_5h = _effective_five_hour_pct(five_hour, now_ms, weekly_passed)
+        if eff_5h is None or (not weekly_passed and w_pct is None):
+            annotated.append(((8, acc_id), "unavailable", acc))
+            continue
         h_reset = _future_reset(five_hour, now_ms)
         h_key = h_reset if h_reset is not None else math.inf
 
         if weekly_passed:
-            eff_5h = 100.0 if (five_hour_passed or _finite(five_hour.get("resetAtMs") if isinstance(five_hour, dict) else None) is None) else (h_pct if h_pct is not None else 100.0)
             proj_next = _projected_or_future_weekly_reset(weekly, now_ms)
             w_old = _finite(weekly.get("resetAtMs") if isinstance(weekly, dict) else None)
             w_old_key = w_old if w_old is not None else math.inf
-            if eff_5h <= low_quota_threshold_pct and not five_hour_passed:
-                annotated.append(((4, h_key, proj_next, -eff_5h, acc_id), "five_hour_limited", acc))
+            if eff_5h <= low_quota_threshold_pct:
+                annotated.append(((5, h_key, proj_next, -eff_5h, acc_id), "five_hour_limited", acc))
             else:
                 key = (2, proj_next, w_old_key, h_key, -eff_5h, acc_id)
                 annotated.append((key, "assumed_reset", acc))
             continue
 
-        if w_pct is None or (h_pct is None and not five_hour_passed):
-            annotated.append(((7, acc_id), "unavailable", acc))
-            continue
-
         w_reset = _future_reset(weekly, now_ms)
         w_key = w_reset if w_reset is not None else math.inf
-        eff_5h = 100.0 if five_hour_passed else h_pct
 
         if w_pct <= 0:
-            annotated.append(((5, w_key, acc_id), "weekly_exhausted", acc))
-        elif w_pct < TAIL_WEEKLY_THRESHOLD_PCT:
-            if eff_5h > low_quota_threshold_pct:
-                annotated.append(((3, w_key, h_key, -w_pct, -eff_5h, acc_id), "tail_fallback", acc))
-            else:
-                annotated.append(((4, h_key, w_key, -eff_5h, acc_id), "five_hour_limited", acc))
+            annotated.append(((6, w_key, acc_id), "weekly_exhausted", acc))
         elif eff_5h <= low_quota_threshold_pct:
-            annotated.append(((4, h_key, w_key, -eff_5h, acc_id), "five_hour_limited", acc))
+            annotated.append(((5, h_key, w_key, -eff_5h, acc_id), "five_hour_limited", acc))
+        elif w_pct < TAIL_WEEKLY_THRESHOLD_PCT:
+            annotated.append(((4, w_key, h_key, -w_pct, -eff_5h, acc_id), "tail_fallback", acc))
+        elif surplus and w_pct < LOW_WEEKLY_WARNING_PCT:
+            annotated.append(((3, w_key, h_key, -w_pct, -eff_5h, acc_id), "low_weekly_warning", acc))
         else:
             annotated.append(((1, w_key, h_key, -w_pct, -eff_5h, acc_id), "ready", acc))
 
@@ -300,6 +314,48 @@ def _is_mobile_eligible(account: dict[str, Any]) -> bool:
     return account.get("mobileReady") is True and account.get("remoteSupported", True) is not False
 
 
+def _eligible_standbys(
+    accounts: list[dict[str, Any]], active_email: str | None, now_ms: float, require_mobile_ready: bool,
+) -> Iterator[dict[str, Any]]:
+    for account in accounts:
+        if not _is_auto_switch_included(account) or not _is_standby(account, active_email):
+            continue
+        if require_mobile_ready and not _is_mobile_eligible(account):
+            continue
+        captured = _finite(account.get("quotaUpdatedAtMs"))
+        if captured is None or captured <= now_ms:
+            yield account
+
+
+def is_surplus_abundant_pool(
+    accounts: list[dict[str, Any]],
+    active_email: str | None,
+    now_ms: float,
+    *,
+    low_quota_threshold_pct: float = DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
+    require_mobile_ready: bool = False,
+    include_assumed_weekly_reset: bool = True,
+) -> bool:
+    count = 0
+    for account in _eligible_standbys(accounts, active_email, now_ms, require_mobile_ready):
+        pool = _gemini_pool(account) or {}
+        weekly = pool.get("weekly")
+        passed = _reset_passed(weekly, now_ms)
+        if passed:
+            if not include_assumed_weekly_reset:
+                continue
+        else:
+            pct = _finite(weekly.get("remainingPct") if isinstance(weekly, dict) else None)
+            if pct is None or pct < ABUNDANT_WEEKLY_PCT:
+                continue
+        eff_5h = _effective_five_hour_pct(pool.get("fiveHour"), now_ms, passed)
+        if eff_5h is not None and eff_5h > low_quota_threshold_pct:
+            count += 1
+            if count >= ABUNDANT_SURPLUS_MIN_COUNT:
+                return True
+    return False
+
+
 def rank_auto_switch_candidates(
     accounts: list[dict[str, Any]],
     active_email: str | None,
@@ -307,47 +363,32 @@ def rank_auto_switch_candidates(
     *,
     tail_only: bool = False,
     low_quota_threshold_pct: float = DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
-    allow_assumed_weekly_reset: bool = False,
+    allow_assumed_weekly_reset: bool = True,
     allow_assumed_five_hour_reset: bool = True,
     require_mobile_ready: bool = False,
 ) -> list[dict[str, Any]]:
-    """Rank eligible standby accounts.
-
-    Tier 0 (tier=0): confirmed weekly >= 5% and 5h > bufferPct (or 5h reset passed),
-      sorted by earliest weekly reset ascending.
-    Assumed-Reset Safe Fallback (tier=1, only when `allow_assumed_weekly_reset=True` and not `tail_only`):
-      standby accounts whose weekly reset timestamp has already passed (`isResetPassed=True`),
-      so zero-direct-API mode is never blocked by stale 0% snapshots after reset!
-    Tier 1 Tail Fallback (`tail_only=True`):
-      0% < weekly < 5% (not reset-passed) and 5h > bufferPct, reserved strictly for real 0% exhaustion.
-    """
+    """Rank ready, assumed-reset, then surplus warning standbys; tails are a separate pass."""
+    surplus = not tail_only and is_surplus_abundant_pool(
+        accounts, active_email, now_ms,
+        low_quota_threshold_pct=low_quota_threshold_pct, require_mobile_ready=require_mobile_ready,
+    )
     eligible: list[dict[str, Any]] = []
-    for account in accounts:
-        if not _is_standby(account, active_email) or not _is_auto_switch_included(account):
-            continue
-        if require_mobile_ready and not _is_mobile_eligible(account):
-            continue
+    for account in _eligible_standbys(accounts, active_email, now_ms, require_mobile_ready):
         pool = _gemini_pool(account) or {}
         weekly = pool.get("weekly")
         five_hour = pool.get("fiveHour")
         w_pct = _finite(weekly.get("remainingPct") if isinstance(weekly, dict) else None)
-        h_pct = _finite(five_hour.get("remainingPct") if isinstance(five_hour, dict) else None)
         weekly_passed = _reset_passed(weekly, now_ms)
-        five_hour_passed = _reset_passed(five_hour, now_ms)
+        effective_5h = (
+            _effective_five_hour_pct(five_hour, now_ms, weekly_passed)
+            if allow_assumed_five_hour_reset
+            else _finite(five_hour.get("remainingPct") if isinstance(five_hour, dict) else None)
+        )
+        if effective_5h is None or effective_5h <= low_quota_threshold_pct:
+            continue
 
         if weekly_passed:
             if not allow_assumed_weekly_reset or tail_only:
-                continue
-            # Assumed-reset candidate after weekly reset passed (matches sort_accounts_by_switch_order identically):
-            h_reset_raw = _finite(five_hour.get("resetAtMs") if isinstance(five_hour, dict) else None)
-            if five_hour_passed and not allow_assumed_five_hour_reset and h_pct is None:
-                continue
-            effective_5h = (
-                100.0
-                if ((five_hour_passed and allow_assumed_five_hour_reset) or h_reset_raw is None)
-                else (h_pct if h_pct is not None else 100.0)
-            )
-            if effective_5h <= low_quota_threshold_pct and not (five_hour_passed and allow_assumed_five_hour_reset):
                 continue
             proj_next = _projected_or_future_weekly_reset(weekly, now_ms)
             w_reset_old = _finite(weekly.get("resetAtMs") if isinstance(weekly, dict) else None) or math.inf
@@ -363,15 +404,11 @@ def rank_auto_switch_candidates(
             })
             continue
 
-        if w_pct is None or (h_pct is None and not (five_hour_passed and allow_assumed_five_hour_reset)):
+        if w_pct is None or w_pct <= 0 or (w_pct < TAIL_WEEKLY_THRESHOLD_PCT) != tail_only:
             continue
-
-        if w_pct <= 0:
-            continue
-
-        five_hour_pct = 100.0 if (five_hour_passed and allow_assumed_five_hour_reset) else h_pct
-        is_tail = w_pct < TAIL_WEEKLY_THRESHOLD_PCT
-        if is_tail != tail_only or five_hour_pct <= low_quota_threshold_pct:
+        tier = 2 if surplus and w_pct < LOW_WEEKLY_WARNING_PCT else 0
+        # Confirmed-only selection (proactive or checking calibration need) wants tier 0 only.
+        if tier and not allow_assumed_weekly_reset:
             continue
 
         w_reset_at = _future_reset(weekly, now_ms)
@@ -380,15 +417,15 @@ def rank_auto_switch_candidates(
             w_reset_at if w_reset_at is not None else math.inf,
             h_reset_at if h_reset_at is not None else math.inf,
             -w_pct,
-            -five_hour_pct,
+            -effective_5h,
         )
         item: dict[str, Any] = {
             "accountId": account["accountId"],
             "email": account["email"],
             "weeklyResetAtMs": w_reset_at,
             "fiveHourResetAtMs": h_reset_at,
-            "tier": 0,
-            "sortKey": (0, *scores, account["accountId"]),
+            "tier": tier,
+            "sortKey": (tier, *scores, account["accountId"]),
             "scores": scores,
         }
         if tail_only:
@@ -446,46 +483,17 @@ def select_auto_switch_candidate(
     max_candidate_age_ms: float = 300_000,
     require_mobile_ready: bool = False,
 ) -> dict[str, Any] | None:
-    items = list(accounts or ())
-    non_future = [
-        acc for acc in items
-        if (captured := _finite(acc.get("quotaUpdatedAtMs"))) is None or captured <= now_ms
-    ]
-    # Confirmed same-cycle standbys (weekly >= 5%, not reset-passed) stay valid throughout the weekly cycle
-    # without requiring 5-minute direct CloudCode polling!
-    # For proactive earliest-reset optimization, require confirmed (non-assumed) 5h balance as well.
-    confirmed_ranked = rank_auto_switch_candidates(
-        non_future,
+    ranked = rank_auto_switch_candidates(
+        accounts or [],
         active_email,
         now_ms,
         tail_only=tail_only,
         low_quota_threshold_pct=low_quota_threshold_pct,
-        allow_assumed_weekly_reset=False,
+        allow_assumed_weekly_reset=not for_proactive and not tail_only,
         allow_assumed_five_hour_reset=not for_proactive,
         require_mobile_ready=require_mobile_ready,
     )
-    if confirmed_ranked:
-        return confirmed_ranked[0]
-
-    # Proactive earliest-reset optimization never restarts Desktop on projected/assumed resets alone.
-    if for_proactive:
-        return None
-
-    # For buffer/exhaustion switch (both safe mode and direct-query mode), promote reset-passed accounts
-    # (ordered by Container B projectedNextResetAtMs). In direct-query mode, on-demand single-account
-    # calibration verifies the top reset-passed candidate when eligible.
-    if not tail_only:
-        assumed_ranked = rank_auto_switch_candidates(
-            non_future,
-            active_email,
-            now_ms,
-            tail_only=False,
-            low_quota_threshold_pct=low_quota_threshold_pct,
-            allow_assumed_weekly_reset=True,
-            require_mobile_ready=require_mobile_ready,
-        )
-        return assumed_ranked[0] if assumed_ranked else None
-    return None
+    return ranked[0] if ranked else None
 
 
 def has_exhausted_gemini_window(account: dict[str, Any] | None, now_ms: float) -> bool:
@@ -534,23 +542,58 @@ def _project_last_event(event: Any) -> dict[str, Any] | None:
     }
 
 
+def _resume_text(value: Any) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _project_pending_resume(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    source = _resume_text(raw.get("sourceConversationId"))
+    updated = _resume_text(raw.get("sourceUpdateTime"))
+    target = normalize_email(raw.get("targetEmail"))
+    created = _finite(raw.get("createdAtMs"))
+    expires = _finite(raw.get("expiresAtMs"))
+    if not source or not updated or not target or created is None or expires is None:
+        return None
+    return {
+        "sourceConversationId": source,
+        "sourceUpdateTime": updated,
+        "projectId": _resume_text(raw.get("projectId")),
+        "environmentId": _resume_text(raw.get("environmentId")),
+        "title": (_resume_text(raw.get("title")) or "")[:120] or None,
+        "model": _resume_text(raw.get("model")),
+        "lastUserPrompt": (_resume_text(raw.get("lastUserPrompt")) or "")[:400] or None,
+        "targetEmail": target,
+        "txId": _resume_text(raw.get("txId")),
+        "createdAtMs": created,
+        "expiresAtMs": expires,
+    }
+
+
+def _project_last_resume(raw: Any) -> dict[str, Any] | None:
+    if not isinstance(raw, dict) or raw.get("status") not in ("dispatched", "skipped", "failed", "expired", "cancelled"):
+        return None
+    at_ms = _finite(raw.get("atMs"))
+    if at_ms is None:
+        return None
+    return {
+        "status": raw["status"],
+        "sourceConversationId": _resume_text(raw.get("sourceConversationId")),
+        "resumedConversationId": _resume_text(raw.get("resumedConversationId")),
+        "targetEmail": normalize_email(raw.get("targetEmail")) or None,
+        "atMs": at_ms,
+        "reason": _resume_text(raw.get("reason")),
+    }
+
+
 class AutoSwitchStore:
     def __init__(self, data_dir: Path) -> None:
         self.path = data_dir / "switcher-config.json"
         self._lock = threading.RLock()
 
     def _default_config(self) -> dict[str, Any]:
-        return {
-            "schemaVersion": 1,
-            "enabled": False,
-            "proactiveEarliestReset": False,
-            "proactiveEarliestResetExplicit": False,
-            "manualPinnedEmail": None,
-            "lowQuotaThresholdPct": DEFAULT_LOW_QUOTA_THRESHOLD_PCT,
-            "cooldownUntilMs": None,
-            "handledEvents": [],
-            "lastEvent": None,
-        }
+        return self._clean({})
 
     def load(self) -> tuple[dict[str, Any], bool]:
         with self._lock:
@@ -560,48 +603,73 @@ class AutoSwitchStore:
                 raw = json.loads(self.path.read_text(encoding="utf-8"))
                 if not isinstance(raw, dict):
                     return self._default_config(), True
-                enabled = raw.get("enabled") is True
-                explicit = raw.get("proactiveEarliestResetExplicit") is True
-                proactive = (raw.get("proactiveEarliestReset") is True) if explicit else False
-                manual_pin = normalize_email(raw.get("manualPinnedEmail")) or None
-                threshold = normalize_threshold(raw.get("lowQuotaThresholdPct"))
-                cooldown = _finite(raw.get("cooldownUntilMs"))
-                handled = [str(x) for x in (raw.get("handledEvents") or ()) if isinstance(x, str)][-100:]
-                return {
-                    "schemaVersion": 1,
-                    "enabled": enabled,
-                    "proactiveEarliestReset": proactive,
-                    "proactiveEarliestResetExplicit": explicit,
-                    "manualPinnedEmail": manual_pin,
-                    "lowQuotaThresholdPct": threshold,
-                    "cooldownUntilMs": cooldown,
-                    "handledEvents": handled,
-                    "lastEvent": _project_last_event(raw.get("lastEvent")),
-                }, False
+                return self._clean(raw), False
             except (OSError, ValueError):
                 return self._default_config(), True
 
+    def _clean(self, raw: dict[str, Any]) -> dict[str, Any]:
+        explicit = raw.get("proactiveEarliestResetExplicit") is True
+        return {
+            "schemaVersion": 1,
+            "enabled": raw.get("enabled") is True,
+            "proactiveEarliestReset": explicit and raw.get("proactiveEarliestReset") is True,
+            "proactiveEarliestResetExplicit": explicit,
+            "autoResumeAfterSwitch": raw.get("autoResumeAfterSwitch", True) is True,
+            "pendingAutoResume": _project_pending_resume(raw.get("pendingAutoResume")),
+            "lastAutoResume": _project_last_resume(raw.get("lastAutoResume")),
+            "manualPinnedEmail": normalize_email(raw.get("manualPinnedEmail")) or None,
+            "lowQuotaThresholdPct": normalize_threshold(raw.get("lowQuotaThresholdPct")),
+            "cooldownUntilMs": _finite(raw.get("cooldownUntilMs")),
+            "handledEvents": [x for x in (raw.get("handledEvents") or ()) if isinstance(x, str)][-100:],
+            "lastEvent": _project_last_event(raw.get("lastEvent")),
+        }
+
     def update(self, mutator: Callable[[dict[str, Any]], dict[str, Any]]) -> dict[str, Any]:
+        # Serialize read-modify-write across processes with an OS kernel lock (never unlinked,
+        # so stale-lock cleanup can never race or delete another process's active lock).
         with self._lock:
-            current, _ = self.load()
-            updated = mutator(dict(current))
-            enabled = updated.get("enabled") is True
-            explicit = updated.get("proactiveEarliestResetExplicit") is True
-            proactive = (updated.get("proactiveEarliestReset") is True) if explicit else False
-            manual_pin = normalize_email(updated.get("manualPinnedEmail")) or None
-            clean = {
-                "schemaVersion": 1,
-                "enabled": enabled,
-                "proactiveEarliestReset": proactive,
-                "proactiveEarliestResetExplicit": explicit,
-                "manualPinnedEmail": manual_pin,
-                "lowQuotaThresholdPct": normalize_threshold(updated.get("lowQuotaThresholdPct")),
-                "cooldownUntilMs": _finite(updated.get("cooldownUntilMs")),
-                "handledEvents": [str(x) for x in (updated.get("handledEvents") or ()) if isinstance(x, str)][-100:],
-                "lastEvent": _project_last_event(updated.get("lastEvent")),
-            }
-            atomic_write_json(self.path, clean)
-            return clean
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path = self.path.parent / "switcher-config.lock"
+            with lock_path.open("a+b") as lock_file:
+                acquired = False
+                for attempt in range(50):
+                    try:
+                        if os.name == "nt":
+                            import msvcrt
+
+                            lock_file.seek(0)
+                            msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                        else:
+                            import fcntl
+
+                            fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        acquired = True
+                        break
+                    except OSError:
+                        if attempt == 49:
+                            raise TimeoutError("auto_switch_lock_busy")
+                        time.sleep(0.02)
+                try:
+                    current, read_err = self.load()
+                    if read_err:
+                        raise RuntimeError("auto_switch_config_read_failed")
+                    clean = self._clean(mutator(current))
+                    atomic_write_json(self.path, clean)
+                    return clean
+                finally:
+                    if acquired:
+                        try:
+                            if os.name == "nt":
+                                import msvcrt
+
+                                lock_file.seek(0)
+                                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                            else:
+                                import fcntl
+
+                                fcntl.flock(lock_file, fcntl.LOCK_UN)
+                        except OSError:
+                            pass
 
 
 class AutoSwitchController:
@@ -618,6 +686,11 @@ class AutoSwitchController:
         is_manual_busy: Callable[[], bool] = lambda: False,
         is_codex_busy: Callable[[], bool] = lambda: False,
         on_needs_refresh: Callable[[], None] | None = None,
+        capture_resume_context: Callable[[dict[str, Any]], dict[str, Any] | None] | None = None,
+        dispatch_auto_resume: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
+        read_switch_status: Callable[[], dict[str, Any] | None] | None = None,
+        auto_resume_ttl_ms: float = 300_000,
+        auto_resume_settle_ms: float = 2_000,
         now_ms_fn: Callable[[], int] | None = None,
         poll_interval_sec: float = 5.0,
         failure_window_ms: float = 120_000,
@@ -636,6 +709,11 @@ class AutoSwitchController:
         self._is_manual_busy = is_manual_busy
         self._is_codex_busy = is_codex_busy
         self._on_needs_refresh = on_needs_refresh
+        self._capture_resume_context = capture_resume_context
+        self._dispatch_auto_resume = dispatch_auto_resume
+        self._read_switch_status = read_switch_status
+        self._auto_resume_ttl_ms = auto_resume_ttl_ms
+        self._auto_resume_settle_ms = auto_resume_settle_ms
         self._now_ms = now_ms_fn or (lambda: int(time.time() * 1000))
         self._poll_interval_sec = poll_interval_sec
         self._failure_window_ms = failure_window_ms
@@ -686,6 +764,7 @@ class AutoSwitchController:
     def _adopt(self, next_cfg: dict[str, Any]) -> None:
         changed = (
             self._config["enabled"] != next_cfg["enabled"]
+            or self._config["autoResumeAfterSwitch"] != next_cfg["autoResumeAfterSwitch"]
             or self._config.get("proactiveEarliestReset") != next_cfg.get("proactiveEarliestReset")
             or self._config.get("manualPinnedEmail") != next_cfg.get("manualPinnedEmail")
             or self._config["lowQuotaThresholdPct"] != next_cfg["lowQuotaThresholdPct"]
@@ -727,6 +806,9 @@ class AutoSwitchController:
                 self._read_error = False
                 self._write_error = False
             return True
+        except (FileExistsError, TimeoutError):
+            self._sync()
+            return False
         except Exception:
             with self._lock:
                 self._write_error = True
@@ -764,6 +846,8 @@ class AutoSwitchController:
             return {
                 "enabled": enabled,
                 "proactiveEarliestReset": bool(self._config.get("proactiveEarliestReset") is True),
+                "autoResumeAfterSwitch": self._config["autoResumeAfterSwitch"],
+                "lastAutoResume": self._config["lastAutoResume"],
                 "lowQuotaThresholdPct": self._config["lowQuotaThresholdPct"],
                 "status": "error" if persistence_err else (self._status if enabled else "disabled"),
                 "reasonCode": "auto_switch_persistence_failed" if persistence_err else (self._reason_code if enabled else None),
@@ -774,9 +858,106 @@ class AutoSwitchController:
                 "lastEvent": self._config.get("lastEvent"),
             }
 
-    def observe_overview(self, view: dict[str, Any]) -> None:
+    def _resume_result(
+        self, pending: dict[str, Any], status: str, reason: str | None, resumed_id: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "status": status,
+            "sourceConversationId": pending["sourceConversationId"],
+            "resumedConversationId": resumed_id,
+            "targetEmail": pending["targetEmail"],
+            "atMs": self._now_ms(),
+            "reason": reason,
+        }
+
+    def _consume_pending_resume(self, pending: dict[str, Any], result: dict[str, Any] | None) -> bool:
+        claimed = False
+
+        def _claim(cur: dict[str, Any]) -> dict[str, Any]:
+            nonlocal claimed
+            if cur["pendingAutoResume"] != pending:
+                return cur
+            if result is None and not (cur["enabled"] and cur["autoResumeAfterSwitch"]):
+                return cur
+            claimed = True
+            cur["pendingAutoResume"] = None
+            if result is not None:
+                cur["lastAutoResume"] = result
+            return cur
+
+        return self._save(_claim) and claimed
+
+    def reconcile_pending_auto_resume(self, view: dict[str, Any] | None = None) -> dict[str, Any] | None:
+        self._sync()
+        pending = self._config["pendingAutoResume"]
+        if not pending or self._read_error or self._closed.is_set():
+            return None
+        now = self._now_ms()
+        result = None
+        if not self._config["enabled"] or not self._config["autoResumeAfterSwitch"]:
+            result = self._resume_result(pending, "skipped", "disabled")
+        elif now >= pending["expiresAtMs"]:
+            result = self._resume_result(pending, "expired", "ttl_expired")
+        else:
+            if view is None:
+                view = self._read_overview()
+            has_switch_status_source = self._read_switch_status is not None or ("switchStatus" in view)
+            status = (self._read_switch_status() if self._read_switch_status else view.get("switchStatus")) or {}
+            last = status.get("lastResult") if isinstance(status, dict) and "lastResult" in status else status
+            last = last if isinstance(last, dict) else {}
+            tx_id = pending.get("txId")
+            same_tx = bool(tx_id and last.get("txId") == tx_id)
+            verified_tx = bool(tx_id and isinstance(status, dict) and status.get("lastVerifiedSwitchTxId") == tx_id)
+            failed_tx = bool(tx_id and isinstance(status, dict) and status.get("lastFailedSwitchTxId") == tx_id)
+            failed_result = (
+                bool(last)
+                and (last.get("rolledBack") is True or (last.get("ok") is False and not last.get("restartPending")))
+                and (
+                    same_tx
+                    or (
+                        not last.get("txId")
+                        and normalize_email(last.get("toEmail")) == pending["targetEmail"]
+                        and (_finite(last.get("atMs")) or 0.0) >= (pending["createdAtMs"] - 5_000.0)
+                    )
+                )
+            )
+            verified_result = verified_tx or (same_tx and last.get("ok") is True and last.get("verifiedEffective") is True)
+            active = view.get("active") or {}
+            if failed_tx or failed_result or (has_switch_status_source and not tx_id):
+                result = self._resume_result(pending, "cancelled", "switch_failed")
+            elif (
+                view.get("switchPending") is not False or (same_tx and last.get("restartPending"))
+                or (has_switch_status_source and not verified_result)
+                or now - pending["createdAtMs"] < self._auto_resume_settle_ms
+                or active.get("source") != "host_live"
+                or normalize_email(active.get("email")) != pending["targetEmail"]
+                or self._dispatch_auto_resume is None
+            ):
+                return None
+
+        # Commit the claim before any network call. An ambiguous CreateConversation
+        # failure (or process exit after claiming) must never cause a second attempt.
+        if not self._consume_pending_resume(pending, result):
+            return None
+        if result is not None:
+            return result
+        try:
+            dispatched = self._dispatch_auto_resume(pending)
+            if dispatched.get("status") not in ("dispatched", "skipped", "failed"):
+                raise ValueError("invalid resume status")
+            result = self._resume_result(
+                pending, dispatched["status"], dispatched.get("reason"), dispatched.get("resumedConversationId"),
+            )
+        except Exception:
+            result = self._resume_result(pending, "failed", "dispatch_failed")
+        self._save(lambda cur: {**cur, "lastAutoResume": result})
+        return result
+
+    def observe_overview(self, view: dict[str, Any], *, allow_auto_resume: bool = True) -> None:
         if self._closed.is_set():
             return
+        if allow_auto_resume:
+            self.reconcile_pending_auto_resume(view)
         with self._lock:
             self._latest_view = view
             active = view.get("active") or {}
@@ -835,20 +1016,23 @@ class AutoSwitchController:
         event: dict[str, Any] | None = None,
         *,
         manual: bool = False,
+        pending_resume: dict[str, Any] | None = None,
     ) -> bool:
         with self._lock:
             self._reset_evidence()
             self._reset_buffer_arm()
             norm_target = normalize_email(target_email) or None
-            self._expected_email = norm_target
             now = float(self._now_ms())
-            return self._save(lambda cur: {
+            saved = self._save(lambda cur: {
                 **cur,
                 "cooldownUntilMs": max(cur.get("cooldownUntilMs") or 0.0, now + self._cooldown_ms),
                 "manualPinnedEmail": norm_target if manual else None,
+                "pendingAutoResume": pending_resume if cur["enabled"] and cur["autoResumeAfterSwitch"] else None,
                 "handledEvents": ([k for k in cur["handledEvents"] if k != event_key] + [event_key])[-100:] if event_key else cur["handledEvents"],
                 "lastEvent": _project_last_event(event) if event else cur.get("lastEvent"),
             })
+            self._expected_email = norm_target if saved else None
+            return saved
 
     def configure(self, patch: dict[str, Any]) -> dict[str, Any]:
         if self._closed.is_set():
@@ -858,6 +1042,11 @@ class AutoSwitchController:
 
         def _mutate(cur: dict[str, Any]) -> dict[str, Any]:
             next_enabled = patch["enabled"] if isinstance(patch.get("enabled"), bool) else cur["enabled"]
+            if isinstance(patch.get("autoResumeAfterSwitch"), bool):
+                cur["autoResumeAfterSwitch"] = patch["autoResumeAfterSwitch"]
+            if cur["pendingAutoResume"] and not (next_enabled and cur["autoResumeAfterSwitch"]):
+                cur["lastAutoResume"] = self._resume_result(cur["pendingAutoResume"], "skipped", "disabled")
+                cur["pendingAutoResume"] = None
             next_explicit = True if has_proactive else (cur.get("proactiveEarliestResetExplicit") is True)
             next_proactive = patch["proactiveEarliestReset"] if has_proactive else (cur.get("proactiveEarliestReset") is True)
             next_pin = None if (has_proactive and patch["proactiveEarliestReset"] is True) else cur.get("manualPinnedEmail")
@@ -968,10 +1157,13 @@ class AutoSwitchController:
             return usable() and not (cd is not None and cd > self._now_ms())
 
         if not usable():
+            if self._config["pendingAutoResume"]:
+                self.reconcile_pending_auto_resume({})
             return
         view = self._read_overview()
         if not usable():
             return
+        # Reconcile a verified switch even during the normal switch cooldown.
         self.observe_overview(view)
 
         cd = self._config.get("cooldownUntilMs")
@@ -1043,18 +1235,21 @@ class AutoSwitchController:
 
         self._sample_idle(probe_started)
         mobile_guard = bool(view.get("mobileRemoteGuardEnabled") is True)
-        ready_normal = rank_auto_switch_candidates(
-            view.get("accounts") or [],
-            (view.get("active") or {}).get("email"),
-            now_ms,
-            low_quota_threshold_pct=self._config["lowQuotaThresholdPct"],
-            allow_assumed_weekly_reset=False,
-            require_mobile_ready=mobile_guard,
-        )
         armed_buffer_breach = self._update_buffer_arm(view, now_ms)
         effective_buffer_breach = False if mobile_guard else armed_buffer_breach
         need_switch_now = bool(event_key or effective_buffer_breach)
-        if self._on_needs_refresh and need_switch_now and not ready_normal and view.get("directBackupQueryEnabled") is True:
+        # Confirmed-only ranking excludes surplus warnings, allowing reset calibration.
+        if (
+            self._on_needs_refresh and need_switch_now and view.get("directBackupQueryEnabled") is True
+            and not rank_auto_switch_candidates(
+                view.get("accounts") or [],
+                (view.get("active") or {}).get("email"),
+                now_ms,
+                low_quota_threshold_pct=self._config["lowQuotaThresholdPct"],
+                allow_assumed_weekly_reset=False,
+                require_mobile_ready=mobile_guard,
+            )
+        ):
             try:
                 self._on_needs_refresh()
                 view = self._read_overview()
@@ -1155,22 +1350,60 @@ class AutoSwitchController:
                 return "generation_in_progress" if live_act["anyRunning"] else "idle_unverified"
             return None
 
-        def _on_commit() -> bool:
+        resume_context = None
+        cascade_id = _resume_text(observation.get("cascadeId"))
+        if (
+            trigger == "quota_blocked" and self._config["autoResumeAfterSwitch"] and self._capture_resume_context
+            and cascade_id and not cascade_id.startswith("active_quota_exhausted:")
+            and event_key and event_key == observation.get("eventKey") and not event_key.startswith("active_quota_exhausted:")
+        ):
+            try:
+                resume_context = self._capture_resume_context(observation)
+            except Exception:
+                pass  # Context capture is optional; quota recovery must still work.
+            if not can_commit():
+                return
+
+        pending_resume = None
+
+        def _on_commit(tx_id: str | None = None) -> bool:
+            nonlocal pending_resume
             persisted_key = event_key if (confirmed and event_key and not event_key.endswith(":unknown_reset")) else None
-            return self.record_commit(
+            committed_at = float(self._now_ms())
+            if resume_context is not None:
+                pending_resume = _project_pending_resume({
+                    **resume_context,
+                    "targetEmail": target_email,
+                    "txId": tx_id,
+                    "createdAtMs": committed_at,
+                    "expiresAtMs": committed_at + self._auto_resume_ttl_ms,
+                })
+            saved = self.record_commit(
                 target_email,
                 persisted_key,
-                {"trigger": trigger, "atMs": float(self._now_ms()), "targetEmail": target_email, "outcome": "restart_scheduled", "reasonCode": None},
+                {"trigger": trigger, "atMs": committed_at, "targetEmail": target_email, "outcome": "restart_scheduled", "reasonCode": None},
+                pending_resume=pending_resume,
             )
+            if not saved:
+                pending_resume = None
+            return saved
 
-        result = self._commit_switch({
+        request = {
             "accountId": chosen["accountId"],
             "targetEmail": target_email,
             "sourceEmail": source_email,
             "canCommit": can_commit,
             "check": _pre_check,
             "onCommit": _on_commit,
-        })
+        }
+        if resume_context is not None:
+            request.update(autoTrigger=trigger, resumeContext=resume_context)
+        result: dict[str, Any] = {}
+        try:
+            result = self._commit_switch(request)
+        finally:
+            if pending_resume and result.get("status") != "restart_scheduled":
+                self._consume_pending_resume(pending_resume, self._resume_result(pending_resume, "cancelled", "switch_failed"))
         self._sync()
         if not can_continue() or result.get("status") == "restart_scheduled":
             return
@@ -1211,10 +1444,7 @@ class AutoSwitchController:
     def _loop(self) -> None:
         while not self._closed.is_set():
             try:
-                if self._config.get("enabled"):
-                    self.evaluate_once()
-                else:
-                    self._sync()
+                self.evaluate_once()
             except Exception:
                 pass
             self._wake.wait(timeout=self._poll_interval_sec)

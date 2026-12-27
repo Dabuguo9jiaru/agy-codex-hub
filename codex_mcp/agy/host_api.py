@@ -165,10 +165,10 @@ def resolve_sidecar_env_connection(env: dict[str, str] | None = None) -> dict[st
         candidates = [normalize_loopback_origin(raw_addr)]
     else:
         candidates = [
-            normalize_loopback_origin(f"https://{raw_addr}"),
             normalize_loopback_origin(f"http://{raw_addr}"),
+            normalize_loopback_origin(f"https://{raw_addr}"),
         ]
-    origins = [origin for origin in candidates if origin]
+    origins = [origin.replace("://localhost:", "://127.0.0.1:") for origin in candidates if origin]
     return {"origins": origins, "csrfToken": csrf} if origins else None
 
 
@@ -237,7 +237,10 @@ class LocalHostClient:
             return self._post(self.origin, path, payload, self.csrf_token, timeout_sec)
         except Exception:
             if self.fallback_origin and self.fallback_origin != self.origin:
-                return self._post(self.fallback_origin, path, payload, self.csrf_token, timeout_sec)
+                res = self._post(self.fallback_origin, path, payload, self.csrf_token, timeout_sec)
+                self.origin = self.fallback_origin
+                self.fallback_origin = None
+                return res
             raise
 
     def call_product_service(
@@ -246,24 +249,66 @@ class LocalHostClient:
         body: dict[str, Any] | None = None,
         *,
         timeout_sec: float = 8.0,
+        retry_fallback: bool = True,
     ) -> dict[str, Any]:
         """Invoke a Connect HTTP+JSON product.v1.* service (e.g., ConversationService)."""
         payload = body if isinstance(body, dict) else {}
         headers = {"x-antigravity-csrf-token": self.csrf_token}
         origins = [self.origin]
-        if self.fallback_origin and self.fallback_origin != self.origin:
+        if retry_fallback and self.fallback_origin and self.fallback_origin != self.origin:
             origins.append(self.fallback_origin)
         last_err: Exception | None = None
         for orig in origins:
             try:
                 if self._post is _loopback_post_json:
-                    return _loopback_post_json(
+                    res = _loopback_post_json(
                         orig, service_path, payload, self.csrf_token, timeout_sec, extra_headers=headers
                     )
-                return self._post(orig, service_path, payload, self.csrf_token, timeout_sec)
+                else:
+                    res = self._post(orig, service_path, payload, self.csrf_token, timeout_sec)
+                if orig != self.origin:
+                    self.origin = orig
+                    self.fallback_origin = None
+                return res
             except Exception as exc:
                 last_err = exc
         raise last_err or RuntimeError("product_service_call_failed")
+
+
+def get_conversation(
+    client: LocalHostClient, conversation_id: str, *, timeout_sec: float = 5.0
+) -> dict[str, Any] | None:
+    try:
+        res = client.call_product_service(
+            "/product.v1.ConversationService/GetConversation",
+            {"conversationId": conversation_id},
+            timeout_sec=timeout_sec,
+        )
+        conv = res.get("conversation", res)
+    except Exception:
+        return None
+    if not isinstance(conv, dict):
+        return None
+    meta = conv.get("metadata") if isinstance(conv.get("metadata"), dict) else {}
+    ann = conv.get("annotations") if isinstance(conv.get("annotations"), dict) else {}
+    state = conv.get("state") if isinstance(conv.get("state"), dict) else {}
+
+    def _str_field(*candidates: Any) -> str | None:
+        for val in candidates:
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        return None
+
+    result = {
+        "id": _str_field(conv.get("id")),
+        "projectId": _str_field(meta.get("projectId"), conv.get("projectId")),
+        "environmentId": _str_field(meta.get("environmentId"), conv.get("environmentId")),
+        "title": _str_field(ann.get("title"), conv.get("title")),
+        "summary": _str_field(state.get("summary"), conv.get("summary")),
+        "runState": _str_field(state.get("runState"), conv.get("runState")),
+        "updateTime": _str_field(state.get("updateTime"), conv.get("updateTime")),
+    }
+    return result if result["id"] else None
 
 
 def create_conversation_with_prompt(
@@ -273,6 +318,7 @@ def create_conversation_with_prompt(
     model: str | None = None,
     tags: list[str] | None = None,
     project_id: str | None = None,
+    environment_id: str | None = None,
     archive_after_create: bool = False,
     client: LocalHostClient | None = None,
     env: dict[str, str] | None = None,
@@ -298,6 +344,8 @@ def create_conversation_with_prompt(
             body["tags"] = clean_tags[:8]
     if effective_project:
         body["projectId"] = effective_project
+        if environment_id and environment_id.strip():
+            body["environmentId"] = environment_id.strip()
 
     if client is None:
         try:
@@ -317,7 +365,14 @@ def create_conversation_with_prompt(
             }
 
     try:
-        res = client.call_product_service("/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0)
+        if isinstance(client, LocalHostClient):
+            res = client.call_product_service(
+                "/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0, retry_fallback=False
+            )
+        else:
+            res = client.call_product_service(
+                "/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0
+            )
         conv = res.get("conversation") if isinstance(res.get("conversation"), dict) else res
         conv_id = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
         archived = False
@@ -521,7 +576,8 @@ def terminal_error(
         return None
     steps = trajectory.get("steps") or []
     step_offset = int(trajectory.get("stepOffset") or 0)
-    if not (step_offset > 0) and not any(isinstance(s, dict) and s.get("userInput") for s in steps):
+    user_input = next((s["userInput"] for s in reversed(steps) if isinstance(s, dict) and s.get("userInput")), None)
+    if step_offset <= 0 and not user_input:
         return None
     for idx in range(len(steps) - 1, -1, -1):
         step = steps[idx]
@@ -580,6 +636,7 @@ def terminal_error(
                     evidence_parts.append(sub[k])
         if isinstance(trajectory.get("model"), str):
             evidence_parts.append(trajectory["model"])
+        model = next((part.strip() for part in evidence_parts if part.strip()), None)
         evidence_parts.append(text)
         pool = classify_model_pool(" ".join(evidence_parts).replace("_", " "))
         if pool is None or (pool == "secondary" and not include_secondary):
@@ -593,7 +650,24 @@ def terminal_error(
             step_index = int(raw_step_idx) if raw_step_idx is not None and raw_step_idx != "" else step_offset + idx
         except (TypeError, ValueError):
             step_index = step_offset + idx
-        return {"eventKey": f"{trajectory['id']}:{step_index}", "explicit": explicit, "pool": pool}
+        if isinstance(user_input, dict):
+            prompt = user_input.get("text") or user_input.get("query") or user_input.get("userResponse")
+            if not prompt and isinstance(user_input.get("items"), list):
+                prompt = " ".join(
+                    item["text"] for item in user_input["items"]
+                    if isinstance(item, dict) and isinstance(item.get("text"), str)
+                )
+        else:
+            prompt = user_input
+        return {
+            "eventKey": f"{trajectory['id']}:{step_index}",
+            "explicit": explicit,
+            "pool": pool,
+            "cascadeId": trajectory["id"],
+            "stepIndex": step_index,
+            "lastUserPrompt": (prompt.strip()[:400] or None) if isinstance(prompt, str) else None,
+            "model": model,
+        }
     return None
 
 
@@ -618,6 +692,9 @@ def detect_quota_block(
     if matched is None and activity["idleVerified"] and errors and host_quota_exhausted():
         matched = errors[0]
     result: dict[str, Any] = {**activity, "eventKey": matched["eventKey"] if matched else None}
+    if matched:
+        for key in ("cascadeId", "stepIndex", "lastUserPrompt", "model"):
+            result[key] = matched[key]
     if include_secondary:
         result["pool"] = matched["pool"] if matched else None
     return result

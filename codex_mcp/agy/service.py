@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import inspect
 import math
 from pathlib import Path
 import re
@@ -31,7 +32,13 @@ from .auto_switch import (
     sort_accounts_by_switch_order,
 )
 from .credentials import normalize_email
-from .host_api import connect_local_host, probe_language_server
+from .host_api import (
+    connect_local_host,
+    create_conversation_with_prompt,
+    fetch_host_user_status,
+    get_conversation,
+    probe_language_server,
+)
 from .launcher import (
     capture_supervised_language_servers,
     relaunch_desktop_host,
@@ -422,6 +429,9 @@ class AgyService:
             probe_trajectories=self._probe_trajectories,
             read_host_quota=self._read_host_quota_account,
             commit_switch=self._commit_auto_switch,
+            capture_resume_context=self._capture_resume_context,
+            dispatch_auto_resume=self._dispatch_auto_resume,
+            read_switch_status=lambda: self.manager.get_overview_state().get("switchStatus"),
             is_manual_busy=lambda: self._manual_busy,
             is_codex_busy=self._is_codex_busy,
             on_needs_refresh=self._calibrate_single_assumed_reset_candidate,
@@ -468,10 +478,18 @@ class AgyService:
             for rec in state.get("accounts") or ()
             if (acc := _project_account(rec, active_email, now, allow_direct=True)) is not None
         ]
-        ordered = sort_accounts_by_switch_order(projected, active_email, now, low_quota_threshold_pct=threshold)
-        if any(a.get("switchGroup") == "ready" for a in ordered):
+        mobile_guard_enabled = state.get("mobileRemoteGuardEnabled") is True
+        ordered = sort_accounts_by_switch_order(
+            projected, active_email, now, low_quota_threshold_pct=threshold, require_mobile_ready=mobile_guard_enabled,
+        )
+        eligible_pool = (
+            [a for a in ordered if a.get("mobileReady") is True and a.get("remoteSupported", True) is not False]
+            if mobile_guard_enabled
+            else ordered
+        )
+        if any(a.get("switchGroup") == "ready" for a in eligible_pool):
             return
-        for cand in ordered:
+        for cand in eligible_pool:
             if cand.get("switchGroup") != "assumed_reset":
                 continue
             pol = cand.get("directRefreshPolicy") or {}
@@ -491,12 +509,15 @@ class AgyService:
             for rec in state.get("accounts") or ()
             if (acc := _project_account(rec, active["email"], now, include_cred=True, allow_direct=direct_enabled)) is not None
         ]
-        accounts = sort_accounts_by_switch_order(accounts, active["email"], now, low_quota_threshold_pct=threshold)
+        mobile_guard_enabled = state.get("mobileRemoteGuardEnabled") is True
+        accounts = sort_accounts_by_switch_order(
+            accounts, active["email"], now, low_quota_threshold_pct=threshold, require_mobile_ready=mobile_guard_enabled,
+        )
         return {
             "active": active,
             "accounts": accounts,
             "directBackupQueryEnabled": direct_enabled,
-            "mobileRemoteGuardEnabled": state.get("mobileRemoteGuardEnabled") is True,
+            "mobileRemoteGuardEnabled": mobile_guard_enabled,
             "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
         }
 
@@ -512,6 +533,50 @@ class AgyService:
         state = self.manager.get_overview_state()
         rec = next((r for r in state.get("accounts") or () if normalize_email(r.get("email")) == active_email), None)
         return _project_account(rec, active_email, float(self._now_ms())) if rec else None
+
+    def _capture_resume_context(self, observation: dict[str, Any]) -> dict[str, Any] | None:
+        cascade_id = observation.get("cascadeId")
+        if not cascade_id:
+            return None
+        source = get_conversation(self._connect_host(), cascade_id)
+        if not source or source.get("id") != cascade_id or not source.get("updateTime"):
+            return None
+        model = re.sub(r"[-_ ]+", "_", (observation.get("model") or "").lower())
+        return {
+            "sourceConversationId": cascade_id,
+            "sourceUpdateTime": source["updateTime"],
+            "projectId": source.get("projectId"),
+            "environmentId": source.get("environmentId"),
+            "title": (source.get("title") or source.get("summary") or "")[:120],
+            "lastUserPrompt": (observation.get("lastUserPrompt") or "")[:400],
+            "model": "flash_lite" if "flash_lite" in model else "flash" if "flash" in model else "pro",
+        }
+
+    def _dispatch_auto_resume(self, pending: dict[str, Any]) -> dict[str, Any]:
+        client = connect_local_host(allow_env=False) if self._connect_host is connect_local_host else self._connect_host()
+        if fetch_host_user_status(client)["email"] != pending["targetEmail"]:
+            return {"status": "skipped", "reason": "target_account_mismatch"}
+        source_id = pending["sourceConversationId"]
+        source = get_conversation(client, source_id)
+        if (
+            not source or source.get("id") != source_id or source.get("runState") == "RUN_STATE_RUNNING"
+            or source.get("updateTime") != pending["sourceUpdateTime"]
+        ):
+            return {"status": "skipped", "reason": "already_resumed_or_changed"}
+        prompt = (
+            f"请继续因配额耗尽中断的[原对话](conversation://{source_id})。先核对已完成的工作，避免重复操作。\n"
+            f"对话记录：~/.gemini/antigravity/brain/{source_id}/.system_generated/logs/transcript.jsonl"
+        )
+        if pending.get("lastUserPrompt"):
+            prompt += f"\n用户最后的请求（节选）：{pending['lastUserPrompt']}"
+        result = create_conversation_with_prompt(
+            prompt, client=client, project_id=pending.get("projectId"), environment_id=pending.get("environmentId"),
+            title=f"续跑 · {pending.get('title') or source_id}"[:120], tags=["agy-auto-resume"], model=pending["model"],
+            env={},
+        )
+        if not result.get("launched") or not result.get("conversation_id"):
+            return {"status": "failed", "reason": "create_conversation_failed"}
+        return {"status": "dispatched", "resumedConversationId": result["conversation_id"]}
 
     def _commit_auto_switch(self, req: dict[str, Any]) -> dict[str, Any]:
         check_id = f"agy-auto-{uuid4().hex[:12]}"
@@ -531,7 +596,8 @@ class AgyService:
                 on_commit=req.get("onCommit"),
             )
             if res.get("status") == "restart_scheduled" and release_id:
-                self.finish_restart(release_id, go=True)
+                if not self.finish_restart(release_id, go=True):
+                    return {"status": "failed", "reason": "switch_failed"}
             return res
         finally:
             if reserved and self._release_restart is not None:
@@ -544,7 +610,7 @@ class AgyService:
         confirmation_id: str | None = None,
         trigger: str = "manual",
         pre_commit_check: Callable[[Callable[[], dict[str, Any]], str], str | None] | None = None,
-        on_commit: Callable[[], bool] | None = None,
+        on_commit: Callable[..., bool] | None = None,
     ) -> tuple[dict[str, Any], str | None]:
         now = self._now_ms()
         for cid, entry in list(self._confirmations.items()):
@@ -613,9 +679,19 @@ class AgyService:
             return None
 
         staged_called = False
+        prev_pin = self.auto_switch.current_manual_pin()
 
         def _stage_restart() -> dict[str, Any]:
             nonlocal staged_called
+            if on_commit is not None:
+                try:
+                    inspect.signature(on_commit).bind(tx_id)
+                except TypeError:
+                    committed = on_commit()
+                else:
+                    committed = on_commit(tx_id)
+                if committed is False:
+                    return {"ok": False, "reason": "switch_failed"}
             staged_called = True
             self._staged_restarts[release_id] = {
                 "execPath": executable,
@@ -659,7 +735,6 @@ class AgyService:
         if switch_res.get("ok") and switch_res.get("restartPending") and staged_called:
             effective_mode = switch_res.get("switchMode") or desired_mode
             effective_fallback = switch_res.get("fallbackReason", fallback_reason)
-            prev_pin = self.auto_switch.current_manual_pin()
             expected_pin = normalize_email(target_email) if (on_commit is None and trigger == "manual") else None
             if release_id in self._staged_restarts:
                 self._staged_restarts[release_id]["switchMode"] = effective_mode
@@ -668,9 +743,7 @@ class AgyService:
                 self._staged_restarts[release_id]["preSnapshot"] = switch_res.get("preSnapshot")
                 self._staged_restarts[release_id]["prevManualPinnedEmail"] = prev_pin
                 self._staged_restarts[release_id]["committedManualPinnedEmail"] = expected_pin
-            if on_commit is not None:
-                on_commit()
-            else:
+            if on_commit is None:
                 self.auto_switch.record_commit(target_email, manual=(trigger == "manual"))
             return self._switch_result(
                 "restart_scheduled",
@@ -725,6 +798,7 @@ class AgyService:
         self.manager._record_switch_failure(
             str(staged.get("fromEmail") or ""), staged["targetEmail"], self._now_ms(),
             staged.get("trigger") or "manual", reason, rolled_back,
+            tx_id=str(staged.get("txId") or "") or None,
         )
 
     def finish_restart(self, release_id: str, *, go: bool = True) -> bool:
@@ -769,7 +843,7 @@ class AgyService:
 
     # --- Public Tool Handlers ---
 
-    def get_overview(self, *, include_auto_switch: bool = False) -> dict[str, Any]:
+    def get_overview(self, *, include_auto_switch: bool = False, allow_auto_resume: bool = True) -> dict[str, Any]:
         with self._op_lock:
             detected = self.manager.detect_current_active_account()
             state = self.manager.get_overview_state()
@@ -794,17 +868,21 @@ class AgyService:
                         for rec in state.get("accounts") or ()
                         if (acc := _project_account(rec, active["email"], now, allow_direct=direct_enabled)) is not None
                     ]
-            accounts = sort_accounts_by_switch_order(accounts, active["email"], now, low_quota_threshold_pct=threshold)
+            mobile_guard_enabled = state.get("mobileRemoteGuardEnabled") is True
+            accounts = sort_accounts_by_switch_order(
+                accounts, active["email"], now, low_quota_threshold_pct=threshold, require_mobile_ready=mobile_guard_enabled,
+            )
 
             auto_accounts = [
                 acc
                 for rec in state.get("accounts") or ()
                 if (acc := _project_account(rec, active["email"], now, include_cred=True, allow_direct=direct_enabled)) is not None
             ]
-            auto_accounts = sort_accounts_by_switch_order(auto_accounts, active["email"], now, low_quota_threshold_pct=threshold)
-            mobile_guard_enabled = state.get("mobileRemoteGuardEnabled") is True
+            auto_accounts = sort_accounts_by_switch_order(
+                auto_accounts, active["email"], now, low_quota_threshold_pct=threshold, require_mobile_ready=mobile_guard_enabled,
+            )
             remote_client_mode = normalize_remote_client_mode(state.get("remoteClientMode"))
-            remote_prefer_full = state.get("remotePreferFullRestart") is not False
+            remote_prefer_full = state.get("remotePreferFullRestart") is True
             auto_view = {
                 "active": active,
                 "accounts": auto_accounts,
@@ -812,7 +890,7 @@ class AgyService:
                 "mobileRemoteGuardEnabled": mobile_guard_enabled,
                 "switchPending": bool(self._staged_restarts) or _project_switch_state(state)["status"] == "restart_pending",
             }
-            self.auto_switch.observe_overview(auto_view)
+            self.auto_switch.observe_overview(auto_view, allow_auto_resume=allow_auto_resume)
             auto_state = self.auto_switch.state(auto_view)
             offload = _project_offload_advice(
                 active,
@@ -930,7 +1008,7 @@ class AgyService:
                 if "mobileRemoteGuardEnabled" in settings_patch:
                     remote_guard_saved = res.get("mobileRemoteGuardEnabled") is True
                 if "remotePreferFullRestart" in settings_patch:
-                    remote_full_saved = res.get("remotePreferFullRestart") is not False
+                    remote_full_saved = res.get("remotePreferFullRestart") is True
             if isinstance(args.get("mobileReadyAccountId"), str) and isinstance(args.get("mobileReady"), bool):
                 mr_res = self.manager.set_account_mobile_ready(args["mobileReadyAccountId"], args["mobileReady"])
                 if mr_res.get("ok"):
@@ -956,12 +1034,16 @@ class AgyService:
                 patch["enabled"] = args["enabled"]
             if isinstance(args.get("proactiveEarliestReset"), bool):
                 patch["proactiveEarliestReset"] = args["proactiveEarliestReset"]
+            if isinstance(args.get("autoResumeAfterSwitch"), bool):
+                patch["autoResumeAfterSwitch"] = args["autoResumeAfterSwitch"]
             if "lowQuotaThresholdPct" in args:
                 patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
             auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
             if remote_guard_saved is not None or updated_mobile_ready is not None or updated_auto_switch is not None:
                 auto_state = self.auto_switch.state(self._automation_view())
             out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
+            if "autoResumeAfterSwitch" in patch:
+                out["autoResumeAfterSwitch"] = auto_state["autoResumeAfterSwitch"]
             if direct_saved is not None:
                 out["directBackupQueryEnabled"] = direct_saved
             if seamless_saved is not None:
@@ -979,7 +1061,7 @@ class AgyService:
             return out
 
     def remote_status(self, *, mobile_only: bool = False, open_panel: bool = False) -> dict[str, Any]:
-        ov = self.get_overview(include_auto_switch=True)
+        ov = self.get_overview(include_auto_switch=True, allow_auto_resume=False)
         accounts = list(ov.get("accounts") or ())
         if mobile_only:
             accounts = [a for a in accounts if a.get("isActive") or (a.get("mobileReady") and a.get("remoteSupported", True))]
@@ -1010,7 +1092,7 @@ class AgyService:
             "unavailableReason": None,
             "remoteClientMode": ov.get("remoteClientMode") or DEFAULT_REMOTE_CLIENT_MODE,
             "mobileRemoteGuardEnabled": ov.get("mobileRemoteGuardEnabled") is True,
-            "remotePreferFullRestart": ov.get("remotePreferFullRestart") is not False,
+            "remotePreferFullRestart": ov.get("remotePreferFullRestart") is True,
             "seamlessReloadEnabled": ov.get("seamlessReloadEnabled") is not False,
             "active": ov["active"],
             "accounts": accounts,
@@ -1031,10 +1113,10 @@ class AgyService:
         codex_busy: bool = False,
     ) -> tuple[dict[str, Any], str | None]:
         with self._op_lock:
-            ov = self.get_overview(include_auto_switch=True)
+            ov = self.get_overview(include_auto_switch=True, allow_auto_resume=False)
             remote_mode = ov.get("remoteClientMode") or DEFAULT_REMOTE_CLIENT_MODE
             remote_guard = ov.get("mobileRemoteGuardEnabled") is True
-            prefer_full = ov.get("remotePreferFullRestart") is not False
+            prefer_full = ov.get("remotePreferFullRestart") is True
             seamless = ov.get("seamlessReloadEnabled") is not False
             expected_mode = "full_restart" if (not seamless or (remote_guard and prefer_full)) else "service_reload"
             accounts = list(ov.get("accounts") or ())

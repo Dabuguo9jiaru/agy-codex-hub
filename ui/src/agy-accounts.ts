@@ -53,6 +53,7 @@ export type AgySwitchGroup =
   | "active"
   | "ready"
   | "assumed_reset"
+  | "low_weekly_warning"
   | "tail_fallback"
   | "five_hour_limited"
   | "weekly_exhausted"
@@ -138,9 +139,19 @@ export interface AgyAutoSwitchLastEvent {
   reasonCode: string | null;
 }
 
+export interface AgyAutoResumeRecord {
+  status: "dispatched" | "skipped" | "failed" | "expired" | "cancelled";
+  sourceConversationId: string | null;
+  resumedConversationId: string | null;
+  targetEmail: string | null;
+  atMs: number;
+  reason: string | null;
+}
+
 export interface AgyAutoSwitchState {
   enabled: boolean;
   proactiveEarliestReset: boolean;
+  autoResumeAfterSwitch?: boolean;
   lowQuotaThresholdPct?: number;
   status: AgyAutoSwitchStatus;
   reasonCode: string | null;
@@ -149,6 +160,7 @@ export interface AgyAutoSwitchState {
   fallbackCandidate?: AgyAutoSwitchFallbackCandidate | null;
   upcomingReset?: AgyAutoSwitchUpcomingReset | null;
   lastEvent: AgyAutoSwitchLastEvent | null;
+  lastAutoResume?: AgyAutoResumeRecord | null;
 }
 
 export interface AgyOffloadAdvice {
@@ -255,6 +267,7 @@ export interface AgyRemovePayload {
 export interface AgySetAutoSwitchPayload {
   schemaVersion: 1;
   autoSwitch: AgyAutoSwitchState;
+  autoResumeAfterSwitch?: boolean;
   directBackupQueryEnabled?: boolean;
   seamlessReloadEnabled?: boolean;
   remoteClientMode?: AgyRemoteClientMode;
@@ -703,11 +716,14 @@ function isGeminiWeeklyExhausted(acc: AgyAccountItem): boolean {
 }
 
 const AGY_TAIL_WEEKLY_PCT = 5;
+const AGY_LOW_WEEKLY_WARNING_PCT = 15;
+const AGY_ABUNDANT_WEEKLY_PCT = 50;
+const AGY_ABUNDANT_SURPLUS_MIN_COUNT = 2;
 
 function isGeminiTailAccount(acc: AgyAccountItem): boolean {
   const g = getGeminiPool(acc);
   const w = g?.weekly;
-  if (!w) return false;
+  if (!w || isWindowResetPassed(w)) return false;
   return typeof w.remainingPct === "number" && Number.isFinite(w.remainingPct) && w.remainingPct > 0 && w.remainingPct < AGY_TAIL_WEEKLY_PCT;
 }
 
@@ -742,10 +758,34 @@ function sortAccounts(accounts: AgyAccountItem[], bufferPct = 10): AgyAccountIte
     });
   }
   const now = Date.now();
+  let abundantStandbyCount = 0;
+  for (const acc of accounts) {
+    if (acc.isActive || !acc.switchable || acc.autoSwitchEnabled === false || acc.switchGroup === "manual_only") continue;
+    if (typeof acc.quotaUpdatedAtMs === "number" && Number.isFinite(acc.quotaUpdatedAtMs) && acc.quotaUpdatedAtMs > now) continue;
+    const g = getGeminiPool(acc);
+    const w = g?.weekly;
+    const fh = g?.fiveHour;
+    const wPassed = isWindowResetPassed(w, now);
+    const fhPassed = isWindowResetPassed(fh, now);
+    const hp = typeof fh?.remainingPct === "number" && Number.isFinite(fh.remainingPct) ? fh.remainingPct : null;
+    if (wPassed) {
+      const eff5hVal = fhPassed || typeof fh?.resetAtMs !== "number" ? 100 : (hp ?? 100);
+      if (eff5hVal > bufferPct || fhPassed) abundantStandbyCount += 1;
+      continue;
+    }
+    const wp = typeof w?.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null;
+    if (wp === null || (hp === null && !fhPassed)) continue;
+    const eff5hVal = fhPassed ? 100 : (hp ?? -1);
+    if (wp >= AGY_ABUNDANT_WEEKLY_PCT && eff5hVal > bufferPct) {
+      abundantStandbyCount += 1;
+    }
+  }
+  const surplusActive = abundantStandbyCount >= AGY_ABUNDANT_SURPLUS_MIN_COUNT;
+
   const rankBucket = (acc: AgyAccountItem): number => {
     if (acc.isActive) return 0;
-    if (!acc.switchable) return 7;
-    if (acc.autoSwitchEnabled === false || acc.switchGroup === "manual_only") return 6;
+    if (!acc.switchable) return 8;
+    if (acc.autoSwitchEnabled === false || acc.switchGroup === "manual_only") return 7;
     const g = getGeminiPool(acc);
     const w = g?.weekly;
     const fh = g?.fiveHour;
@@ -754,14 +794,15 @@ function sortAccounts(accounts: AgyAccountItem[], bufferPct = 10): AgyAccountIte
     const hp = typeof fh?.remainingPct === "number" && Number.isFinite(fh.remainingPct) ? fh.remainingPct : null;
     if (wPassed) {
       const eff5h = fhPassed || typeof fh?.resetAtMs !== "number" ? 100 : (hp ?? 100);
-      return eff5h <= bufferPct && !fhPassed ? 4 : 2;
+      return eff5h <= bufferPct && !fhPassed ? 5 : 2;
     }
     const wp = typeof w?.remainingPct === "number" && Number.isFinite(w.remainingPct) ? w.remainingPct : null;
-    if (wp === null || hp === null) return 7;
-    const eff5h = fhPassed ? 100 : hp;
-    if (wp <= 0) return 5;
-    if (wp < AGY_TAIL_WEEKLY_PCT) return eff5h > bufferPct ? 3 : 4;
-    if (eff5h <= bufferPct) return 4;
+    if (wp === null || (hp === null && !fhPassed)) return 8;
+    const eff5h = fhPassed ? 100 : (hp ?? -1);
+    if (wp <= 0) return 6;
+    if (wp < AGY_TAIL_WEEKLY_PCT) return eff5h > bufferPct ? 4 : 5;
+    if (eff5h <= bufferPct) return 5;
+    if (surplusActive && wp < AGY_LOW_WEEKLY_WARNING_PCT) return 3;
     return 1;
   };
   const futureReset = (win: AgyQuotaWindow | null | undefined, allowProjected = false): number => {
@@ -784,7 +825,7 @@ function sortAccounts(accounts: AgyAccountItem[], bufferPct = 10): AgyAccountIte
     if (ba !== bb) return ba - bb;
     const ga = getGeminiPool(a);
     const gb = getGeminiPool(b);
-    if (ba === 4) {
+    if (ba === 5) {
       const fa = futureReset(ga?.fiveHour);
       const fb = futureReset(gb?.fiveHour);
       if (fa !== fb) return fa - fb;
@@ -1339,6 +1380,13 @@ export class AgyAccountsController {
       await this.updateAutoSwitch({ proactiveEarliestReset: !auto.proactiveEarliestReset });
       return true;
     }
+    if (action === "toggle-auto-resume") {
+      const auto = this.overview?.autoSwitch;
+      if (!auto || !auto.enabled || this.autoSwitchSaving) return true;
+      const current = auto.autoResumeAfterSwitch !== false;
+      await this.updateAutoSwitch({ autoResumeAfterSwitch: !current });
+      return true;
+    }
     if (action === "toggle-direct-query") {
       if (!this.overview || this.autoSwitchSaving) return true;
       await this.updateAutoSwitch({ directBackupQueryEnabled: !this.overview.directBackupQueryEnabled });
@@ -1368,7 +1416,7 @@ export class AgyAccountsController {
     }
     if (action === "toggle-remote-full-restart") {
       if (!this.overview || this.autoSwitchSaving) return true;
-      const current = this.overview.remotePreferFullRestart !== false;
+      const current = this.overview.remotePreferFullRestart === true;
       await this.updateAutoSwitch({ remotePreferFullRestart: !current });
       return true;
     }
@@ -1848,6 +1896,7 @@ export class AgyAccountsController {
   private async updateAutoSwitch(patch: {
     enabled?: boolean;
     proactiveEarliestReset?: boolean;
+    autoResumeAfterSwitch?: boolean;
     lowQuotaThresholdPct?: number;
     directBackupQueryEnabled?: boolean;
     seamlessReloadEnabled?: boolean;
@@ -1874,6 +1923,7 @@ export class AgyAccountsController {
         const hasAutoFields =
           patch.enabled !== undefined ||
           patch.proactiveEarliestReset !== undefined ||
+          patch.autoResumeAfterSwitch !== undefined ||
           patch.lowQuotaThresholdPct !== undefined;
         const directPersistedOk =
           patch.directBackupQueryEnabled === undefined ||
@@ -1905,6 +1955,8 @@ export class AgyAccountsController {
             (patch.enabled === undefined || data.autoSwitch.enabled === patch.enabled) &&
             (patch.proactiveEarliestReset === undefined ||
               data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset) &&
+            (patch.autoResumeAfterSwitch === undefined ||
+              data.autoSwitch.autoResumeAfterSwitch === patch.autoResumeAfterSwitch) &&
             (patch.lowQuotaThresholdPct === undefined ||
               data.autoSwitch.lowQuotaThresholdPct === patch.lowQuotaThresholdPct));
         const persistedOk =
@@ -1958,7 +2010,11 @@ export class AgyAccountsController {
               : {}),
           };
           shouldRefreshOverview =
-            patch.directBackupQueryEnabled === true || patch.autoSwitchAccountId !== undefined;
+            patch.directBackupQueryEnabled === true ||
+            patch.autoSwitchAccountId !== undefined ||
+            patch.mobileRemoteGuardEnabled !== undefined ||
+            patch.mobileReadyAccountId !== undefined ||
+            patch.lowQuotaThresholdPct !== undefined;
         }
         const okMsg =
           patch.autoSwitchAccountId !== undefined
@@ -2563,6 +2619,19 @@ export class AgyAccountsController {
         `<div>${escapeHtml(t("agyAutoLastEvent", { target: auto.lastEvent.targetEmail || "—", outcome: eventOutcomeText(auto.lastEvent.outcome), age: formatUpdatedAge(auto.lastEvent.atMs) }))}</div>`,
       );
     }
+    if (auto.lastAutoResume) {
+      const lr = auto.lastAutoResume;
+      const age = formatUpdatedAge(lr.atMs);
+      const resumeKey =
+        lr.status === "dispatched"
+          ? "agyAutoResumeLastDispatched"
+          : lr.status === "failed"
+            ? "agyAutoResumeLastFailed"
+            : "agyAutoResumeLastSkipped";
+      metaLines.push(
+        `<div>${escapeHtml(t(resumeKey, { target: lr.targetEmail || "—", reason: lr.reason || lr.status, age }))}</div>`,
+      );
+    }
 
     const bufferPctNum =
       typeof auto.lowQuotaThresholdPct === "number" && Number.isFinite(auto.lowQuotaThresholdPct)
@@ -2577,13 +2646,18 @@ export class AgyAccountsController {
     const seamlessEnabled = ov.seamlessReloadEnabled !== false;
     const remoteClientMode: AgyRemoteClientMode = ov.remoteClientMode || "mobile_app";
     const mobileGuardEnabled = ov.mobileRemoteGuardEnabled === true;
-    const remotePreferFullRestart = ov.remotePreferFullRestart !== false;
+    const remotePreferFullRestart = ov.remotePreferFullRestart === true;
+    const autoResumeEnabled = auto.autoResumeAfterSwitch !== false;
+    const seamlessOverriddenByRemote = seamlessEnabled && mobileGuardEnabled && remotePreferFullRestart;
     const summaryChips: string[] = [bufferChipHtml];
     if (mobileGuardEnabled) {
       summaryChips.push(`<span class="agy-pill is-info">${escapeHtml(t("agyMobileGuardChip"))}</span>`);
     }
-    if (seamlessEnabled && !(mobileGuardEnabled && remotePreferFullRestart)) {
+    if (seamlessEnabled && !seamlessOverriddenByRemote) {
       summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadChip"))}</span>`);
+    }
+    if (auto.enabled && autoResumeEnabled) {
+      summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agyAutoResumeChip"))}</span>`);
     }
     if (auto.enabled && auto.proactiveEarliestReset && !drainMode) {
       summaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
@@ -2622,11 +2696,23 @@ export class AgyAccountsController {
               <button type="button" class="btn btn-subtle agy-buffer-save" data-agy-action="save-buffer" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
             </div>
           </div>
+          <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
+            <div class="agy-toggle-text">
+              <div class="agy-toggle-label-row">
+                <span class="agy-toggle-label">${escapeHtml(t("agyAutoResumeLabel"))}</span>
+                <span class="agy-pill is-ok">${escapeHtml(t("agyAutoResumeBadge"))}</span>
+              </div>
+              <span class="agy-toggle-desc">${escapeHtml(t("agyAutoResumeDesc"))}</span>
+            </div>
+            <button type="button" class="agy-switch" role="switch" aria-checked="${autoResumeEnabled}" aria-label="${escapeHtml(t("agyAutoResumeLabel"))}" data-agy-action="toggle-auto-resume" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>
+              <span class="agy-switch-thumb"></span>
+            </button>
+          </div>
           <div class="agy-toggle-row">
             <div class="agy-toggle-text">
               <div class="agy-toggle-label-row">
                 <span class="agy-toggle-label">${escapeHtml(t("agySeamlessReloadLabel"))}</span>
-                <span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadBadge"))}</span>
+                <span class="agy-pill ${seamlessOverriddenByRemote ? "is-warn" : "is-ok"}">${escapeHtml(seamlessOverriddenByRemote ? t("agySeamlessOverriddenBadge") : t("agySeamlessReloadBadge"))}</span>
               </div>
               <span class="agy-toggle-desc">${escapeHtml(t("agySeamlessReloadDesc"))}</span>
             </div>
@@ -2897,6 +2983,7 @@ export class AgyAccountsController {
 
     const autoIncluded = acc.autoSwitchEnabled !== false;
     const isManualOnly = !acc.isActive && (acc.switchGroup === "manual_only" || !autoIncluded);
+    const isLowWeeklyWarning = !acc.isActive && !exhausted && !isManualOnly && acc.switchGroup === "low_weekly_warning";
     const isTail = !acc.isActive && !exhausted && !isManualOnly && (acc.switchGroup === "tail_fallback" || isGeminiTailAccount(acc));
     let orderPillHtml = "";
     if (!acc.isActive && !isManualOnly) {
@@ -2909,6 +2996,8 @@ export class AgyAccountsController {
         orderPillHtml = `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: switchOrder }))}</span>`;
       } else if (isTail) {
         orderPillHtml = `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderFallbackTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderFallback", { n: switchOrder }))}</span>`;
+      } else if (isLowWeeklyWarning) {
+        orderPillHtml = `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderLowWeeklyTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: switchOrder }))}</span>`;
       } else {
         const isEligibleTier = acc.switchGroup === "ready" || acc.switchGroup === "assumed_reset";
         const toneCls = isEligibleTier ? "is-accent" : "";
@@ -2931,7 +3020,7 @@ export class AgyAccountsController {
                 : `<button type="button" class="agy-mobile-tag ${acc.mobileReady ? "is-on" : ""}" data-agy-action="toggle-mobile-ready" data-agy-account-id="${escapeHtml(acc.accountId)}" title="${escapeHtml(acc.mobileReady ? t("agyMobileReadyTipOn") : t("agyMobileReadyTipOff"))}" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(acc.mobileReady ? t("agyMobileReadyBtnOn") : t("agyMobileReadyBtnOff"))}</button>`
             }
             ${confidence ? `<span class="agy-pill ${confidence.cls}" title="${escapeHtml(confidence.tip)}">${escapeHtml(confidence.label)}</span>` : ""}
-            ${!acc.isActive && exhausted ? `<span class="agy-pill is-err">${escapeHtml(t("agyWeeklyExhaustedBadge"))}</span>` : isTail ? `<span class="agy-pill is-warn">${escapeHtml(t("agyTailFallbackBadge"))}</span>` : ""}
+            ${!acc.isActive && exhausted ? `<span class="agy-pill is-err">${escapeHtml(t("agyWeeklyExhaustedBadge"))}</span>` : isTail ? `<span class="agy-pill is-warn">${escapeHtml(t("agyTailFallbackBadge"))}</span>` : isLowWeeklyWarning ? `<span class="agy-pill is-warn">${escapeHtml(t("agyLowWeeklyWarningBadge"))}</span>` : ""}
           </div>
           <div class="agy-card-email" title="${escapeHtml(acc.email)}">${escapeHtml(acc.email)}</div>
         </div>

@@ -17,6 +17,7 @@ from codex_mcp.agy.auto_switch import (
     AutoSwitchController,
     RESET_CALIBRATION_GRACE_MS,
     WEEKLY_CYCLE_MS,
+    is_surplus_abundant_pool,
     project_weekly_window,
     rank_auto_switch_candidates,
     select_auto_switch_candidate,
@@ -534,6 +535,57 @@ class TestNativeAccountsAndAutoSwitch(unittest.TestCase):
                     weekly = rec["quotaSnapshot"]["pools"][0]["buckets"][1]
                     self.assertEqual((weekly["remainingPct"], weekly["resetAtMs"]), (42, 6000))
 
+    def test_surplus_orders_confirmed_then_assumed_then_warning_before_tail(self) -> None:
+        now = 1_800_000_000_000
+        accounts = [
+            _acct("tail", "tail@example.test", w_pct=4.99, w_reset=now + 1),
+            _acct("warn", "warn@example.test", w_pct=5, w_reset=now + 2),
+            _acct("low", "low@example.test", w_pct=14.99, w_reset=now + 3),
+            _acct("rich", "rich@example.test", w_pct=50, w_reset=now + 4),
+            _acct("normal", "normal@example.test", w_pct=15, w_reset=now + 5),
+            _acct("reset", "reset@example.test", w_pct=0, w_reset=now - 1),
+        ]
+        self.assertTrue(is_surplus_abundant_pool(accounts, None, now))
+        self.assertFalse(is_surplus_abundant_pool(accounts, None, now, include_assumed_weekly_reset=False))
+        ordered = sort_accounts_by_switch_order(accounts, None, now)
+        self.assertEqual([(a["accountId"], a["switchGroup"]) for a in ordered], [
+            ("rich", "ready"), ("normal", "ready"), ("reset", "assumed_reset"),
+            ("warn", "low_weekly_warning"), ("low", "low_weekly_warning"), ("tail", "tail_fallback"),
+        ])
+        ranked = rank_auto_switch_candidates(accounts, None, now)
+        self.assertEqual([a["accountId"] for a in ranked], [a["accountId"] for a in ordered[:-1]])
+        self.assertEqual({a["selectionReason"] for a in ranked}, {"earliest_weekly_reset", "only_candidate"})
+        self.assertEqual(select_auto_switch_candidate(accounts, None, now, tail_only=True)["accountId"], "tail")
+        self.assertEqual(select_auto_switch_candidate(accounts, None, now, for_proactive=True)["accountId"], "rich")
+        # Two assumed resets can demote warnings even if no confirmed healthy standby remains.
+        assumed = accounts[:3] + [accounts[-1], _acct("reset2", "other@example.test", w_pct=0, w_reset=now - 2)]
+        self.assertEqual(select_auto_switch_candidate(assumed, None, now)["accountId"], "reset2")
+        self.assertIsNone(select_auto_switch_candidate(assumed, None, now, for_proactive=True))
+
+    def test_surplus_requires_two_eligible_abundant_standbys(self) -> None:
+        now = 1_800_000_000_000
+        warn = dict(_acct("warn", "warn@example.test", w_pct=8, w_reset=now + 1), mobileReady=True)
+        rich = dict(_acct("rich", "rich@example.test", w_pct=70, w_reset=now + 2), mobileReady=True)
+        other = dict(_acct("other", "other@example.test", w_pct=50, w_reset=now + 3), mobileReady=True)
+        for excluded in (
+            dict(other, mobileReady=False), dict(other, remoteSupported=False), dict(other, autoSwitchEnabled=False),
+            dict(other, quotaUpdatedAtMs=now + 1), dict(other, switchable=False), dict(other, isActive=True),
+            dict(_acct("other", "other@example.test", w_pct=49.99), mobileReady=True),
+            dict(_acct("other", "other@example.test", h_pct=10, h_reset=now + 1000), mobileReady=True),
+        ):
+            with self.subTest(excluded=excluded):
+                accounts = [warn, rich, excluded]
+                self.assertFalse(is_surplus_abundant_pool(accounts, None, now, require_mobile_ready=True))
+                ordered = sort_accounts_by_switch_order(accounts, None, now, require_mobile_ready=True)
+                self.assertEqual(next(a for a in ordered if a["accountId"] == "warn")["switchGroup"], "ready")
+                for proactive in (False, True):
+                    picked = select_auto_switch_candidate(accounts, None, now, require_mobile_ready=True, for_proactive=proactive)
+                    self.assertEqual(picked["accountId"], "warn")
+        self.assertTrue(is_surplus_abundant_pool([warn, rich, other], None, now, require_mobile_ready=True))
+        self.assertFalse(is_surplus_abundant_pool([warn, rich, other], other["email"], now))
+        other["pools"][0]["fiveHour"].update(remainingPct=0, resetAtMs=now - 1)
+        self.assertTrue(is_surplus_abundant_pool([warn, rich, other], None, now))
+
     def test_canonical_7_tier_switch_order_and_on_demand_single_calibration(self) -> None:
         now = 2_000_000_000_000.0
         accounts = [
@@ -596,6 +648,13 @@ class TestNativeAccountsAndAutoSwitch(unittest.TestCase):
         s["activeAccountEmail"] = "active@example.test"
         s["accounts"] = {
             "active@example.test": {"email": "active@example.test", "accountScopeKey": "act", "credential": {"refreshToken": "rt-act"}},
+            "warn@example.test": {
+                "email": "warn@example.test", "accountScopeKey": "warn", "credential": {"refreshToken": "rt-w"},
+                "quotaSnapshot": {"pools": [{"poolKey": "shared_gemini_main", "buckets": [
+                    {"windowKey": "5h", "remainingPct": 90, "resetAtMs": int(now) + 3600_000},
+                    {"windowKey": "weekly", "remainingPct": 10, "resetAtMs": int(now) + 86400_000},
+                ]}]},
+            },
             "ass1@example.test": {
                 "email": "ass1@example.test", "accountScopeKey": "ass1", "credential": {"refreshToken": "rt-1"},
                 "quotaSnapshot": {"pools": [{"poolKey": "shared_gemini_main", "buckets": [
@@ -612,6 +671,10 @@ class TestNativeAccountsAndAutoSwitch(unittest.TestCase):
         mgr._save_store(s)
         svc = AgyService(data_dir=self.data_dir / "svc", accounts_manager=mgr, now_ms_fn=lambda: int(now))
         self.addCleanup(svc.close)
+        mgr.save_settings({"mobileRemoteGuardEnabled": True})
+        svc._calibrate_single_assumed_reset_candidate()
+        self.assertEqual(cal_calls, [])  # no surplus among mobile-ready standbys
+        mgr.save_settings({"mobileRemoteGuardEnabled": False})
         svc._calibrate_single_assumed_reset_candidate()
         self.assertEqual(cal_calls, ["ass1@example.test"])
 

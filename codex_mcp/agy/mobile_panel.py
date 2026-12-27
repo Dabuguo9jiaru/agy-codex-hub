@@ -433,7 +433,8 @@ button.pill:active {{ transform: scale(0.96); }}
     card.classList.remove("hidden");
     const mode = ov.remoteClientMode || "mobile_app";
     const guard = ov.mobileRemoteGuardEnabled === true;
-    const fullRestart = ov.remotePreferFullRestart !== false;
+    const fullRestart = ov.remotePreferFullRestart === true;
+    const autoResume = ov.autoSwitch?.autoResumeAfterSwitch !== false;
     const seamless = ov.seamlessReloadEnabled !== false;
     card.innerHTML = `
       <div class="sec-head">
@@ -461,7 +462,7 @@ button.pill:active {{ transform: scale(0.96); }}
       <div class="toggle-row ${{guard ? "" : "is-disabled"}}">
         <div class="toggle-text">
           <div class="toggle-label">远程保护时切号整窗重启</div>
-          <div class="toggle-desc">保证手机 WebRTC 远程隧道干净重建；实测无感切号能重连后可关闭</div>
+          <div class="toggle-desc">默认优先无感切号。若手机远程无法重连，可开启整窗重启</div>
         </div>
         <button type="button" class="switch" role="switch" aria-checked="${{fullRestart}}" data-act="toggle-full-restart" ${{!guard || state.busy ? "disabled" : ""}}><span class="switch-thumb"></span></button>
       </div>
@@ -471,6 +472,13 @@ button.pill:active {{ transform: scale(0.96); }}
           <div class="toggle-desc">仅重载语言服务（约 2–4 秒，不关主窗口）</div>
         </div>
         <button type="button" class="switch" role="switch" aria-checked="${{seamless}}" data-act="toggle-seamless" ${{state.busy ? "disabled" : ""}}><span class="switch-thumb"></span></button>
+      </div>
+      <div class="toggle-row">
+        <div class="toggle-text">
+          <div class="toggle-label">切号后自动续跑</div>
+          <div class="toggle-desc">对话因额度耗尽中断并自动切号后，在新对话中继续任务</div>
+        </div>
+        <button type="button" class="switch" role="switch" aria-checked="${{autoResume}}" data-act="toggle-auto-resume" ${{state.busy ? "disabled" : ""}}><span class="switch-thumb"></span></button>
       </div>
     `;
   }}
@@ -550,7 +558,10 @@ button.pill:active {{ transform: scale(0.96); }}
         </div>
         ${{secHtml}}
         <div class="acc-foot">
-          <span class="acc-meta">${{acc.isActive ? "桌面端正在运行" : (acc.switchGroup === "manual_only" ? "仅手动切入" : (acc.switchGroup === "tail_fallback" ? "尾量兜底号 (<5%)" : "待命"))}}</span>
+          <span class="acc-meta">${{acc.isActive ? "桌面端正在运行"
+            : acc.switchGroup === "manual_only" ? "仅手动切入"
+            : acc.switchGroup === "low_weekly_warning" ? "周额预警 · 已降低优先级"
+            : acc.switchGroup === "tail_fallback" ? "尾量兜底号 (<5%)" : "待命"}}</span>
           <div class="acc-btns">
             <button type="button" class="btn btn-sm" data-act="refresh-one" data-id="${{esc(acc.accountId)}}" ${{state.busy ? "disabled" : ""}}>刷新</button>
             ${{actionBtn}}
@@ -567,7 +578,7 @@ button.pill:active {{ transform: scale(0.96); }}
     bg.classList.remove("hidden");
     const ov = state.ov || {{}};
     const guard = ov.mobileRemoteGuardEnabled === true;
-    const fullRestart = (ov.seamlessReloadEnabled === false) || (guard && ov.remotePreferFullRestart !== false);
+    const fullRestart = (ov.seamlessReloadEnabled === false) || (guard && ov.remotePreferFullRestart === true);
     const warns = [];
     if (c.acc.remoteSupported === false) {{
       warns.push(`<div class="sheet-warn is-err">⚠️ 该账号为 Gemini Enterprise，官方不支持手机端 Remote Control，切换后手机端将无法重连！</div>`);
@@ -682,7 +693,8 @@ button.pill:active {{ transform: scale(0.96); }}
     else if (act === "copy") {{ await copyText(btn.dataset.val || ""); }}
     else if (act === "set-mode") {{ await updateSettings({{ remoteClientMode: btn.dataset.mode }}); }}
     else if (act === "toggle-guard") {{ await updateSettings({{ mobileRemoteGuardEnabled: !(state.ov?.mobileRemoteGuardEnabled === true) }}); }}
-    else if (act === "toggle-full-restart") {{ await updateSettings({{ remotePreferFullRestart: !(state.ov?.remotePreferFullRestart !== false) }}); }}
+    else if (act === "toggle-full-restart") {{ await updateSettings({{ remotePreferFullRestart: !(state.ov?.remotePreferFullRestart === true) }}); }}
+    else if (act === "toggle-auto-resume") {{ await updateSettings({{ autoResumeAfterSwitch: state.ov?.autoSwitch?.autoResumeAfterSwitch === false }}); }}
     else if (act === "toggle-seamless") {{ await updateSettings({{ seamlessReloadEnabled: !(state.ov?.seamlessReloadEnabled !== false) }}); }}
     else if (act === "toggle-mobile-ready") {{
       const acc = (state.ov?.accounts || []).find((a) => a.accountId === btn.dataset.id);
@@ -879,6 +891,7 @@ class MobilePanelServer:
                             "remoteClientMode",
                             "mobileRemoteGuardEnabled",
                             "remotePreferFullRestart",
+                            "autoResumeAfterSwitch",
                             "mobileReadyAccountId",
                             "mobileReady",
                             "autoSwitchAccountId",
