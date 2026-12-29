@@ -424,6 +424,21 @@ button.pill:active {{ transform: scale(0.96); }}
         <div class="banner-desc">当前开启了防断联保护，请在下方账号卡点亮「手机可用」标记。</div>
       </div>`);
     }}
+    const lr = ov.autoSwitch?.lastAutoResume;
+    const lrFresh = typeof lr?.atMs === "number" && Math.abs(Date.now() - lr.atMs) <= 15 * 60 * 1000;
+    if (
+      lr?.status === "notified"
+      && lrFresh
+      && sw.status === "verified"
+      && lr.targetEmail
+      && sw.targetEmail
+      && lr.targetEmail.toLowerCase() === sw.targetEmail.toLowerCase()
+    ) {{
+      parts.push(`<div class="banner is-info">
+        <div class="banner-title">已无损切至 ${{esc(lr.targetEmail)}}</div>
+        <div class="banner-desc">未新开对话。回到原对话发送「继续」即可保留完整上下文继续任务。</div>
+      </div>`);
+    }}
     slot.innerHTML = parts.join("");
   }}
 
@@ -434,7 +449,7 @@ button.pill:active {{ transform: scale(0.96); }}
     const mode = ov.remoteClientMode || "mobile_app";
     const guard = ov.mobileRemoteGuardEnabled === true;
     const fullRestart = ov.remotePreferFullRestart === true;
-    const autoResume = ov.autoSwitch?.autoResumeAfterSwitch !== false;
+    const resumeMode = ov.autoSwitch?.autoResumeMode || (ov.autoSwitch?.autoResumeAfterSwitch === false ? "off" : "structured_handoff");
     const seamless = ov.seamlessReloadEnabled !== false;
     card.innerHTML = `
       <div class="sec-head">
@@ -475,10 +490,14 @@ button.pill:active {{ transform: scale(0.96); }}
       </div>
       <div class="toggle-row">
         <div class="toggle-text">
-          <div class="toggle-label">切号后自动续跑</div>
-          <div class="toggle-desc">对话因额度耗尽中断并自动切号后，在新对话中继续任务</div>
+          <div class="toggle-label">配额耗尽切号后续跑策略</div>
+          <div class="toggle-desc">推荐「原对话提示」保持 100% 上下文，无人值守可选「自动结构化续跑」</div>
         </div>
-        <button type="button" class="switch" role="switch" aria-checked="${{autoResume}}" data-act="toggle-auto-resume" ${{state.busy ? "disabled" : ""}}><span class="switch-thumb"></span></button>
+      </div>
+      <div class="seg">
+        <button type="button" class="seg-btn ${{resumeMode === "notify_in_place" ? "is-active" : ""}}" data-act="set-auto-resume-mode" data-resume-mode="notify_in_place" ${{state.busy ? "disabled" : ""}}>原对话提示</button>
+        <button type="button" class="seg-btn ${{resumeMode === "structured_handoff" ? "is-active" : ""}}" data-act="set-auto-resume-mode" data-resume-mode="structured_handoff" ${{state.busy ? "disabled" : ""}}>自动结构化续跑</button>
+        <button type="button" class="seg-btn ${{resumeMode === "off" ? "is-active" : ""}}" data-act="set-auto-resume-mode" data-resume-mode="off" ${{state.busy ? "disabled" : ""}}>关闭</button>
       </div>
     `;
   }}
@@ -639,8 +658,10 @@ button.pill:active {{ transform: scale(0.96); }}
     if (state.busy) return;
     state.busy = true; render();
     try {{
-      await api("/api/settings", patch);
-      showToast("已保存设置");
+      const res = await api("/api/settings", patch);
+      const persistFailed = res?.autoSwitch?.reasonCode === "auto_switch_persistence_failed"
+        || (patch.autoResumeMode !== undefined && res?.autoSwitch?.autoResumeMode !== patch.autoResumeMode);
+      showToast(persistFailed ? "保存失败" : "已保存设置", persistFailed);
       await refresh(true);
     }} catch (err) {{
       showToast("保存失败：" + (err.message || err), true);
@@ -694,7 +715,7 @@ button.pill:active {{ transform: scale(0.96); }}
     else if (act === "set-mode") {{ await updateSettings({{ remoteClientMode: btn.dataset.mode }}); }}
     else if (act === "toggle-guard") {{ await updateSettings({{ mobileRemoteGuardEnabled: !(state.ov?.mobileRemoteGuardEnabled === true) }}); }}
     else if (act === "toggle-full-restart") {{ await updateSettings({{ remotePreferFullRestart: !(state.ov?.remotePreferFullRestart === true) }}); }}
-    else if (act === "toggle-auto-resume") {{ await updateSettings({{ autoResumeAfterSwitch: state.ov?.autoSwitch?.autoResumeAfterSwitch === false }}); }}
+    else if (act === "set-auto-resume-mode") {{ await updateSettings({{ autoResumeMode: btn.dataset.resumeMode }}); }}
     else if (act === "toggle-seamless") {{ await updateSettings({{ seamlessReloadEnabled: !(state.ov?.seamlessReloadEnabled !== false) }}); }}
     else if (act === "toggle-mobile-ready") {{
       const acc = (state.ov?.accounts || []).find((a) => a.accountId === btn.dataset.id);
@@ -891,6 +912,7 @@ class MobilePanelServer:
                             "remoteClientMode",
                             "mobileRemoteGuardEnabled",
                             "remotePreferFullRestart",
+                            "autoResumeMode",
                             "autoResumeAfterSwitch",
                             "mobileReadyAccountId",
                             "mobileReady",
@@ -905,6 +927,8 @@ class MobilePanelServer:
                         try:
                             res = panel._set_settings(clean)
                             self._send_json(HTTPStatus.OK, res)
+                        except ValueError:
+                            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_settings"})
                         except Exception:
                             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "settings_failed"})
                         return

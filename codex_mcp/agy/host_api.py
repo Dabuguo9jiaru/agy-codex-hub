@@ -311,11 +311,22 @@ def get_conversation(
     return result if result["id"] else None
 
 
+def _is_invalid_argument_error(exc: Exception) -> bool:
+    """True strictly for explicit HTTP 400 validation responses from _loopback_post_json.
+
+    Never matches HTTP 5xx, non-standard HTTP wrappers, timeouts, socket disconnects, or
+    bare non-HTTP errors so non-idempotent CreateConversation is never retried ambiguously.
+    """
+    msg = str(exc or "").strip()
+    return bool(re.match(r"^HTTP\s+400(?:\b|:)", msg))
+
+
 def create_conversation_with_prompt(
     prompt: str,
     *,
     title: str | None = None,
     model: str | None = None,
+    fallback_model: str | None = None,
     tags: list[str] | None = None,
     project_id: str | None = None,
     environment_id: str | None = None,
@@ -338,6 +349,7 @@ def create_conversation_with_prompt(
         body["title"] = title.strip()[:120]
     if model and model.strip():
         body["model"] = model.strip()[:64]
+    clean_fallback = fallback_model.strip()[:64] if isinstance(fallback_model, str) and fallback_model.strip() else None
     if tags:
         clean_tags = [str(t).strip() for t in tags if isinstance(t, str) and t.strip()]
         if clean_tags:
@@ -364,15 +376,23 @@ def create_conversation_with_prompt(
                 "fallback_reason": f"host_unavailable: {exc}",
             }
 
-    try:
+    def _invoke_create(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(client, LocalHostClient):
-            res = client.call_product_service(
-                "/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0, retry_fallback=False
+            return client.call_product_service(
+                "/product.v1.ConversationService/CreateConversation", payload, timeout_sec=8.0, retry_fallback=False
             )
-        else:
-            res = client.call_product_service(
-                "/product.v1.ConversationService/CreateConversation", body, timeout_sec=8.0
-            )
+        return client.call_product_service(
+            "/product.v1.ConversationService/CreateConversation", payload, timeout_sec=8.0
+        )
+
+    try:
+        try:
+            res = _invoke_create(body)
+        except Exception as first_exc:
+            if clean_fallback and clean_fallback != body.get("model") and _is_invalid_argument_error(first_exc):
+                res = _invoke_create({**body, "model": clean_fallback})
+            else:
+                raise
         conv = res.get("conversation") if isinstance(res.get("conversation"), dict) else res
         conv_id = str(conv.get("id") or "").strip() if isinstance(conv, dict) else ""
         archived = False

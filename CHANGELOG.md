@@ -4,6 +4,35 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.11.0] - 2026-12-29
+
+### AGY 自动切号三档续跑策略、结构化内联交接包 v2 与会话配置自动继承
+- **三档切号后续跑策略 (`codex_mcp/agy/auto_switch.py`, `codex_mcp/agy/service.py`, `codex_mcp/agy/contracts/v1.json`, `codex_mcp/agy_tools.py`, `codex_mcp/agy/mobile_panel.py`, `ui/src/agy-accounts.ts`, `ui/src/i18n.ts`)**：
+  - 将二元开关 `autoResumeAfterSwitch` 重构升级为三档 `autoResumeMode`：**`notify_in_place`（原对话无损提示，不新开对话）**、**`structured_handoff`（自动结构化续跑）** 与 **`off`（关闭）**；保留派生 `autoResumeAfterSwitch` 字段向后兼容，并在写操作之前对矛盾双字段执行原子 Fail-Loud 校验（`ValueError` / HTTP 400），避免部分配置写入。
+  - 在 `notify_in_place` 模式下切号验证生效后记录 `lastAutoResume.status = "notified"`（零 `CreateConversation` 调用），并在中控台与移动端面板展示带 15 分钟新鲜度校验的原对话无损续跑提示横幅。
+  - 中控台 5H 缓冲阈值为 `0%` 时新增醒目引导提示，建议设为 `5%–10%`（空闲提前无感预切），减少任务中途撞墙；同时修复桥接不可用与运行态监控异常场景下的保存结果 Toast 误判。
+- **结构化内联交接包 v2 与安全精确模型回退 (`codex_mcp/agy/handoff.py`, `codex_mcp/agy/host_api.py`)**：
+  - 新增纯 Python 模块 `codex_mcp/agy/handoff.py`：采用严格 UUID 校验、自顶向下逐级防符号链接遍历、UNC/网络共享路径拒绝、有界 512KB 尾部读取与 `redact_sensitive_text` 脱敏，将原对话的完整用户请求、有效本地附件（严格清洗 `mime_type`）、最新 `update_steps` 清单、已读写文件及多轮 `/holistic-fix`·`/plan`·`/grill-me` 流程门禁提醒打包为严格 `≤ 5120B`（UTF-8）的内联 Markdown 交接包（零额外 C 盘临时文件）。
+  - 区分本轮与上一轮模型，精确继承当前轮 `PLANNER_RESPONSE.model` / 观测模型 slug（过滤内部全大写 proto 枚举，避免切模型后首包撞墙误沿用上轮旧模型）；`create_conversation_with_prompt` 仅在明确 `HTTP 400` 校验错误时安全回退档位别名，绝不对超时、5xx 或非 400 异常重试，杜绝重复建会话。
+- **续跑对话自动继承会话配置 (`codex_mcp/prefs.py`, `codex_mcp/client.py`, `codex_mcp/agy_bridge.py`, `run_server.py`, `codex_mcp/agy/service.py`)**：
+  - 新增原子 `clone_session_override`：在 `CreateConversation` 返回后同步将原会话的 `session_overrides`（`codex_enabled`、执行引擎、领域画像等）克隆至续跑对话；不覆盖已有目标配置、满额时安全跳过绝不删除无关会话配置，并对异常记录脱敏告警日志。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Three-Mode AGY Post-Switch Resume, Structured Inline Handoff v2 & Session Override Cloning
+- **Three-Mode Post-Switch Resume Strategy (`codex_mcp/agy/auto_switch.py`, `codex_mcp/agy/service.py`, `codex_mcp/agy/contracts/v1.json`, `codex_mcp/agy_tools.py`, `codex_mcp/agy/mobile_panel.py`, `ui/src/agy-accounts.ts`, `ui/src/i18n.ts`)**:
+  - Upgraded binary `autoResumeAfterSwitch` into 3-mode `autoResumeMode`: **`notify_in_place`** (no new chat; prompts in-place reply with 100% intact context), **`structured_handoff`** (unattended structured continuation chat), and **`off`**, while preserving backward-compatible `autoResumeAfterSwitch` projection and atomic pre-write fail-loud conflict validation (`ValueError` / HTTP 400).
+  - Added `lastAutoResume.status = "notified"` with zero `CreateConversation` calls and 15-minute freshness-gated in-place resume banners across Desktop Dashboard and Mobile Panel.
+  - Added inline guidance when `lowQuotaThresholdPct == 0` recommending `5%–10%` idle pre-switching, and fixed save-confirmation toast handling across unavailable bridges vs. runtime monitor warnings.
+- **Structured Inline Handoff Packet v2 & Safe Exact-Model Fallback (`codex_mcp/agy/handoff.py`, `codex_mcp/agy/host_api.py`)**:
+  - Added pure-Python `codex_mcp/agy/handoff.py` with strict UUID validation, top-down ancestor symlink rejection, UNC/network-share path rejection, bounded 512KB tail reading, MIME sanitization, and secret redaction to build a strict `<= 5120B` UTF-8 inline Markdown handoff packet (full user request, validated attachments, `update_steps` checklist, touched files, and multi-turn `/holistic-fix` / `/plan` / `/grill-me` gate reminders) with zero extra temporary files.
+  - Separated current-turn vs. previous-turn model resolution (filtering ALL_CAPS proto enums) and restricted `create_conversation_with_prompt` fallback retry strictly to explicit `HTTP 400` responses so timeouts and 5xx errors never double-create conversations.
+- **Atomic Session Override Inheritance (`codex_mcp/prefs.py`, `codex_mcp/client.py`, `codex_mcp/agy_bridge.py`, `run_server.py`, `codex_mcp/agy/service.py`)**:
+  - Added `clone_session_override` wired synchronously after `CreateConversation` succeeds so resumed conversations inherit `session_overrides` before Turn 1's `PreInvocation` hook fires—never overwriting existing target overrides and safely skipping at capacity without evicting unrelated user sessions.
+
+</details>
+
 ## [2.10.0] - 2026-12-29
 
 ### 跨账号任务无缝接续、Codex/Pi 自定义 API 接入、官方品牌智能体图标与编排体验全面升级

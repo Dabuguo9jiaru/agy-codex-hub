@@ -833,6 +833,37 @@ def adopt_session_override(
         return _effective_prefs(prefs, target_key)
 
 
+def clone_session_override(path: Path, *, source_key: str, target_key: str) -> bool:
+    """Clone a permanent conversation's session override to a newly resumed conversation.
+
+    Never mutates the source override and never overwrites an existing target override.
+    Returns True if a clone was persisted, False otherwise.
+    """
+    source_key = validate_session_key(source_key)
+    target_key = validate_session_key(target_key)
+    if source_key == target_key:
+        return False
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return False
+
+    with _locked_prefs(path):
+        prefs = _load_prefs(path)
+        overrides = prefs["session_overrides"]
+        if source_key not in overrides or target_key in overrides:
+            return False
+        if len(overrides) >= _MAX_SESSION_OVERRIDES:
+            # Never delete or evict unrelated user session overrides; safely skip cloning.
+            return False
+        cloned = deepcopy(overrides[source_key])
+        _thaw_snapshot(cloned, prefs)
+        overrides[target_key] = cloned
+        prefs["schema_version"] = 4
+        _write_prefs_atomic(path, prefs)
+        return True
+
+
 def write_prefs(
     path: Path,
     updates: dict[str, Any],

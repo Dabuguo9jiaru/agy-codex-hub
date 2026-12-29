@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import inspect
+import logging
 import math
 from pathlib import Path
 import re
@@ -28,10 +29,12 @@ from .auto_switch import (
     AutoSwitchController,
     is_fresh_account,
     project_weekly_window,
+    resolve_auto_resume_patch,
     select_auto_switch_candidate,
     sort_accounts_by_switch_order,
 )
 from .credentials import normalize_email
+from .handoff import build_structured_handoff_prompt, resolve_model_fallback_tier, sanitize_exact_model
 from .host_api import (
     connect_local_host,
     create_conversation_with_prompt,
@@ -393,11 +396,15 @@ class AgyService:
         max_candidate_age_ms: float = 300_000,
         oauth_login_manager: AgyOAuthLoginManager | None = None,
         warmup_manager: AgyWarmupManager | None = None,
+        on_conversation_resumed: Callable[[str, str], Any] | None = None,
+        brain_dir: Path | str | None = None,
     ) -> None:
         self.data_dir = Path(data_dir) if data_dir is not None else default_data_dir()
         self._is_codex_busy = is_codex_busy
         self._reserve_restart = reserve_restart
         self._release_restart = release_restart
+        self._on_conversation_resumed = on_conversation_resumed
+        self._brain_dir = Path(brain_dir) if brain_dir is not None else None
         self._connect_host = connect_host_fn or connect_local_host
         self._resolve_executable = resolve_executable_fn or resolve_desktop_executable
         self._get_host_pid = get_host_pid_fn or resolve_desktop_host_pid
@@ -541,16 +548,20 @@ class AgyService:
         source = get_conversation(self._connect_host(), cascade_id)
         if not source or source.get("id") != cascade_id or not source.get("updateTime"):
             return None
-        model = re.sub(r"[-_ ]+", "_", (observation.get("model") or "").lower())
-        return {
+        obs_model = observation.get("model")
+        ctx: dict[str, Any] = {
             "sourceConversationId": cascade_id,
             "sourceUpdateTime": source["updateTime"],
             "projectId": source.get("projectId"),
             "environmentId": source.get("environmentId"),
             "title": (source.get("title") or source.get("summary") or "")[:120],
             "lastUserPrompt": (observation.get("lastUserPrompt") or "")[:400],
-            "model": "flash_lite" if "flash_lite" in model else "flash" if "flash" in model else "pro",
+            "model": resolve_model_fallback_tier(obs_model),
         }
+        exact_model = sanitize_exact_model(obs_model)
+        if exact_model:
+            ctx["exactModel"] = exact_model
+        return ctx
 
     def _dispatch_auto_resume(self, pending: dict[str, Any]) -> dict[str, Any]:
         client = connect_local_host(allow_env=False) if self._connect_host is connect_local_host else self._connect_host()
@@ -563,20 +574,31 @@ class AgyService:
             or source.get("updateTime") != pending["sourceUpdateTime"]
         ):
             return {"status": "skipped", "reason": "already_resumed_or_changed"}
-        prompt = (
-            f"请继续因配额耗尽中断的[原对话](conversation://{source_id})。先核对已完成的工作，避免重复操作。\n"
-            f"对话记录：~/.gemini/antigravity/brain/{source_id}/.system_generated/logs/transcript.jsonl"
+        prompt, primary_model, fallback_model = build_structured_handoff_prompt(
+            pending, brain_dir=self._brain_dir,
         )
-        if pending.get("lastUserPrompt"):
-            prompt += f"\n用户最后的请求（节选）：{pending['lastUserPrompt']}"
         result = create_conversation_with_prompt(
-            prompt, client=client, project_id=pending.get("projectId"), environment_id=pending.get("environmentId"),
-            title=f"续跑 · {pending.get('title') or source_id}"[:120], tags=["agy-auto-resume"], model=pending["model"],
+            prompt,
+            client=client,
+            project_id=pending.get("projectId"),
+            environment_id=pending.get("environmentId"),
+            title=f"续跑 · {pending.get('title') or source_id}"[:120],
+            tags=["agy-auto-resume"],
+            model=primary_model,
+            fallback_model=fallback_model,
             env={},
         )
         if not result.get("launched") or not result.get("conversation_id"):
             return {"status": "failed", "reason": "create_conversation_failed"}
-        return {"status": "dispatched", "resumedConversationId": result["conversation_id"]}
+        resumed_id = result["conversation_id"]
+        if self._on_conversation_resumed is not None:
+            try:
+                self._on_conversation_resumed(source_id, resumed_id)
+            except Exception as exc:
+                logging.getLogger(__name__).warning(
+                    "AGY auto-resume session override clone failed: %s", type(exc).__name__
+                )
+        return {"status": "dispatched", "resumedConversationId": resumed_id}
 
     def _commit_auto_switch(self, req: dict[str, Any]) -> dict[str, Any]:
         check_id = f"agy-auto-{uuid4().hex[:12]}"
@@ -979,6 +1001,8 @@ class AgyService:
 
     def set_auto_switch(self, args: dict[str, Any]) -> dict[str, Any]:
         with self._op_lock:
+            # Validate resume-mode conflicts fail-loud BEFORE mutating any settings or account flags.
+            resolved_resume_mode = resolve_auto_resume_patch(args)
             direct_saved: bool | None = None
             seamless_saved: bool | None = None
             remote_mode_saved: str | None = None
@@ -1034,15 +1058,16 @@ class AgyService:
                 patch["enabled"] = args["enabled"]
             if isinstance(args.get("proactiveEarliestReset"), bool):
                 patch["proactiveEarliestReset"] = args["proactiveEarliestReset"]
-            if isinstance(args.get("autoResumeAfterSwitch"), bool):
-                patch["autoResumeAfterSwitch"] = args["autoResumeAfterSwitch"]
+            if resolved_resume_mode is not None:
+                patch["autoResumeMode"] = resolved_resume_mode
             if "lowQuotaThresholdPct" in args:
                 patch["lowQuotaThresholdPct"] = args["lowQuotaThresholdPct"]
             auto_state = self.auto_switch.configure(patch) if patch else self.auto_switch.state(self._automation_view())
             if remote_guard_saved is not None or updated_mobile_ready is not None or updated_auto_switch is not None:
                 auto_state = self.auto_switch.state(self._automation_view())
             out: dict[str, Any] = {"schemaVersion": 1, "autoSwitch": auto_state}
-            if "autoResumeAfterSwitch" in patch:
+            if resolved_resume_mode is not None:
+                out["autoResumeMode"] = auto_state["autoResumeMode"]
                 out["autoResumeAfterSwitch"] = auto_state["autoResumeAfterSwitch"]
             if direct_saved is not None:
                 out["directBackupQueryEnabled"] = direct_saved

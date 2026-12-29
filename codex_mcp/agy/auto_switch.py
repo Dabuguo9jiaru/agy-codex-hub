@@ -22,6 +22,8 @@ PROACTIVE_MIN_EARLIER_MS = 3600 * 1000
 WEEKLY_CYCLE_MS = 7 * 24 * 3600 * 1000
 RESET_CALIBRATION_GRACE_MS = 60_000
 GEMINI_POOL = "shared_gemini_main"
+AUTO_RESUME_MODES = ("notify_in_place", "structured_handoff", "off")
+DEFAULT_AUTO_RESUME_MODE = "structured_handoff"
 
 _TRIGGERS = frozenset({"quota_blocked", "low_quota_buffer", "proactive_earliest_reset"})
 _OUTCOMES = frozenset({"restart_scheduled", "verified", "blocked", "failed"})
@@ -55,6 +57,51 @@ def normalize_threshold(value: Any) -> float:
     if num is None:
         return DEFAULT_LOW_QUOTA_THRESHOLD_PCT
     return max(0.0, min(50.0, num))
+
+
+def normalize_auto_resume_mode(
+    raw_mode: Any,
+    legacy_bool: Any = None,
+    *,
+    default: str = DEFAULT_AUTO_RESUME_MODE,
+) -> str:
+    if isinstance(raw_mode, str) and raw_mode in AUTO_RESUME_MODES:
+        return raw_mode
+    if isinstance(legacy_bool, bool):
+        return "structured_handoff" if legacy_bool else "off"
+    return default
+
+
+def resolve_auto_resume_patch(patch: dict[str, Any]) -> str | None:
+    """Validate and resolve autoResumeMode / legacy autoResumeAfterSwitch patch fields.
+
+    Raises ValueError on invalid types or conflicting dual fields (fail-loud).
+    """
+    has_mode = "autoResumeMode" in patch and patch["autoResumeMode"] is not None
+    has_bool = "autoResumeAfterSwitch" in patch and patch["autoResumeAfterSwitch"] is not None
+    if not has_mode and not has_bool:
+        return None
+    mode: str | None = None
+    if has_mode:
+        raw_mode = patch["autoResumeMode"]
+        if not isinstance(raw_mode, str) or raw_mode not in AUTO_RESUME_MODES:
+            raise ValueError(f"Invalid autoResumeMode: {raw_mode!r}")
+        mode = raw_mode
+    bool_val: bool | None = None
+    if has_bool:
+        raw_bool = patch["autoResumeAfterSwitch"]
+        if type(raw_bool) is not bool:
+            raise ValueError(f"Invalid autoResumeAfterSwitch: {raw_bool!r}")
+        bool_val = raw_bool
+    if mode is not None and bool_val is not None:
+        if (mode == "structured_handoff") != bool_val:
+            raise ValueError(
+                f"Conflicting autoResumeMode ({mode!r}) and autoResumeAfterSwitch ({bool_val!r})."
+            )
+        return mode
+    if mode is not None:
+        return mode
+    return "structured_handoff" if bool_val else "off"
 
 
 def _reset_passed(window: dict[str, Any] | None, now_ms: float) -> bool:
@@ -556,7 +603,7 @@ def _project_pending_resume(raw: Any) -> dict[str, Any] | None:
     expires = _finite(raw.get("expiresAtMs"))
     if not source or not updated or not target or created is None or expires is None:
         return None
-    return {
+    projected: dict[str, Any] = {
         "sourceConversationId": source,
         "sourceUpdateTime": updated,
         "projectId": _resume_text(raw.get("projectId")),
@@ -569,10 +616,16 @@ def _project_pending_resume(raw: Any) -> dict[str, Any] | None:
         "createdAtMs": created,
         "expiresAtMs": expires,
     }
+    exact_model = _resume_text(raw.get("exactModel"))
+    if exact_model:
+        projected["exactModel"] = exact_model[:64]
+    return projected
 
 
 def _project_last_resume(raw: Any) -> dict[str, Any] | None:
-    if not isinstance(raw, dict) or raw.get("status") not in ("dispatched", "skipped", "failed", "expired", "cancelled"):
+    if not isinstance(raw, dict) or raw.get("status") not in (
+        "dispatched", "notified", "skipped", "failed", "expired", "cancelled",
+    ):
         return None
     at_ms = _finite(raw.get("atMs"))
     if at_ms is None:
@@ -609,12 +662,17 @@ class AutoSwitchStore:
 
     def _clean(self, raw: dict[str, Any]) -> dict[str, Any]:
         explicit = raw.get("proactiveEarliestResetExplicit") is True
+        resume_mode = normalize_auto_resume_mode(
+            raw.get("autoResumeMode"),
+            raw.get("autoResumeAfterSwitch"),
+        )
         return {
             "schemaVersion": 1,
             "enabled": raw.get("enabled") is True,
             "proactiveEarliestReset": explicit and raw.get("proactiveEarliestReset") is True,
             "proactiveEarliestResetExplicit": explicit,
-            "autoResumeAfterSwitch": raw.get("autoResumeAfterSwitch", True) is True,
+            "autoResumeMode": resume_mode,
+            "autoResumeAfterSwitch": resume_mode == "structured_handoff",
             "pendingAutoResume": _project_pending_resume(raw.get("pendingAutoResume")),
             "lastAutoResume": _project_last_resume(raw.get("lastAutoResume")),
             "manualPinnedEmail": normalize_email(raw.get("manualPinnedEmail")) or None,
@@ -764,6 +822,7 @@ class AutoSwitchController:
     def _adopt(self, next_cfg: dict[str, Any]) -> None:
         changed = (
             self._config["enabled"] != next_cfg["enabled"]
+            or self._config["autoResumeMode"] != next_cfg["autoResumeMode"]
             or self._config["autoResumeAfterSwitch"] != next_cfg["autoResumeAfterSwitch"]
             or self._config.get("proactiveEarliestReset") != next_cfg.get("proactiveEarliestReset")
             or self._config.get("manualPinnedEmail") != next_cfg.get("manualPinnedEmail")
@@ -846,6 +905,7 @@ class AutoSwitchController:
             return {
                 "enabled": enabled,
                 "proactiveEarliestReset": bool(self._config.get("proactiveEarliestReset") is True),
+                "autoResumeMode": self._config["autoResumeMode"],
                 "autoResumeAfterSwitch": self._config["autoResumeAfterSwitch"],
                 "lastAutoResume": self._config["lastAutoResume"],
                 "lowQuotaThresholdPct": self._config["lowQuotaThresholdPct"],
@@ -877,7 +937,7 @@ class AutoSwitchController:
             nonlocal claimed
             if cur["pendingAutoResume"] != pending:
                 return cur
-            if result is None and not (cur["enabled"] and cur["autoResumeAfterSwitch"]):
+            if result is None and not (cur["enabled"] and cur["autoResumeMode"] == "structured_handoff"):
                 return cur
             claimed = True
             cur["pendingAutoResume"] = None
@@ -893,8 +953,9 @@ class AutoSwitchController:
         if not pending or self._read_error or self._closed.is_set():
             return None
         now = self._now_ms()
+        mode = self._config["autoResumeMode"]
         result = None
-        if not self._config["enabled"] or not self._config["autoResumeAfterSwitch"]:
+        if not self._config["enabled"] or mode == "off":
             result = self._resume_result(pending, "skipped", "disabled")
         elif now >= pending["expiresAtMs"]:
             result = self._resume_result(pending, "expired", "ttl_expired")
@@ -931,9 +992,11 @@ class AutoSwitchController:
                 or now - pending["createdAtMs"] < self._auto_resume_settle_ms
                 or active.get("source") != "host_live"
                 or normalize_email(active.get("email")) != pending["targetEmail"]
-                or self._dispatch_auto_resume is None
+                or (mode == "structured_handoff" and self._dispatch_auto_resume is None)
             ):
                 return None
+            elif mode == "notify_in_place":
+                result = self._resume_result(pending, "notified", "notify_in_place", None)
 
         # Commit the claim before any network call. An ambiguous CreateConversation
         # failure (or process exit after claiming) must never cause a second attempt.
@@ -1027,7 +1090,7 @@ class AutoSwitchController:
                 **cur,
                 "cooldownUntilMs": max(cur.get("cooldownUntilMs") or 0.0, now + self._cooldown_ms),
                 "manualPinnedEmail": norm_target if manual else None,
-                "pendingAutoResume": pending_resume if cur["enabled"] and cur["autoResumeAfterSwitch"] else None,
+                "pendingAutoResume": pending_resume if (cur["enabled"] and cur["autoResumeMode"] != "off") else None,
                 "handledEvents": ([k for k in cur["handledEvents"] if k != event_key] + [event_key])[-100:] if event_key else cur["handledEvents"],
                 "lastEvent": _project_last_event(event) if event else cur.get("lastEvent"),
             })
@@ -1037,14 +1100,16 @@ class AutoSwitchController:
     def configure(self, patch: dict[str, Any]) -> dict[str, Any]:
         if self._closed.is_set():
             return self.state()
+        next_resume_mode = resolve_auto_resume_patch(patch)
         self._sync()
         has_proactive = isinstance(patch.get("proactiveEarliestReset"), bool)
 
         def _mutate(cur: dict[str, Any]) -> dict[str, Any]:
             next_enabled = patch["enabled"] if isinstance(patch.get("enabled"), bool) else cur["enabled"]
-            if isinstance(patch.get("autoResumeAfterSwitch"), bool):
-                cur["autoResumeAfterSwitch"] = patch["autoResumeAfterSwitch"]
-            if cur["pendingAutoResume"] and not (next_enabled and cur["autoResumeAfterSwitch"]):
+            if next_resume_mode is not None:
+                cur["autoResumeMode"] = next_resume_mode
+                cur["autoResumeAfterSwitch"] = next_resume_mode == "structured_handoff"
+            if cur["pendingAutoResume"] and not (next_enabled and cur["autoResumeMode"] != "off"):
                 cur["lastAutoResume"] = self._resume_result(cur["pendingAutoResume"], "skipped", "disabled")
                 cur["pendingAutoResume"] = None
             next_explicit = True if has_proactive else (cur.get("proactiveEarliestResetExplicit") is True)
@@ -1353,7 +1418,7 @@ class AutoSwitchController:
         resume_context = None
         cascade_id = _resume_text(observation.get("cascadeId"))
         if (
-            trigger == "quota_blocked" and self._config["autoResumeAfterSwitch"] and self._capture_resume_context
+            trigger == "quota_blocked" and self._config["autoResumeMode"] != "off" and self._capture_resume_context
             and cascade_id and not cascade_id.startswith("active_quota_exhausted:")
             and event_key and event_key == observation.get("eventKey") and not event_key.startswith("active_quota_exhausted:")
         ):

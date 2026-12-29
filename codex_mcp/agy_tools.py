@@ -294,10 +294,14 @@ def _auto(value: Any, unavailable: str | None = None) -> dict:
     resume = _object(value.get("lastAutoResume"))
     resume_status = _field_enum("autoSwitchLastAutoResume", "status", resume.get("status"))
     resume_at = _epoch_ms(resume.get("atMs"))
+    resume_mode = _field_enum("autoSwitchState", "autoResumeMode", value.get("autoResumeMode"))
+    if resume_mode is None:
+        resume_mode = "structured_handoff" if value.get("autoResumeAfterSwitch") is not False else "off"
     return {
         "enabled": value.get("enabled") is True,
         "proactiveEarliestReset": value.get("proactiveEarliestReset") is True,
-        "autoResumeAfterSwitch": value.get("autoResumeAfterSwitch") is not False,
+        "autoResumeMode": resume_mode,
+        "autoResumeAfterSwitch": resume_mode == "structured_handoff",
         "lowQuotaThresholdPct": threshold if threshold is not None and 0 <= threshold <= 50 else 10,
         "status": _field_enum("autoSwitchState", "status", value.get("status"), "error" if unavailable else "disabled"),
         "reasonCode": unavailable or _enum(value.get("reasonCode"), _REASONS),
@@ -318,8 +322,8 @@ def _auto(value: Any, unavailable: str | None = None) -> dict:
             "targetEmail": _email(resume.get("targetEmail")),
             "atMs": resume_at,
             "reason": _enum(resume.get("reason"), (
-                "disabled", "expired", "ttl_expired", "switch_failed", "switch_aborted", "host_unavailable",
-                "target_account_mismatch", "already_resumed_or_changed", "dispatch_failed",
+                "notify_in_place", "disabled", "expired", "ttl_expired", "switch_failed", "switch_aborted",
+                "host_unavailable", "target_account_mismatch", "already_resumed_or_changed", "dispatch_failed",
                 "source_unavailable", "source_running", "source_changed", "create_conversation_failed",
             )),
         } if resume_status and resume_at is not None else None,
@@ -470,6 +474,9 @@ def _project(method: str, value: Any, args: dict, busy: bool, unavailable: str |
         return result
     if method == "set_auto_switch":
         result["autoSwitch"] = _auto(data.get("autoSwitch"), unavailable)
+        resume_mode = _enum(data.get("autoResumeMode"), ("notify_in_place", "structured_handoff", "off"))
+        if resume_mode:
+            result["autoResumeMode"] = resume_mode
         for key in (
             "directBackupQueryEnabled", "seamlessReloadEnabled", "mobileRemoteGuardEnabled", "remotePreferFullRestart",
             "autoResumeAfterSwitch",
@@ -681,6 +688,13 @@ def call_tool(name: str, args: Any, *, busy: bool, bridge: AgyBridge | None
                 for elem in value:
                     if not isinstance(elem, str) or not item_spec.get("minLength", 0) <= len(elem) <= item_spec.get("maxLength", 256):
                         raise ValueError("Invalid AGY tool arguments.")
+    if (
+        method == "set_auto_switch"
+        and "autoResumeMode" in args
+        and "autoResumeAfterSwitch" in args
+        and (args["autoResumeMode"] == "structured_handoff") != args["autoResumeAfterSwitch"]
+    ):
+        raise ValueError("Invalid AGY tool arguments: conflicting autoResumeMode and autoResumeAfterSwitch.")
     raw, release = None, None
     unavailable = None
     bridge_args = {**args, "_codexBusy": busy} if method == "remote_switch" else args

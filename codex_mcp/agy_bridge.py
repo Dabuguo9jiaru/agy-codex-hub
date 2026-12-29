@@ -62,11 +62,13 @@ class AgyBridge:
         request_timeout: float = 20.0,
         reserve_restart: Callable[[str], bool] | None = None,
         release_restart: Callable[[str], None] | None = None,
+        on_conversation_resumed: Callable[[str, str], Any] | None = None,
         service_factory: Callable[..., AgyService] | None = None,
     ) -> None:
         self._busy = busy
         self._reserve_restart = reserve_restart
         self._release_restart = release_restart
+        self._on_conversation_resumed = on_conversation_resumed
         self._timeout = request_timeout
         self._data = data_dir
         self._service_factory = service_factory or AgyService
@@ -93,12 +95,15 @@ class AgyBridge:
             try:
                 self._owner = _claim_owner(data_dir)
                 self._generation = uuid4().hex
-                self._service = self._service_factory(
-                    data_dir=data_dir,
-                    is_codex_busy=self._busy,
-                    reserve_restart=self._reserve_restart,
-                    release_restart=self._release_restart,
-                )
+                service_kwargs: dict[str, Any] = {
+                    "data_dir": data_dir,
+                    "is_codex_busy": self._busy,
+                    "reserve_restart": self._reserve_restart,
+                    "release_restart": self._release_restart,
+                }
+                if self._on_conversation_resumed is not None:
+                    service_kwargs["on_conversation_resumed"] = self._on_conversation_resumed
+                self._service = self._service_factory(**service_kwargs)
             except BridgeUnavailable:
                 self._retire()
                 raise

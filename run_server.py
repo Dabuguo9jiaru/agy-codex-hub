@@ -394,6 +394,7 @@ def main(argv: list[str] | None = None) -> int:
         client.has_active_codex_work,
         reserve_restart=client.reserve_agy_restart_window,
         release_restart=client.release_agy_restart_window,
+        on_conversation_resumed=client.clone_session_override,
     )
     agy_quota_provider = _cached_agy_quota_provider(agy_bridge)
     client.agy_quota_provider = agy_quota_provider

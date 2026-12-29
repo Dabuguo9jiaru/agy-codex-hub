@@ -134,12 +134,14 @@ from codex_mcp.prefs import (
     DEFAULT_PREFS,
     EXECUTION_ENGINES,
     adopt_session_override,
+    clone_session_override,
     count_pinned_sessions_by_account,
     effective_codex_guard_threshold,
     _locked_prefs,
     _resolve_project_directory,
     normalize_project_key,
     read_prefs,
+    validate_session_key,
     write_prefs,
 )
 from codex_mcp.routing import (
@@ -1007,6 +1009,14 @@ class CodexAppServerClient:
         if source_key != target_key:
             self._decision_store().adopt_session(source_key, target_key)
         return adopted
+
+    def clone_session_override(self, source_key: str, target_key: str) -> bool:
+        try:
+            src = validate_session_key(source_key)
+            dst = validate_session_key(target_key)
+        except ValueError:
+            return False
+        return clone_session_override(self._prefs_path, source_key=src, target_key=dst)
 
     def _decision_store(self) -> QuotaDecisionStore:
         target = default_decisions_db_path(self._prefs_path.parent)

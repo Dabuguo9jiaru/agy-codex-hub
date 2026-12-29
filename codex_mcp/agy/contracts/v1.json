@@ -186,7 +186,7 @@
       "properties": {
         "status": {
           "type": "string",
-          "enum": ["dispatched", "skipped", "failed", "expired", "cancelled"]
+          "enum": ["dispatched", "notified", "skipped", "failed", "expired", "cancelled"]
         },
         "sourceConversationId": { "type": ["string", "null"] },
         "resumedConversationId": { "type": ["string", "null"] },
@@ -213,6 +213,10 @@
       "properties": {
         "enabled": { "type": "boolean" },
         "proactiveEarliestReset": { "type": "boolean" },
+        "autoResumeMode": {
+          "type": "string",
+          "enum": ["notify_in_place", "structured_handoff", "off"]
+        },
         "autoResumeAfterSwitch": { "type": "boolean" },
         "status": {
           "type": "string",
@@ -598,6 +602,12 @@
         "properties": {
           "enabled": { "type": "boolean" },
           "proactiveEarliestReset": { "type": "boolean" },
+          "autoResumeMode": {
+            "type": "string",
+            "enum": ["notify_in_place", "structured_handoff", "off"],
+            "minLength": 1,
+            "maxLength": 32
+          },
           "autoResumeAfterSwitch": { "type": "boolean" },
           "lowQuotaThresholdPct": { "type": "number", "minimum": 0, "maximum": 50 },
           "directBackupQueryEnabled": { "type": "boolean" },
@@ -624,6 +634,10 @@
         "properties": {
           "schemaVersion": { "const": 1 },
           "autoSwitch": { "$ref": "#/definitions/autoSwitchState" },
+          "autoResumeMode": {
+            "type": "string",
+            "enum": ["notify_in_place", "structured_handoff", "off"]
+          },
           "autoResumeAfterSwitch": { "type": "boolean" },
           "directBackupQueryEnabled": { "type": "boolean" },
           "seamlessReloadEnabled": { "type": "boolean" },

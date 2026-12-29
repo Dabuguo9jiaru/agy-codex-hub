@@ -356,7 +356,7 @@ class TestAgyMobileRemote(unittest.TestCase):
             self.assertEqual(resp.status, 200)
             self.assertIn("no-store", resp.getheader("Cache-Control") or "")
             self.assertIn("AGY 移动切号台", html)
-            self.assertIn("toggle-auto-resume", html)
+            self.assertIn("set-auto-resume-mode", html)
             self.assertIn("周额预警", html)
             self.assertNotIn("remotePreferFullRestart !== false", html)
         finally:

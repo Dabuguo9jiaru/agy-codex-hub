@@ -139,8 +139,10 @@ export interface AgyAutoSwitchLastEvent {
   reasonCode: string | null;
 }
 
+export type AgyAutoResumeMode = "notify_in_place" | "structured_handoff" | "off";
+
 export interface AgyAutoResumeRecord {
-  status: "dispatched" | "skipped" | "failed" | "expired" | "cancelled";
+  status: "dispatched" | "notified" | "skipped" | "failed" | "expired" | "cancelled";
   sourceConversationId: string | null;
   resumedConversationId: string | null;
   targetEmail: string | null;
@@ -151,6 +153,7 @@ export interface AgyAutoResumeRecord {
 export interface AgyAutoSwitchState {
   enabled: boolean;
   proactiveEarliestReset: boolean;
+  autoResumeMode?: AgyAutoResumeMode;
   autoResumeAfterSwitch?: boolean;
   lowQuotaThresholdPct?: number;
   status: AgyAutoSwitchStatus;
@@ -282,6 +285,7 @@ export interface AgyRemovePayload {
 export interface AgySetAutoSwitchPayload {
   schemaVersion: 1;
   autoSwitch: AgyAutoSwitchState;
+  autoResumeMode?: AgyAutoResumeMode;
   autoResumeAfterSwitch?: boolean;
   directBackupQueryEnabled?: boolean;
   seamlessReloadEnabled?: boolean;
@@ -1395,11 +1399,17 @@ export class AgyAccountsController {
       await this.updateAutoSwitch({ proactiveEarliestReset: !auto.proactiveEarliestReset });
       return true;
     }
-    if (action === "toggle-auto-resume") {
+    if (action === "set-auto-resume-mode") {
       const auto = this.overview?.autoSwitch;
       if (!auto || !auto.enabled || this.autoSwitchSaving) return true;
-      const current = auto.autoResumeAfterSwitch !== false;
-      await this.updateAutoSwitch({ autoResumeAfterSwitch: !current });
+      const mode = button.dataset.resumeMode as AgyAutoResumeMode | undefined;
+      if (mode === "notify_in_place" || mode === "structured_handoff" || mode === "off") {
+        const current: AgyAutoResumeMode =
+          auto.autoResumeMode || (auto.autoResumeAfterSwitch === false ? "off" : "structured_handoff");
+        if (current !== mode) {
+          await this.updateAutoSwitch({ autoResumeMode: mode });
+        }
+      }
       return true;
     }
     if (action === "toggle-direct-query") {
@@ -1911,6 +1921,7 @@ export class AgyAccountsController {
   private async updateAutoSwitch(patch: {
     enabled?: boolean;
     proactiveEarliestReset?: boolean;
+    autoResumeMode?: AgyAutoResumeMode;
     autoResumeAfterSwitch?: boolean;
     lowQuotaThresholdPct?: number;
     directBackupQueryEnabled?: boolean;
@@ -1938,6 +1949,7 @@ export class AgyAccountsController {
         const hasAutoFields =
           patch.enabled !== undefined ||
           patch.proactiveEarliestReset !== undefined ||
+          patch.autoResumeMode !== undefined ||
           patch.autoResumeAfterSwitch !== undefined ||
           patch.lowQuotaThresholdPct !== undefined;
         const directPersistedOk =
@@ -1963,13 +1975,28 @@ export class AgyAccountsController {
           patch.autoSwitchAccountId === undefined ||
           (data.updatedAccountAutoSwitch?.accountId === patch.autoSwitchAccountId &&
             data.updatedAccountAutoSwitch?.autoSwitchEnabled === patch.autoSwitchEnabled);
+        const saveBlockReasons = new Set([
+          "auto_switch_persistence_failed",
+          "disabled_by_env",
+          "node_not_found",
+          "node_version_unsupported",
+          "viewer_not_found",
+          "viewer_invalid",
+          "bridge_unavailable",
+          "duplicate_owner",
+        ]);
+        const writeUnavailable =
+          data.autoSwitch.status === "error" &&
+          saveBlockReasons.has(data.autoSwitch.reasonCode || "");
         const autoPersistedOk =
           !hasAutoFields ||
-          (data.autoSwitch.status !== "error" &&
-            data.autoSwitch.reasonCode !== "auto_switch_persistence_failed" &&
+          (!writeUnavailable &&
             (patch.enabled === undefined || data.autoSwitch.enabled === patch.enabled) &&
             (patch.proactiveEarliestReset === undefined ||
               data.autoSwitch.proactiveEarliestReset === patch.proactiveEarliestReset) &&
+            (patch.autoResumeMode === undefined ||
+              (data.autoResumeMode === patch.autoResumeMode &&
+                data.autoSwitch.autoResumeMode === patch.autoResumeMode)) &&
             (patch.autoResumeAfterSwitch === undefined ||
               data.autoSwitch.autoResumeAfterSwitch === patch.autoResumeAfterSwitch) &&
             (patch.lowQuotaThresholdPct === undefined ||
@@ -2548,9 +2575,21 @@ export class AgyAccountsController {
       sw.targetEmail.toLowerCase() === ov.active.email.toLowerCase()
     ) {
       const isSeamless = sw.switchMode === "service_reload";
+      const lastResume = ov.autoSwitch?.lastAutoResume;
+      const inPlaceFresh =
+        typeof lastResume?.atMs === "number" && Math.abs(Date.now() - lastResume.atMs) <= 15 * 60 * 1000;
+      const inPlaceNotified =
+        lastResume?.status === "notified" &&
+        inPlaceFresh &&
+        lastResume.targetEmail?.toLowerCase() === sw.targetEmail.toLowerCase();
+      const descText = inPlaceNotified
+        ? t("agyBannerVerifiedInPlaceDesc")
+        : isSeamless
+          ? t("agyBannerVerifiedSeamlessDesc")
+          : t("agyBannerVerifiedDesc");
       return `<div class="agy-banner is-ok" role="status">
         <div class="agy-banner-title">${escapeHtml(t("agyBannerVerifiedTitle", { email: sw.targetEmail }))}</div>
-        <div class="agy-banner-desc">${escapeHtml(isSeamless ? t("agyBannerVerifiedSeamlessDesc") : t("agyBannerVerifiedDesc"))}</div>
+        <div class="agy-banner-desc">${escapeHtml(descText)}</div>
         <div class="agy-banner-actions">
           <button type="button" class="btn btn-subtle" data-agy-action="dismiss-switch-banner" ${this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyDismissBannerBtn"))}</button>
         </div>
@@ -2640,9 +2679,11 @@ export class AgyAccountsController {
       const resumeKey =
         lr.status === "dispatched"
           ? "agyAutoResumeLastDispatched"
-          : lr.status === "failed"
-            ? "agyAutoResumeLastFailed"
-            : "agyAutoResumeLastSkipped";
+          : lr.status === "notified"
+            ? "agyAutoResumeLastNotified"
+            : lr.status === "failed"
+              ? "agyAutoResumeLastFailed"
+              : "agyAutoResumeLastSkipped";
       metaLines.push(
         `<div>${escapeHtml(t(resumeKey, { target: lr.targetEmail || "—", reason: lr.reason || lr.status, age }))}</div>`,
       );
@@ -2662,7 +2703,14 @@ export class AgyAccountsController {
     const remoteClientMode: AgyRemoteClientMode = ov.remoteClientMode || "mobile_app";
     const mobileGuardEnabled = ov.mobileRemoteGuardEnabled === true;
     const remotePreferFullRestart = ov.remotePreferFullRestart === true;
-    const autoResumeEnabled = auto.autoResumeAfterSwitch !== false;
+    const autoResumeMode: AgyAutoResumeMode =
+      auto.autoResumeMode || (auto.autoResumeAfterSwitch === false ? "off" : "structured_handoff");
+    const autoResumeDescKey =
+      autoResumeMode === "notify_in_place"
+        ? "agyAutoResumeModeNotifyDesc"
+        : autoResumeMode === "structured_handoff"
+          ? "agyAutoResumeModeHandoffDesc"
+          : "agyAutoResumeModeOffDesc";
     const seamlessOverriddenByRemote = seamlessEnabled && mobileGuardEnabled && remotePreferFullRestart;
     const summaryChips: string[] = [bufferChipHtml];
     if (mobileGuardEnabled) {
@@ -2671,8 +2719,10 @@ export class AgyAccountsController {
     if (seamlessEnabled && !seamlessOverriddenByRemote) {
       summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agySeamlessReloadChip"))}</span>`);
     }
-    if (auto.enabled && autoResumeEnabled) {
+    if (auto.enabled && autoResumeMode === "structured_handoff") {
       summaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("agyAutoResumeChip"))}</span>`);
+    } else if (auto.enabled && autoResumeMode === "notify_in_place") {
+      summaryChips.push(`<span class="agy-pill is-info">${escapeHtml(t("agyAutoResumeChipNotify"))}</span>`);
     }
     if (auto.enabled && auto.proactiveEarliestReset && !drainMode) {
       summaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
@@ -2704,6 +2754,7 @@ export class AgyAccountsController {
             <div class="agy-toggle-text">
               <span class="agy-toggle-label">${escapeHtml(t("agyAutoBufferLabel"))}</span>
               <span class="agy-toggle-desc">${escapeHtml(t("agyAutoBufferDesc"))}</span>
+              ${auto.enabled && drainMode ? `<span class="agy-toggle-desc" style="color:var(--fg-warn);">${escapeHtml(t("agyAutoBufferZeroHint"))}</span>` : ""}
             </div>
             <div class="agy-buffer-controls">
               <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-agy-buffer-input value="${bufferPct}" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""} />
@@ -2711,17 +2762,19 @@ export class AgyAccountsController {
               <button type="button" class="btn btn-subtle agy-buffer-save" data-agy-action="save-buffer" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
             </div>
           </div>
-          <div class="agy-toggle-row ${auto.enabled ? "" : "is-disabled"}">
+          <div class="agy-exhausted-row ${auto.enabled ? "" : "is-disabled"}">
             <div class="agy-toggle-text">
               <div class="agy-toggle-label-row">
                 <span class="agy-toggle-label">${escapeHtml(t("agyAutoResumeLabel"))}</span>
-                <span class="agy-pill is-ok">${escapeHtml(t("agyAutoResumeBadge"))}</span>
+                <span class="agy-pill ${autoResumeMode === "notify_in_place" ? "is-info" : autoResumeMode === "structured_handoff" ? "is-ok" : ""}">${escapeHtml(t("agyAutoResumeBadge"))}</span>
               </div>
-              <span class="agy-toggle-desc">${escapeHtml(t("agyAutoResumeDesc"))}</span>
+              <span class="agy-toggle-desc">${escapeHtml(t(autoResumeDescKey))}</span>
             </div>
-            <button type="button" class="agy-switch" role="switch" aria-checked="${autoResumeEnabled}" aria-label="${escapeHtml(t("agyAutoResumeLabel"))}" data-agy-action="toggle-auto-resume" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>
-              <span class="agy-switch-thumb"></span>
-            </button>
+            <div class="agy-seg is-3col" role="group" aria-label="${escapeHtml(t("agyAutoResumeLabel"))}">
+              <button type="button" class="agy-seg-btn ${autoResumeMode === "notify_in_place" ? "is-active" : ""}" data-agy-action="set-auto-resume-mode" data-resume-mode="notify_in_place" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoResumeModeNotify"))}</button>
+              <button type="button" class="agy-seg-btn ${autoResumeMode === "structured_handoff" ? "is-active" : ""}" data-agy-action="set-auto-resume-mode" data-resume-mode="structured_handoff" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoResumeModeHandoff"))}</button>
+              <button type="button" class="agy-seg-btn ${autoResumeMode === "off" ? "is-active" : ""}" data-agy-action="set-auto-resume-mode" data-resume-mode="off" ${!auto.enabled || this.autoSwitchSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoResumeModeOff"))}</button>
+            </div>
           </div>
           <div class="agy-toggle-row">
             <div class="agy-toggle-text">
