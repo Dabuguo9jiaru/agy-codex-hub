@@ -990,10 +990,342 @@ class SessionHookTemplateTests(unittest.TestCase):
             "timeout": 5,
         }])
         prefixed = (f"mcp_{server}_{tool}" for server in CODEX_SERVER_ALIASES for tool in SESSION_TOOLS)
-        for name in ("call_mcp_tool", *SESSION_TOOLS, *prefixed):
+        for name in ("invoke_subagent", "call_mcp_tool", *SESSION_TOOLS, *prefixed):
             with self.subTest(name=name):
                 self.assertIsNotNone(matcher.fullmatch(name))
         unrelated = (f"mcp_{server}_codex-ask" for server in UNRELATED_SERVERS)
         for name in ("codex_ask", "mcp_codex_codex_ask", "mcp_github_create_issue", *unrelated):
             with self.subTest(name=name):
                 self.assertIsNone(matcher.fullmatch(name))
+
+
+class SubagentAndAgyModelHookTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state_path = self.root / "shared" / "codex-mcp-sidebar-state.json"
+        self.prefs_path = self.state_path.with_name("codex-mcp-dev-prefs.json")
+        self.profiles_dir = self.root / "profiles"
+        self.profiles_dir.mkdir(parents=True, exist_ok=True)
+        self.artifact = self.root / "artifacts"
+        self.inject_script = HOOK_DIR / "inject_session_key.py"
+        self.track_script = HOOK_DIR / "track_conversation.py"
+        self.env = dict(
+            os.environ,
+            HOME=str(self.root),
+            USERPROFILE=str(self.root),
+            CODEX_PROFILES_DIR=str(self.profiles_dir),
+        )
+        for key in ("CODEX_SIDEBAR_STATE_FILE", "CODEX_TELEMETRY_FILE"):
+            self.env.pop(key, None)
+
+    def _subagent_payload(self, *, type_name="self", model=MISSING, root_id=None, conv_id=CONVERSATION_ID):
+        args = {"TypeName": type_name, "Role": "Paper Writer", "Prompt": "Draft intro"}
+        if model is not MISSING:
+            args["Model"] = model
+        payload = {"conversationId": conv_id, "toolCall": {"name": "invoke_subagent", "args": args}}
+        if root_id is not None:
+            payload["rootConversationId"] = root_id
+        return payload
+
+    def test_pretooluse_binds_subagent_model_for_explicit_profile_and_respects_guards(self):
+        prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": "research_writing"})
+
+        for model_val in (MISSING, None, "", "   ", "inherit", "  INHERIT  "):
+            with self.subTest(model=model_val):
+                res = process_hook_payload(
+                    self._subagent_payload(model=model_val),
+                    state_path=self.state_path,
+                    prefs_path=self.prefs_path,
+                    profiles_dir=self.profiles_dir,
+                )
+                self.assertEqual(res, {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (High)"}})
+
+        # Explicit model is never hijacked
+        for explicit in ("flash", "Gemini Neon (High)", "pro"):
+            with self.subTest(explicit=explicit):
+                res = process_hook_payload(
+                    self._subagent_payload(model=explicit),
+                    state_path=self.state_path,
+                    prefs_path=self.prefs_path,
+                    profiles_dir=self.profiles_dir,
+                )
+                self.assertEqual(res, PASS_THROUGH)
+
+        # Exempt subagent types (browser, image-generator) are never rewritten
+        for exempt in ("browser", " Browser ", "image-generator", "IMAGE-GENERATOR"):
+            with self.subTest(exempt=exempt):
+                res = process_hook_payload(
+                    self._subagent_payload(type_name=exempt, model="inherit"),
+                    state_path=self.state_path,
+                    prefs_path=self.prefs_path,
+                    profiles_dir=self.profiles_dir,
+                )
+                self.assertEqual(res, PASS_THROUGH)
+
+        # Profile model override takes precedence and normalizes canonical casing
+        prefs.write_prefs(
+            self.prefs_path,
+            {"profile_model_overrides": {"research_writing": {"design_agy_model": "gemini carbon (medium)"}}},
+        )
+        res_ov = process_hook_payload(
+            self._subagent_payload(model="inherit"),
+            state_path=self.state_path,
+            prefs_path=self.prefs_path,
+            profiles_dir=self.profiles_dir,
+        )
+        self.assertEqual(res_ov, {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (Medium)"}})
+
+        # Unsupported freeform model fails open cleanly
+        prefs.write_prefs(
+            self.prefs_path,
+            {"profile_model_overrides": {"research_writing": {"design_agy_model": "Claude Opus 5.5"}}},
+        )
+        self.assertEqual(
+            process_hook_payload(
+                self._subagent_payload(model="inherit"),
+                state_path=self.state_path,
+                prefs_path=self.prefs_path,
+                profiles_dir=self.profiles_dir,
+            ),
+            PASS_THROUGH,
+        )
+
+    def test_pretooluse_inherits_root_session_and_supports_custom_profile_and_cli(self):
+        # Custom user profile in isolated CODEX_PROFILES_DIR
+        (self.profiles_dir / "sci_carbon.json").write_text(
+            json.dumps({
+                "id": "sci_carbon",
+                "name": "SCI Carbon",
+                "name_zh": "SCI 碳模型",
+                "two_stage_workflow": {"design": {"agy_model": "Gemini Carbon (High)"}},
+            }),
+            encoding="utf-8",
+        )
+        prefs.write_prefs(self.prefs_path, {"codex_enabled": False, "default_profile": "auto"})
+        prefs.write_prefs(
+            self.prefs_path,
+            {"codex_enabled": True, "default_profile": "sci_carbon"},
+            session_key="root-session-01",
+        )
+
+        # Child subagent inherits permanent root session prefs; conv-* temporary root is ignored
+        res_root = process_hook_payload(
+            self._subagent_payload(conv_id="child-01", root_id="root-session-01"),
+            state_path=self.state_path,
+            prefs_path=self.prefs_path,
+            profiles_dir=self.profiles_dir,
+        )
+        self.assertEqual(res_root, {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (High)"}})
+        res_temp_root = process_hook_payload(
+            self._subagent_payload(conv_id="child-01", root_id="conv-temp-99"),
+            state_path=self.state_path,
+            prefs_path=self.prefs_path,
+            profiles_dir=self.profiles_dir,
+        )
+        self.assertEqual(res_temp_root, PASS_THROUGH)
+
+        # Real CLI cold-start subprocess test with --state-file & isolated env
+        proc = subprocess.run(
+            [sys.executable, str(self.inject_script), "--state-file", str(self.state_path)],
+            input=json.dumps(self._subagent_payload(conv_id="root-session-01", model="inherit")).encode("utf-8"),
+            capture_output=True,
+            cwd=self.root,
+            env=self.env,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(
+            json.loads(proc.stdout.decode("utf-8")),
+            {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (High)"}},
+        )
+
+        # Missing prefs, auto, or none profile passes through cleanly (no subagent override, no mismatch hint)
+        for special_prof in ("auto", "none"):
+            prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": special_prof})
+            self.assertEqual(
+                process_hook_payload(
+                    self._subagent_payload(conv_id=f"other-{special_prof}"),
+                    state_path=self.state_path,
+                    prefs_path=self.prefs_path,
+                    profiles_dir=self.profiles_dir,
+                ),
+                PASS_THROUGH,
+            )
+            pre_out = process_pre_invocation_payload(
+                {
+                    "conversationId": f"other-{special_prof}",
+                    "invocationNum": 0,
+                    "initialNumSteps": 2,
+                    "modelName": "Gemini Carbon (High)",
+                    "artifactDirectoryPath": str(self.artifact),
+                },
+                state_path=self.state_path,
+                prefs_path=self.prefs_path,
+                profiles_dir=self.profiles_dir,
+            )
+            self.assertEqual(len(pre_out["injectSteps"]), 1)
+            self.assertNotIn("metadata", pre_out["injectSteps"][0]["systemMessage"])
+
+    def test_production_layout_profiles_sibling_and_corrupt_or_locked_fail_open(self):
+        # Production layout: NO CODEX_PROFILES_DIR and NO explicit profiles_dir;
+        # MCP stores custom profiles under prefs_path.parent / "profiles".
+        prod_env = dict(self.env)
+        prod_env.pop("CODEX_PROFILES_DIR", None)
+        sibling_profiles = self.prefs_path.parent / "profiles"
+        sibling_profiles.mkdir(parents=True, exist_ok=True)
+        (sibling_profiles / "lab_paper.json").write_text(
+            json.dumps({
+                "id": "lab_paper",
+                "name": "Lab Paper",
+                "name_zh": "实验室论文画像",
+                "two_stage_workflow": {"design": {"agy_model": "Gemini Carbon (High)"}},
+            }),
+            encoding="utf-8",
+        )
+        (sibling_profiles / "bad_id.json").write_text(
+            json.dumps({
+                "id": "other_id",
+                "name": "Mismatched ID",
+                "two_stage_workflow": {"design": {"agy_model": "Gemini Carbon (High)"}},
+            }),
+            encoding="utf-8",
+        )
+        (sibling_profiles / "corrupt_prof.json").write_text("{broken json", encoding="utf-8")
+
+        prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": "lab_paper"})
+
+        # 1. Real PreToolUse CLI finds sibling profiles/ without CODEX_PROFILES_DIR
+        proc_tool = subprocess.run(
+            [sys.executable, str(self.inject_script), "--state-file", str(self.state_path)],
+            input=json.dumps(self._subagent_payload(conv_id="prod-conv-1", model="inherit")).encode("utf-8"),
+            capture_output=True,
+            cwd=self.root,
+            env=prod_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_tool.returncode, 0, proc_tool.stderr)
+        self.assertEqual(
+            json.loads(proc_tool.stdout.decode("utf-8")),
+            {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (High)"}},
+        )
+
+        # 2. Real PreInvocation CLI finds sibling profiles/ and emits cross-family user_markdown hint
+        proc_pre = subprocess.run(
+            [sys.executable, str(self.track_script), "--state-file", str(self.state_path)],
+            input=json.dumps({
+                "conversationId": "prod-conv-1",
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "modelName": "Gemini Neon (High)",
+                "artifactDirectoryPath": str(self.artifact),
+            }).encode("utf-8"),
+            capture_output=True,
+            cwd=self.root,
+            env=prod_env,
+            timeout=5,
+        )
+        self.assertEqual(proc_pre.returncode, 0, proc_pre.stderr)
+        pre_out = json.loads(proc_pre.stdout.decode("utf-8"))
+        self.assertEqual(len(pre_out["injectSteps"]), 2)
+        hint_step = pre_out["injectSteps"][1]["systemMessage"]
+        self.assertEqual(hint_step["systemMessage"], "")
+        self.assertIn("实验室论文画像", hint_step["metadata"]["user_markdown"])
+        self.assertIn("Gemini Carbon (High)", hint_step["metadata"]["user_markdown"])
+
+        # 3. Mismatched internal ID or corrupted custom profile JSON fails open cleanly
+        for bad_pid in ("bad_id", "corrupt_prof"):
+            prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": bad_pid})
+            with mock.patch.dict(os.environ, {"CODEX_PROFILES_DIR": ""}, clear=False):
+                self.assertEqual(
+                    process_hook_payload(
+                        self._subagent_payload(conv_id="prod-conv-1", model="inherit"),
+                        state_path=self.state_path,
+                        prefs_path=self.prefs_path,
+                    ),
+                    PASS_THROUGH,
+                )
+
+        # 4. Contended prefs lock on PreToolUse fails open (allow, no overwrite) and recovers once released
+        prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": "lab_paper"})
+        with mock.patch.object(prefs, "read_prefs", side_effect=TimeoutError("prefs lock busy")):
+            with mock.patch.dict(os.environ, {"CODEX_PROFILES_DIR": ""}, clear=False):
+                self.assertEqual(
+                    process_hook_payload(
+                        self._subagent_payload(conv_id="prod-conv-1", model="inherit"),
+                        state_path=self.state_path,
+                        prefs_path=self.prefs_path,
+                    ),
+                    PASS_THROUGH,
+                )
+        with mock.patch.dict(os.environ, {"CODEX_PROFILES_DIR": ""}, clear=False):
+            self.assertEqual(
+                process_hook_payload(
+                    self._subagent_payload(conv_id="prod-conv-1", model="inherit"),
+                    state_path=self.state_path,
+                    prefs_path=self.prefs_path,
+                ),
+                {"decision": "allow", "overwrite": {"Model": "Gemini Carbon (High)"}},
+            )
+
+    def test_preinvocation_zero_token_agy_model_mismatch_hint_dedup_and_isolation(self):
+        prefs.write_prefs(self.prefs_path, {"codex_enabled": True, "default_profile": "research_writing"})
+
+        def run_pre(model_name=MISSING):
+            payload = {
+                "conversationId": CONVERSATION_ID,
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "artifactDirectoryPath": str(self.artifact),
+            }
+            if model_name is not MISSING:
+                payload["modelName"] = model_name
+            return process_pre_invocation_payload(
+                payload,
+                state_path=self.state_path,
+                prefs_path=self.prefs_path,
+                profiles_dir=self.profiles_dir,
+            )
+
+        # 1. Start on Carbon (matched) -> only standard config step, no user_markdown hint
+        out1 = run_pre("Gemini Carbon (High)")
+        self.assertEqual(len(out1["injectSteps"]), 1)
+        self.assertNotIn("metadata", out1["injectSteps"][0]["systemMessage"])
+
+        # 2. Switch top dropdown to Neon while prefs unchanged -> emits ONLY zero-token user_markdown hint
+        out2 = run_pre("Gemini Neon (High)")
+        self.assertEqual(len(out2["injectSteps"]), 1)
+        msg2 = out2["injectSteps"][0]["systemMessage"]
+        self.assertEqual(msg2["systemMessage"], "")
+        self.assertIn("Gemini Carbon (High)", msg2["metadata"]["user_markdown"])
+        self.assertIn("Gemini Neon (High)", msg2["metadata"]["user_markdown"])
+
+        # 3. Same mismatched model next turn -> silent
+        self.assertEqual(run_pre("Gemini Neon (High)"), {})
+
+        # 4. A -> B -> A (Neon -> Carbon -> Neon) does NOT re-spam already-seen mismatch
+        self.assertEqual(run_pre("Gemini Carbon (High)"), {})
+        self.assertEqual(run_pre("Gemini Neon (High)"), {})
+
+        # 5. Unknown/auto modelName never emits false-positive hint
+        self.assertEqual(run_pre("auto"), {})
+        self.assertEqual(run_pre("MODEL_UNKNOWN_999"), {})
+
+        # 6. Lightweight import check remains intact even with explicit research_writing profile enabled
+        program = """
+import runpy, sys
+from pathlib import Path
+process = runpy.run_path(sys.argv[1])["process_pre_invocation_payload"]
+res = process({"conversationId": "chat:rw", "invocationNum": 0, "modelName": "Gemini Neon (High)"}, state_path=Path(sys.argv[2]), started_at_ms=456)
+print(len(res.get("injectSteps", [])))
+print(sorted(set(sys.modules) & {"codex_mcp.client", "codex_mcp.discovery", "codex_mcp.telemetry", "codex_mcp.git_audit"}))
+"""
+        proc = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", program, str(self.track_script), str(self.state_path)],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.splitlines(), ["2", "[]"])

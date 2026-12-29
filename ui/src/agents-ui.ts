@@ -1,5 +1,5 @@
 import { getLang, t } from "./i18n.js";
-import { ICONS } from "./icons.js";
+import { ICONS, renderAgentIcon, type AgentIconStatus } from "./icons.js";
 import {
   isEngineVisibleInSidebar,
   renderCustomEngineCreatorPanel,
@@ -333,8 +333,11 @@ export const AGENTS_HUB_STYLES = `
   opacity: 0.72;
 }
 .agents-list-select {
-  flex: 1 1 auto; min-width: 0; display: grid; gap: 3px; padding: 9px 4px 9px 10px;
+  flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 9px; padding: 9px 4px 9px 10px;
   border: 0; background: transparent; color: inherit; text-align: left; cursor: pointer;
+}
+.agents-list-body {
+  flex: 1 1 auto; min-width: 0; display: grid; gap: 3px;
 }
 .agents-list-row {
   display: flex; align-items: center; gap: 6px; min-width: 0;
@@ -345,7 +348,7 @@ export const AGENTS_HUB_STYLES = `
 }
 .agents-list-meta {
   display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
-  font-size: 11px; color: var(--fg-subtle); padding-left: 12px;
+  font-size: 11px; color: var(--fg-subtle);
 }
 .agents-vis-pill {
   flex: none; display: inline-flex; align-items: center; gap: 4px;
@@ -412,6 +415,9 @@ export const AGENTS_HUB_STYLES = `
 }
 .agents-model-chips {
   display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+}
+.agents-model-chips.is-scrollable {
+  max-height: 184px; overflow-y: auto; align-content: flex-start; padding-right: 2px;
 }
 .agents-model-chip {
   font-size: 11px; padding: 2px 8px; border-radius: 999px;
@@ -771,7 +777,13 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
             : Array.isArray(eng.models)
               ? eng.models.length
               : 0;
-          const dotCls = !statusKnown ? "" : eng.ready && eng.enabled ? "is-ready" : "is-missing";
+          const iconStatus: AgentIconStatus = !statusKnown
+            ? "unknown"
+            : !eng.enabled
+              ? "disabled"
+              : eng.ready
+                ? "ready"
+                : "missing";
           const statusWord = !eng.enabled
             ? t("agentsDisabledBadge")
             : !statusKnown
@@ -782,17 +794,19 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
           const inSidebar = isEngineVisibleInSidebar(eng.id, sidebarVisibility);
           return `<div class="agents-list-item ${isSelected ? "is-selected" : ""} ${!eng.enabled ? "is-disabled" : ""}">
             <button type="button" class="agents-list-select" data-agent-select="${escapeHtml(eng.id)}">
-              <div class="agents-list-row">
-                <span class="engine-dot ${dotCls}" aria-hidden="true"></span>
-                <span class="agents-list-name">${escapeHtml(label)}</span>
-                ${isActive ? `<span class="pill pill-ok">${escapeHtml(t("agentsIsDefaultBadge"))}</span>` : ""}
-                ${!eng.builtin ? `<span class="engine-custom-tag">${escapeHtml(t("engCustomTag"))}</span>` : ""}
-              </div>
-              <div class="agents-list-meta">
-                <span>${escapeHtml(statusWord)}</span>
-                <span>·</span>
-                <span>${escapeHtml(t("agentsModelsCount", { n: modelCount }))}</span>
-                ${isCodexPool ? `<span>·</span><span>${escapeHtml(t("agentsAuthPoolShort"))}</span>` : ""}
+              ${renderAgentIcon(eng.id, { size: "md", framed: true, status: iconStatus, label })}
+              <div class="agents-list-body">
+                <div class="agents-list-row">
+                  <span class="agents-list-name">${escapeHtml(label)}</span>
+                  ${isActive ? `<span class="pill pill-ok">${escapeHtml(t("agentsIsDefaultBadge"))}</span>` : ""}
+                  ${!eng.builtin ? `<span class="engine-custom-tag">${escapeHtml(t("engCustomTag"))}</span>` : ""}
+                </div>
+                <div class="agents-list-meta">
+                  <span>${escapeHtml(statusWord)}</span>
+                  <span>·</span>
+                  <span>${escapeHtml(t("agentsModelsCount", { n: modelCount }))}</span>
+                  ${isCodexPool ? `<span>·</span><span>${escapeHtml(t("agentsAuthPoolShort"))}</span>` : ""}
+                </div>
               </div>
             </button>
             <button
@@ -811,6 +825,19 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
   let detailHtml = "";
   if (selected) {
     const label = getLang() === "zh" ? selected.name_zh || selected.name : selected.name;
+    const selectedIconStatus: AgentIconStatus = !statusKnown
+      ? "unknown"
+      : !selected.enabled
+        ? "disabled"
+        : selected.ready
+          ? "ready"
+          : "missing";
+    const selectedIconHtml = renderAgentIcon(selected.id, {
+      size: "lg",
+      framed: true,
+      status: selectedIconStatus,
+      label,
+    });
     const isCodexPool = selected.account_policy === "codex_pool";
     const isActiveEngine = selected.id === activeEngineId;
     const effModels = isCodexPool
@@ -845,40 +872,73 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
           .join("")}</div>`
       : `<p class="cockpit-micro-desc">${escapeHtml(t("engModelCliDefault"))}</p>`;
 
-    if (selected.id === "codex") {
+    if (selected.id === "codex" || selected.id === "pi") {
+      const customProviders = Array.isArray(selected.custom_providers) ? selected.custom_providers : [];
+      const customModels = Array.isArray(selected.custom_models) ? selected.custom_models : [];
+      const configuredCustomSet = new Set(Array.isArray(selected.configured_models) ? selected.configured_models : []);
+      const isDiscovering = modelDraft.engineId === selected.id && modelDraft.discovering;
+      const customDisabled = piAgentLoading || piAgentBusy || isDiscovering ? "disabled" : "";
+      const providersHtml = customProviders.length
+        ? `<div class="agents-model-chips">
+            <span class="cockpit-micro-desc" style="margin:0 4px 0 0;">${escapeHtml(t("agentsCustomApiProvidersLabel"))}:</span>
+            ${customProviders
+              .map(
+                (p) =>
+                  `<span class="pill pill-ok mono" title="${escapeHtml(p.base_url || p.wire_api || p.id)}">${escapeHtml(p.id)}</span>`,
+              )
+              .join("")}
+          </div>`
+        : "";
+      const customChipsHtml = customModels.length
+        ? `<div class="agents-model-chips is-scrollable">${customModels
+            .map((m) => {
+              const removable = configuredCustomSet.has(m);
+              return `<span class="agents-model-chip is-default">
+                <span>${escapeHtml(m)}</span>
+                ${
+                  removable
+                    ? `<button type="button" class="tibo-link-btn" style="margin-left:4px;" data-agent-custom-model-remove="${escapeHtml(`${selected.id}|${m}`)}" aria-label="Remove" ${customDisabled}>×</button>`
+                    : ""
+                }
+              </span>`;
+            })
+            .join("")}</div>`
+        : `<p class="cockpit-micro-desc">${escapeHtml(t("agentsCustomApiEmpty"))}</p>`;
+
       detailHtml = `<div class="agents-detail-card">
         <div class="agents-detail-head">
           <div class="agents-detail-title">
+            ${selectedIconHtml}
             <span>${escapeHtml(label)}</span>
             ${authPillHtml}
           </div>
           <div class="agents-hub-actions">${setDefaultBtnHtml}</div>
         </div>
-        ${renderCodexRuntimeDetails()}
+        ${selected.id === "codex" ? renderCodexRuntimeDetails() : renderPiDetails()}
         <div class="agents-section">
           <div class="agents-subbox-head">
-            <span class="agents-subbox-title">${escapeHtml(t("agentsConnectedModelsTitle"))}</span>
+            <span class="agents-subbox-title">${escapeHtml(t("stageModelsGroupPool"))}</span>
             <span class="pill mono">${escapeHtml(t("agentsModelsCount", { n: effModels.length }))}</span>
           </div>
           ${modelChipsHtml}
         </div>
-      </div>`;
-    } else if (selected.id === "pi") {
-      detailHtml = `<div class="agents-detail-card">
-        <div class="agents-detail-head">
-          <div class="agents-detail-title">
-            <span>${escapeHtml(label)}</span>
-            ${authPillHtml}
-          </div>
-          <div class="agents-hub-actions">${setDefaultBtnHtml}</div>
-        </div>
-        ${renderPiDetails()}
         <div class="agents-section">
           <div class="agents-subbox-head">
-            <span class="agents-subbox-title">${escapeHtml(t("agentsConnectedModelsTitle"))}</span>
-            <span class="pill mono">${escapeHtml(t("agentsModelsCount", { n: effModels.length }))}</span>
+            <div class="agents-hub-actions">
+              <span class="agents-subbox-title">${escapeHtml(t("agentsCustomApiTitle"))}</span>
+              <span class="pill pill-ok mono">${escapeHtml(t("agentsModelsCount", { n: customModels.length }))}</span>
+            </div>
+            <div class="agents-hub-actions">
+              <button type="button" class="btn btn-subtle ${isDiscovering ? "is-spinning" : ""}" data-agent-discover-models="${escapeHtml(selected.id)}" ${customDisabled}>${ICONS.refresh}<span>${escapeHtml(isDiscovering ? t("agentsBtnDiscovering") : t("agentsBtnDiscoverModels"))}</span></button>
+            </div>
           </div>
-          ${modelChipsHtml}
+          <p class="cockpit-micro-desc">${escapeHtml(selected.id === "codex" ? t("agentsCustomApiHintCodex") : t("agentsCustomApiHintPi"))}</p>
+          ${providersHtml}
+          ${customChipsHtml}
+          <div class="agents-model-add-row">
+            <input id="${idPrefix}-agent-custom-model-input" class="${inputCls} mono" type="text" placeholder="${escapeHtml(t("agentsCustomApiAddPh"))}" />
+            <button type="button" class="btn btn-subtle" data-agent-custom-model-add="${escapeHtml(selected.id)}" ${customDisabled}>${escapeHtml(t("agentsModelAddManualBtn"))}</button>
+          </div>
         </div>
       </div>`;
     } else {
@@ -986,6 +1046,7 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
       detailHtml = `<div class="agents-detail-card">
         <div class="agents-detail-head">
           <div class="agents-detail-title">
+            ${selectedIconHtml}
             <span>${escapeHtml(label)}</span>
             ${renderExternalEngineStatusPill(selected, piAgentLoading && !statusKnown)}
             ${authPillHtml}

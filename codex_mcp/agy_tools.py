@@ -347,15 +347,33 @@ def _warmup_state(value: Any) -> dict:
     last_run = (
         {
             "date": str(last_raw.get("date") or "")[:16],
-            "slot": str(last_raw.get("slot") or "")[:8],
+            "slot": str(last_raw.get("slot") or "")[:16],
             "status": str(last_raw.get("status") or "error")[:32],
             "account_email": _email(last_raw.get("account_email")),
             "duration_ms": int(_number(last_raw.get("duration_ms")) or 0),
             "ran_at": _number(last_raw.get("ran_at")),
             "manual": bool(last_raw.get("manual")),
+            "deferred_from": str(last_raw["deferred_from"])[:8] if isinstance(last_raw.get("deferred_from"), str) else None,
+            "resets_at": _number(last_raw.get("resets_at")),
+            "deferred_until": _number(last_raw.get("deferred_until")),
+            "reason": str(last_raw["reason"])[:64] if isinstance(last_raw.get("reason"), str) else None,
             "error": str(last_raw["error"])[:200] if isinstance(last_raw.get("error"), str) else None,
         }
         if last_raw is not None
+        else None
+    )
+    pending_raw = _object(raw.get("pending_post_reset")) if isinstance(raw.get("pending_post_reset"), dict) else None
+    pending_post_reset = (
+        {
+            "date": str(pending_raw.get("date") or "")[:16],
+            "source_slot": str(pending_raw.get("source_slot") or "")[:16],
+            "account_email": _email(pending_raw.get("account_email")),
+            "resets_at": _number(pending_raw.get("resets_at")),
+            "run_at": _number(pending_raw.get("run_at")),
+            "target_hhmm": str(pending_raw.get("target_hhmm") or "")[:8],
+            "status": str(pending_raw.get("status") or "pending")[:24],
+        }
+        if pending_raw is not None and _number(pending_raw.get("run_at")) is not None
         else None
     )
     ext_raw = _object(raw.get("external_schedules")) if isinstance(raw.get("external_schedules"), dict) else None
@@ -393,6 +411,7 @@ def _warmup_state(value: Any) -> dict:
         "next_slot": str(raw["next_slot"])[:8] if isinstance(raw.get("next_slot"), str) else None,
         "os_sync": os_sync,
         "last_run": last_run,
+        "pending_post_reset": pending_post_reset,
         "external_schedules": external_schedules,
     }
 

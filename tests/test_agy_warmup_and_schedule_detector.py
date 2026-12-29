@@ -310,6 +310,106 @@ class AgyPrimaryWarmupTests(unittest.TestCase):
                     bridge=FakeBridge(),
                 )
 
+    def test_agy_warmup_defers_active_5h_window_and_respects_account_switch(self) -> None:
+        from datetime import timezone
+
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            tz = timezone.utc
+            now_box = [datetime(2026, 12, 28, 13, 0, tzinfo=tz)]
+            reset_1646 = int(datetime(2026, 12, 28, 16, 46, tzinfo=tz).timestamp())
+            ping_count = 0
+            host_snap: dict = {
+                "ok": True,
+                "email": "primary@example.test",
+                "snapshot": {
+                    "pools": [
+                        {
+                            "poolKey": "shared_gemini_main",
+                            "buckets": [
+                                {
+                                    "windowKey": "5h",
+                                    "remainingFraction": 0.4,
+                                    "resetAtMs": reset_1646 * 1000,
+                                    "isResetPassed": False,
+                                }
+                            ],
+                        }
+                    ]
+                },
+            }
+
+            def fake_ping():
+                nonlocal ping_count
+                ping_count += 1
+                return {
+                    "status": "ok",
+                    "account_email": host_snap["email"],
+                    "conversation_id": f"conv-post-{ping_count}",
+                    "duration_ms": 25,
+                    "error": None,
+                }
+
+            mgr = AgyWarmupManager(
+                data_dir=data_dir,
+                ping_executor=fake_ping,
+                quota_reader=lambda: host_snap,
+                external_detector=lambda: {"checked_at": 1, "source": "none", "total_count": 0, "active_count": 0, "daily_active_count": 0, "warmup_redundant": False, "tasks": []},
+                os_syncer=lambda cfg, **_k: {"ok": True, "mode": "in_process_only", "synced_at": 1, "tasks": [], "error": None},
+                now_provider=lambda: now_box[0],
+            )
+            mgr.configure({"enabled": True, "times": ["08:00", "13:00"]})
+
+            # At 13:00, active 5h window resets at 16:46 -> defer to 16:47 without pinging.
+            res = mgr.run_warmup(slot="13:00", manual=False)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("deferred"))
+            self.assertEqual(ping_count, 0)
+            st = mgr.get_status()
+            self.assertIsNotNone(st["pending_post_reset"])
+            self.assertEqual(st["pending_post_reset"]["target_hhmm"], "16:47")
+
+            # Verify AGY MCP contract projection includes pending_post_reset cleanly.
+            svc = AgyService(data_dir=data_dir, warmup_manager=mgr)
+            self.addCleanup(svc.close)
+
+            class FakeBridge:
+                def call(self, method, args):
+                    return svc.call(method, args)
+
+            tool_res, _ = agy_tools.call_tool("agy-app-warmup", {"action": "status"}, busy=False, bridge=FakeBridge())
+            self.assertEqual(tool_res["structuredContent"]["warmup"]["pending_post_reset"]["target_hhmm"], "16:47")
+
+            # At 16:47, if primary account switched to another email, safely skip without pinging!
+            now_box[0] = datetime(2026, 12, 28, 16, 47, tzinfo=tz)
+            host_snap["email"] = "other@example.test"
+            host_snap["snapshot"]["pools"][0]["buckets"][0]["isResetPassed"] = True
+            r_changed = mgr.run_due_post_reset()
+            self.assertTrue(r_changed["skipped"])
+            self.assertEqual(r_changed["reason"], "account_changed")
+            self.assertEqual(ping_count, 0)
+            self.assertIsNone(mgr.get_status()["pending_post_reset"])
+
+            # Next day at 13:00, defer again, keep same account, and fire once at 16:47!
+            now_box[0] = datetime(2026, 12, 29, 13, 0, tzinfo=tz)
+            next_reset = int(datetime(2026, 12, 29, 16, 46, tzinfo=tz).timestamp())
+            host_snap["email"] = "primary@example.test"
+            host_snap["snapshot"]["pools"][0]["buckets"][0] = {
+                "windowKey": "5h",
+                "remainingFraction": 0.5,
+                "resetAtMs": next_reset * 1000,
+                "isResetPassed": False,
+            }
+            self.assertTrue(mgr.run_warmup(slot="13:00", manual=False).get("deferred"))
+            now_box[0] = datetime(2026, 12, 29, 16, 47, tzinfo=tz)
+            host_snap["snapshot"]["pools"][0]["buckets"][0]["isResetPassed"] = True
+            r_fire = mgr.run_due_post_reset()
+            self.assertTrue(r_fire["ok"])
+            self.assertFalse(r_fire["skipped"])
+            self.assertEqual(ping_count, 1)
+            self.assertEqual(r_fire["run"]["deferred_from"], "13:00")
+            self.assertIsNone(mgr.get_status()["pending_post_reset"])
+
     def test_codex_warmup_status_includes_external_schedules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

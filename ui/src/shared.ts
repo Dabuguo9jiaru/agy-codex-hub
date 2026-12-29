@@ -8,7 +8,7 @@ import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
 
-export const APP_VERSION = "2.9.5";
+export const APP_VERSION = "2.10.0";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",
@@ -139,6 +139,33 @@ export interface TelemetryModelBucket {
   efforts: Record<string, number>;
 }
 
+export interface TaskContinuityPayload {
+  logical_task_id: string;
+  session_key?: string | null;
+  job_id?: string | null;
+  attempt: number;
+  max_attempts: number;
+  state: "running" | "checkpointing" | "waiting_route" | "reconciling" | "resuming" | "waiting_reset" | "needs_confirmation" | "completed" | "cancelled" | "failed" | string;
+  from_account_id?: string | null;
+  to_account_id?: string | null;
+  continued_from_thread_id?: string | null;
+  handoff_mode?: "evidence_checkpoint" | "cross_account_handoff" | "native_thread" | string | null;
+  handoff_summary?: string | null;
+  tried_accounts?: string[];
+  external_conflicts?: string[];
+  uncertain_commands?: Array<string | Record<string, unknown>>;
+  updated_at?: number | null;
+}
+
+export interface ResetCreditHistoryEntry {
+  account_id: string;
+  account_label: string;
+  credit_id?: string | null;
+  outcome: string;
+  trigger: string;
+  at: number;
+}
+
 export interface TelemetryRecord {
   call_id: string;
   job_id?: string | null;
@@ -194,6 +221,7 @@ export interface TelemetryRecord {
   wrapup_owner?: "antigravity" | "codex" | string | null;
   resets_at?: number | null;
   resets_at_iso?: string | null;
+  continuity?: TaskContinuityPayload | null;
 }
 
 export interface SidebarSessionItem {
@@ -357,6 +385,14 @@ export interface CustomEngineConfigPayload {
   supports_workspace_write?: boolean;
 }
 
+export interface CustomProviderInfoPayload {
+  id: string;
+  name?: string;
+  base_url?: string;
+  wire_api?: string;
+  env_key?: string;
+}
+
 export interface EngineSummaryPayload {
   id: string;
   name: string;
@@ -376,6 +412,9 @@ export interface EngineSummaryPayload {
   auth_hint_zh?: string | null;
   default_model?: string | null;
   models?: string[];
+  pool_models?: string[];
+  custom_models?: string[];
+  custom_providers?: CustomProviderInfoPayload[];
   discovered_models?: string[];
   configured_models?: string[];
   preset_models?: string[];
@@ -612,6 +651,7 @@ export interface TelemetrySnapshot {
   unchanged?: boolean;
   active_calls: TelemetryRecord[];
   active_waves?: WaveSnapshotPayload[];
+  active_continuities?: TaskContinuityPayload[];
   stats: {
     today_calls: number;
     total_calls: number;
@@ -749,6 +789,7 @@ export interface QuotaGuardPayload {
   cooldown_active?: boolean;
   next_available_account?: string | null;
   in_flight_turns?: number;
+  binding_mode?: "pinned" | "follow_global" | string | null;
   disposition?: QuotaGuardDispositionPayload | null;
 }
 
@@ -756,6 +797,7 @@ export interface CodexAccountEntry {
   id: string;
   label: string;
   email?: string | null;
+  account_fingerprint?: string | null;
   codex_home: string;
   enabled: boolean;
   auto_switch_enabled?: boolean;
@@ -769,7 +811,12 @@ export interface CodexAccountEntry {
   secondary_used_percent?: number | null;
   secondary_resets_at?: number | null;
   secondary_resets_at_iso?: string | null;
+  projected_weekly_resets_at?: number | null;
   reset_credits_available?: number | null;
+  reset_credits?: ResetCreditItem[];
+  reset_eligible_hint?: boolean | null;
+  credits_checked_at?: number | null;
+  credits_status?: "fresh" | "cached" | "unknown" | "unavailable" | string;
   primary_estimated_reset?: boolean;
   secondary_estimated_reset?: boolean;
   effective_primary_remaining?: number | null;
@@ -783,6 +830,18 @@ export interface CodexAccountEntry {
   last_checked_at?: number | null;
   in_flight_turns?: number;
   pinned_session_count?: number;
+  switch_group?:
+    | "active"
+    | "ready"
+    | "assumed_reset"
+    | "low_weekly_warning"
+    | "tail_fallback"
+    | "five_hour_limited"
+    | "weekly_exhausted"
+    | "manual_only"
+    | "unavailable"
+    | string;
+  switch_rank?: number;
 }
 
 export interface CodexAccountBinding {
@@ -848,8 +907,10 @@ export interface CodexAutoSwitchUpcomingReset {
 
 export interface CodexAutoSwitchState {
   enabled: boolean;
+  auto_resume_after_switch?: boolean;
   proactive_earliest_reset: boolean;
   low_quota_threshold_percent?: number | null;
+  effective_low_quota_threshold_percent?: number | null;
   status: "disabled" | "watching" | "blocked_no_candidates" | "cooldown" | "switching" | "waiting_idle" | string;
   reason_code?: string | null;
   cooldown_until?: number | null;
@@ -902,6 +963,16 @@ export interface ExternalSchedulesSummary {
   tasks: ExternalScheduleTask[];
 }
 
+export interface WarmupDeferredEntry {
+  account_id: string;
+  date?: string;
+  source_slot: string;
+  resets_at?: number | null;
+  run_at: number;
+  target_hhmm: string;
+  status?: string;
+}
+
 export interface WarmupStatusPayload {
   config: DailyWarmupConfig;
   target_account_ids: string[];
@@ -917,6 +988,7 @@ export interface WarmupStatusPayload {
   } | null;
   last_by_account?: Record<string, WarmupRunEntry>;
   today_by_account?: Record<string, WarmupRunEntry[]>;
+  deferred_by_account?: Record<string, WarmupDeferredEntry>;
   last_batch?: {
     ran_at: number;
     date?: string;
@@ -932,6 +1004,8 @@ export interface WarmupStatusPayload {
 
 export interface AccountPoolPayload {
   rotation_enabled: boolean;
+  auto_resume_after_switch?: boolean;
+  routing_revision?: number;
   active_account_id: string;
   active_account_label: string;
   best_account_id?: string | null;
@@ -950,6 +1024,7 @@ export interface AccountPoolPayload {
   manual_pin_until?: number | null;
   auto_switch?: CodexAutoSwitchState | null;
   warmup?: WarmupStatusPayload | null;
+  reset_credit_history?: ResetCreditHistoryEntry[];
   accounts: CodexAccountEntry[];
 }
 
@@ -998,6 +1073,7 @@ export interface ResetCreditScenario {
 
 export interface ResetCreditPolicy {
   allow_model_auto_use: boolean;
+  allow_background_auto_use?: boolean;
   min_5h_remaining_percent: number;
   min_weekly_remaining_percent: number;
   max_hours_to_weekly_reset: number;
@@ -1201,6 +1277,20 @@ export function normalizeSidebarEngineVisibility(raw: unknown): SidebarEngineVis
   return { mode, ids };
 }
 
+const CUSTOM_PROVIDER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const CODEX_POOL_PROVIDER_NAMES = new Set(["openai", "openai-codex"]);
+
+export function isCustomProviderModel(rawModel?: string | null): boolean {
+  if (typeof rawModel !== "string") return false;
+  const cleaned = rawModel.trim();
+  const slash = cleaned.indexOf("/");
+  if (slash <= 0 || slash >= cleaned.length - 1) return false;
+  const prov = cleaned.slice(0, slash).trim();
+  const bare = cleaned.slice(slash + 1).trim();
+  if (!prov || !bare || /\s/.test(bare) || !CUSTOM_PROVIDER_ID_RE.test(prov)) return false;
+  return !CODEX_POOL_PROVIDER_NAMES.has(prov.toLowerCase());
+}
+
 export function isAnyStageCodexPool(
   prefs: Pick<UserPrefsPayload, "execution_engine" | "stage_bindings">,
   engines?: EngineSummaryPayload[] | null,
@@ -1209,7 +1299,10 @@ export function isAnyStageCodexPool(
   const bindings = normalizeStageBindings(prefs.stage_bindings);
   for (const stage of STAGE_KEYS) {
     const eid = bindings[stage]?.engine_id || baseEngine;
-    if (!isIndependentEngine(eid, engines)) return true;
+    if (isIndependentEngine(eid, engines)) continue;
+    const boundModel = bindings[stage]?.model;
+    if (boundModel && isCustomProviderModel(boundModel)) continue;
+    return true;
   }
   return false;
 }
@@ -1437,6 +1530,7 @@ export interface UserPrefsPayload {
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
+  account_auto_resume_after_switch?: boolean;
   codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
   codex_account_id?: string | null;
   daily_warmup?: DailyWarmupConfig;
@@ -1457,7 +1551,9 @@ export interface ConsumeResetCreditPayload {
   ok: boolean;
   outcome: "reset" | "nothingToReset" | "noCredit" | "alreadyRedeemed" | string;
   idempotency_key?: string;
+  account_id?: string | null;
   quota?: QuotaPayload | null;
+  pool?: AccountPoolPayload | null;
 }
 
 export type QuotaDecisionAction =
@@ -2046,6 +2142,7 @@ export function normalizeResetCreditPolicy(raw: Partial<ResetCreditPolicy> | nul
   }));
   return {
     allow_model_auto_use: Boolean(src.allow_model_auto_use),
+    allow_background_auto_use: Boolean(src.allow_background_auto_use),
     min_5h_remaining_percent: Number.isFinite(min5h) ? min5h : 10,
     min_weekly_remaining_percent: Number.isFinite(min7d) ? min7d : 20,
     max_hours_to_weekly_reset: Number.isFinite(maxHours) ? maxHours : 24,
@@ -2608,6 +2705,7 @@ export function renderAccountPoolPanel(
   opts: {
     activeQuota?: QuotaPayload | null;
     proactiveEarliestReset?: boolean;
+    autoResumeAfterSwitch?: boolean;
     bufferPct?: number;
     autoSwitchSaving?: boolean;
     autoDetailsOpen?: boolean;
@@ -2632,21 +2730,11 @@ export function renderAccountPoolPanel(
   const total = pool?.total_accounts ?? accounts.length;
   const healthy = pool?.healthy_accounts ?? 0;
   const multi = accounts.length >= 2;
-  const canSwitchBest =
-    Boolean(pool?.best_account_id) ||
-    accounts.filter((a) => a.enabled && !a.is_active && !a.paused && !a.weekly_exhausted).length > 0;
   const rawLiveQ = opts.activeQuota?.available ? opts.activeQuota : null;
   const liveQuotaAccountId =
     typeof rawLiveQ?.account_id === "string" && rawLiveQ.account_id.trim()
       ? rawLiveQ.account_id.trim()
       : null;
-  const activeAcc = accounts.find((a) => a.is_active) || accounts[0] || null;
-  const activeHeaderLabel =
-    (activeAcc?.id === "default" && activeAcc?.email) ||
-    activeAcc?.email ||
-    activeAcc?.label ||
-    pool?.active_account_label ||
-    "Default (~/.codex)";
 
   const autoState: CodexAutoSwitchState = pool?.auto_switch || {
     enabled: rotationEnabled,
@@ -2659,9 +2747,14 @@ export function renderAccountPoolPanel(
   };
   const effectiveEnabled = Boolean(rotationEnabled);
   const effectiveProactive = Boolean(opts.proactiveEarliestReset ?? autoState.proactive_earliest_reset);
+  const effectiveAutoResume =
+    opts.autoResumeAfterSwitch !== undefined
+      ? Boolean(opts.autoResumeAfterSwitch)
+      : autoState.auto_resume_after_switch !== false;
   const effectiveAuto: CodexAutoSwitchState = {
     ...autoState,
     enabled: effectiveEnabled,
+    auto_resume_after_switch: effectiveAutoResume,
     proactive_earliest_reset: effectiveProactive,
     status: !effectiveEnabled ? "disabled" : autoState.status === "disabled" ? (multi ? "watching" : "blocked_no_candidates") : autoState.status,
   };
@@ -2675,6 +2768,11 @@ export function renderAccountPoolPanel(
         ? autoState.low_quota_threshold_percent
         : 5;
   const bufferPct = Math.max(0, Math.min(50, rawBuffer));
+  const effBufferRaw =
+    typeof autoState.effective_low_quota_threshold_percent === "number" &&
+    Number.isFinite(autoState.effective_low_quota_threshold_percent)
+      ? Math.max(bufferPct, Math.min(50, autoState.effective_low_quota_threshold_percent))
+      : bufferPct;
   const autoMetaLines: string[] = [];
   if (effectiveAuto.next_candidate) {
     const candLabel = effectiveAuto.next_candidate.email || effectiveAuto.next_candidate.label;
@@ -2717,20 +2815,64 @@ export function renderAccountPoolPanel(
   const drainMode = bufferPct <= 0;
   const bufferPillHtml = drainMode
     ? `<span class="agy-pill is-accent">${escapeHtml(t("autoBufferDrainChip"))}</span>`
-    : `<span class="agy-pill is-info mono tabular">5H ≤${bufferPct}%</span>`;
+    : effBufferRaw > bufferPct
+      ? `<span class="agy-pill is-info mono tabular" title="5H ≤${bufferPct}% + ${effBufferRaw - bufferPct}%">${escapeHtml(`5H ≤${effBufferRaw}%`)}</span>`
+      : `<span class="agy-pill is-info mono tabular">5H ≤${bufferPct}%</span>`;
+  const shortCodexCand = effectiveAuto.next_candidate
+    ? (effectiveAuto.next_candidate.email || effectiveAuto.next_candidate.label).split("@")[0] ||
+      effectiveAuto.next_candidate.label
+    : null;
+  const autoSummaryChips: string[] = [bufferPillHtml];
+  if (effectiveEnabled && effectiveAutoResume) {
+    autoSummaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeChip"))}</span>`);
+  }
+  if (effectiveEnabled && effectiveProactive && !drainMode) {
+    autoSummaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
+  }
+  if (shortCodexCand) {
+    autoSummaryChips.push(
+      `<span class="agy-pill is-accent" title="${escapeHtml(effectiveAuto.next_candidate?.email || effectiveAuto.next_candidate?.label || "")}">${escapeHtml(t("agyAutoNextShort", { name: shortCodexCand }))}</span>`,
+    );
+  } else if (effectiveAuto.fallback_candidate) {
+    autoSummaryChips.push(
+      `<span class="agy-pill is-warn" title="${escapeHtml(effectiveAuto.fallback_candidate.email || effectiveAuto.fallback_candidate.label)}">${escapeHtml(t("agyTailFallbackBadge"))}</span>`,
+    );
+  }
   const autoBodyHtml = autoDetailsOpen
     ? `<div class="agy-adv-panel">
         <div class="agy-toggle-desc">${escapeHtml(drainMode ? t("codexAutoEnableDescDrain") : t("codexAutoEnableDesc"))}</div>
-        <div class="agy-toggle-row">
+        ${autoSummaryChips.length ? `<div class="agy-auto-chips">${autoSummaryChips.join("")}</div>` : ""}
+        <div class="agy-toggle-row ${effectiveEnabled && !drainMode ? "" : "is-disabled"}">
+          <div class="agy-toggle-text">
+            <span class="agy-toggle-label">${escapeHtml(t("codexAutoProactiveLabel"))}</span>
+            <span class="agy-toggle-desc">${escapeHtml(drainMode ? t("agyAutoProactiveDrainNote") : t("codexAutoProactiveDesc"))}</span>
+          </div>
+          <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveProactive && !drainMode}" aria-label="${escapeHtml(t("codexAutoProactiveLabel"))}" data-codex-proactive-toggle="${prefix}" ${!effectiveEnabled || drainMode || autoSaving ? "disabled" : ""}>
+            <span class="agy-switch-thumb"></span>
+          </button>
+        </div>
+        <div class="agy-toggle-row ${effectiveEnabled ? "" : "is-disabled"}">
           <div class="agy-toggle-text">
             <span class="agy-toggle-label">${escapeHtml(t("codexAutoBufferLabel"))}</span>
             <span class="agy-toggle-desc">${escapeHtml(t("codexAutoBufferDesc"))}</span>
           </div>
           <div class="agy-buffer-controls">
-            <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-codex-buffer-input="${prefix}" value="${bufferPct}" ${autoSaving ? "disabled" : ""} />
+            <input type="number" min="0" max="50" step="any" class="agy-buffer-input" data-codex-buffer-input="${prefix}" value="${bufferPct}" ${!effectiveEnabled || autoSaving ? "disabled" : ""} />
             <span class="agy-buffer-unit">%</span>
-            <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
+            <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
           </div>
+        </div>
+        <div class="agy-toggle-row ${effectiveEnabled ? "" : "is-disabled"}">
+          <div class="agy-toggle-text">
+            <div class="agy-toggle-label-row">
+              <span class="agy-toggle-label">${escapeHtml(t("codexAutoResumeLabel"))}</span>
+              <span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeBadge"))}</span>
+            </div>
+            <span class="agy-toggle-desc">${escapeHtml(t("codexAutoResumeDesc"))}</span>
+          </div>
+          <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveAutoResume}" aria-label="${escapeHtml(t("codexAutoResumeLabel"))}" data-codex-auto-resume-toggle="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>
+            <span class="agy-switch-thumb"></span>
+          </button>
         </div>
         ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
       </div>`
@@ -2740,6 +2882,7 @@ export function renderAccountPoolPanel(
       <div class="agy-auto-head-left">
         <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
         <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
+        ${effectiveEnabled && effectiveAutoResume ? `<span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeChip"))}</span>` : ""}
         ${bufferPillHtml}
       </div>
       <div class="agy-auto-head-right">
@@ -2866,18 +3009,21 @@ export function renderAccountPoolPanel(
   const nextCodexId = effectiveAuto.next_candidate?.account_id || pool?.best_account_id || null;
   const fallbackCodexId = effectiveAuto.fallback_candidate?.account_id || null;
   const orderedCodexAccounts = [...accounts].sort((a, b) => {
+    if (typeof a.switch_rank === "number" && typeof b.switch_rank === "number" && a.switch_rank !== b.switch_rank) {
+      return a.switch_rank - b.switch_rank;
+    }
     const rankOf = (acc: CodexAccountEntry): number => {
       if (acc.is_active) return 0;
-      if (!acc.enabled || !acc.has_auth) return 5;
-      if (acc.auto_switch_enabled === false) return 4.5;
-      if (nextCodexId && acc.id === nextCodexId) return 1;
+      if (!acc.enabled || !acc.has_auth) return 8;
+      if (acc.auto_switch_enabled === false) return 7;
       const wRem = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
-      const isTail = typeof wRem === "number" && wRem > 0 && wRem < 5 && !acc.secondary_estimated_reset;
-      const isWeeklyOut = Boolean(acc.weekly_exhausted && !acc.secondary_estimated_reset);
-      const isPaused = Boolean(acc.paused && !acc.primary_estimated_reset);
-      if (isWeeklyOut) return 4;
-      if (isPaused) return 3;
-      if (isTail || (fallbackCodexId && acc.id === fallbackCodexId)) return 2;
+      if (typeof wRem !== "number") return 8;
+      if (acc.weekly_exhausted && !acc.secondary_estimated_reset) return 6;
+      if (acc.paused && !acc.primary_estimated_reset) return 5;
+      const isTail = wRem > 0 && wRem < 5 && !acc.secondary_estimated_reset;
+      if (isTail || (fallbackCodexId && acc.id === fallbackCodexId)) return 4;
+      if (acc.switch_group === "low_weekly_warning") return 3;
+      if (nextCodexId && acc.id === nextCodexId) return 1;
       return 1;
     };
     const ra = rankOf(a);
@@ -2886,7 +3032,7 @@ export function renderAccountPoolPanel(
     const wa = typeof a.secondary_resets_at === "number" ? a.secondary_resets_at : Number.POSITIVE_INFINITY;
     const wb = typeof b.secondary_resets_at === "number" ? b.secondary_resets_at : Number.POSITIVE_INFINITY;
     if (wa !== wb) return wa - wb;
-    return normalizePriority(a.priority ?? 1) - normalizePriority(b.priority ?? 1);
+    return a.id.localeCompare(b.id);
   });
 
   const sessionBinding = opts.sessionBinding ?? null;
@@ -2900,58 +3046,67 @@ export function renderAccountPoolPanel(
     ? (pinnedAccObj.id === "default" && pinnedAccObj.email ? pinnedAccObj.email : pinnedAccObj.email || pinnedAccObj.label || pinnedAccObj.id)
     : pinnedAccountId || "";
   const sessionBroken = Boolean(pinnedAccountId && sessionBinding?.status && sessionBinding.status !== "ready");
-  const sessionScopeCardHtml = !isWide && sessionBinding
+  const sessionScopeCardHtml = !isWide && pinnedAccountId
     ? `<section class="agy-auto-card" data-codex-session-scope="sb">
         <div class="agy-auto-head">
           <div class="agy-auto-head-left">
-            <span class="agy-auto-title">${escapeHtml(t("accSessionScopeTitle"))}</span>
-            ${
-              pinnedAccountId
-                ? `<span class="agy-pill ${sessionBroken ? "is-err" : "is-accent"}">${escapeHtml(sessionBroken ? t("accSessionUnavailableChip") : `${t("accSessionPinnedBadge")} · ${pinnedAccLabel}`)}</span>`
-                : `<span class="agy-pill is-ok">${escapeHtml(`${t("accSessionFollowGlobal")} · ${activeHeaderLabel}`)}</span>`
-            }
+            <span class="agy-auto-title">${escapeHtml(pinnedAccLabel)}</span>
+            <span class="agy-pill ${sessionBroken ? "is-err" : "is-accent"}">${escapeHtml(sessionBroken ? t("accSessionUnavailableChip") : t("accSessionPinnedBadge"))}</span>
           </div>
-          <div class="agy-auto-head-right">
-            ${
-              pinnedAccountId && canBindSession
-                ? `<button type="button" class="btn btn-subtle" style="height:24px;padding:0 8px;font-size:11px;" data-acc-unpin="sb" ${busy ? "disabled" : ""}>${escapeHtml(t("accSessionUnpinBtn"))}</button>`
-                : ""
-            }
-          </div>
+          ${canBindSession ? `<div class="agy-auto-head-right"><button type="button" class="btn btn-subtle rc-mini-btn" data-acc-unpin="sb" ${busy ? "disabled" : ""}>${escapeHtml(t("accUnpinRestoreBtn"))}</button></div>` : ""}
         </div>
-        <div class="agy-toggle-desc" style="margin-top:4px;">${escapeHtml(canBindSession ? t("accSessionRunningHint") : t("accSessionUnboundHint"))}</div>
+        <div class="agy-toggle-desc">${escapeHtml(t("accPinnedNoFailoverHint"))}</div>
       </section>`
     : "";
 
   let codexStandbySeq = 0;
   const cards = orderedCodexAccounts
     .map((acc) => {
-      const pri = normalizePriority(acc.priority ?? 1);
       const isActive = acc.is_active;
       const isSessionPinned = Boolean(pinnedAccountId && acc.id === pinnedAccountId);
       const inFlightCnt = typeof acc.in_flight_turns === "number" ? acc.in_flight_turns : 0;
       const pinnedSessionCnt = typeof acc.pinned_session_count === "number" ? acc.pinned_session_count : 0;
       const autoIncluded = acc.auto_switch_enabled !== false;
-      const isCodexUnavail = !isActive && (!acc.enabled || !acc.has_auth);
+      const wRemVal = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
+      const isCodexUnavail =
+        !isActive &&
+        (!acc.enabled ||
+          !acc.has_auth ||
+          acc.switch_group === "unavailable" ||
+          (autoIncluded && typeof wRemVal !== "number"));
       const isCodexManualOnly = !isActive && acc.enabled && acc.has_auth && !autoIncluded;
       const codexOrder = !multi || isActive || isCodexUnavail || isCodexManualOnly ? null : ++codexStandbySeq;
-      const isCodexNext = !isActive && !isCodexManualOnly && Boolean(nextCodexId && acc.id === nextCodexId);
-      const wRemVal = acc.effective_secondary_remaining ?? acc.secondary_remaining_percent;
+      const isCodexNext = !isActive && !isCodexManualOnly && !isCodexUnavail && Boolean(nextCodexId && acc.id === nextCodexId);
+      const isCodexAssumedReset =
+        !isActive && !isCodexManualOnly && !isCodexUnavail && acc.switch_group === "assumed_reset";
+      const isCodexLowWeeklyWarning =
+        !isActive && !isCodexManualOnly && !isCodexUnavail && acc.switch_group === "low_weekly_warning";
       const isCodexFallback =
         !isActive &&
         !isCodexManualOnly &&
-        (Boolean(fallbackCodexId && acc.id === fallbackCodexId) ||
+        !isCodexUnavail &&
+        (acc.switch_group === "tail_fallback" ||
+          Boolean(fallbackCodexId && acc.id === fallbackCodexId) ||
           (typeof wRemVal === "number" && wRemVal > 0 && wRemVal < 5 && !acc.secondary_estimated_reset));
+      const pendingCalibration = !isActive && acc.enabled && acc.has_auth && acc.switch_group === "unavailable";
       const codexOrderPillHtml = !multi || isActive || isCodexManualOnly
         ? ""
         : isCodexUnavail || codexOrder === null
-          ? `<span class="agy-pill is-rank" title="${escapeHtml(t("agySwitchOrderUnavailableTip"))}">${escapeHtml(t("agySwitchOrderUnavailable"))}</span>`
+          ? `<span class="agy-pill is-rank" title="${escapeHtml(pendingCalibration ? t("agySwitchOrderPendingCalTip") : t("agySwitchOrderUnavailableTip"))}">${escapeHtml(pendingCalibration ? t("agySwitchOrderPendingCal") : t("agySwitchOrderUnavailable"))}</span>`
           : isCodexNext
             ? `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: codexOrder }))}</span>`
             : isCodexFallback
               ? `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderFallbackTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderFallback", { n: codexOrder }))}</span>`
-              : `<span class="agy-pill ${!acc.paused && !acc.weekly_exhausted ? "is-accent" : ""} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: codexOrder }))}</span>`;
-      const liveQ = rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
+              : isCodexLowWeeklyWarning
+                ? `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderLowWeeklyTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: codexOrder }))}</span>`
+                : `<span class="agy-pill ${acc.switch_group === "ready" || isCodexAssumedReset || (!acc.paused && !acc.weekly_exhausted && acc.switch_group !== "weekly_exhausted" && acc.switch_group !== "five_hour_limited") ? "is-accent" : ""} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: codexOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: codexOrder }))}</span>`;
+      const matchedLiveQ = rawLiveQ && liveQuotaAccountId && liveQuotaAccountId === acc.id ? rawLiveQ : null;
+      const liveQ =
+        matchedLiveQ &&
+        (typeof acc.last_checked_at !== "number" ||
+          (typeof matchedLiveQ.fetched_at === "number" && matchedLiveQ.fetched_at >= acc.last_checked_at))
+          ? matchedLiveQ
+          : null;
       const pRem = liveQ?.primary ? liveQ.primary.remaining_percent : acc.primary_remaining_percent;
       const pResets = liveQ?.primary ? liveQ.primary.resets_at : acc.resets_at;
       const sRem = liveQ?.secondary ? liveQ.secondary.remaining_percent : acc.secondary_remaining_percent;
@@ -2978,20 +3133,35 @@ export function renderAccountPoolPanel(
           ? t("accPassiveHint", { time: syncAge })
           : t("accNeverSynced");
 
-      const pWinLabel = formatQuotaWindowShort(
-        liveQ?.primary?.window_minutes,
-        t("agyWin5h"),
-      );
-      const sWinLabel = formatQuotaWindowShort(
-        liveQ?.secondary?.window_minutes,
-        t("agyWinWeekly"),
-      );
+      const pWinLabel = t("agyWin5h");
+      const sWinLabel = t("agyWinWeekly");
+      const nowSec = Date.now() / 1000;
+      const formatProjectedMonthDay = (tsSec: number): string => {
+        const d = new Date(tsSec * 1000);
+        const pad = (n: number) => String(n).padStart(2, "0");
+        return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      };
       const renderBar = (
         label: string,
         rem: number | null | undefined,
         resets: number | null | undefined,
         estReset: boolean,
+        projectedNext?: number | null,
       ): string => {
+        const assumed = !isActive && estReset;
+        if (assumed) {
+          const projFooter =
+            typeof projectedNext === "number" && Number.isFinite(projectedNext) && projectedNext > nowSec
+              ? `<div class="agy-win-reset">${escapeHtml(t("agyResetProjectedNext", { time: formatProjectedMonthDay(projectedNext) }))}</div>`
+              : "";
+          return `<div class="agy-win is-assumed-reset">
+            <div class="agy-win-top">
+              <span class="agy-win-name">${escapeHtml(label)}</span>
+              <span class="agy-win-pct is-ok tabular">${escapeHtml(t("agyResetAssumed"))}</span>
+            </div>
+            ${projFooter}
+          </div>`;
+        }
         const raw = clampQuotaRaw(rem);
         const tone = raw === null ? "" : resolveQuotaTone(raw).cls;
         return `<div class="agy-win">
@@ -3007,34 +3177,55 @@ export function renderAccountPoolPanel(
       const warmupAccountBadge = (() => {
         if (!savedWarmup.enabled || !warmupTargetSet.has(acc.id)) return "";
         const todayRuns = warmupStatus?.today_by_account?.[acc.id] || [];
+        const deferred = warmupStatus?.deferred_by_account?.[acc.id] || null;
         const latestOk = [...todayRuns].reverse().find((r) => r.status === "ok");
         const latestRun = todayRuns[todayRuns.length - 1];
         const slotsText = savedWarmup.times.length <= 2
           ? savedWarmup.times.join("·")
           : `${savedWarmup.times[0]}+${savedWarmup.times.length - 1}`;
         const fullSlotsTip = savedWarmup.times.join(", ");
+        const parts: string[] = [];
         if (latestOk) {
-          return `<span class="agy-pill is-ok mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeDone", { slot: latestOk.slot }))}</span>`;
+          parts.push(`<span class="agy-pill is-ok mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeDone", { slot: latestOk.slot }))}</span>`);
         }
-        if (latestRun && (latestRun.status === "error" || latestRun.status === "rate_limited")) {
-          return `<span class="agy-pill is-warn" title="${escapeHtml(latestRun.error || fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeErr"))}</span>`;
+        if (
+          latestRun &&
+          (latestRun.status === "error" || latestRun.status === "rate_limited") &&
+          (!latestOk || latestRun !== latestOk)
+        ) {
+          const errTip = latestRun.error
+            ? `${latestRun.slot || ""} · ${latestRun.error}`.trim()
+            : fullSlotsTip;
+          parts.push(`<span class="agy-pill is-warn" title="${escapeHtml(errTip)}">${escapeHtml(t("codexWarmupBadgeErr"))}</span>`);
         }
-        return `<span class="agy-pill is-violet mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeScheduled", { slots: slotsText }))}</span>`;
+        if (deferred && deferred.target_hhmm) {
+          const defTip = t("codexWarmupBadgeDeferredTip", {
+            slot: deferred.source_slot || "reset",
+            time: deferred.target_hhmm,
+          });
+          parts.push(`<span class="agy-pill is-info mono tabular" title="${escapeHtml(defTip)}">${escapeHtml(t("codexWarmupBadgeDeferred", { time: deferred.target_hhmm }))}</span>`);
+        }
+        if (!parts.length) {
+          parts.push(`<span class="agy-pill is-violet mono tabular" title="${escapeHtml(fullSlotsTip)}">${escapeHtml(t("codexWarmupBadgeScheduled", { slots: slotsText }))}</span>`);
+        }
+        return parts.join("");
       })();
 
       const statusPill = acc.paused && !pEstReset
         ? `<span class="agy-pill is-err">${escapeHtml(t("accPausedTag", { reset: formatCompactCountdown(pResets) || "—" }))}</span>`
-        : acc.weekly_exhausted && !sEstReset
+        : (acc.weekly_exhausted || acc.switch_group === "weekly_exhausted") && !sEstReset
           ? `<span class="agy-pill is-err">${escapeHtml(sWinLabel)} 0%</span>`
           : !acc.has_auth
             ? `<span class="agy-pill is-warn">${escapeHtml(t("accNoAuthTag"))}</span>`
-            : "";
+            : isCodexLowWeeklyWarning
+              ? `<span class="agy-pill is-warn">${escapeHtml(t("agyLowWeeklyWarningBadge"))}</span>`
+              : "";
 
       const quotaSectionHtml = `<div class="agy-quota-box">
         ${isWide ? `<div class="agy-pool-label">${escapeHtml(t("codexPoolPrimary"))}</div>` : ""}
         <div class="agy-win-pair">
           ${renderBar(pWinLabel, pRem, pResets, pEstReset)}
-          ${renderBar(sWinLabel, sRem, sResets, sEstReset)}
+          ${renderBar(sWinLabel, sRem, sResets, sEstReset, acc.projected_weekly_resets_at)}
         </div>
       </div>`;
 
@@ -3045,12 +3236,12 @@ export function renderAccountPoolPanel(
             <div class="agy-card-name-row">
               <span class="agy-card-name">${escapeHtml(primaryTitle)}</span>
               ${isSessionPinned ? `<span class="agy-pill is-accent">${escapeHtml(t("accSessionPinnedBadge"))}</span>` : ""}
-              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(multi && !isWide ? t("accGlobalActiveBadge") : t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
+              ${isActive ? `<span class="agy-pill is-ok">${escapeHtml(multi ? t("accGlobalActiveBadge") : t("agyActiveBadge"))}</span>` : codexOrderPillHtml}
               ${acc.enabled ? `<button type="button" class="agy-queue-tag ${autoIncluded ? "is-on" : "is-manual"}" data-acc-auto-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(autoIncluded ? t("autoQueueTipOn") : t("autoQueueTipOff"))}" ${busy ? "disabled" : ""}>${escapeHtml(autoIncluded ? t("autoQueueBtnOn") : t("autoQueueBtnOff"))}</button>` : ""}
               ${inFlightCnt > 0 ? `<span class="agy-pill is-info mono tabular">${escapeHtml(t("accInFlightBadge", { n: inFlightCnt }))}</span>` : ""}
               ${pinnedSessionCnt > 0 ? `<span class="agy-pill mono tabular">${escapeHtml(t("accPinnedSessionsBadge", { n: pinnedSessionCnt }))}</span>` : ""}
               ${plan ? `<span class="agy-pill is-accent">${escapeHtml(plan)}</span>` : ""}
-              ${typeof credits === "number" ? `<span class="agy-pill ${credits > 0 ? "is-warn" : ""} tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : ""}
+              ${typeof credits === "number" ? `<span class="agy-pill ${credits > 0 ? "is-warn" : ""} tabular">${escapeHtml(t("sbPillCredits", { n: credits }))}</span>` : acc.credits_status === "unknown" && acc.has_auth ? `<span class="agy-pill tabular">${escapeHtml(t("rcStatusUnknownShort"))}</span>` : ""}
               ${warmupAccountBadge}
               ${statusPill}
             </div>
@@ -3061,28 +3252,25 @@ export function renderAccountPoolPanel(
         <div class="agy-card-foot">
           <span class="agy-updated">${escapeHtml(syncLabel)}</span>
           <div class="agy-card-actions">
-            ${
-              multi
-                ? `<select class="rc-select rc-pri mono" data-acc-pri="${prefix}" data-acc-id="${escapeHtml(acc.id)}" title="${escapeHtml(t("accPriorityTitle"))}" ${busy ? "disabled" : ""}>
-                    ${renderPriorityOptions(pri)}
-                  </select>`
-                : ""
-            }
-            ${
-              !isWide && canBindSession && multi
-                ? isSessionPinned
-                  ? `<button type="button" class="btn btn-subtle" data-acc-unpin="sb" ${busy ? "disabled" : ""}>${escapeHtml(t("accSessionUnpinBtn"))}</button>`
-                  : `<button type="button" class="btn btn-primary" data-acc-pin="sb" data-acc-id="${escapeHtml(acc.id)}" ${busy || !acc.enabled || !acc.has_auth ? "disabled" : ""}>${escapeHtml(t("accSessionPinBtn"))}</button>`
-                : ""
-            }
+            ${multi ? `<button type="button" class="btn btn-subtle" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("agyRemoveBtn"))}</button>` : ""}
+            <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy || !acc.has_auth ? "disabled" : ""}>${escapeHtml(t("agyRefreshOne"))}</button>
             ${
               isActive
-                ? !isWide
+                ? !isWide && (!pinnedAccountId || pinnedAccountId === acc.id)
                   ? `<button type="button" class="btn btn-subtle codex-quota-jump" data-codex-tab="quota">${escapeHtml(t("accViewQuotaBtn"))}</button>`
                   : ""
-                : `<button type="button" class="btn ${!isWide && canBindSession && multi ? "btn-subtle" : "btn-primary"}" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(!isWide && multi ? t("accGlobalSwitchBtn") : t("accSwitchBtn"))}</button>`
+                : (() => {
+                    const isWeakStandby = Boolean(
+                      acc.switch_group === "weekly_exhausted" ||
+                        acc.switch_group === "five_hour_limited" ||
+                        (acc.weekly_exhausted && !sEstReset) ||
+                        (acc.paused && !pEstReset),
+                    );
+                    const btnCls = isWeakStandby ? "btn btn-subtle" : "btn btn-primary";
+                    const btnText = isWeakStandby ? t("agySwitchWeakBtn") : t("accSwitchBtn");
+                    return `<button type="button" class="${btnCls}" data-acc-switch="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy || !acc.enabled || !acc.has_auth ? "disabled" : ""}>${escapeHtml(btnText)}</button>`;
+                  })()
             }
-            ${multi ? `<button type="button" class="btn btn-danger" data-acc-remove="${prefix}" data-acc-id="${escapeHtml(acc.id)}" ${busy ? "disabled" : ""}>${escapeHtml(t("accRemoveBtn"))}</button>` : ""}
           </div>
         </div>
       </article>`;
@@ -3127,8 +3315,7 @@ export function renderAccountPoolPanel(
       </div>
       <div class="agy-card-actions">
         <button type="button" class="btn btn-primary" data-acc-browser-login="${prefix}" ${busy || loginActive ? "disabled" : ""} title="${escapeHtml(t("accAddBrowserTitle"))}"><span>+ ${escapeHtml(t("accAddBtn"))}</span></button>
-        ${multi ? `<button type="button" class="btn btn-subtle" data-acc-best="${prefix}" ${busy || !canSwitchBest ? "disabled" : ""} title="${escapeHtml(t("accSwitchBestTitle"))}"><span>⚡ ${escapeHtml(t("accSwitchBestBtn"))}</span></button>` : ""}
-        <button type="button" class="btn btn-subtle" data-acc-refresh="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("agyRefreshOne"))}</span></button>
+        <button type="button" class="btn btn-subtle" data-acc-refresh-all="${prefix}" ${busy ? "disabled" : ""}>${ICONS.refresh}<span>${escapeHtml(t("agyRefreshAll"))}</span></button>
       </div>
     </div>
     ${loginBannerHtml}
@@ -4235,6 +4422,7 @@ export function normalizeSharedUserPrefs(
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
+    account_auto_resume_after_switch: src.account_auto_resume_after_switch !== false,
     codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
     codex_account_id:
       typeof src.codex_account_id === "string" && src.codex_account_id.trim()
@@ -4359,6 +4547,57 @@ html, body {
 .icon-sm { width: 14px; height: 14px; flex: none; display: inline-block; }
 .icon-md { width: 15px; height: 15px; flex: none; display: inline-block; }
 .inline-icon { display: inline-flex; align-items: center; }
+.agent-icon {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  flex: none;
+  line-height: 0;
+  color: var(--agent-tone, var(--fg-muted));
+}
+.agent-icon-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+.agent-icon.is-xs { width: 12px; height: 12px; }
+.agent-icon.is-sm { width: 15px; height: 15px; }
+.agent-icon.is-md { width: 18px; height: 18px; }
+.agent-icon.is-lg { width: 22px; height: 22px; }
+.agent-icon.is-framed {
+  border-radius: 6px;
+  background: var(--fg-surface);
+  border: 1px solid var(--fg-border);
+}
+.agent-icon.is-framed.is-xs { width: 16px; height: 16px; padding: 2px; border-radius: 4.5px; }
+.agent-icon.is-framed.is-sm { width: 22px; height: 22px; padding: 3px; border-radius: 6px; }
+.agent-icon.is-framed.is-md { width: 26px; height: 26px; padding: 4px; border-radius: 7.5px; }
+.agent-icon.is-framed.is-lg { width: 32px; height: 32px; padding: 5.5px; border-radius: 9px; }
+.agent-icon.is-tone-codex { --agent-tone: var(--fg-text); }
+.agent-icon.is-tone-pi { --agent-tone: var(--fg-violet); }
+.agent-icon.is-tone-claude { --agent-tone: #d97757; }
+.agent-icon.is-tone-gemini { --agent-tone: var(--fg-info); }
+.agent-icon.is-tone-opencode { --agent-tone: var(--fg-text); }
+.agent-icon.is-tone-custom { --agent-tone: var(--fg-accent); }
+.agent-icon.is-framed.is-tone-custom {
+  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-accent) 24%, var(--fg-border));
+}
+.agent-icon-status {
+  position: absolute;
+  right: -2px;
+  bottom: -2px;
+  width: 6.5px;
+  height: 6.5px;
+  border-radius: 999px;
+  background: var(--fg-subtle);
+  box-shadow: 0 0 0 1.5px var(--fg-surface);
+}
+.agent-icon-status.is-ready { background: var(--fg-ok); }
+.agent-icon-status.is-missing { background: var(--fg-warn); }
+.agent-icon-status.is-disabled { background: var(--fg-subtle); }
 
 .fg-shell {
   background: var(--fg-glass, var(--fg-surface));

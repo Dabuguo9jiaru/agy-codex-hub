@@ -1,6 +1,7 @@
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -9,6 +10,12 @@ from ..prefs import REASONING_EFFORTS
 from .cli_runner import ExternalActiveTurn
 from .contracts import BUILTIN_ENGINE_IDS, EngineCapabilities, EngineSpec, EngineStatus
 from .processes import resolve_cli_command
+from .providers import (
+    default_user_pi_agent_dir,
+    discover_codex_custom_providers,
+    discover_pi_custom_providers,
+    parse_pi_list_models_output,
+)
 from .store import CustomEngineStore
 
 _BUILTINS = {
@@ -117,6 +124,33 @@ class EngineRegistry:
     def discover_models(self, spec, *, force=False, cwd=None, command=None, cached_only=False):
         if isinstance(spec, str):
             spec = self.get(spec)
+        if spec.id == "codex":
+            return discover_codex_custom_providers().get("models", [])
+        if spec.id == "pi":
+            static_models = discover_pi_custom_providers().get("models", [])
+            if not command or not spec.enabled:
+                return static_models
+            base_key = (tuple(command), ("--list-models",))
+            key = (*base_key, str(default_user_pi_agent_dir()))
+            cached = self._model_cache.get("pi")
+            if not force and cached is not None and (cached[0] == key or (cached_only and cached[0][:2] == base_key)):
+                return _model_ids([*static_models, *cached[1]])[:120]
+            if cached_only:
+                return static_models
+            output = bytearray()
+            env = {
+                k: v for k, v in os.environ.items()
+                if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
+            }
+            if os.environ.get("CODEX_ALLOW_API_KEY", "").strip().lower() in {"1", "true", "yes"}:
+                env = dict(os.environ)
+            env["PI_CODING_AGENT_DIR"] = str(default_user_pi_agent_dir())
+            env["PI_OFFLINE"] = "1"
+            with self._probe_scope(ExternalActiveTurn(spec)) as probe:
+                probe.execute([*command, "--list-models"], cwd, None, output.extend, 8, 8, env=env)
+            live_models = parse_pi_list_models_output(output.decode("utf-8-sig", errors="replace"))
+            self._model_cache["pi"] = (key, live_models)
+            return _model_ids([*static_models, *live_models])[:120]
         if spec.id in _PRESETS:
             return _settings_models(spec.id)
         args = ["models"] if spec.id == "opencode" else (spec.custom_config or {}).get("models_args")
@@ -188,12 +222,42 @@ class EngineRegistry:
         configured = list(spec.models)
         presets = list(_PRESETS.get(spec.id, []))
         if pool:
-            discovered = _model_ids((native or {}).get("models", []))
+            if store_data is None:
+                store_data = self.store.load()
+            pool_models = _model_ids((native or {}).get("models", []))
+            configured_custom = _model_ids((store_data.get("custom_provider_models") or {}).get(spec.id, []))
+            native_custom = _model_ids((native or {}).get("custom_models", []))
+            custom_providers: list[dict[str, Any]] = []
+            discovered_custom: list[str] = []
+            if spec.id == "codex":
+                codex_meta = discover_codex_custom_providers()
+                custom_providers = list(codex_meta.get("providers") or [])
+                discovered_custom = _model_ids([*codex_meta.get("models", []), *native_custom])
+            elif spec.id == "pi":
+                pi_meta = discover_pi_custom_providers()
+                custom_providers = list(pi_meta.get("providers") or [])
+                if not offline and status.installed:
+                    try:
+                        discovered_custom = self.discover_models(
+                            spec, command=status.resolved_command, force=force_probe or refresh,
+                            cached_only=not (force_probe or discover or refresh), cwd=cwd,
+                        )
+                    except (OSError, RuntimeError, ValueError) as exc:
+                        discovered_custom = _model_ids([*pi_meta.get("models", []), *native_custom])
+                        status = replace(status, warnings=[*status.warnings, f"Pi model discovery failed: {exc}"])
+                else:
+                    discovered_custom = _model_ids([*pi_meta.get("models", []), *native_custom])
+            custom_models = _model_ids([*configured_custom, *discovered_custom])
+            discovered = _model_ids([*pool_models, *discovered_custom])
+            configured = configured_custom
             efforts = list(REASONING_EFFORTS)
-            candidates = list(discovered)
+            candidates = _model_ids([*pool_models, *custom_models])
             mode = "auto"
-            models = list(discovered)
+            models = list(candidates)
         else:
+            pool_models = []
+            custom_models = []
+            custom_providers = []
             efforts = []
             if spec.capabilities.reasoning_effort:
                 efforts = list(REASONING_EFFORTS[:3 if spec.id == "opencode" else 5])
@@ -224,7 +288,9 @@ class EngineRegistry:
             auth_hint="Uses Codex account pool" if pool else f"Configure authentication in {spec.name}",
             auth_hint_zh="使用 Codex 账户池" if pool else f"请在 {spec.name} 中配置认证",
             default_model=prefs.get("primary_model") if pool else spec.default_model,
-            models=models, model_selection_mode=mode, selected_models=list(models),
+            models=models, pool_models=pool_models, custom_models=custom_models,
+            custom_providers=custom_providers,
+            model_selection_mode=mode, selected_models=list(models),
             preset_models=presets, candidate_models=candidates,
             configured_models=configured, discovered_models=discovered, supported_efforts=efforts,
             supports_model_discovery=pool or dynamic or spec.id in _PRESETS, capabilities=asdict(spec.capabilities),

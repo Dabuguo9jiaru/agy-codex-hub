@@ -184,12 +184,26 @@ export interface AgyOffloadAdvice {
 export interface AgyWarmupRunEntry {
   date?: string;
   slot: string;
-  status: "ok" | "desktop_offline" | "error" | "in_progress" | string;
+  status: "ok" | "deferred" | "skipped" | "desktop_offline" | "error" | "in_progress" | string;
   account_email?: string | null;
   duration_ms?: number;
   ran_at?: number | null;
   manual?: boolean;
+  deferred_from?: string | null;
+  resets_at?: number | null;
+  deferred_until?: number | null;
+  reason?: string | null;
   error?: string | null;
+}
+
+export interface AgyWarmupPendingPostReset {
+  date?: string;
+  source_slot: string;
+  account_email?: string | null;
+  resets_at?: number | null;
+  run_at: number;
+  target_hhmm: string;
+  status?: string;
 }
 
 export interface AgyWarmupStatus {
@@ -208,6 +222,7 @@ export interface AgyWarmupStatus {
     error?: string | null;
   } | null;
   last_run?: AgyWarmupRunEntry | null;
+  pending_post_reset?: AgyWarmupPendingPostReset | null;
   external_schedules?: ExternalSchedulesSummary | null;
 }
 
@@ -2815,12 +2830,23 @@ export class AgyAccountsController {
     } else {
       metaLines.push(`<div>${escapeHtml(t("codexWarmupOsFallback"))}</div>`);
     }
+    const pendingPostReset = saved.enabled ? warmup.pending_post_reset || null : null;
+    if (pendingPostReset && pendingPostReset.target_hhmm) {
+      metaLines.push(
+        `<div>${escapeHtml(t("agyWarmupPendingPostReset", { time: pendingPostReset.target_hhmm, slot: pendingPostReset.source_slot || "reset" }))}</div>`,
+      );
+    }
     if (warmup.last_run?.ran_at) {
       const lr = warmup.last_run;
       const age = formatRelativeAge(lr.ran_at) || "0s";
       const emailPart = lr.account_email ? ` · ${lr.account_email}` : "";
       if (lr.status === "ok") {
         metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunOk", { slot: lr.slot, age, email: emailPart }))}</div>`);
+      } else if (lr.status === "deferred") {
+        const targetTime = pendingPostReset?.target_hhmm || (lr.deferred_until ? new Date(lr.deferred_until * 1000).toTimeString().slice(0, 5) : "—");
+        metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunDeferred", { slot: lr.slot, age, time: targetTime }))}</div>`);
+      } else if (lr.status === "skipped") {
+        metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunSkipped", { slot: lr.slot, age }))}</div>`);
       } else if (lr.status === "desktop_offline") {
         metaLines.push(`<div>${escapeHtml(t("agyWarmupLastRunOffline", { slot: lr.slot, age }))}</div>`);
       } else {
@@ -2861,9 +2887,14 @@ export class AgyAccountsController {
         </div>`
       : "";
 
+    const pendingPillHtml =
+      pendingPostReset && pendingPostReset.target_hhmm
+        ? `<span class="agy-pill is-info mono tabular" title="${escapeHtml(t("codexWarmupBadgeDeferredTip", { slot: pendingPostReset.source_slot || "reset", time: pendingPostReset.target_hhmm }))}">${escapeHtml(t("codexWarmupBadgeDeferred", { time: pendingPostReset.target_hhmm }))}</span>`
+        : "";
     const headerPillHtml = saved.enabled
       ? `<span class="agy-pill is-violet">${escapeHtml(t("codexWarmupOn"))}</span>
-         <span class="agy-pill is-violet mono tabular" title="${escapeHtml(saved.times.join(", "))}">${escapeHtml(summarySlots)}</span>`
+         <span class="agy-pill is-violet mono tabular" title="${escapeHtml(saved.times.join(", "))}">${escapeHtml(summarySlots)}</span>
+         ${pendingPillHtml}`
       : extRedundant
         ? `<span class="agy-pill is-ok">${escapeHtml(t("warmupExtDetectedPill"))}</span>`
         : `<span class="agy-pill is-warn">${escapeHtml(t("codexWarmupOff"))}</span>`;

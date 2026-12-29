@@ -8,6 +8,7 @@ from typing import Any
 
 from ..fs_utils import atomic_write_json, interprocess_lock
 from .contracts import BUILTIN_ENGINE_IDS, ENGINE_ID_RE
+from .providers import normalize_custom_provider_model
 
 _LIST_LIMITS = {"args": 32, "readonly_args": 16, "write_args": 16, "models": 120, "models_args": 16,
                 "env_names": 32, "version_args": 32}
@@ -56,6 +57,29 @@ def _validate_selections(selections):
         if any(not m.strip() for m in ids):
             raise ValueError("selected_models must contain non-empty strings")
         clean[eid] = {"mode": entry["mode"], "ids": list(dict.fromkeys(m.strip() for m in ids))}
+    return clean
+
+
+def _validate_custom_provider_models(raw):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("custom_provider_models must be an object")
+    clean = {}
+    for eid, items in raw.items():
+        if eid not in ("codex", "pi"):
+            raise ValueError(f"Invalid engine '{eid}' in custom_provider_models")
+        _validate_list("models", items)
+        normalized = []
+        for item in items:
+            norm = normalize_custom_provider_model(item)
+            if not norm:
+                raise ValueError(
+                    f"Custom model '{item}' for '{eid}' must use '<provider>/<model>' format "
+                    "(excluding openai/openai-codex)."
+                )
+            normalized.append(norm)
+        clean[eid] = list(dict.fromkeys(normalized))
     return clean
 
 
@@ -120,6 +144,8 @@ class CustomEngineStore:
         data["custom_engines"] = [validate_config(c) for c in data["custom_engines"]]
         _validate_overrides(data.setdefault("builtin_overrides", {}))
         data["model_selections"] = _validate_selections(data.get("model_selections", {}))
+        if "custom_provider_models" in data:
+            data["custom_provider_models"] = _validate_custom_provider_models(data.get("custom_provider_models"))
         return data
 
     def get(self, engine_id: str) -> dict | None:
@@ -149,7 +175,24 @@ class CustomEngineStore:
         expected_revision: int | None = None,
     ) -> dict:
         if engine_id in ("codex", "pi"):
-            raise ValueError(f"Engine '{engine_id}' always uses the live Codex account model pool.")
+            if model_selection_mode is not None or selected_models is not None or default_model not in (None, ""):
+                raise ValueError(f"Engine '{engine_id}' always uses the live Codex account model pool.")
+            if models is None:
+                raise ValueError(f"Engine '{engine_id}' requires models list for custom provider models.")
+            validated = _validate_custom_provider_models({engine_id: models})[engine_id]
+            with interprocess_lock(self.path):
+                data = self._next(expected_revision)
+                custom_map = dict(data.get("custom_provider_models") or {})
+                if validated:
+                    custom_map[engine_id] = validated
+                else:
+                    custom_map.pop(engine_id, None)
+                if custom_map:
+                    data["custom_provider_models"] = custom_map
+                else:
+                    data.pop("custom_provider_models", None)
+                atomic_write_json(self.path, data)
+            return {"engine_id": engine_id, "models": validated, "revision": data["revision"]}
         with interprocess_lock(self.path):
             data = self._next(expected_revision)
             if engine_id in BUILTIN_ENGINE_IDS:

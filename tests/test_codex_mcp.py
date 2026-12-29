@@ -1415,28 +1415,32 @@ class TestAppServerClient(unittest.TestCase):
         self.assertEqual(state["last_sync"], sync)
         self.assertEqual(state["extra"], "preserve")
 
-    def test_quota_blocked_enable_does_not_record_sidebar_sync(self) -> None:
+    def test_open_status_records_each_activation_when_quota_unavailable(self) -> None:
+        self.client.set_prefs({"codex_enabled": False})
         with mock.patch.object(self.client, "is_codex_quota_known_unavailable", return_value=True):
-            for enabled in (False, True):
-                with self.subTest(enabled=enabled):
-                    self.client.set_prefs({"codex_enabled": enabled}, session_key="chat:blocked")
+            for seq, enabled in enumerate((True, True, False), start=1):
+                with self.subTest(seq=seq, enabled=enabled):
                     opened = run_server._call_tool(self.client, "agy-codex-open-status", {
-                        "session_key": "chat:blocked", "enable_codex": True,
+                        "session_key": "chat:a", "enable_codex": enabled,
                     })
-                    self.assertTrue(opened["codex_quota_unavailable"])
+                    self.assertIs(opened["codex_quota_unavailable"], True)
+                    self.assertIs(opened["prefs"]["codex_enabled"], enabled)
+                    self.assertIs(opened.get("codex_activated"), True if enabled else None)
+                    self.assertFalse(self.client.get_prefs()["codex_enabled"])
                     self.assertIsNone(self.client.get_last_sidebar_sync())
+                    activation = self.client.get_last_sidebar_activation()
+                    self.assertEqual(activation["seq"], seq)
+                    self.assertEqual(activation["session_key"], "chat:a")
+                    self.assertIs(activation["codex_enabled"], enabled)
 
-    def test_open_status_records_only_forced_disable_when_quota_blocks_enabled_session(self) -> None:
-        with mock.patch.object(self.client, "is_codex_quota_known_unavailable", return_value=True):
-            result = run_server._call_tool(self.client, "agy-codex-open-status", {
-                "session_key": "chat:a", "enable_codex": True,
+    def test_open_status_formats_quota_unavailable_unless_guard_paused(self) -> None:
+        for paused in (False, True):
+            text = run_server._format_tool_output("codex_open_status", {
+                "codex_quota_unavailable": True,
+                "quota": {"quota_guard": {"paused": paused}},
             })
-        self.assertIs(result["prefs"]["codex_enabled"], False)
-        self.assertNotIn("last_activation", result)
-        activation = self.client.get_last_sidebar_activation()
-        self.assertIsNotNone(activation)
-        self.assertIs(activation["codex_enabled"], False)
-        self.assertEqual(activation["session_key"], "chat:a")
+            self.assertEqual(" | CodexQuota: UNAVAILABLE" in text, not paused)
+            self.assertEqual(" | QuotaGuard: PAUSED(" in text, paused)
 
     def test_concurrent_sidebar_codex_activation_preserves_prefs_and_event_order(self) -> None:
         errors: list[Exception] = []
@@ -2050,7 +2054,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "dismissed_update_version", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
-                "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
+                "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_auto_resume_after_switch", "account_proactive_earliest_reset", "codex_accounts",
                 "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "handback_wrapup_owner", "codex_wrapup_reserve_percent",
@@ -2060,6 +2064,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         set_prefs_schema = by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]
         self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
         self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
+        self.assertEqual(set_prefs_schema["account_auto_resume_after_switch"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["account_proactive_earliest_reset"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})
@@ -2843,7 +2848,7 @@ class TestGovernanceExtensions(unittest.TestCase):
         self.assertEqual(len(bounded["history"]), 20)
         self.assertLessEqual(len(bounded["history"][0]["changed_files"]), 40)
 
-    def test_codex_open_status_globally_disables_when_all_accounts_exhausted_until_account_added(self) -> None:
+    def test_codex_open_status_reports_exhaustion_without_blocking_session_activation(self) -> None:
         future_reset = int(time.time()) + 7200
         self.client.account_pool.record_account_quota(
             "default",
@@ -2859,7 +2864,7 @@ class TestGovernanceExtensions(unittest.TestCase):
         self.client.set_prefs({"codex_enabled": False})
         self.assertTrue(self.client.is_codex_quota_known_unavailable())
 
-        blocked = run_server.handle_message(
+        opened = run_server.handle_message(
             self.client,
             {
                 "method": "tools/call",
@@ -2869,14 +2874,15 @@ class TestGovernanceExtensions(unittest.TestCase):
                 },
             },
         )
-        sc = blocked["structuredContent"]
-        self.assertTrue(sc["codex_quota_unavailable"])
-        self.assertFalse(sc["prefs"]["codex_enabled"])
-        self.assertNotIn("codex_activated", sc)
+        sc = opened["structuredContent"]
+        self.assertIs(sc["codex_quota_unavailable"], True)
+        self.assertIs(sc["prefs"]["codex_enabled"], True)
+        self.assertIs(sc["codex_activated"], True)
         self.assertNotIn("last_activation", sc)
-        self.assertIsNone(self.client.get_last_sidebar_activation())
+        self.assertIs(self.client.get_last_sidebar_activation()["codex_enabled"], True)
+        self.assertIs(self.client.get_prefs()["codex_enabled"], False)
 
-        # Adding a second enabled account with quota immediately re-enables Codex tool configuration.
+        # Adding a second enabled account clears the informational quota flag.
         second_home = Path(self.tmp) / "codex-acc2"
         second_home.mkdir()
         (second_home / "auth.json").write_text('{"tokens": {"access_token": "tok"}}', encoding="utf-8")
@@ -2904,6 +2910,136 @@ class TestGovernanceExtensions(unittest.TestCase):
         self.assertNotIn("codex_quota_unavailable", sc2)
         self.assertTrue(sc2["prefs"]["codex_enabled"])
         self.assertTrue(sc2["codex_activated"])
+
+    def test_open_status_pinned_exhausted_account_and_independent_engine_isolation(self) -> None:
+        future_reset = int(time.time()) + 3600
+        second_home = Path(self.tmp) / "codex-pinned-b"
+        second_home.mkdir()
+        (second_home / "auth.json").write_text('{"tokens": {"access_token": "tok-b"}}', encoding="utf-8")
+        self.client.set_prefs(
+            {
+                "codex_accounts": [
+                    {"id": "default", "label": "Default Healthy", "codex_home": "", "enabled": True, "priority": 1},
+                    {"id": "acc-b", "label": "Pinned B", "codex_home": str(second_home), "enabled": True, "priority": 2},
+                ]
+            }
+        )
+        # Global active account ("default") is healthy; pinned account ("acc-b") is weekly exhausted.
+        self.client.account_pool.record_account_quota(
+            "default",
+            primary_remaining=95,
+            primary_used=5,
+            secondary_remaining=90,
+            resets_at=future_reset,
+            secondary_resets_at=future_reset,
+            plan_type="plus",
+            paused=False,
+            reason="",
+        )
+        self.client.account_pool.record_account_quota(
+            "acc-b",
+            primary_remaining=80,
+            primary_used=20,
+            secondary_remaining=0,
+            resets_at=future_reset,
+            secondary_resets_at=future_reset,
+            plan_type="plus",
+            paused=False,
+            reason="",
+        )
+        self.client.set_prefs({"codex_account_id": "acc-b"}, session_key="chat:pinned-exhausted")
+        self.assertFalse(self.client.is_codex_quota_known_unavailable())
+        self.assertTrue(self.client.is_codex_quota_known_unavailable(session_key="chat:pinned-exhausted"))
+
+        pinned_res = run_server.handle_message(
+            self.client,
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "agy-codex-open-status",
+                    "arguments": {"session_key": "chat:pinned-exhausted", "enable_codex": True},
+                },
+            },
+        )
+        pinned_sc = pinned_res["structuredContent"]
+        pinned_text = pinned_res["content"][0]["text"]
+        self.assertIs(pinned_sc["codex_quota_unavailable"], True)
+        self.assertIs(pinned_sc["prefs"]["codex_enabled"], True)
+        self.assertIs(pinned_sc["codex_activated"], True)
+        self.assertIn("CodexQuota: UNAVAILABLE", pinned_text)
+
+        # Even with CODEX_ALLOW_API_KEY=1, a pinned subscription account still reports unavailability,
+        # while the unpinned global pool skips subscription exhaustion checks.
+        with mock.patch.dict(os.environ, {"CODEX_ALLOW_API_KEY": "1"}):
+            self.assertFalse(self.client.is_codex_quota_known_unavailable())
+            self.assertTrue(self.client.is_codex_quota_known_unavailable(session_key="chat:pinned-exhausted"))
+            pinned_api_res = run_server.handle_message(
+                self.client,
+                {
+                    "method": "tools/call",
+                    "params": {
+                        "name": "agy-codex-open-status",
+                        "arguments": {"session_key": "chat:pinned-exhausted"},
+                    },
+                },
+            )
+            self.assertIs(pinned_api_res["structuredContent"]["codex_quota_unavailable"], True)
+            self.assertIn("CodexQuota: UNAVAILABLE", pinned_api_res["content"][0]["text"])
+
+        # Independent engine (claude-code on all stages) must not emit Codex QuotaGuard PAUSED or wait_for_reset disposition.
+        self.client.account_pool.record_account_quota(
+            "default",
+            primary_remaining=0,
+            primary_used=100,
+            secondary_remaining=0,
+            resets_at=future_reset,
+            secondary_resets_at=future_reset,
+            plan_type="plus",
+            paused=True,
+            reason="5h_quota_low",
+        )
+        rt = self.client._runtime_for("default")
+        with rt.state_lock:
+            rt.quota_guard_state = {
+                "paused": True,
+                "account_id": "default",
+                "reason": "5h_quota_low",
+                "primary_remaining_percent": 0,
+                "resets_at": future_reset,
+                "triggered_at": time.time(),
+            }
+            rt.quota_cache = (
+                time.monotonic(),
+                {
+                    "available": True,
+                    "account_id": "default",
+                    "fetched_at": time.time(),
+                    "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": future_reset},
+                    "secondary": {"remaining_percent": 0, "used_percent": 100, "resets_at": future_reset},
+                },
+            )
+        self.client.set_prefs(
+            {
+                "codex_enabled": True,
+                "execution_engine": "claude-code",
+                "quota_exhausted_behavior": "wait_for_reset",
+            },
+            session_key="chat:indep-engine",
+        )
+        indep_res = run_server.handle_message(
+            self.client,
+            {
+                "method": "tools/call",
+                "params": {
+                    "name": "agy-codex-open-status",
+                    "arguments": {"session_key": "chat:indep-engine"},
+                },
+            },
+        )
+        indep_text = indep_res["content"][0]["text"]
+        self.assertNotIn("QuotaGuard: PAUSED", indep_text)
+        self.assertNotIn("CodexQuota: UNAVAILABLE", indep_text)
+        self.assertNotIn("wait_for_reset", indep_text)
 
 
 if __name__ == "__main__":

@@ -268,13 +268,8 @@ def _handle_telemetry_views(client: Any, name: str, args: dict[str, Any], _req_a
                 if adopt_key else client.get_prefs(session_key=session_key)
             )
             quota_unavailable = client.is_codex_quota_known_unavailable(prefs)
-            activation = enable_codex
-            if enable_codex is True and quota_unavailable:
-                activation = False if prefs.get("codex_enabled") else None
-            if activation is not None:
-                prefs, _ = client.apply_sidebar_codex_activation(session_key, activation)
-            elif has_enable_codex:
-                hooks._record_sidebar_binding(client, session_key)
+            if enable_codex is not None:
+                prefs, _ = client.apply_sidebar_codex_activation(session_key, enable_codex)
             else:
                 client.record_sidebar_sync(session_key)
             binding_mode = "explicit"
@@ -304,7 +299,7 @@ def _handle_telemetry_views(client: Any, name: str, args: dict[str, Any], _req_a
         }
         if quota_unavailable:
             result["codex_quota_unavailable"] = True
-        if enable_codex is True and not quota_unavailable:
+        if enable_codex is True:
             result["codex_activated"] = True
         guard = (snapshot.get("quota") or {}).get("quota_guard")
         disposition = client.agy_quota_disposition(session_key, prefs=prefs, guard=guard)
@@ -360,6 +355,9 @@ def _handle_use_reset_credit(client: Any, _name: str, args: dict[str, Any], _req
     kwargs: dict[str, Any] = {"dry_run": _optional_bool(args, "dry_run"), "reason": args.get("reason")}
     if session_key is not None:
         kwargs["session_key"] = session_key
+    for key in ("account_id", "expected_account_id", "expected_account_fingerprint"):
+        if key in args:
+            kwargs[key] = _optional_str(args, key)
     return client.use_reset_credit(**kwargs)
 
 
@@ -538,14 +536,27 @@ def _handle_consume_reset_credit(client: Any, _name: str, args: dict[str, Any], 
         "idempotency_key": args.get("idempotency_key"),
         "expected_account_id": args.get("expected_account_id"),
     }
+    if "expected_account_fingerprint" in args:
+        kwargs["expected_account_fingerprint"] = _optional_str(args, "expected_account_fingerprint")
     sk = _optional_session_key(args)
     if sk is not None:
         kwargs["session_key"] = sk
+    if "account_id" in args:
+        kwargs["account_id"] = _optional_str(args, "account_id")
     return client.consume_reset_credit(**kwargs)
 
 
 def _handle_accounts_status(client: Any, _name: str, args: dict[str, Any], _req_at: float | None, _hooks: Any) -> dict[str, Any]:
     sk = _optional_session_key(args)
+    refresh_all_provided = "refresh_all" in args and args.get("refresh_all") is not None
+    refresh_all = _optional_bool(args, "refresh_all")
+    refresh_id = _optional_str(args, "refresh_account_id")
+    if refresh_all_provided and refresh_id is not None:
+        raise ValueError("refresh_all and refresh_account_id are mutually exclusive.")
+    if refresh_all:
+        return client.refresh_all_accounts_quota(session_key=sk)
+    if refresh_id is not None:
+        return client.refresh_account_quota(refresh_id, session_key=sk)
     if sk is not None:
         return client.get_accounts_status(session_key=sk)
     return client.get_accounts_status()

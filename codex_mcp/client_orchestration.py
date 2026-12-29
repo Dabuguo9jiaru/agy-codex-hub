@@ -13,6 +13,8 @@ from codex_mcp.agy.host_api import create_conversation_with_prompt
 from codex_mcp.decision_cards import build_decision_card as _build_decision_card
 from codex_mcp.engines.bindings import resolve_stage_binding
 from codex_mcp.engines.cli_runner import check_capability
+from codex_mcp.engines.providers import is_custom_provider_model, split_provider_model
+from codex_mcp.profiles import resolve_profile_two_stage
 from codex_mcp.prefs import _locked_prefs
 from codex_mcp.routing import decide_route
 from codex_mcp.sidebar_state import permanent_session_key as _permanent_session_key
@@ -140,22 +142,6 @@ def route_task(
 ) -> dict[str, Any]:
     """Deterministic v3 router (zero codex.exe startup, <5ms) with live quota elasticity and playbook feedback."""
     prefs = client.get_prefs(session_key=session_key)
-    bindings = {stage: resolve_stage_binding(client.engine_registry, prefs, stage)
-                for stage in ("plan", "execute", "review")}
-    is_independent = all(b.account_policy == "independent" for b in bindings.values())
-    cached_quota = None if is_independent else client.get_cached_rate_limits(session_key=session_key)
-    codex_5h = None
-    codex_weekly = None
-    if isinstance(cached_quota, dict) and cached_quota.get("available"):
-        p = cached_quota.get("primary") or {}
-        s = cached_quota.get("secondary") or {}
-        if isinstance(p, dict):
-            codex_5h = p.get("remaining_percent")
-        if isinstance(s, dict):
-            codex_weekly = s.get("remaining_percent")
-    agy_advice = client._agy_offload_advice()
-    agy_5h = agy_advice.get("geminiFiveHourPct") if isinstance(agy_advice, dict) else None
-
     effective_default_profile = prefs.get("default_profile") or "auto"
     if effective_default_profile == "auto" and cwd:
         try:
@@ -171,6 +157,49 @@ def route_task(
         target_paths=target_paths,
         cwd=cwd,
     )
+
+    overrides_map = prefs.get("profile_model_overrides") if isinstance(prefs.get("profile_model_overrides"), dict) else {}
+    two_stage_eff = resolve_profile_two_stage(prelim_profile, overrides_map.get(prelim_profile["id"]))
+    profile_stage_models = {
+        "plan": two_stage_eff["design"]["codex_model"],
+        "execute": two_stage_eff["delivery"]["codex_model"],
+        "review": two_stage_eff["delivery"]["review_codex_model"],
+    }
+    bindings = {}
+    for stage in ("plan", "execute", "review"):
+        b = resolve_stage_binding(client.engine_registry, prefs, stage)
+        if b.account_policy == "codex_pool" and b.spec.id in ("codex", "pi"):
+            auto_fallback = (
+                (prefs.get("auto_review_model") or "").strip() or prefs["primary_model"]
+                if stage == "review"
+                else prefs["primary_model"]
+            )
+            candidate_model = b.model or profile_stage_models.get(stage) or auto_fallback
+            if is_custom_provider_model(candidate_model):
+                prov, bare = split_provider_model(candidate_model)
+                if prov and bare:
+                    b = replace(
+                        b,
+                        model=f"{prov}/{bare}",
+                        account_policy="independent",
+                        model_provider=prov,
+                    )
+        bindings[stage] = b
+
+    is_independent = all(b.account_policy == "independent" for b in bindings.values())
+    cached_quota = None if is_independent else client.get_cached_rate_limits(session_key=session_key)
+    codex_5h = None
+    codex_weekly = None
+    if isinstance(cached_quota, dict) and cached_quota.get("available"):
+        p = cached_quota.get("primary") or {}
+        s = cached_quota.get("secondary") or {}
+        if isinstance(p, dict):
+            codex_5h = p.get("remaining_percent")
+        if isinstance(s, dict):
+            codex_weekly = s.get("remaining_percent")
+    agy_advice = client._agy_offload_advice()
+    agy_5h = agy_advice.get("geminiFiveHourPct") if isinstance(agy_advice, dict) else None
+
     recent_records = client.telemetry.read_recent_records(limit=400)
     playbook_hints = client.playbook_store.compute_closed_loop_hints(
         cwd=cwd,
@@ -218,7 +247,7 @@ def route_task(
         target = result["three_stage_plan"][key]
         old_model, old_effort = target["codex_model"], target["codex_effort"]
         model, effort = binding.model, binding.reasoning_effort
-        if binding.account_policy == "codex_pool":
+        if binding.account_policy == "codex_pool" or binding.model_provider:
             model, effort = model or old_model, effort or old_effort
         result["stage_bindings"][stage] = dict(engine_id=binding.engine_id, account_policy=binding.account_policy,
                                                model=model, reasoning_effort=effort)
@@ -367,9 +396,20 @@ def manage_profiles(
                 pid = found["id"]
         return {"action": "delete", **client.delete_custom_profile(pid, session_key=session_key)}
     if act == "activate":
-        if (profile_id or query or "").strip().lower() == "auto":
-            updated = client.set_prefs({"default_profile": "auto"}, session_key=target_session)
-            return {"ok": True, "action": "activate", "profile": None, "default_profile": "auto", "prefs": updated, "scope": "global" if target_session is None else "session"}
+        requested_special = (profile_id or query or "").strip().lower()
+        if requested_special in ("auto", "none"):
+            updates: dict[str, Any] = {"default_profile": requested_special}
+            if enable_codex and target_session is not None:
+                updates["codex_enabled"] = True
+            updated = client.set_prefs(updates, session_key=target_session)
+            return {
+                "ok": True,
+                "action": "activate",
+                "profile": None,
+                "default_profile": requested_special,
+                "prefs": updated,
+                "scope": "global" if target_session is None else "session",
+            }
         found = client._find_profile(profile_id=profile_id, query=query, cwd=cwd)
         if found is None:
             raise ValueError(f"Domain profile not found: {profile_id or query!r}.")
@@ -542,8 +582,6 @@ def dispatch_wave(
         raise ValueError(f"Working directory does not exist: {cwd}")
 
     def _start_wave_task(**kwargs: Any) -> dict[str, Any]:
-        if frozen_account_id:
-            kwargs["_account_id"] = frozen_account_id
         check_capability(frozen.spec, kwargs["sandbox"])
         model, effort = kwargs["model"], kwargs["reasoning_effort"]
         if policy == "independent":
@@ -560,7 +598,29 @@ def dispatch_wave(
                 model = client._guard_auto_model(model, prefs, allow_high_cost_model, profile_model=frozen.model)
             if prefs["stage_bindings"].get("execute", {}).get("reasoning_effort"):
                 effort = None
-        task_binding = replace(frozen, model=model or frozen.model, reasoning_effort=effort or frozen.reasoning_effort)
+        eff_model = model or frozen.model
+        eff_effort = effort or frozen.reasoning_effort
+        eff_policy = frozen.account_policy
+        eff_provider = frozen.model_provider
+        if frozen.spec.id in ("codex", "pi"):
+            if is_custom_provider_model(eff_model):
+                prov, bare = split_provider_model(eff_model)
+                if prov and bare:
+                    eff_model = f"{prov}/{bare}"
+                    eff_provider = prov
+                    eff_policy = "independent"
+            else:
+                eff_provider = None
+                eff_policy = "codex_pool"
+        if eff_policy == "codex_pool" and frozen_account_id:
+            kwargs["_account_id"] = frozen_account_id
+        task_binding = replace(
+            frozen,
+            model=eff_model,
+            reasoning_effort=eff_effort,
+            account_policy=eff_policy,
+            model_provider=eff_provider,
+        )
         return client.start_task(**kwargs, _stage_binding=task_binding)
 
     wave_res = client.wave_manager.dispatch_wave(

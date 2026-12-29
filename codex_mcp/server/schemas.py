@@ -603,6 +603,9 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "inputSchema": {
             "type": "object",
             "properties": {
+                "account_id": {"type": "string"},
+                "expected_account_id": {"type": "string"},
+                "expected_account_fingerprint": {"type": "string"},
                 "dry_run": {"type": "boolean", "default": False},
                 "reason": {"type": "string"},
                 "session_key": {"type": "string"},
@@ -616,9 +619,11 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "inputSchema": {
             "type": "object",
             "properties": {
+                "account_id": {"type": "string"},
                 "credit_id": {"type": "string"},
                 "idempotency_key": {"type": "string"},
                 "expected_account_id": {"type": "string"},
+                "expected_account_fingerprint": {"type": "string"},
                 "session_key": {"type": "string"},
             },
             "additionalProperties": False,
@@ -706,6 +711,8 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
             "type": "object",
             "properties": {
                 "session_key": {"type": "string"},
+                "refresh_account_id": {"type": "string"},
+                "refresh_all": {"type": "boolean"},
             },
             "additionalProperties": False,
         },

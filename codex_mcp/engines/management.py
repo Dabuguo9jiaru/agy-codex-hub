@@ -46,13 +46,24 @@ class EngineManagementService:
                 if spec.account_policy == "codex_pool":
                     status = client.manage_pi_agent(action="status", session_key=session_key)
                     runtime = status["codex_runtime"] if engine_id == "codex" else status
-                    live = client.list_models(session_key=session_key, _ignore_disabled=True)
-                    native = {**runtime, "models": live["models"]}
+                    pool_live_models = []
+                    try:
+                        live = client.list_models(session_key=session_key, _ignore_disabled=True)
+                        pool_live_models = live.get("models") or []
+                    except Exception:
+                        pool_live_models = []
+                    extra_custom = (
+                        client.discover_codex_provider_models(refresh=bool(refresh))
+                        if engine_id == "codex" and hasattr(client, "discover_codex_provider_models")
+                        else []
+                    )
+                    native = {**runtime, "models": pool_live_models, "custom_models": extra_custom}
                 summary = self.registry.summary(spec, prefs, native=native, discover=True, refresh=refresh, cwd=cwd,
                                                 store_data=data)
                 extra["engines_revision"] = data["revision"]
             extra["engine"] = summary
-            extra.update({k: summary[k] for k in ("models", "discovered_models", "configured_models", "preset_models",
+            extra.update({k: summary[k] for k in ("models", "pool_models", "custom_models", "custom_providers",
+                                                  "discovered_models", "configured_models", "preset_models",
                                                   "candidate_models", "model_selection_mode", "selected_models",
                                                   "default_model", "supported_efforts")})
         elif action == "engine_save":

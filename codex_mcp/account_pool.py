@@ -23,8 +23,20 @@ from typing import Any
 DEFAULT_ACCOUNT_ID = "default"
 DEFAULT_ACCOUNT_LABEL = "Default (~/.codex)"
 AUTO_ROTATE_COOLDOWN_SEC = 60
+_CREDITS_FRESH_SEC = 300
+_RESET_CREDIT_HISTORY_LIMIT = 30
+PROACTIVE_MIN_EARLIER_SEC = 3600
+WEEKLY_CYCLE_SEC = 7 * 24 * 3600
 MANUAL_PIN_SEC = 180
 TAIL_WEEKLY_THRESHOLD_PCT = 5.0
+LOW_WEEKLY_WARNING_PCT = 15.0
+ABUNDANT_WEEKLY_PCT = 50.0
+ABUNDANT_SURPLUS_MIN_COUNT = 2
+_SWITCH_GROUP_ORDER = {
+    "active": 0, "ready": 1, "assumed_reset": 2, "low_weekly_warning": 3,
+    "tail_fallback": 4, "five_hour_limited": 5, "weekly_exhausted": 6,
+    "manual_only": 7, "unavailable": 8,
+}
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _TRY_AGAIN_TIME_RE = re.compile(
     r"try again at\s+(\d{1,2}):(\d{2})\s*(AM|PM)\b",
@@ -192,16 +204,8 @@ def _effective_quota_view(rt: dict[str, Any], now: float) -> dict[str, Any]:
     }
 
 
-def _quota_tier(view: dict[str, Any], min_remaining_percent: float) -> str | None:
-    weekly = view["effective_secondary_remaining"]
-    primary = view["effective_primary_remaining"]
-    if weekly is None or not math.isfinite(weekly) or weekly <= 0:
-        return None
-    if not view["primary_estimated_reset"] and (
-        primary is None or not math.isfinite(primary) or primary <= min_remaining_percent
-    ):
-        return None
-    return "normal" if weekly >= TAIL_WEEKLY_THRESHOLD_PCT else "tail"
+# Sort scores and verified quota tier stay separate from the public status row.
+_RankedAccount = tuple[tuple, str | None, dict[str, Any]]
 
 
 class AccountPoolStore:
@@ -216,6 +220,7 @@ class AccountPoolStore:
     def _load(self) -> dict[str, Any]:
         default = {
             "active_account_id": DEFAULT_ACCOUNT_ID, "runtime": {},
+            "routing_revision": 0, "reset_credit_history": [],
             "last_auto_rotated_at": 0, "last_auto_switch_event": None,
             "manual_pin_until": 0,
             "retired_account_ids": [],
@@ -232,8 +237,11 @@ class AccountPoolStore:
                 if isinstance(raw_retired, list)
                 else []
             )
+            history = data.get("reset_credit_history")
             return {
                 "active_account_id": str(data.get("active_account_id") or DEFAULT_ACCOUNT_ID),
+                "routing_revision": int(data.get("routing_revision") or 0),
+                "reset_credit_history": history[-_RESET_CREDIT_HISTORY_LIMIT:] if isinstance(history, list) else [],
                 "runtime": data.get("runtime") if isinstance(data.get("runtime"), dict) else {},
                 "last_auto_rotated_at": int(data.get("last_auto_rotated_at") or 0),
                 "last_auto_switch_event": data.get("last_auto_switch_event"),
@@ -307,6 +315,7 @@ class AccountPoolStore:
             chosen = next((a for a in enabled if a["id"] == active_id), enabled[0])
             if persist and chosen["id"] != active_id:
                 self._state["active_account_id"] = chosen["id"]
+                self._state["routing_revision"] = int(self._state.get("routing_revision") or 0) + 1
                 self._save_locked()
             return chosen
 
@@ -332,6 +341,7 @@ class AccountPoolStore:
             had_activated = "last_activated_at" in rt
             prev_activated = rt.get("last_activated_at")
             self._state["active_account_id"] = target["id"]
+            self._state["routing_revision"] += 1
             rt["last_activated_at"] = now
             if manual_pin_sec is not None:
                 self._state["manual_pin_until"] = now + max(0, int(manual_pin_sec))
@@ -339,6 +349,7 @@ class AccountPoolStore:
                 self._save_locked(strict=True)
             except OSError as exc:
                 self._state["active_account_id"] = prev_active
+                self._state["routing_revision"] -= 1
                 self._state["manual_pin_until"] = prev_pin
                 if not had_rt:
                     self._state["runtime"].pop(target["id"], None)
@@ -379,6 +390,9 @@ class AccountPoolStore:
         secondary_used: int | float | None = None,
         secondary_resets_at: int | None = None,
         reset_credits_available: int | None = None,
+        reset_credits: list[dict[str, Any]] | None = None,
+        reset_eligible_hint: bool | None = None,
+        credits_checked_at: int | None = None,
         primary_reset_trusted: bool = True,
     ) -> dict[str, Any]:
         now_ts = int(time.time())
@@ -404,10 +418,16 @@ class AccountPoolStore:
         if secondary_resets_at is not None:
             patch["secondary_resets_at"] = secondary_resets_at
             patch["secondary_resets_at_iso"] = sec_resets_iso
-        if reset_credits_available is not None:
-            patch["reset_credits_available"] = int(reset_credits_available)
+        if reset_credits_available is not None or credits_checked_at is not None:
+            patch["reset_credits_available"] = reset_credits_available
+            patch["credits_checked_at"] = now_ts if credits_checked_at is None else credits_checked_at
+        if reset_credits is not None:
+            patch["reset_credits"] = [dict(card) for card in reset_credits]
+        if reset_eligible_hint is not None:
+            patch["reset_eligible_hint"] = reset_eligible_hint
         with self._lock:
             existing = self._state["runtime"].get(account_id) or {}
+            patch["obs_seq"] = int(existing.get("obs_seq") or 0) + 1
             if secondary_remaining is not None:
                 patch["secondary_remaining_percent"] = secondary_remaining
                 patch["secondary_last_checked_at"] = now_ts
@@ -436,6 +456,18 @@ class AccountPoolStore:
             last_ts = self._state["last_auto_rotated_at"]
         until = last_ts + max(0, cooldown_sec)
         return until if last_ts > 0 and now < until else None
+
+    def record_reset_credit_event(
+        self, account_id: str, account_label: str, credit_id: str | None, outcome: str, trigger: str,
+    ) -> None:
+        with self._lock:
+            history = self._state["reset_credit_history"]
+            history.append({
+                "account_id": account_id, "account_label": account_label, "credit_id": credit_id,
+                "outcome": outcome, "trigger": trigger, "at": int(time.time()),
+            })
+            del history[:-_RESET_CREDIT_HISTORY_LIMIT]
+            self._save_locked()
 
     def record_auto_switch_event(
         self, trigger: str, outcome: str, reason_code: str | None, target: dict[str, Any] | None = None,
@@ -498,7 +530,10 @@ class AccountPoolStore:
                     # is never prematurely re-admitted when only the 5h window resets.
                     continue
                 primary_ready = resets_at is None or primary_expired
-                if primary_ready and (primary_expired or view["secondary_estimated_reset"]):
+                weekly_only_pause = rt.get("reason") == "weekly_quota_exhausted"
+                if (primary_ready and (primary_expired or view["secondary_estimated_reset"])) or (
+                    weekly_only_pause and view["secondary_estimated_reset"]
+                ):
                     rt["paused"] = False
                     rt["reason"] = None
                     rt["triggered_at"] = None
@@ -543,90 +578,165 @@ class AccountPoolStore:
     ) -> dict[str, Any] | None:
         return self._switch_candidates(configured, exclude_ids, now_ts, 0)[2]
 
+    def _classify_accounts_locked(
+        self, accounts: list[dict[str, Any]], now: float, min_remaining_percent: float,
+        exclude_ids: set[str] | None = None,
+    ) -> list[_RankedAccount]:
+        """Rank the whole pool; a projected cycle changes ordering, not the observed quota tier."""
+        active_id = self.get_active_account(accounts)["id"]
+        start = next(i for i, acc in enumerate(accounts) if acc["id"] == active_id) + 1
+        ranked: list[_RankedAccount] = []
+        abundant = 0
+        for acc in accounts[start:] + accounts[:start]:
+            aid = acc["id"]
+            active = aid == active_id
+            rt = self._state["runtime"].get(aid) or {}
+            view = _effective_quota_view(rt, now)
+            primary = view["effective_primary_remaining"]
+            weekly = view["effective_secondary_remaining"]
+            h_reset = rt.get("resets_at")
+            w_reset = rt.get("secondary_resets_at")
+            h_key = h_reset if type(h_reset) in (int, float) and h_reset > now else math.inf
+            w_key = w_reset if type(w_reset) in (int, float) and w_reset > now else math.inf
+            projected = None
+            if view["secondary_estimated_reset"]:
+                k = int((now - w_reset) // WEEKLY_CYCLE_SEC)
+                projected = w_reset + (k + 1) * WEEKLY_CYCLE_SEC
+                w_key = projected
+
+            weekly_only_pause = rt.get("reason") == "weekly_quota_exhausted"
+            pause_cleared_by_reset = (
+                view["secondary_estimated_reset"] if weekly_only_pause else view["primary_estimated_reset"]
+            )
+            paused = bool(rt.get("paused") and (not pause_cleared_by_reset or view["weekly_exhausted"]))
+            healthy_5h = not paused and primary is not None and math.isfinite(primary) and primary > min_remaining_percent
+            has_auth = _has_auth_file(acc["codex_home"])
+            available = acc["enabled"] and has_auth and not (exclude_ids and aid in exclude_ids)
+            known_weekly = weekly is not None and math.isfinite(weekly)
+            tier = None
+            if (
+                available and (active or acc["auto_switch_enabled"]) and healthy_5h
+                and projected is None and known_weekly and weekly > 0
+            ):
+                tier = "normal" if weekly >= TAIL_WEEKLY_THRESHOLD_PCT else "tail"
+
+            scores = ()
+            if active:
+                group = "active"
+            elif not available:
+                group = "unavailable"
+            elif not acc["auto_switch_enabled"]:
+                group = "manual_only"
+                scores = ((_read_auth_identity(acc["codex_home"])["email"] or aid).lower(), aid)
+            elif projected is None and not known_weekly:
+                group = "unavailable"
+            elif projected is None and weekly <= 0:
+                group = "weekly_exhausted"
+                scores = (w_key,)
+            elif not healthy_5h:
+                group = "five_hour_limited"
+                scores = (h_key, w_key, -primary if primary is not None else 0)
+            elif projected is not None:
+                group = "assumed_reset"
+                scores = (projected, w_reset, h_key, -primary)
+                abundant += 1
+            else:
+                group = "tail_fallback" if tier == "tail" else "ready"
+                scores = (w_key, h_key, -weekly, -primary)
+                if weekly >= ABUNDANT_WEEKLY_PCT:
+                    abundant += 1
+            item = {
+                **acc, **view, "is_active": active, "has_auth": has_auth, "paused": paused,
+                "resets_at": h_reset, "secondary_resets_at": w_reset,
+                "projected_weekly_resets_at": projected, "switch_group": group,
+            }
+            ranked.append((scores, tier, item))
+
+        if abundant >= ABUNDANT_SURPLUS_MIN_COUNT:
+            for _, _, item in ranked:
+                if item["switch_group"] == "ready" and item["effective_secondary_remaining"] < LOW_WEEKLY_WARNING_PCT:
+                    item["switch_group"] = "low_weekly_warning"
+        # Stable ties follow pool order after the active account, never manual priority.
+        ranked.sort(key=lambda row: (_SWITCH_GROUP_ORDER[row[2]["switch_group"]], row[0]))
+        for rank, (_, _, item) in enumerate(ranked):
+            item["switch_rank"] = rank
+        return ranked
+
+    def pick_calibration_candidate(
+        self, configured: list[dict[str, Any]] | None, *,
+        exclude_ids: set[str] | None = None, now_ts: float | None = None,
+        min_remaining_percent: float = 5.0,
+    ) -> dict[str, Any] | None:
+        now = time.time() if now_ts is None else now_ts
+        accounts = self.normalize_accounts(configured)
+        with self._lock:
+            ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent, exclude_ids)
+        return next((item for _, _, item in ranked if item["switch_group"] == "assumed_reset"), None)
+
+    def calibration_candidate_ids(
+        self, configured: list[dict[str, Any]] | None, *,
+        exclude_ids: set[str] | None = None, now_ts: float | None = None,
+        min_remaining_percent: float = 5.0,
+    ) -> set[str]:
+        now = time.time() if now_ts is None else now_ts
+        accounts = self.normalize_accounts(configured)
+        with self._lock:
+            ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent, exclude_ids)
+        return {item["id"] for _, _, item in ranked if item["switch_group"] == "assumed_reset"}
+
     def _switch_candidates(
         self, configured: list[dict[str, Any]] | None, exclude_ids: set[str] | None,
         now_ts: float | None, min_remaining_percent: float,
     ) -> tuple[dict | None, dict | None, dict | None]:
-        """Rank normal and emergency standbys independently from a single pool snapshot."""
         now = time.time() if now_ts is None else now_ts
         accounts = self.normalize_accounts(configured)
-        infinity = float("inf")
         with self._lock:
-            active_id = self.get_active_account(accounts)["id"]
-            excluded = set(exclude_ids or ()) | {active_id}
-            start = next(i for i, acc in enumerate(accounts) if acc["id"] == active_id) + 1
-            ordered = accounts[start:] + accounts[:start]
-            normal, tail = [], []
-            upcoming = None
-            for acc in ordered:
-                if acc["id"] in excluded or not acc["enabled"] or not acc["auto_switch_enabled"]:
-                    continue
-                rt = self._state["runtime"].get(acc["id"]) or {}
-                weekly_reset = rt.get("secondary_resets_at")
-                future_weekly = weekly_reset if type(weekly_reset) in (int, float) and weekly_reset > now else None
-                recorded_weekly = rt.get("secondary_remaining_percent")
-                # A depleted weekly window needs a new positive reading even after its reset.
-                if type(recorded_weekly) not in (int, float):
-                    continue
-                if recorded_weekly <= 0:
-                    if future_weekly is not None and (upcoming is None or future_weekly < upcoming[0]):
-                        upcoming = (future_weekly, acc)
-                    continue
-                if not _has_auth_file(acc["codex_home"]):
-                    continue
-                five_hour_reset = rt.get("resets_at")
-                reset_passed = type(five_hour_reset) in (int, float) and five_hour_reset <= now
-                if rt.get("paused") and not reset_passed:
-                    continue
-                view = _effective_quota_view(rt, now)
-                tier = _quota_tier(view, min_remaining_percent)
-                if tier is None:
-                    continue
-                primary = view["effective_primary_remaining"]
-                future_five_hour = five_hour_reset if isinstance(five_hour_reset, (int, float)) and five_hour_reset > now else None
-                scores = (
-                    future_weekly if future_weekly is not None else infinity,
-                    future_five_hour if future_five_hour is not None else infinity,
-                    -recorded_weekly,
-                    -primary,
-                    acc["priority"],
-                )
-                candidates = normal if tier == "normal" else tail
-                candidates.append((scores, acc, future_weekly, future_five_hour, recorded_weekly))
+            ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent, exclude_ids)
+        return self._candidates_from_ranked(ranked, now)
 
-        def best(candidates, tier):
+    @staticmethod
+    def _candidates_from_ranked(
+        ranked: list[_RankedAccount], now: float,
+    ) -> tuple[dict | None, dict | None, dict | None]:
+        def future(timestamp):
+            return int(timestamp) if type(timestamp) in (int, float) and timestamp > now else None
+
+        def best(tier):
+            candidates = [(scores, item) for scores, verified, item in ranked if verified == tier and not item["is_active"]]
             if not candidates:
                 return None
-            # Stable sorting uses the pool's round-robin order when all scores tie.
-            candidates.sort(key=lambda candidate: candidate[0])
-            scores, account, weekly_reset, five_hour_reset, weekly_remaining = candidates[0]
+            scores, account = candidates[0]
+            group = account["switch_group"]
             reason = "only_candidate"
-            if len(candidates) > 1:
+            if len(candidates) > 1 and candidates[1][1]["switch_group"] == group:
                 criteria = (
                     "earliest_weekly_reset", "earliest_five_hour_reset", "highest_weekly_balance",
-                    "highest_five_hour_balance", "priority",
+                    "highest_five_hour_balance",
                 )
+                if group == "assumed_reset":
+                    criteria = ("earliest_weekly_reset", "earliest_weekly_reset", "earliest_five_hour_reset", "highest_five_hour_balance")
                 runner_up = candidates[1][0]
                 reason = next((name for name, a, b in zip(criteria, scores, runner_up) if a != b), "pool_order")
             return {
                 **account,
                 "email": _read_auth_identity(account["codex_home"])["email"],
-                "weekly_resets_at": int(weekly_reset) if weekly_reset is not None else None,
-                "five_hour_resets_at": int(five_hour_reset) if five_hour_reset is not None else None,
+                "weekly_resets_at": future(account["secondary_resets_at"]),
+                "five_hour_resets_at": future(account["resets_at"]),
                 "tier": tier,
-                "weekly_remaining_percent": weekly_remaining,
+                "weekly_remaining_percent": account["effective_secondary_remaining"],
                 "selection_reason": reason,
             }
 
-        reset = None
-        if upcoming is not None:
-            timestamp, account = upcoming
-            reset = {
-                "id": account["id"], "label": account["label"],
-                "email": _read_auth_identity(account["codex_home"])["email"],
-                "weekly_resets_at": int(timestamp),
-            }
-        return best(normal, "normal"), best(tail, "tail"), reset
+        upcoming = None
+        for _, _, item in ranked:
+            if item["switch_group"] == "weekly_exhausted" and future(item["secondary_resets_at"]) is not None:
+                upcoming = {
+                    "id": item["id"], "label": item["label"],
+                    "email": _read_auth_identity(item["codex_home"])["email"],
+                    "weekly_resets_at": int(item["secondary_resets_at"]),
+                }
+                break
+        return best("normal"), best("tail"), upcoming
 
     def proactive_switch_ready(
         self,
@@ -636,11 +746,14 @@ class AccountPoolStore:
         *,
         min_remaining_percent: float,
         now_ts: float,
+        proactive_earliest_reset: bool = True,
     ) -> bool:
         if not active_quota_snapshot or active_quota_snapshot.get("account_id") != active_id or not candidate:
             return False
         # 5H buffer == 0 means "drain active account to 0% before switching" — never preempt early.
-        if min_remaining_percent <= 0:
+        if proactive_earliest_reset is not True or min_remaining_percent <= 0:
+            return False
+        if candidate.get("switch_group") != "ready" or candidate.get("primary_estimated_reset"):
             return False
         if self.manual_pin_until(now_ts=now_ts) is not None or not self.can_auto_rotate(now_ts=now_ts):
             return False
@@ -659,7 +772,8 @@ class AccountPoolStore:
             and (runtime.get("secondary_remaining_percent") is None or runtime["secondary_remaining_percent"] > 0)
             and type(active_reset) in (int, float)
             and candidate_reset is not None
-            and now_ts < candidate_reset < active_reset
+            and now_ts < candidate_reset
+            and active_reset - candidate_reset >= PROACTIVE_MIN_EARLIER_SEC
             and candidate.get("tier", "normal") == "normal"
             and type(candidate_weekly) in (int, float) and candidate_weekly >= TAIL_WEEKLY_THRESHOLD_PCT
         )
@@ -706,10 +820,12 @@ class AccountPoolStore:
         configured: list[dict[str, Any]] | None,
         *,
         rotation_enabled: bool,
+        auto_resume_after_switch: bool = True,
         in_flight_turns: int = 0,
         now_ts: float | None = None,
         proactive_earliest_reset: bool = False,
         min_remaining_percent: float = 5.0,
+        effective_min_remaining_percent: float | None = None,
         pending_rotation: bool = False,
         active_quota_snapshot: dict[str, Any] | None = None,
         active_jobs: bool = False,
@@ -717,61 +833,48 @@ class AccountPoolStore:
         now = time.time() if now_ts is None else now_ts
         self.clear_expired_pauses(now)
         accounts = self.normalize_accounts(configured)
-        active = self.get_active_account(accounts)
-        items: list[dict[str, Any]] = []
-        healthy_count = 0
+        eff_min = min_remaining_percent if effective_min_remaining_percent is None else effective_min_remaining_percent
         with self._lock:
-            for acc in accounts:
-                rt = dict(self._state["runtime"].get(acc["id"]) or {})
-                ident = _read_auth_identity(acc["codex_home"])
-                view = _effective_quota_view(rt, now)
-                paused = bool(rt.get("paused"))
-                resets_at = rt.get("resets_at")
-                if paused and isinstance(resets_at, (int, float)) and now >= float(resets_at) and not view["weekly_exhausted"]:
-                    paused = False
-                has_auth = _has_auth_file(acc["codex_home"])
-                if (
-                    acc["enabled"]
-                    and (acc["auto_switch_enabled"] or acc["id"] == active["id"])
-                    and has_auth
-                    and not paused
-                    and _quota_tier(view, min_remaining_percent) == "normal"
-                ):
-                    healthy_count += 1
-                items.append(
-                    {
-                        "id": acc["id"],
-                        "label": acc["label"],
-                        "email": ident["email"],
-                        "codex_home": acc["codex_home"],
-                        "enabled": acc["enabled"],
-                        "auto_switch_enabled": acc["auto_switch_enabled"],
-                        "priority": int(acc.get("priority", 1)),
-                        "is_active": acc["id"] == active["id"],
-                        "has_auth": has_auth,
-                        "plan_type": rt.get("plan_type") or ident["plan_type"],
-                        "primary_remaining_percent": rt.get("primary_remaining_percent"),
-                        "primary_used_percent": rt.get("primary_used_percent"),
-                        "secondary_remaining_percent": rt.get("secondary_remaining_percent"),
-                        "secondary_used_percent": rt.get("secondary_used_percent"),
-                        "secondary_resets_at": rt.get("secondary_resets_at"),
-                        "secondary_resets_at_iso": rt.get("secondary_resets_at_iso"),
-                        "reset_credits_available": rt.get("reset_credits_available"),
-                        "primary_estimated_reset": view["primary_estimated_reset"],
-                        "secondary_estimated_reset": view["secondary_estimated_reset"],
-                        "effective_primary_remaining": view["effective_primary_remaining"],
-                        "effective_secondary_remaining": view["effective_secondary_remaining"],
-                        "weekly_exhausted": view["weekly_exhausted"],
-                        "paused": paused,
-                        "resets_at": resets_at,
-                        "resets_at_iso": rt.get("resets_at_iso"),
-                        "seconds_until_reset": max(0, int(float(resets_at) - now)) if paused and isinstance(resets_at, (int, float)) else None,
-                        "reason": rt.get("reason") if paused else None,
-                        "last_checked_at": rt.get("last_checked_at"),
-                    }
-                )
+            ranked = self._classify_accounts_locked(accounts, now, eff_min)
+            routing_revision = self._state["routing_revision"]
+            history = [dict(event) for event in self._state["reset_credit_history"]]
+            healthy_count = sum(tier == "normal" for _, tier, _ in ranked)
+            items = [item for _, _, item in ranked]
+            from codex_mcp.account_routing import compute_profile_fingerprint
+            for item in items:
+                rt = self._state["runtime"].get(item["id"]) or {}
+                ident = _read_auth_identity(item["codex_home"])
+                resets_at = item["resets_at"]
+                checked_at = rt.get("credits_checked_at")
+                if not item["enabled"] or not item["has_auth"]:
+                    credits_status = "unavailable"
+                elif rt.get("reset_credits_available") is None:
+                    credits_status = "unknown"
+                elif checked_at is not None and now - checked_at <= _CREDITS_FRESH_SEC:
+                    credits_status = "fresh"
+                else:
+                    credits_status = "cached"
+                item.update({
+                    "email": ident["email"],
+                    "account_fingerprint": compute_profile_fingerprint(item),
+                    "plan_type": rt.get("plan_type") or ident["plan_type"],
+                    "primary_remaining_percent": rt.get("primary_remaining_percent"),
+                    "primary_used_percent": rt.get("primary_used_percent"),
+                    "secondary_remaining_percent": rt.get("secondary_remaining_percent"),
+                    "secondary_used_percent": rt.get("secondary_used_percent"),
+                    "secondary_resets_at_iso": rt.get("secondary_resets_at_iso"),
+                    "reset_credits_available": rt.get("reset_credits_available"),
+                    "reset_credits": [dict(card) for card in rt.get("reset_credits", [])],
+                    "reset_eligible_hint": rt.get("reset_eligible_hint"),
+                    "credits_checked_at": checked_at,
+                    "credits_status": credits_status,
+                    "resets_at_iso": rt.get("resets_at_iso"),
+                    "seconds_until_reset": max(0, int(resets_at - now)) if item["paused"] and isinstance(resets_at, (int, float)) else None,
+                    "reason": rt.get("reason") if item["paused"] else None,
+                    "last_checked_at": rt.get("last_checked_at"),
+                })
         earliest_ts, earliest_acc = self.earliest_reset_timestamp(accounts, now_ts=now)
-        candidate, fallback, upcoming = self._switch_candidates(accounts, None, now, min_remaining_percent)
+        candidate, fallback, upcoming = self._candidates_from_ranked(ranked, now)
 
         def project_candidate(item):
             if item is None:
@@ -780,14 +883,14 @@ class AccountPoolStore:
                 "account_id": item["id"],
                 **{key: item[key] for key in (
                     "label", "email", "weekly_resets_at", "five_hour_resets_at", "selection_reason",
-                    "tier", "weekly_remaining_percent",
+                    "tier", "switch_group", "weekly_remaining_percent",
                 )},
             }
 
-        active_item = next((i for i in items if i["id"] == active["id"]), None)
+        active = items[0]
         active_display = (
-            active_item["email"]
-            if active_item and active_item["id"] == DEFAULT_ACCOUNT_ID and active_item.get("email")
+            active["email"]
+            if active["id"] == DEFAULT_ACCOUNT_ID and active.get("email")
             else active["label"]
         )
         cooldown_until = self.auto_rotate_cooldown_until(now_ts=now)
@@ -802,7 +905,8 @@ class AccountPoolStore:
         elif candidate is None:
             auto_status, reason = "blocked_no_candidates", "only_tail_fallback" if fallback else "no_eligible_candidates"
         elif (in_flight_turns or active_jobs) and self.proactive_switch_ready(
-            active["id"], active_quota_snapshot, candidate, min_remaining_percent=min_remaining_percent, now_ts=now,
+            active["id"], active_quota_snapshot, candidate, min_remaining_percent=eff_min, now_ts=now,
+            proactive_earliest_reset=proactive_earliest_reset,
         ):
             auto_status, reason = "waiting_idle", "idle_required"
         else:
@@ -811,6 +915,9 @@ class AccountPoolStore:
             last_event = self._state["last_auto_switch_event"]
         return {
             "rotation_enabled": bool(rotation_enabled),
+            "auto_resume_after_switch": bool(auto_resume_after_switch),
+            "routing_revision": routing_revision,
+            "reset_credit_history": history,
             "active_account_id": active["id"],
             "active_account_label": active_display,
             "best_account_id": candidate["id"] if candidate else None,
@@ -827,8 +934,10 @@ class AccountPoolStore:
             "accounts": items,
             "auto_switch": {
                 "enabled": bool(rotation_enabled),
-                "proactive_earliest_reset": bool(rotation_enabled and min_remaining_percent > 0),
+                "auto_resume_after_switch": bool(auto_resume_after_switch),
+                "proactive_earliest_reset": bool(rotation_enabled and proactive_earliest_reset and eff_min > 0),
                 "low_quota_threshold_percent": min_remaining_percent,
+                "effective_low_quota_threshold_percent": eff_min,
                 "status": auto_status,
                 "reason_code": reason,
                 "cooldown_until": cooldown_until,

@@ -52,7 +52,7 @@ description: >-
 ### 6 大内置领域画像 + 自定义 JSON 扩展
 - `software_engineering`：全栈/重构/接口/MCP/插件（默认 `spec_split_parallel`，`code_diff` 审查）
 - `deep_debugging`：疑难 Bug/竞态/性能瓶颈/根因分析（默认 `adversarial_codesign`，`repro_test` 审查）
-- `research_writing`：学术论文/审稿/综述/技术 RFC（默认 `producer_critic`，`artifact_rubric` 非 Git 审查，Codex 充当 Reviewer #2）
+- `research_writing`：双 AI 学术科研与论文写作（推荐 AGY `Gemini Carbon (High)` 负责「策划·写作·改稿」，下发实验工程书与验收标准并复核回执；Codex 负责「执行·核查·审稿」，按工程书执行实验与防泄露自检、技术审核/数据合规检验与 Reviewer #2 审稿；原生 MCP 自动传递 `contract_lock`/`evidence`/`artifact_paths` 无需手动复制提示词，严禁擅自加码防御性实验或把论文改成实验报告）
 - `data_ai_automation`：数据流水线/AI 评测/自动化脚本（默认 `spec_split_parallel`，指标与边界实证）
 - `security_audit`：安全审计/鉴权/计费/红蓝对抗（风险下限 `high`，`threat_model` 红队审查）
 - `general_auto`：开放式规划/产品与策略分析（默认 `producer_critic`，`artifact_rubric`）

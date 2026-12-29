@@ -59,7 +59,8 @@ DEFAULT_PREFS = {
     "tibo_monitor_enabled": True,
     "slim_codex_runtime": True,
     "account_rotation_enabled": True,
-    "account_proactive_earliest_reset": True,
+    "account_auto_resume_after_switch": True,
+    "account_proactive_earliest_reset": False,
     "codex_accounts": [],
     "daily_warmup": {
         "enabled": False,
@@ -70,6 +71,7 @@ DEFAULT_PREFS = {
     "orchestration_note": "",
     "reset_credit_policy": {
         "allow_model_auto_use": False,
+        "allow_background_auto_use": False,
         "min_5h_remaining_percent": 10,
         "min_weekly_remaining_percent": 20,
         "max_hours_to_weekly_reset": 24,
@@ -109,6 +111,7 @@ ACCOUNT_PREF_FIELDS = {
     "tibo_monitor_enabled",
     "slim_codex_runtime",
     "account_rotation_enabled",
+    "account_auto_resume_after_switch",
     "account_proactive_earliest_reset",
     "codex_accounts",
     "daily_warmup",
@@ -230,7 +233,7 @@ PREFS_UPDATE_SCHEMA = {
         "codex_enabled": {"type": "boolean"},
         "execution_engine": {"type": "string", "pattern": r"^[a-z0-9][a-z0-9_-]{0,47}$"},
         "stage_bindings": _STAGE_BINDINGS_SCHEMA,
-        "default_profile": {"type": "string", "pattern": r"^(?:auto|[a-z0-9][a-z0-9_-]{1,47})$"},
+        "default_profile": {"type": "string", "pattern": r"^(?:auto|none|[a-z0-9][a-z0-9_-]{1,47})$"},
         "collaboration_intensity": {"type": "string", "enum": list(COLLABORATION_INTENSITIES)},
         "default_autonomy": {"type": "string", "enum": list(AUTONOMY_LEVELS)},
         "quota_elasticity": _QUOTA_ELASTICITY_SCHEMA,
@@ -257,6 +260,7 @@ PREFS_UPDATE_SCHEMA = {
         "tibo_monitor_enabled": {"type": "boolean"},
         "slim_codex_runtime": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
+        "account_auto_resume_after_switch": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
         "codex_accounts": {
             "type": "array",
@@ -287,6 +291,7 @@ PREFS_UPDATE_SCHEMA = {
             "additionalProperties": False,
             "properties": {
                 "allow_model_auto_use": {"type": "boolean"},
+                "allow_background_auto_use": {"type": "boolean"},
                 "min_5h_remaining_percent": _PERCENT_SCHEMA,
                 "min_weekly_remaining_percent": _PERCENT_SCHEMA,
                 "max_hours_to_weekly_reset": {"type": "number", "minimum": 0},
@@ -345,6 +350,7 @@ _V1_PREFS_SCHEMA = {
                 "tibo_monitor_enabled",
                 "slim_codex_runtime",
                 "account_rotation_enabled",
+                "account_auto_resume_after_switch",
                 "account_proactive_earliest_reset",
                 "codex_accounts",
                 "daily_warmup",
@@ -644,7 +650,6 @@ def _load_prefs(path: Path) -> dict[str, Any]:
             raise ValueError("Unknown preference: prefs.codex_enabled")
     prefs = _merge(deepcopy(DEFAULT_PREFS), saved, PREFS_UPDATE_SCHEMA, "prefs")
     prefs["schema_version"] = 4
-    prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
     if legacy_projects is not None:
         prefs["project_overrides"] = legacy_projects
     overrides = prefs["session_overrides"]
@@ -866,7 +871,6 @@ def write_prefs(
                 }
             for override in overrides.values():
                 _thaw_snapshot(override, prev_global)
-            prefs["account_proactive_earliest_reset"] = prefs["account_rotation_enabled"]
         else:
             if not updates:
                 return _effective_prefs(prefs, key)

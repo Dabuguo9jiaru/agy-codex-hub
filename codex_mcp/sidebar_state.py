@@ -370,11 +370,71 @@ def _compact_accounts_for_fingerprint(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def resolve_profiles_dir(
+    prefs_path: Path,
+    *,
+    explicit_profiles_dir: str | Path | None = None,
+) -> Path:
+    if explicit_profiles_dir is not None and str(explicit_profiles_dir).strip():
+        return Path(explicit_profiles_dir).expanduser().resolve()
+    env_dir = os.environ.get("CODEX_PROFILES_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser().resolve()
+    return prefs_path.parent / "profiles"
+
+
+def _build_agy_model_mismatch_hint(
+    payload: dict[str, Any],
+    *,
+    default_profile: str,
+    profile_model_overrides: dict[str, Any] | None,
+    prefs_path: Path,
+    profiles_dir: str | Path | None = None,
+) -> tuple[str, str] | None:
+    """Return (dedup_key, user_markdown) when active explicit profile recommends another AGY model family."""
+    if not default_profile or default_profile in ("auto", "none"):
+        return None
+    raw_current = payload.get("modelName")
+    if not isinstance(raw_current, str) or not raw_current.strip():
+        return None
+    from .profiles import classify_agy_model_family, resolve_profile_agy_recommendation
+
+    current_family = classify_agy_model_family(raw_current)
+    if current_family is None:
+        return None
+    rec = resolve_profile_agy_recommendation(
+        default_profile,
+        profile_model_overrides,
+        user_dir=resolve_profiles_dir(prefs_path, explicit_profiles_dir=profiles_dir),
+    )
+    if rec is None:
+        return None
+    rec_model = rec["agy_model"]
+    rec_family = classify_agy_model_family(rec_model)
+    if rec_family is None or rec_family == current_family:
+        return None
+
+    cur_display = raw_current.strip()
+    prof_label = rec["name_zh"] or rec["name"]
+    sub_model = rec.get("subagent_model") or ""
+    if sub_model:
+        md = (
+            f"💡 当前主对话模型为 `{cur_display}`，画像「{prof_label}」推荐 **`{rec_model}`**。"
+            f"可保持当前主对话总控（未显式指定模型的子代理将自动切至 `{sub_model}`），或按需切换顶部模型。"
+        )
+    else:
+        md = (
+            f"💡 当前主对话模型为 `{cur_display}`，画像「{prof_label}」推荐 **`{rec_model}`**，"
+            "可按需在顶部切换模型。"
+        )
+    return f"{default_profile}|{rec_model}|{current_family}", md
+
+
 def build_hook_session_sync_payload(
     payload: dict[str, Any], *, conversation_id: str, has_prior_model_turn: bool,
-    state_path: Path, prefs_path: Path,
+    state_path: Path, prefs_path: Path, profiles_dir: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Emit effective preferences only when this conversation needs a new snapshot."""
+    """Emit effective preferences (and zero-token AGY model mismatch hint) when needed."""
     from .prefs import read_prefs
 
     try:
@@ -384,6 +444,7 @@ def build_hook_session_sync_payload(
         enabled = prefs["codex_enabled"]
         scope = "session" if "codex_enabled" in prefs["session_override_keys"] else "global"
         snapshot: dict[str, Any] = {"codex_enabled": enabled}
+        agy_hint: tuple[str, str] | None = None
         if enabled:
             # read_prefs already validates stage names and overlays sparse session policies.
             snapshot.update(
@@ -410,7 +471,16 @@ def build_hook_session_sync_payload(
                 quota_exhausted_behavior=prefs["quota_exhausted_behavior"],
                 orchestration_note=prefs["orchestration_note"].strip(),
             )
+            agy_hint = _build_agy_model_mismatch_hint(
+                payload,
+                default_profile=prefs["default_profile"],
+                profile_model_overrides=prefs["profile_model_overrides"],
+                prefs_path=prefs_path,
+                profiles_dir=profiles_dir,
+            )
         fp = json.dumps(snapshot, sort_keys=True, ensure_ascii=False)
+        agy_hint_key = agy_hint[0] if agy_hint else None
+        agy_hint_md = agy_hint[1] if agy_hint else None
         dedup_path = state_path.with_name("codex-mcp-hook-state.json")
         with locked_state_file(dedup_path, timeout_sec=0.35):
             state = read_sidebar_state(dedup_path)
@@ -426,14 +496,28 @@ def build_hook_session_sync_payload(
             raw_prev = entries.get(conversation_id)
             previous = raw_prev if isinstance(raw_prev, dict) else {}
             prev_fp = previous.get("fingerprint")
-            if prev_fp == fp:
+            raw_hint_keys = previous.get("agy_hint_keys")
+            prev_hint_keys = (
+                [k for k in raw_hint_keys if isinstance(k, str) and k]
+                if isinstance(raw_hint_keys, list)
+                else []
+            )
+            needs_prefs_sync = prev_fp != fp
+            needs_agy_hint = agy_hint_key is not None and agy_hint_key not in prev_hint_keys
+            if not needs_prefs_sync and not needs_agy_hint:
                 return {}
 
-            entries[conversation_id] = {
+            new_entry: dict[str, Any] = {
                 "fingerprint": fp,
                 "codex_enabled": enabled,
                 "at": int(time.time()),
             }
+            if needs_agy_hint:
+                new_hint_keys = (prev_hint_keys + [agy_hint_key])[-16:]
+                new_entry["agy_hint_keys"] = new_hint_keys
+            elif prev_hint_keys:
+                new_entry["agy_hint_keys"] = prev_hint_keys[-16:]
+            entries[conversation_id] = new_entry
             if len(entries) > 200:
                 valid_items = [
                     (k, v) for k, v in entries.items()
@@ -441,47 +525,55 @@ def build_hook_session_sync_payload(
                 ]
                 entries = dict(sorted(valid_items, key=lambda item: item[1]["at"])[-200:])
             _write_atomic(dedup_path, {"schema_version": 1, "entries": entries})
-            if prev_fp is None and not enabled and not has_prior_model_turn:
-                return {}
+            emit_prefs = needs_prefs_sync and not (prev_fp is None and not enabled and not has_prior_model_turn)
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         return {}
 
-    lines = [
-        f"[Codex Session Config | source=hook | session_key={conversation_id} | "
-        f"codex_enabled={str(enabled).lower()} | scope={scope}]"
-    ]
-    if enabled:
-        elasticity = snapshot["quota_elasticity"]
-        summary_parts = [
-            f"engine={snapshot['execution_engine']}",
-            f"mode={snapshot['mode']}",
-            f"profile={snapshot['default_profile']}",
-            f"intensity={snapshot['collaboration_intensity']}",
-            f"autonomy={snapshot['default_autonomy']}",
-            f"elasticity={str(elasticity['enabled']).lower()}:{elasticity['mode']}",
-            f"exhausted={snapshot['quota_exhausted_behavior']}",
+    inject_steps: list[dict[str, Any]] = []
+    if emit_prefs:
+        lines = [
+            f"[Codex Session Config | source=hook | session_key={conversation_id} | "
+            f"codex_enabled={str(enabled).lower()} | scope={scope}]"
         ]
-        if snapshot["mode"] == "manual":
-            summary_parts.append(
-                f"manual_model_json={_encode_json_line(snapshot['manual_model'] or 'default')} "
-                f"manual_effort={snapshot['manual_reasoning_effort']}"
-            )
-        lines.append(" ".join(summary_parts))
-        if snapshot["stage_bindings"]:
-            lines.append("stage_bindings=" + _encode_json_line(snapshot["stage_bindings"], sort_keys=True))
-        if snapshot["profile_model_overrides"]:
-            lines.append(
-                "profile_model_overrides="
-                + _encode_json_line(snapshot["profile_model_overrides"], sort_keys=True)
-            )
-        if snapshot["orchestration_note"]:
-            lines.append("orchestration_note_json=" + _encode_json_line(snapshot["orchestration_note"]))
-    lines.append(
-        "If this turn also attaches a manual [Codex Session Config | session_key=conv-...] pill, "
-        f'adopt it via agy-codex-open-status(session_key="{conversation_id}", adopt_session_key="<conv-...>") '
-        "and honor the returned effective preferences instead."
-    )
-    return {"injectSteps": [{"systemMessage": {"systemMessage": "\n".join(lines)}}]}
+        if enabled:
+            elasticity = snapshot["quota_elasticity"]
+            summary_parts = [
+                f"engine={snapshot['execution_engine']}",
+                f"mode={snapshot['mode']}",
+                f"profile={snapshot['default_profile']}",
+                f"intensity={snapshot['collaboration_intensity']}",
+                f"autonomy={snapshot['default_autonomy']}",
+                f"elasticity={str(elasticity['enabled']).lower()}:{elasticity['mode']}",
+                f"exhausted={snapshot['quota_exhausted_behavior']}",
+            ]
+            if snapshot["mode"] == "manual":
+                summary_parts.append(
+                    f"manual_model_json={_encode_json_line(snapshot['manual_model'] or 'default')} "
+                    f"manual_effort={snapshot['manual_reasoning_effort']}"
+                )
+            lines.append(" ".join(summary_parts))
+            if snapshot["stage_bindings"]:
+                lines.append("stage_bindings=" + _encode_json_line(snapshot["stage_bindings"], sort_keys=True))
+            if snapshot["profile_model_overrides"]:
+                lines.append(
+                    "profile_model_overrides="
+                    + _encode_json_line(snapshot["profile_model_overrides"], sort_keys=True)
+                )
+            if snapshot["orchestration_note"]:
+                lines.append("orchestration_note_json=" + _encode_json_line(snapshot["orchestration_note"]))
+        lines.append(
+            "If this turn also attaches a manual [Codex Session Config | session_key=conv-...] pill, "
+            f'adopt it via agy-codex-open-status(session_key="{conversation_id}", adopt_session_key="<conv-...>") '
+            "and honor the returned effective preferences instead."
+        )
+        inject_steps.append({"systemMessage": {"systemMessage": "\n".join(lines)}})
+
+    if needs_agy_hint and agy_hint_md:
+        inject_steps.append({"systemMessage": {"systemMessage": "", "metadata": {"user_markdown": agy_hint_md}}})
+
+    if not inject_steps:
+        return {}
+    return {"injectSteps": inject_steps}
 
 
 def _record(

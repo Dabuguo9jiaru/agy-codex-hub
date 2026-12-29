@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from .cli_runner import check_capability
 from .contracts import EngineSpec
+from .providers import is_custom_provider_model, split_provider_model
 
 
 @dataclass(frozen=True)
@@ -14,6 +15,7 @@ class ResolvedStageBinding:
     reasoning_effort: str | None
     model_locked: bool
     spec: EngineSpec
+    model_provider: str | None = None
 
 
 def resolve_stage_binding(registry, prefs, stage, *, explicit_engine=None, explicit_model=None,
@@ -45,7 +47,9 @@ def resolve_stage_binding(registry, prefs, stage, *, explicit_engine=None, expli
                         "Re-enable it in the Agents tab or select another model."
                     )
         effort = (explicit_effort or effort) if spec.capabilities.reasoning_effort else None
-    elif prefs.get("mode") == "manual":
+        return ResolvedStageBinding(stage, spec.id, spec.revision, spec.account_policy, model, effort, bool(locked), spec)
+
+    if prefs.get("mode") == "manual":
         model = locked or prefs.get("primary_model") or prefs["manual_model"]
         effort = effort or prefs["manual_reasoning_effort"]
     else:
@@ -56,4 +60,18 @@ def resolve_stage_binding(registry, prefs, stage, *, explicit_engine=None, expli
     if explicit_engine and spec.account_policy == "codex_pool":
         model = explicit_model or model
         effort = explicit_effort or effort
-    return ResolvedStageBinding(stage, spec.id, spec.revision, spec.account_policy, model, effort, bool(locked), spec)
+
+    model_provider: str | None = None
+    effective_policy = spec.account_policy
+    if spec.id in ("codex", "pi") and is_custom_provider_model(model):
+        prov, bare = split_provider_model(model)
+        if prov and bare:
+            model = f"{prov}/{bare}"
+            model_provider = prov
+            effective_policy = "independent"
+            if not effort:
+                effort = (prefs.get("auto_effort_by_stage") or {}).get(stage) or "high"
+    return ResolvedStageBinding(
+        stage, spec.id, spec.revision, effective_policy, model, effort, bool(locked), spec,
+        model_provider=model_provider,
+    )

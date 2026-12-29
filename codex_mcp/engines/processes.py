@@ -102,10 +102,10 @@ def cli_environment(config: dict | None) -> dict | None:
     return {name: os.environ[name] for name in names if name in os.environ}
 
 
-def launch(argv: list[str], cwd: str | None, config: dict | None, job: WinJobObject) -> subprocess.Popen:
+def launch(argv: list[str], cwd: str | None, config: dict | None, job: WinJobObject, *, env: dict | None = None) -> subprocess.Popen:
     windows = os.name == "nt"
     proc = subprocess.Popen(
-        argv, cwd=cwd, env=cli_environment(config), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        argv, cwd=cwd, env=env if env is not None else cli_environment(config), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=not windows,
         creationflags=(subprocess.CREATE_NO_WINDOW | CREATE_SUSPENDED) if windows else 0,
     )

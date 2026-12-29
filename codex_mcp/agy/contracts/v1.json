@@ -255,6 +255,7 @@
         "next_slot": { "type": ["string", "null"] },
         "os_sync": { "type": ["object", "null"] },
         "last_run": { "type": ["object", "null"] },
+        "pending_post_reset": { "type": ["object", "null"] },
         "external_schedules": { "type": ["object", "null"] }
       }
     }

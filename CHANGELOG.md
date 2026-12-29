@@ -4,6 +4,37 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.10.0] - 2026-12-29
+
+### 跨账号任务无缝接续、Codex/Pi 自定义 API 接入、官方品牌智能体图标与编排体验全面升级
+- **跨账号高质量任务接续引擎与重置卡中心 (`codex_mcp/task_continuity.py`, `codex_mcp/quota_decisions.py`, `codex_mcp/account_pool.py`, `codex_mcp/account_runtime.py`, `ui/src/reset-credit-center.ts`)**：
+  - 新增增量实证账本与 SQLite 统一恢复状态机（`continuity_tasks` / `continuity_attempts`），在单账号撞 5h/周额度时零额外模型开销捕获工具调用、文件改动、三方工作区核对与脱敏溢出账本，支持无阻塞切号与同 Job 原子热接力续跑（`account_auto_resume_after_switch`）。
+  - 对齐 AGY 账号管理体验：支持无感热重载默认模式、余量优先排序、按账号独立重置卡资产管理与共享 Tibo 重置情报/统一自动兑换策略中心。
+- **Codex & Pi 自定义 API Provider 发现与模型选择 (`codex_mcp/engines/providers.py`, `codex_mcp/engines/registry.py`, `codex_mcp/pi_runner.py`, `ui/src/agents-ui.ts`, `ui/src/orchestration-ui.ts`)**：
+  - 自动发现 `~/.codex/config.toml` 与 `~/.pi/agent/models.json`（兼容 cc-switch 等工具）配置的自定义 Provider 与模型，支持在智能体中心自动识别/手动增删、三阶段模型下拉分组选择，并在使用自定义 API 时自动跳过账号池额度护栏。
+- **科研论文写作画像升级、混合 AGY 推荐与无画像通用模式 (`codex_mcp/profiles.py`, `codex_mcp/routing.py`, `hooks.json`, `rules/AGENTS.md`, `ui/src/orchestration-ui.ts`)**：
+  - 优化内置「科研与写作」领域画像与三阶段分工；新增 `PreInvocation` Hook 对 `codex_enabled` 单一真源同步及混合 AGY 模型推荐提示；新增「不使用领域画像（通用双模型协同）」模式，并将额度耗尽策略上移、模型与阶段推理默认展开。
+- **引擎选择器 Day-1 重构与全端官方品牌自适应图标 (`ui/src/icons.ts`, `ui/src/engine-ui.ts`, `ui/src/agents-ui.ts`, `ui/src/orchestration-ui.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**：
+  - 新增统一零依赖 CSP 安全 `renderAgentIcon` 原语（`xs`/`sm`/`md`/`lg` 四档尺寸 + 带框底板 + 右下角就绪状态微点），内置 **Codex（OpenAI 花结）、Pi Agent（三色像素块）、Claude Code（Anthropic 十二芒星）、Gemini CLI（Google 四色星芒）、OpenCode（双层竖框）** 官方品牌矢量图标及自定义智能体首字母回退。
+  - 重构 `.engine-grid` 为数量感知等分轨道（`is-cols-1`/`2`/`3`/`auto`），消除 2 引擎时的第 3 空轨道，并与顶部芯片、折叠就绪卡、三阶段流水线卡头及智能体管理中心全端统一。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Seamless Cross-Account Task Continuity, Codex/Pi Custom API Providers, Official Brand Agent Icons & Orchestration Upgrades
+- **Cross-Account Task Continuity Engine & Reset Credit Center (`codex_mcp/task_continuity.py`, `codex_mcp/quota_decisions.py`, `codex_mcp/account_pool.py`, `codex_mcp/account_runtime.py`, `ui/src/reset-credit-center.ts`)**:
+  - Added an incremental evidence ledger and unified SQLite recovery state machine (`continuity_tasks` / `continuity_attempts`) with workspace reconciliation, secret-redacted overflow ledgers, non-blocking default account switching, and atomic in-job hot handoff (`account_auto_resume_after_switch`).
+  - Aligned Codex account management and Reset Credit Center with AGY: seamless hot-reload default, surplus priority ranking, per-account isolated reset credit inventory, and shared Tibo reset alerts / auto-redemption rules.
+- **Codex & Pi Custom API Provider Discovery (`codex_mcp/engines/providers.py`, `codex_mcp/engines/registry.py`, `codex_mcp/pi_runner.py`, `ui/src/agents-ui.ts`, `ui/src/orchestration-ui.ts`)**:
+  - Automatically discovers custom API providers and models configured in `~/.codex/config.toml` and `~/.pi/agent/models.json` (compatible with cc-switch), supports discovery/manual edits in Agents Hub and grouped selection across 3-stage routing, and bypasses account-pool quota guards for custom API models.
+- **Research Writing Profile Upgrade, Hybrid AGY Recommendations & Profile-Free Mode (`codex_mcp/profiles.py`, `codex_mcp/routing.py`, `hooks.json`, `rules/AGENTS.md`, `ui/src/orchestration-ui.ts`)**:
+  - Upgraded the built-in `research_writing` profile, synced `codex_enabled` SSOT via `PreInvocation` hook with hybrid AGY model recommendations, added profile-free (`none`) collaboration mode, promoted quota-exhausted policy controls, and expanded the 3-stage model panel by default.
+- **Refactored Count-Aware Engine Selector & Official Multi-Size Agent Brand Icons (`ui/src/icons.ts`, `ui/src/engine-ui.ts`, `ui/src/agents-ui.ts`, `ui/src/orchestration-ui.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`)**:
+  - Added a unified, zero-dependency, CSP-safe `renderAgentIcon` primitive (`xs`/`sm`/`md`/`lg` + framed badge + corner readiness dot) with official brand SVGs for **Codex (OpenAI), Pi Agent (3-color pixel mark), Claude Code (Anthropic starburst), Gemini CLI (Google 4-color sparkle), and OpenCode**, plus deterministic monogram fallback for custom CLI agents.
+  - Replaced `auto-fill` with a count-aware segmented grid (`is-cols-1`/`2`/`3`/`auto`) that eliminates orphan empty columns for 2 engines and unifies icons across engine selectors, sidebar chips, ready cards, 3-stage headers, and Agents Hub.
+
+</details>
+
 ## [2.9.5] - 2026-12-25
 
 ### 双栏可关闭版本更新提醒、品牌统一任务执行面板与全局门控侧栏自动开启

@@ -57,6 +57,8 @@ class AccountRuntime:
         self.user_agent: str | None = None
         self.account: dict[str, Any] = {}
         self.started_allow_api_key: bool = False
+        self.started_allow_custom_provider: bool = False
+        self.started_provider_env_key: str | None = None
 
         # Per-account quota & concurrency state (shared across Pi and Codex engines for this account)
         self.quota_cache: tuple[float, dict[str, Any]] | None = None

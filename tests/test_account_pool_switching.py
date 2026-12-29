@@ -5,6 +5,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -92,11 +93,12 @@ class AccountPoolSwitchingReliabilityTests(unittest.TestCase):
         self.assertEqual(self.pool.pick_fallback_candidate(self.configured, now_ts=1000)["id"], "b")
 
     def test_missing_weekly_and_passed_resets_never_manufacture_healthy_quota(self):
+        # Active weekly cycle (secondary_resets_at > now_ts): only verified positive weekly balances get tiers.
         for weekly, tier in ((None, None), (0, None), (1, "tail"), (4.9, "tail"), (5.0, "normal")):
-            with self.subTest(weekly=weekly):
+            with self.subTest(phase="active_cycle", weekly=weekly):
                 self.pool.update_runtime("b", {
                     "primary_remaining_percent": 0, "resets_at": 990, "primary_reset_trusted": True,
-                    "secondary_remaining_percent": weekly, "secondary_resets_at": 1000,
+                    "secondary_remaining_percent": weekly, "secondary_resets_at": 2000,
                     "last_checked_at": 950,
                 })
                 status = self.pool.build_status(self.configured, rotation_enabled=True, now_ts=1000)
@@ -107,7 +109,6 @@ class AccountPoolSwitchingReliabilityTests(unittest.TestCase):
                 self.assertEqual(status["healthy_accounts"], int(tier == "normal"))
                 self.assertEqual(auto["next_candidate"] is not None, tier == "normal")
                 self.assertEqual(auto["fallback_candidate"] is not None, tier == "tail")
-                self.assertIsNone(auto["upcoming_reset"])
                 for picker in (self.pool.pick_auto_switch_candidate, self.pool.pick_next_available_account):
                     selected = picker(self.configured, now_ts=1000, allow_tail_fallback=True)
                     self.assertEqual(selected and selected["tier"], tier)
@@ -115,6 +116,75 @@ class AccountPoolSwitchingReliabilityTests(unittest.TestCase):
                         self.assertEqual(selected["weekly_remaining_percent"], weekly)
                 if tier == "tail":
                     self.assertEqual(auto["fallback_candidate"]["weekly_remaining_percent"], weekly)
+
+        # Passed weekly reset (assumed_reset): NEVER bypass calibration even if prior cycle had positive balance.
+        for old_weekly in (0, 20.0):
+            with self.subTest(phase="passed_weekly", old_weekly=old_weekly):
+                self.pool.update_runtime("b", {
+                    "primary_remaining_percent": 80, "resets_at": 2000, "primary_reset_trusted": True,
+                    "secondary_remaining_percent": old_weekly, "secondary_resets_at": 1000,
+                    "last_checked_at": 950, "secondary_last_checked_at": 950,
+                })
+                status = self.pool.build_status(self.configured, rotation_enabled=True, now_ts=1000)
+                row = next(item for item in status["accounts"] if item["id"] == "b")
+                self.assertEqual(row["switch_group"], "assumed_reset")
+                self.assertIsNone(status["auto_switch"]["next_candidate"])
+                self.assertIsNone(status["auto_switch"]["fallback_candidate"])
+                self.assertIsNone(self.pool.pick_auto_switch_candidate(self.configured, now_ts=1000, allow_tail_fallback=True))
+                cal = self.pool.pick_calibration_candidate(self.configured, now_ts=1000)
+                self.assertIsNotNone(cal)
+                self.assertEqual(cal["id"], "b")
+
+    def test_weekly_exhausted_pause_enters_assumed_reset_when_weekly_resets_before_5h(self):
+        now = 2_000_000_000
+        self.pool.record_account_quota(
+            "b",
+            primary_remaining=80, primary_used=20,
+            secondary_remaining=0, secondary_used=100,
+            resets_at=now + 3600,
+            secondary_resets_at=now - 60,
+            plan_type="plus",
+            paused=True,
+            reason="weekly_quota_exhausted",
+            triggered_at=now - 3600,
+        )
+        # Ensure observation timestamp predates the passed weekly reset.
+        self.pool.update_runtime("b", {"last_checked_at": now - 3600, "secondary_last_checked_at": now - 3600})
+        self.assertTrue(self.pool.get_runtime("b")["paused"])
+        unlocked = self.pool.clear_expired_pauses(now_ts=now)
+        self.assertIn("b", unlocked)
+        status = self.pool.build_status(self.configured, rotation_enabled=True, now_ts=now)
+        row_b = next(item for item in status["accounts"] if item["id"] == "b")
+        self.assertFalse(row_b["paused"])
+        self.assertEqual(row_b["switch_group"], "assumed_reset")
+        cal = self.pool.pick_calibration_candidate(self.configured, now_ts=now)
+        self.assertIsNotNone(cal)
+        self.assertEqual(cal["id"], "b")
+
+    def test_assumed_reset_ranks_after_ready_without_inventing_weekly_quota(self):
+        now = 1_800_000_000
+        cycle = 7 * 86400
+        observed = now - cycle - 60
+        (self.home_c / "auth.json").write_text('{"token":"c"}')
+        self.pool.update_runtime("b", {
+            "primary_remaining_percent": 80, "secondary_remaining_percent": 0,
+            "secondary_resets_at": observed, "last_checked_at": observed - 1,
+        })
+        self.pool.update_runtime("c", {
+            "primary_remaining_percent": 80, "secondary_remaining_percent": 60,
+            "secondary_resets_at": now + cycle,
+        })
+        status = self.pool.build_status(self.configured, rotation_enabled=True, now_ts=now)
+        self.assertEqual([(a["switch_group"], a["switch_rank"]) for a in status["accounts"]], [
+            ("active", 0), ("ready", 1), ("assumed_reset", 2),
+        ])
+        standby = status["accounts"][2]
+        self.assertEqual(standby["secondary_resets_at"], observed)
+        self.assertEqual(standby["projected_weekly_resets_at"], observed + 2 * cycle)
+        self.assertEqual(standby["effective_secondary_remaining"], 0)
+        self.assertEqual(status["healthy_accounts"], 1)
+        self.assertEqual(self.pool.pick_calibration_candidate(self.configured, now_ts=now)["id"], "b")
+        self.assertIsNone(self.pool.pick_calibration_candidate(self.configured, now_ts=now, exclude_ids={"b"}))
 
     def test_atomic_save_rollback_on_os_replace_failure(self):
         # Seed existing last_activated_at on B and existing manual_pin_until to verify exact rollback.
@@ -318,6 +388,309 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
         )
         self.client.switch_account("a")
 
+    def test_proactive_preference_and_one_hour_lead_are_both_required(self):
+        reset = int(time.time()) + 86400
+        self.client._account = {"type": "chatgpt"}
+        self.client._proc = mock.Mock(poll=mock.Mock(return_value=None))
+        raw = {"rateLimits": {
+            "primary": {"usedPercent": 10}, "secondary": {"usedPercent": 20, "resetsAt": reset},
+        }}
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
+            self.client._fetch_rate_limits_live()
+        for enabled, lead, expected in ((False, 7200, "a"), (True, 3599, "a"), (True, 3600, "b")):
+            self.client.set_prefs({"account_proactive_earliest_reset": enabled})
+            self.client.account_pool.update_runtime("b", {
+                "primary_remaining_percent": 80, "secondary_remaining_percent": 60,
+                "secondary_resets_at": reset - lead,
+            })
+            auto = self.client.get_accounts_status()["auto_switch"]
+            self.assertTrue(auto["enabled"])
+            self.assertIs(auto["proactive_earliest_reset"], enabled)
+            self.client._maybe_proactive_rotate_earliest_reset()
+            self.assertEqual(self.client.get_accounts_status()["active_account_id"], expected)
+
+    def _assumed_standby(self):
+        now = int(time.time())
+        self.client.account_pool.update_runtime("b", {
+            "primary_remaining_percent": 80, "secondary_remaining_percent": 0,
+            "secondary_resets_at": now - 30, "last_checked_at": now - 60,
+        })
+        return {
+            "available": True, "ordinary_usage_allowed": True,
+            "primary": {"remaining_percent": 75, "resets_at": now + 600},
+            "secondary": {"remaining_percent": 55, "resets_at": now + 86400},
+        }
+
+    def test_usage_limit_calibrates_unlocked_before_withdrawing_jobs(self):
+        quota = self._assumed_standby()
+        lock_states = []
+
+        def probe(**kwargs):
+            lock_states.append(self.client._lifecycle_lock._is_owned())
+            return quota
+
+        with mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=probe) as oneshot, \
+             mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}), \
+             mock.patch.object(self.client, "withdraw_queued_jobs") as withdraw:
+            self.assertIsNone(self.client.get_accounts_status()["best_account_id"])
+            oneshot.assert_not_called()
+            error = self.client._handle_usage_limit_error("usage limit exceeded")
+            withdraw.assert_not_called()
+        self.assertEqual(lock_states, [False])
+        oneshot.assert_called_once_with(codex_exe=self.client.codex_exe, codex_home=str(self.home_b), timeout_sec=8.0)
+        self.assertEqual(error.quota_disposition["rotation_state"], "rotated")
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+        saved = self.client.account_pool.get_runtime("b")
+        self.assertEqual((saved["primary_remaining_percent"], saved["secondary_remaining_percent"]), (75, 55))
+        self.assertEqual(saved["resets_at"], quota["primary"]["resets_at"])
+        self.assertEqual(saved["secondary_resets_at"], quota["secondary"]["resets_at"])
+        self.assertFalse(saved["paused"])
+
+    def test_admission_calibrates_only_for_global_failover_not_pinned_or_polling(self):
+        quota = self._assumed_standby()
+        pinned = self.client.set_prefs({"codex_account_id": "a"}, session_key="chat:pinned")
+        self.client._quota_cache = (time.monotonic(), {
+            "available": True, "account_id": "a", "primary": {"remaining_percent": 0},
+        })
+        with mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", return_value=quota) as probe:
+            self.assertTrue(self.client.evaluate_quota_guard(_defer_withdrawal=True)["paused"])
+            with self.assertRaises(RuntimeError):
+                self.client._ensure_codex_enabled(pinned, "chat:pinned")
+            probe.assert_not_called()
+            self.client._ensure_codex_enabled(self.client.get_prefs())
+            probe.assert_called_once()
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+    def test_inflight_calibration_is_deduplicated_and_discarded_after_disable(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        quota = self._assumed_standby()
+        started, finish = threading.Event(), threading.Event()
+
+        def probe(**kwargs):
+            started.set()
+            finish.wait(5)
+            return quota
+
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}), \
+             mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=probe) as oneshot, \
+             ThreadPoolExecutor(max_workers=1) as worker:
+            pending = worker.submit(self.client._handle_usage_limit_error, "usage limit exceeded")
+            try:
+                self.assertTrue(started.wait(5))
+                self.client._handle_usage_limit_error("usage limit exceeded")
+                self.client.set_account_enabled("b", False)
+            finally:
+                finish.set()
+            pending.result(timeout=5)
+            oneshot.assert_called_once()
+        self.assertEqual(self.client.account_pool.get_runtime("b")["secondary_remaining_percent"], 0)
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+
+    def test_failed_calibration_is_throttled_and_ordinary_block_is_not_eligible(self):
+        blocked = {**self._assumed_standby(), "ordinary_usage_allowed": False}
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}), \
+             mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=[None, blocked]) as probe:
+            for _ in range(2):
+                self.client._handle_usage_limit_error("usage limit exceeded")
+            probe.assert_called_once()
+            with mock.patch("codex_mcp.client.time.monotonic", return_value=time.monotonic() + 61):
+                self.client._handle_usage_limit_error("usage limit exceeded")
+            self.assertEqual(probe.call_count, 2)
+        saved = self.client.account_pool.get_runtime("b")
+        self.assertTrue(saved["paused"])
+        self.assertFalse(saved["ordinary_usage_allowed"])
+        self.assertEqual(saved["reason"], "ordinary_usage_blocked")
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
+
+    def test_refresh_all_reports_partial_failure_and_returns_one_session_status(self):
+        tool = "codex-app-accounts-status"
+        for refresh_all_val in (True, False):
+            with self.subTest(refresh_all=refresh_all_val):
+                with self.assertRaisesRegex(ValueError, "refresh_all.*refresh_account_id"):
+                    run_server._call_tool(
+                        self.client, tool, {"refresh_all": refresh_all_val, "refresh_account_id": "b"},
+                    )
+        accounts = self.client.get_prefs()["codex_accounts"]
+        accounts.append({"id": "d", "label": "Disabled", "codex_home": str(self.home_b), "enabled": False})
+        self.client.set_prefs({"codex_accounts": accounts})
+        with mock.patch.object(self.client, "get_rate_limits", return_value={"available": True}) as live, \
+             mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=TimeoutError) as probe, \
+             mock.patch.object(self.client, "get_accounts_status", wraps=self.client.get_accounts_status) as status:
+            result = run_server._call_tool(self.client, tool, {"refresh_all": True, "session_key": "chat:all"})
+        live.assert_called_once_with(force=True, _defer_withdrawal=True, auto_switch=False)
+        probe.assert_called_once_with(codex_exe=self.client.codex_exe, codex_home=str(self.home_b))
+        status.assert_called_once_with(session_key="chat:all")
+        self.assertEqual(result["refreshed_count"], 1)
+        self.assertEqual(result["failed_accounts"], ["b"])
+        self.assertTrue(result["quota_refreshed"])
+        self.assertEqual(result["active_account_id"], "a")
+
+    def test_refresh_account_quota_preserves_queued_jobs_waiting_for_rotation(self):
+        now = int(time.time())
+        self.client.set_prefs({"codex_enabled": True, "account_rotation_enabled": True})
+        self.client.account_pool.update_runtime("b", {
+            "primary_remaining_percent": 90, "secondary_remaining_percent": 80,
+            "resets_at": now + 3600, "secondary_resets_at": now + 3 * 86400, "last_checked_at": now,
+        })
+        rt_a = self.client._runtime_for("a")
+        with rt_a.state_lock:
+            rt_a.in_flight_turns = 1
+        job = self.client.job_manager.create_job("codex_run_task", metadata={"session_key": "s1"})
+        job["account_id"] = "a"
+        job["claimed"] = False
+        raw_low_a = {
+            "rateLimits": {
+                "primary": {"usedPercent": 98, "resetsAt": now + 1800},
+                "secondary": {"usedPercent": 10, "resetsAt": now + 5 * 86400},
+            }
+        }
+        with mock.patch.object(self.client, "_ensure_runtime_started"), \
+             mock.patch.object(self.client, "_call_request", return_value=raw_low_a):
+            res = self.client.refresh_account_quota("a")
+        self.assertTrue(res["quota_refreshed"])
+        self.assertEqual(res["active_account_id"], "a")
+        self.assertEqual(job["status"], "running")
+        self.assertFalse(job.get("handback_to_antigravity"))
+
+    def test_concurrent_calibration_dedup_waits_without_withdrawing_queued_jobs(self):
+        now = int(time.time())
+        self.client.set_prefs({"codex_enabled": True, "account_rotation_enabled": True})
+        self.client.account_pool.update_runtime("b", {
+            "primary_remaining_percent": 80, "secondary_remaining_percent": 0,
+            "resets_at": now + 3600, "secondary_resets_at": now - 60,
+            "last_checked_at": now - 3600, "secondary_last_checked_at": now - 3600,
+        })
+        job = self.client.job_manager.create_job("codex_run_task", metadata={"session_key": "s-wait"})
+        job["account_id"] = "a"
+        job["claimed"] = False
+
+        probe_started = threading.Event()
+        release_probe = threading.Event()
+        probe_calls = 0
+
+        def fake_probe(**_kw):
+            nonlocal probe_calls
+            probe_calls += 1
+            probe_started.set()
+            release_probe.wait(timeout=3.0)
+            return {
+                "available": True, "mode": "chatgpt_official", "plan_type": "plus",
+                "primary": {"used_percent": 5, "remaining_percent": 95, "resets_at": now + 5 * 3600},
+                "secondary": {"used_percent": 10, "remaining_percent": 90, "resets_at": now + 6 * 86400},
+                "fetched_at": now,
+            }
+
+        results: list[object] = []
+
+        def trigger_limit():
+            try:
+                err = self.client._handle_usage_limit_error(
+                    "You've hit your usage limit",
+                    stage="execute", session_key="s-wait", admitted=True,
+                )
+                results.append(err)
+            except BaseException as exc:  # pragma: no cover
+                results.append(exc)
+
+        with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}), \
+             mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=fake_probe):
+            t1 = threading.Thread(target=trigger_limit)
+            t1.start()
+            self.assertTrue(probe_started.wait(timeout=2.0))
+            t2 = threading.Thread(target=trigger_limit)
+            t2.start()
+            t2.join(timeout=2.0)
+            # Also verify a concurrent default get_rate_limits(force=True) does NOT withdraw queued jobs.
+            raw_low_a = {
+                "rateLimits": {
+                    "primary": {"usedPercent": 98, "resetsAt": now + 1800},
+                    "secondary": {"usedPercent": 10, "resetsAt": now + 5 * 86400},
+                }
+            }
+            with mock.patch.object(self.client, "_ensure_runtime_started"), \
+                 mock.patch.object(self.client, "_call_request", return_value=raw_low_a):
+                self.client.get_rate_limits(force=True)
+            # Neither concurrent caller nor get_rate_limits may withdraw queued jobs while calibrating.
+            self.assertEqual(job["status"], "running")
+            self.assertFalse(job.get("handback_to_antigravity"))
+            release_probe.set()
+            t1.join(timeout=5.0)
+        self.assertEqual(probe_calls, 1)
+        self.assertEqual(job["status"], "running")
+        self.assertFalse(job.get("handback_to_antigravity"))
+        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+
+    def test_standby_probe_rejects_profile_swap_and_stale_overwrite(self):
+        now = int(time.time())
+        home_b2 = self.root / "home_b2"
+        home_b2.mkdir(parents=True, exist_ok=True)
+        (home_b2 / "auth.json").write_text('{"tokens":{"access_token":"b2"}}', encoding="utf-8")
+
+        # Case 1: Profile CODEX_HOME swapped during probe -> stale result must be discarded.
+        def probe_while_swapping(**_kw):
+            accs = self.client.get_prefs()["codex_accounts"]
+            for acc in accs:
+                if acc["id"] == "b":
+                    acc["codex_home"] = str(home_b2)
+            self.client.set_prefs({"codex_accounts": accs})
+            return {
+                "available": True, "mode": "chatgpt_official", "plan_type": "plus",
+                "primary": {"used_percent": 1, "remaining_percent": 99, "resets_at": now + 3600},
+                "secondary": {"used_percent": 1, "remaining_percent": 99, "resets_at": now + 5 * 86400},
+                "fetched_at": now,
+            }
+
+        with mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=probe_while_swapping):
+            self.client.refresh_account_quota("b")
+        rt_b = self.client.account_pool.get_runtime("b") or {}
+        self.assertIsNone(rt_b.get("primary_remaining_percent"))
+
+        # Case 2: Newer exhausted observation written during probe -> older probe must NOT overwrite it.
+        def probe_while_newer_exhausted(**_kw):
+            self.client.account_pool.record_account_quota(
+                "b",
+                primary_remaining=0, primary_used=100,
+                secondary_remaining=0, secondary_used=100,
+                resets_at=now + 3600, secondary_resets_at=now + 5 * 86400,
+                plan_type="plus", paused=True, reason="weekly_quota_exhausted",
+            )
+            return {
+                "available": True, "mode": "chatgpt_official", "plan_type": "plus",
+                "primary": {"used_percent": 0, "remaining_percent": 100, "resets_at": now + 3600},
+                "secondary": {"used_percent": 0, "remaining_percent": 100, "resets_at": now + 5 * 86400},
+                "fetched_at": now,
+            }
+
+        with mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", side_effect=probe_while_newer_exhausted):
+            self.client.refresh_account_quota("b")
+        rt_b2 = self.client.account_pool.get_runtime("b") or {}
+        self.assertEqual(rt_b2.get("secondary_remaining_percent"), 0)
+        self.assertTrue(rt_b2.get("paused"))
+
+    def test_wrapup_reserve_applied_once_in_status_rotation_guard_and_disabled_sync(self):
+        self.client.set_prefs({
+            "quota_guard_5h_min_remaining_percent": 5, "handback_wrapup_owner": "codex",
+            "codex_wrapup_reserve_percent": 3,
+        })
+        self.client.account_pool.update_runtime("b", {"primary_remaining_percent": 8, "secondary_remaining_percent": 80})
+        auto = self.client.get_accounts_status()["auto_switch"]
+        self.assertEqual(auto["low_quota_threshold_percent"], 5)
+        self.assertEqual(auto["effective_low_quota_threshold_percent"], 8)
+        self.assertIsNone(auto["next_candidate"])
+        with self.assertRaisesRegex(RuntimeError, "No other healthy"):
+            self.client.switch_to_best_account()
+        self.client.account_pool.update_runtime("b", {"primary_remaining_percent": 9})
+        guard = self.client.evaluate_quota_guard(quota={"available": True, "primary": {"remaining_percent": 7}})
+        self.assertEqual(guard["threshold_percent"], 8)
+        self.assertEqual(guard["next_available_account"], "b")
+        self.client.set_prefs({"codex_enabled": False})
+        raw = {"rateLimits": {"primary": {"usedPercent": 93}}}
+        with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
+            self.client._fetch_rate_limits_live()
+        self.assertTrue(self.client.account_pool.get_runtime("a")["paused"])
+
     def test_official_fractional_quota_survives_parsing_persistence_and_switching(self):
         now = int(time.time())
         raw = {"rateLimits": {
@@ -393,11 +766,13 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
             self.assertIs(guard["can_rotate"], emergency)
             self.assertIs(guard["disposition"]["solo_antigravity_mode"], not emergency)
             self.assertIs(self.client.evaluate_quota_guard(quota={})["can_rotate"], emergency)
-        self.client._in_flight_turns = 1
+        old = self.client._global_runtime()
+        old.in_flight_turns = 1
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={}):
             self.client._handle_usage_limit_error("usage limit exceeded")
-        self.client._rotate_after_drain(self.client._release_turn())
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
+        self.assertEqual(old.in_flight_turns, 1)
+        self.client._release_turn(runtime=old)
 
     def test_manual_switch_via_app_tool_rejects_disabled_and_missing_auth_even_with_force(self):
         # Missing auth.json must fail even with force=True in ChatGPT mode (explicitly isolate CODEX_ALLOW_API_KEY).
@@ -802,6 +1177,72 @@ class ClientManualSwitchAndPinTests(unittest.TestCase):
             res_zero = self.client.get_rate_limits(force=True)
         self.assertTrue(res_zero["quota_guard"]["paused"])
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "c")
+
+    def test_agy_aligned_surplus_priority_unsynced_group_and_non_switching_refresh(self):
+        now = int(time.time())
+        home_d = self.root / "home_d"
+        home_d.mkdir(parents=True, exist_ok=True)
+        (self.home_c / "auth.json").write_text('{"tokens":{"access_token":"c"}}', encoding="utf-8")
+        (home_d / "auth.json").write_text('{"tokens":{"access_token":"d"}}', encoding="utf-8")
+        self.client.set_prefs(
+            {
+                "codex_accounts": [
+                    {"id": "a", "label": "Active", "codex_home": str(self.home_a), "enabled": True, "priority": 1},
+                    {"id": "b", "label": "Warn10", "codex_home": str(self.home_b), "enabled": True, "priority": 1},
+                    {"id": "c", "label": "Abund1", "codex_home": str(self.home_c), "enabled": True, "priority": 9},
+                    {"id": "d", "label": "Abund2", "codex_home": str(home_d), "enabled": True, "priority": 9},
+                ],
+                "account_rotation_enabled": True,
+                "quota_guard_5h_min_remaining_percent": 5,
+            }
+        )
+        self.client.switch_account("a")
+
+        # Unsynced standbys are marked unavailable (never falsely ranked ready).
+        st_unsynced = self.client.get_accounts_status()
+        by_id_unsynced = {acc["id"]: acc for acc in st_unsynced["accounts"]}
+        self.assertEqual(by_id_unsynced["b"]["switch_group"], "unavailable")
+        self.assertIsNone(st_unsynced["best_account_id"])
+
+        # Refreshing standby B via codex-app-accounts-status does NOT switch active account A.
+        probed_b = {
+            "available": True,
+            "mode": "chatgpt_official",
+            "plan_type": "plus",
+            "primary": {"used_percent": 5, "remaining_percent": 95, "resets_at": now + 3600},
+            "secondary": {"used_percent": 90, "remaining_percent": 10, "resets_at": now + 24 * 3600},
+            "reset_credits_available": 0,
+            "fetched_at": now,
+        }
+        with mock.patch("codex_mcp.warmup.probe_account_rate_limits_oneshot", return_value=probed_b):
+            refreshed = run_server._call_tool(
+                self.client, "codex-app-accounts-status", {"refresh_account_id": "b"}
+            )
+        self.assertTrue(refreshed["quota_refreshed"])
+        self.assertEqual(refreshed["active_account_id"], "a")
+        self.assertEqual(refreshed["best_account_id"], "b")
+        self.assertEqual({x["id"]: x for x in refreshed["accounts"]}["b"]["switch_group"], "ready")
+
+        # Once >=2 abundant (>=50%) standbys exist (C, D), warning standby B (10% < 15%) drops to
+        # low_weekly_warning behind C and D even though B resets earlier and has manual priority=1.
+        self.client.account_pool.update_runtime(
+            "c", {"primary_remaining_percent": 100.0, "secondary_remaining_percent": 90.0, "secondary_resets_at": now + 72 * 3600, "last_checked_at": now},
+        )
+        self.client.account_pool.update_runtime(
+            "d", {"primary_remaining_percent": 100.0, "secondary_remaining_percent": 80.0, "secondary_resets_at": now + 96 * 3600, "last_checked_at": now},
+        )
+        st_surplus = self.client.get_accounts_status()
+        self.assertEqual(st_surplus["best_account_id"], "c")
+        self.assertEqual([x["id"] for x in st_surplus["accounts"]], ["a", "c", "d", "b"])
+        by_id = {x["id"]: x for x in st_surplus["accounts"]}
+        self.assertEqual(by_id["c"]["switch_group"], "ready")
+        self.assertEqual(by_id["d"]["switch_group"], "ready")
+        self.assertEqual(by_id["b"]["switch_group"], "low_weekly_warning")
+
+        # UI removes P1 priority dropdown and exposes AGY-style per-account Refresh button.
+        shared_src = (Path(__file__).resolve().parents[1] / "ui" / "src" / "shared.ts").read_text(encoding="utf-8")
+        self.assertNotIn("data-acc-pri=", shared_src)
+        self.assertIn("data-acc-refresh=", shared_src)
 
 
 if __name__ == "__main__":

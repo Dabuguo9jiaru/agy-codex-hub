@@ -11,6 +11,7 @@ import unittest
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 UI_DIR = REPO_ROOT / "ui"
+ICONS_SRC = UI_DIR / "src" / "icons.ts"
 ENGINE_UI_SRC = UI_DIR / "src" / "engine-ui.ts"
 AGENTS_UI_SRC = UI_DIR / "src" / "agents-ui.ts"
 ORCH_UI_SRC = UI_DIR / "src" / "orchestration-ui.ts"
@@ -32,6 +33,7 @@ const require = createRequire(path.join(uiDir, "package.json"));
 const esbuild = require("esbuild");
 
 const entryCode = `
+export { renderAgentIcon } from ${JSON.stringify(process.env.ICONS_SRC)};
 export {
   applyCustomEnginePreset,
   createEmptyCustomEngineDraft,
@@ -43,6 +45,8 @@ export {
   parseModelListInput,
   renderCustomEngineCreatorPanel,
   renderEngineBadge,
+  renderEngineChip,
+  renderEngineSelectorGrid,
 } from ${JSON.stringify(process.env.ENGINE_UI_SRC)};
 export {
   createEmptyAgentsImportState,
@@ -69,6 +73,7 @@ const built = await esbuild.build({
 const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
 
 const {
+  renderAgentIcon,
   applyCustomEnginePreset,
   createEmptyCustomEngineDraft,
   customEngineDraftFromSummary,
@@ -79,6 +84,8 @@ const {
   parseModelListInput,
   renderCustomEngineCreatorPanel,
   renderEngineBadge,
+  renderEngineChip,
+  renderEngineSelectorGrid,
   createEmptyAgentsImportState,
   createEmptyAgentsModelDraft,
   createEmptyAgentsQuickAddState,
@@ -594,7 +601,16 @@ const embeddedHtml = renderCustomEngineCreatorPanel({ idPrefix: "d", draft: edit
 assert.ok(embeddedHtml.includes("engine-creator-embedded"));
 assert.ok(!embeddedHtml.includes("engine-creator-panel"));
 
-// 8. Independent engine ignores Codex quotaUnavailable in Sidebar Ready Card & displays proper badge/context
+// 8. Quota-unavailable hints stay non-blocking on Sidebar Ready Card, and independent engines omit Codex no-quota badge
+const readyCardCodexOff = renderSidebarReadyCard({
+  codexEnabled: false,
+  quotaUnavailable: true,
+  prefs: { ...basePrefs, codex_enabled: false, execution_engine: "codex" },
+  engines,
+});
+assert.ok(!readyCardCodexOff.includes('id="sb-quick-enable-codex" disabled'));
+assert.ok(readyCardCodexOff.includes("Codex 无可用额度"));
+
 const readyCardOff = renderSidebarReadyCard({
   codexEnabled: false,
   quotaUnavailable: true,
@@ -602,6 +618,7 @@ const readyCardOff = renderSidebarReadyCard({
   engines,
 });
 assert.ok(!readyCardOff.includes('id="sb-quick-enable-codex" disabled'));
+assert.ok(!readyCardOff.includes("Codex 无可用额度"));
 
 const readyCardOn = renderSidebarReadyCard({
   codexEnabled: true,
@@ -612,6 +629,7 @@ const readyCardOn = renderSidebarReadyCard({
 assert.ok(readyCardOn.includes("Claude"));
 assert.ok(readyCardOn.includes("独立认证"));
 assert.ok(!readyCardOn.includes("6.3-astra"));
+assert.ok(!readyCardOn.includes("Codex 无可用额度"));
 
 assert.ok(renderEngineBadge("claude-code", engines).includes("Claude"));
 assert.equal(renderEngineBadge("codex", engines), "");
@@ -668,6 +686,242 @@ const hubEn = renderAgentsHubPage({
 });
 assert.ok(hubEn.includes("Test Connection"));
 assert.ok(hubEn.includes("Set as Default"));
+
+// 9. Codex & Pi custom API models: optgroup grouping, per-stage dynamic badge, all-3-stages custom API, and 120 removable chips
+setLang("zh");
+const manyCustomModels = Array.from({ length: 120 }, (_, idx) => `custom/model-${idx + 1}`);
+const codexWithCustom = {
+  ...engines[0],
+  pool_models: ["gpt-6.3-astra", "gpt-6.2-sol"],
+  custom_models: manyCustomModels,
+  configured_models: manyCustomModels,
+  custom_providers: [{ id: "custom", name: "Custom Proxy", base_url: "http://127.0.0.1:3425/v1", wire_api: "responses" }],
+  models: ["gpt-6.3-astra", "gpt-6.2-sol", ...manyCustomModels],
+};
+const piWithCustom = {
+  ...engines[1],
+  pool_models: ["gpt-6.3-astra"],
+  custom_models: ["anthropic/claude-sonnet-4-6", "ollama/qwen2.5-coder:7b"],
+  configured_models: ["ollama/qwen2.5-coder:7b"],
+  custom_providers: [
+    { id: "anthropic", name: "anthropic", base_url: "", wire_api: "auth" },
+    { id: "ollama", name: "ollama", base_url: "http://127.0.0.1:11434/v1", wire_api: "openai-completions" },
+  ],
+  models: ["gpt-6.3-astra", "anthropic/claude-sonnet-4-6", "ollama/qwen2.5-coder:7b"],
+};
+const customEngines = [codexWithCustom, piWithCustom, engines[2], engines[3]];
+
+// 9a. Cockpit stage selector groups pool vs custom API models and updates stage badge dynamically
+const mixedStagePrefs = {
+  ...basePrefs,
+  execution_engine: "pi",
+  stage_bindings: {
+    plan: { engine_id: "codex", model: "custom/model-1", reasoning_effort: "high" },
+    execute: { engine_id: "pi", model: "anthropic/claude-sonnet-4-6", reasoning_effort: "high" },
+    review: { engine_id: "pi", model: "gpt-6.3-astra", reasoning_effort: "xhigh" },
+  },
+};
+assert.equal(isAnyStageCodexPool(mixedStagePrefs, customEngines), true);
+const cockpitMixed = renderOrchestrationCockpit({
+  scope: "dashboard",
+  prefs: mixedStagePrefs,
+  savedPrefs: mixedStagePrefs,
+  engines: customEngines,
+  domainProfiles: [],
+  snapshot: null,
+  accordions: { model: true, exhausted: false, profiles: false, pi: true },
+  modelOptions: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+  getSupportedEfforts: () => ["low", "medium", "high", "xhigh"],
+});
+assert.ok(cockpitMixed.includes('<optgroup label="Codex 账号池">'));
+assert.ok(cockpitMixed.includes('<optgroup label="自定义 API / 已接入模型">'));
+assert.ok(cockpitMixed.includes("custom/model-1"));
+assert.ok(cockpitMixed.includes("anthropic/claude-sonnet-4-6"));
+// Verify each stage card's own auth badge independently (not just optgroup labels)
+const stageBlocks = cockpitMixed.split('<div class="ts-stage-card').slice(1);
+assert.equal(stageBlocks.length, 3);
+assert.ok(stageBlocks[0].includes('class="pill pill-ok"') && stageBlocks[0].includes('>自定义 API</span>'));
+assert.ok(!stageBlocks[0].includes('>Codex 账号池</span>'));
+assert.ok(stageBlocks[1].includes('class="pill pill-ok"') && stageBlocks[1].includes('>自定义 API</span>'));
+assert.ok(!stageBlocks[1].includes('>Codex 账号池</span>'));
+assert.ok(stageBlocks[2].includes('class="pill pill-info"') && stageBlocks[2].includes('>Codex 账号池</span>'));
+assert.ok(!stageBlocks[2].includes('>自定义 API</span>'));
+
+// 9b. All 3 stages switched to custom API models suppresses Codex no-quota badge
+const allCustomPrefs = {
+  ...basePrefs,
+  execution_engine: "pi",
+  stage_bindings: {
+    plan: { engine_id: "codex", model: "custom/model-1", reasoning_effort: "high" },
+    execute: { engine_id: "pi", model: "anthropic/claude-sonnet-4-6", reasoning_effort: "high" },
+    review: { engine_id: "codex", model: "custom/model-60", reasoning_effort: "high" },
+  },
+};
+assert.equal(isAnyStageCodexPool(allCustomPrefs, customEngines), false);
+const readyAllCustom = renderSidebarReadyCard({
+  codexEnabled: true,
+  quotaUnavailable: true,
+  prefs: allCustomPrefs,
+  engines: customEngines,
+});
+assert.ok(!readyAllCustom.includes("Codex 无可用额度"));
+
+// 9c. Agents Hub renders Codex & Pi custom API controls and keeps the 60th manual model removable (no 48-chip truncation)
+for (const targetEngineId of ["codex", "pi"]) {
+  const hubCustom = renderAgentsHubPage({
+    scope: "dashboard",
+    idPrefix: "d",
+    engines: customEngines,
+    activeEngineId: targetEngineId,
+    selectedEngineId: targetEngineId,
+    filter: "all",
+    panelMode: "none",
+    envAccordionOpen: false,
+    statusKnown: true,
+    sidebarVisibility: normalizeSidebarEngineVisibility({ mode: "all", ids: [] }),
+    codexModelOptions: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+    piAgent: null,
+    piAgentLoading: false,
+    piAgentBusy: false,
+    piAgentError: null,
+    globalRules: null,
+    globalRulesLoading: false,
+    globalRulesBusy: false,
+    globalRulesError: null,
+    engineTesting: false,
+    engineTestResult: null,
+    testModelDraft: "",
+    modelDraft: createEmptyAgentsModelDraft(),
+    quickAddState: createEmptyAgentsQuickAddState(),
+    customEngineDraft: createEmptyCustomEngineDraft(),
+    importState: createEmptyAgentsImportState(),
+    renderCodexRuntimeDetails: () => "<div>codex-rt</div>",
+    renderPiDetails: () => "<div>pi-rt</div>",
+  });
+  assert.ok(hubCustom.includes(`data-agent-discover-models="${targetEngineId}"`));
+  assert.ok(hubCustom.includes(`data-agent-custom-model-add="${targetEngineId}"`));
+  if (targetEngineId === "codex") {
+    assert.ok(hubCustom.includes('title="http://127.0.0.1:3425/v1"'));
+    assert.ok(hubCustom.includes('data-agent-custom-model-remove="codex|custom/model-120"'));
+    const removeMatches = hubCustom.match(/data-agent-custom-model-remove="codex\|/g) || [];
+    assert.equal(removeMatches.length, 120);
+    assert.ok(hubCustom.includes("is-scrollable"));
+  } else {
+    assert.ok(hubCustom.includes('data-agent-custom-model-remove="pi|ollama/qwen2.5-coder:7b"'));
+    assert.ok(hubCustom.includes("anthropic/claude-sonnet-4-6"));
+  }
+  assert.ok(hubCustom.includes(`agent-icon is-md`) && hubCustom.includes(`agent-icon is-lg`));
+  assert.ok(!hubCustom.includes("engine-dot"));
+}
+
+// Unified size-adaptive agent icon primitive & count-aware engine selector grid
+for (const [eid, tone] of [
+  ["codex", "is-tone-codex"],
+  ["pi", "is-tone-pi"],
+  ["claude-code", "is-tone-claude"],
+  ["gemini-cli", "is-tone-gemini"],
+  ["opencode", "is-tone-opencode"],
+]) {
+  const sm = renderAgentIcon(eid, { size: "sm", framed: true, status: "ready" });
+  assert.ok(sm.includes(`data-agent-icon="${eid}"`));
+  assert.ok(sm.includes("agent-icon is-sm"));
+  assert.ok(sm.includes(tone));
+  assert.ok(sm.includes("is-framed"));
+  assert.ok(sm.includes("agent-icon-status is-ready"));
+}
+const gemA = renderAgentIcon("gemini-cli", { size: "sm" });
+const gemB = renderAgentIcon("gemini-cli", { size: "sm" });
+assert.notEqual(gemA, gemB, "gemini gradient IDs must be unique per render");
+assert.ok(renderAgentIcon("pi", { size: "sm" }).includes("#EE826C") && renderAgentIcon("pi", { size: "sm" }).includes("#4B9CE2") && renderAgentIcon("pi", { size: "sm" }).includes("#F2B84B"));
+assert.ok(renderAgentIcon("claude-code", { size: "sm" }).includes("#D97757"));
+const customIcon = renderAgentIcon('my-"cli"', { size: "lg", framed: true, status: "missing", label: "<Aider>" });
+assert.ok(customIcon.includes("is-tone-custom"));
+assert.ok(customIcon.includes("is-lg"));
+assert.ok(customIcon.includes("agent-icon-status is-missing"));
+assert.ok(customIcon.includes('data-agent-icon="my-&quot;cli&quot;"'));
+assert.ok(customIcon.includes(">A<"));
+assert.ok(!customIcon.includes("<Aider>"));
+assert.ok(!customIcon.includes("<defs"));
+
+const protoIcon = renderAgentIcon("constructor", { size: "md", status: "disabled" });
+assert.ok(protoIcon.includes("is-tone-custom"));
+assert.ok(protoIcon.includes("agent-icon-status is-disabled"));
+assert.ok(protoIcon.includes(">C<"));
+
+const unknownStatusIcon = renderAgentIcon("codex", { size: "xs", status: "unknown" });
+assert.ok(!unknownStatusIcon.includes("agent-icon-status"));
+assert.ok(!unknownStatusIcon.includes("<defs") && !unknownStatusIcon.includes(" id="));
+
+const grid1 = renderEngineSelectorGrid({
+  dataPrefix: "set",
+  selectedEngine: "codex",
+  engines: engines.slice(0, 1),
+  statusKnown: true,
+});
+assert.ok(grid1.includes("engine-grid is-cols-1"));
+assert.ok(grid1.includes('data-engine-count="1"'));
+
+const grid2 = renderEngineSelectorGrid({
+  dataPrefix: "set",
+  selectedEngine: "pi",
+  engines: engines.slice(0, 2),
+  statusKnown: true,
+});
+assert.ok(grid2.includes("engine-grid is-cols-2"));
+assert.ok(grid2.includes('data-engine-count="2"'));
+assert.ok(grid2.includes('data-agent-icon="codex"'));
+assert.ok(grid2.includes('data-agent-icon="pi"'));
+assert.ok(grid2.includes('aria-pressed="true"'));
+assert.ok(!grid2.includes("engine-dot"));
+
+const grid3 = renderEngineSelectorGrid({
+  dataPrefix: "orch",
+  selectedEngine: "claude-code",
+  engines: engines.slice(0, 3),
+  statusKnown: true,
+});
+assert.ok(grid3.includes("engine-grid is-cols-3"));
+assert.ok(grid3.includes("is-claude-tone"));
+
+const grid4 = renderEngineSelectorGrid({
+  dataPrefix: "orch",
+  selectedEngine: "codex",
+  engines: engines.slice(0, 4),
+  statusKnown: true,
+});
+assert.ok(grid4.includes("engine-grid is-cols-2"));
+
+const grid5 = renderEngineSelectorGrid({
+  dataPrefix: "orch",
+  selectedEngine: "codex",
+  engines: [
+    ...engines,
+    { ...engines[3], id: "opencode", name: "OpenCode", name_zh: "OpenCode", builtin: true },
+  ],
+  statusKnown: true,
+});
+assert.ok(grid5.includes("engine-grid is-cols-auto"));
+
+assert.equal(renderEngineChip("codex", engines), "");
+assert.ok(renderEngineChip("codex", engines, { includeCodex: true }).includes('data-agent-icon="codex"'));
+assert.ok(renderEngineChip("pi", engines, { mono: true }).includes('data-agent-icon="pi"'));
+assert.ok(renderEngineChip("claude-code", engines).includes('data-agent-icon="claude-code"'));
+assert.ok(renderEngineBadge("claude-code", engines).includes('data-agent-icon="claude-code"'));
+
+const cockpitStages = renderOrchestrationCockpit({
+  scope: "sidebar",
+  prefs: { ...basePrefs, execution_engine: "pi" },
+  savedPrefs: { ...basePrefs, execution_engine: "pi" },
+  modelOptions: [{ id: "gpt-6.3-astra", label: "gpt-6.3-astra" }],
+  getSupportedEfforts: () => ["low", "medium", "high", "xhigh", "max"],
+  domainProfiles: [],
+  snapshot: null,
+  accordions: { model: true, exhausted: false, profiles: false },
+  engines,
+});
+assert.ok(cockpitStages.includes("ts-stage-agent-tag"));
+assert.ok(cockpitStages.includes('agent-icon is-xs is-tone-pi'));
+
 console.log("UI_EXECUTION_ENGINES_TESTS_OK");
 """
 
@@ -681,6 +935,7 @@ class TestUiExecutionEngines(unittest.TestCase):
         env = {
             **os.environ,
             "UI_DIR": str(UI_DIR),
+            "ICONS_SRC": str(ICONS_SRC),
             "ENGINE_UI_SRC": str(ENGINE_UI_SRC),
             "AGENTS_UI_SRC": str(AGENTS_UI_SRC),
             "ORCH_UI_SRC": str(ORCH_UI_SRC),
@@ -689,7 +944,8 @@ class TestUiExecutionEngines(unittest.TestCase):
             "I18N_SRC": str(I18N_SRC),
         }
         proc = subprocess.run(
-            ["node", "--input-type=module", "-e", _NODE_TEST_DRIVER],
+            ["node", "--input-type=module"],
+            input=_NODE_TEST_DRIVER,
             cwd=str(REPO_ROOT),
             env=env,
             capture_output=True,

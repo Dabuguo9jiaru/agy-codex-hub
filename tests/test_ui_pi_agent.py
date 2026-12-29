@@ -30,7 +30,8 @@ const require = createRequire(path.join(uiDir, "package.json"));
 const esbuild = require("esbuild");
 
 const entryCode = `
-export { renderPiAgentDetailsPanel, renderCodexRuntimeDetailsPanel, renderPiEngineBadge, renderOrchestrationCockpit, renderSidebarReadyCard, formatSessionContextText } from ${JSON.stringify(process.env.ORCH_UI_SRC)};
+export { renderPiAgentDetailsPanel, renderCodexRuntimeDetailsPanel, renderOrchestrationCockpit, renderSidebarReadyCard, formatSessionContextText } from ${JSON.stringify(process.env.ORCH_UI_SRC)};
+export { renderEngineBadge } from ${JSON.stringify(path.join(uiDir, "src", "engine-ui.ts"))};
 export { normalizeSharedUserPrefs } from ${JSON.stringify(process.env.SHARED_SRC)};
 export { captureConfigSyncSnapshot, needsConfigSyncNotice } from ${JSON.stringify(process.env.CONTEXT_SYNC_SRC)};
 export { setLang } from ${JSON.stringify(process.env.I18N_SRC)};
@@ -43,7 +44,7 @@ const built = await esbuild.build({
   target: ["es2022"],
 });
 const mod = await import(`data:text/javascript;base64,${Buffer.from(built.outputFiles[0].text, "utf8").toString("base64")}`);
-const { renderPiAgentDetailsPanel, renderCodexRuntimeDetailsPanel, renderPiEngineBadge, renderOrchestrationCockpit, renderSidebarReadyCard, formatSessionContextText, normalizeSharedUserPrefs, captureConfigSyncSnapshot, needsConfigSyncNotice, setLang } = mod;
+const { renderPiAgentDetailsPanel, renderCodexRuntimeDetailsPanel, renderEngineBadge, renderOrchestrationCockpit, renderSidebarReadyCard, formatSessionContextText, normalizeSharedUserPrefs, captureConfigSyncSnapshot, needsConfigSyncNotice, setLang } = mod;
 
 function makePiStatus(overrides = {}) {
   return {
@@ -107,8 +108,9 @@ assert.ok(readyHtml.includes("插件托管"));
 assert.ok(readyHtml.includes('data-pi-action="sync_auth"'));
 assert.ok(readyHtml.includes('data-pi-action="remove_managed"'));
 assert.ok(!readyHtml.includes('data-pi-action="setup_and_use"'));
-assert.ok(renderPiEngineBadge("pi").includes("Pi"));
-assert.equal(renderPiEngineBadge("codex"), "");
+assert.ok(renderEngineBadge("pi").includes("Pi"));
+assert.ok(renderEngineBadge("pi").includes('data-agent-icon="pi"'));
+assert.equal(renderEngineBadge("codex"), "");
 
 // 3. Cockpit integration: renders Codex Native vs Pi Agent switcher
 const basePrefs = {
@@ -466,7 +468,7 @@ class TestUiPiAgent(unittest.TestCase):
         fn_end = src.index("async function runSidebarPiAgentAction(", fn_start)
         fn_body = src[fn_start:fn_end]
         self.assertNotIn("bindingGeneration", fn_body)
-        boot_idx = src.index("void fetchPrefs().then(() => {")
+        boot_idx = src.index("fetchPrefs()")
         boot_tail = src[boot_idx:]
         self.assertIn("void fetchSidebarPiAgentStatus();", boot_tail)
         self.assertIn("void fetchSidebarGlobalRules();", boot_tail)

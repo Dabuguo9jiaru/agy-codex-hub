@@ -39,6 +39,7 @@ def process_pre_invocation_payload(
     started_at_ms: int | None = None,
     config_paths: Iterable[str | Path] | None = None,
     prefs_path: str | Path | None = None,
+    profiles_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     captured_ms = int(time.time() * 1000) if started_at_ms is None else started_at_ms
     turn = sidebar_state.inspect_user_invocation(payload)
@@ -58,6 +59,7 @@ def process_pre_invocation_payload(
             state_path=target, prefs_path=sidebar_state.resolve_prefs_path(
                 target, explicit_state_file=state_path, explicit_prefs_file=prefs_path, config_paths=config_paths,
             ),
+            profiles_dir=profiles_dir,
         )
     except (OSError, ValueError, RuntimeError):
         return {}

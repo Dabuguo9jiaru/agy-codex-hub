@@ -1,5 +1,5 @@
 import { getLang, t } from "./i18n.js";
-import { ICONS } from "./icons.js";
+import { ICONS, renderAgentIcon } from "./icons.js";
 import { AGENTS_HUB_STYLES } from "./agents-ui.js";
 import {
   ENGINE_UI_STYLES,
@@ -16,6 +16,7 @@ import {
   engineShortBadgeLabel,
   escapeHtml,
   isAnyStageCodexPool,
+  isCustomProviderModel,
   isIndependentEngine,
   normalizeAutonomyLevel,
   normalizeCollaborationIntensity,
@@ -239,6 +240,7 @@ export function profileDisplayLabel(
 ): string {
   const key = (id || "").trim();
   if (key === "auto") return t("sbProfileAuto");
+  if (key === "none") return t("sbProfileNone");
   switch (key) {
     case "software_engineering":
       return t("sbProfileSoftwareEngineering");
@@ -261,6 +263,7 @@ export function profileDisplayLabel(
 }
 
 export function profileShortLabel(id: string, profileObj?: DomainProfilePayload | null): string {
+  if ((id || "").trim() === "none") return t("sbProfileNoneShort");
   const full = profileDisplayLabel(id, profileObj, false);
   const parenIdx = full.search(/[（(]/);
   return parenIdx > 0 ? full.slice(0, parenIdx).trim() : full;
@@ -547,6 +550,13 @@ export const ORCH_UI_CSS = `
   font-size: 11px; font-weight: var(--fg-w-normal); color: var(--fg-subtle);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
+.ts-stage-agent-tag {
+  display: inline-flex; align-items: center; gap: 4px;
+  padding: 2px 7px; border-radius: 999px;
+  font-size: 10.5px; font-weight: var(--fg-w-medium); line-height: 1.4;
+  background: var(--fg-surface); border: 1px solid var(--fg-border); color: var(--fg-text);
+  white-space: nowrap;
+}
 .ts-stage-num {
   position: relative; z-index: 1; flex: none;
   display: inline-flex; align-items: center; justify-content: center;
@@ -602,7 +612,7 @@ export const ORCH_UI_CSS = `
   display: grid; gap: 6px; min-width: 0;
 }
 .cockpit-row-head {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 5px 8px;
 }
 .cockpit-row-title {
   display: inline-flex; align-items: center; gap: 5px;
@@ -735,6 +745,7 @@ export const ORCH_UI_CSS = `
 }
 .pi-engine-head-right {
   display: inline-flex; align-items: center; gap: 5px; flex-wrap: wrap;
+  margin-left: auto; max-width: 100%;
 }
 .cockpit-micro-desc {
   font-size: var(--fg-fs-xs); color: var(--fg-subtle); line-height: 1.48; margin: 0;
@@ -1039,13 +1050,6 @@ export interface OrchestrationCockpitOpts {
   customEngineDraft?: CustomEngineDraftState | null;
 }
 
-export function renderPiEngineBadge(
-  engine: string | null | undefined,
-  engines?: EngineSummaryPayload[] | null,
-): string {
-  return renderEngineBadge(engine, engines);
-}
-
 export function renderCodexRuntimeDetailsPanel(opts: {
   data: PiAgentStatusPayload["codex_runtime"] | null | undefined;
   loading?: boolean;
@@ -1288,43 +1292,19 @@ export function renderElasticityControl(scope: "dashboard" | "sidebar", prefs: U
   </div>`;
 }
 
-export function renderExhaustedAccordion(opts: {
-  scope: "dashboard" | "sidebar";
-  prefs: UserPrefsPayload;
-  open: boolean;
-}): string {
-  const { scope, prefs, open } = opts;
-  const isDash = scope === "dashboard";
-  const dataPrefix = isDash ? "orch" : "set";
+export function renderExhaustedControl(scope: "dashboard" | "sidebar", prefs: UserPrefsPayload): string {
+  const dataPrefix = scope === "dashboard" ? "orch" : "set";
   const exhaustedVal = normalizeExhaustedBehavior(prefs.quota_exhausted_behavior);
-  const exhaustedPillCls =
-    exhaustedVal === "ask_user" ? "pill-run" : exhaustedVal === "wait_for_reset" ? "pill-info" : "pill-ok";
-
-  return `<section class="fg-accordion ${open ? "is-open" : ""}">
-    <div class="fg-acc-head">
-      <div class="fg-acc-head-left">
-        <span class="fg-acc-title">${escapeHtml(t("accExhaustedTitle"))}</span>
-        <span class="pill ${exhaustedPillCls}">${escapeHtml(exhaustedDisplayLabel(exhaustedVal))}</span>
-      </div>
-      <div class="fg-acc-head-right">
-        <button type="button" class="agy-adv-btn ${open ? "is-open" : ""}" data-acc-toggle="exhausted" aria-expanded="${open}">
-          <span>${escapeHtml(open ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
-          <span aria-hidden="true">${open ? "▴" : "▾"}</span>
-        </button>
-      </div>
+  return `<div class="cockpit-row">
+    <div class="cockpit-row-head">
+      <span class="cockpit-row-title">${escapeHtml(t("accExhaustedTitle"))}${helpTip(t("sbExhaustedOverviewTip"))}</span>
     </div>
-    ${
-      open
-        ? `<div class="fg-acc-body">
-            <div class="ui-seg is-3col" role="group" aria-label="${escapeHtml(t("sbExhaustedBehaviorTitle"))}">
-              <button type="button" class="ui-seg-btn ${exhaustedVal === "auto_handback" ? "is-active is-ok-tone" : ""}" data-${dataPrefix}-exhausted="auto_handback" data-opt-tip="${escapeHtml(t("sbExhaustedAutoHandbackDesc"))}">${escapeHtml(t("sbExhaustedAutoHandback"))}</button>
-              <button type="button" class="ui-seg-btn ${exhaustedVal === "wait_for_reset" ? "is-active is-info-tone" : ""}" data-${dataPrefix}-exhausted="wait_for_reset" data-opt-tip="${escapeHtml(t("sbExhaustedWaitResetDesc"))}">${escapeHtml(t("sbExhaustedWaitReset"))}</button>
-              <button type="button" class="ui-seg-btn ${exhaustedVal === "ask_user" ? "is-active is-warn-tone" : ""}" data-${dataPrefix}-exhausted="ask_user" data-opt-tip="${escapeHtml(t("sbExhaustedAskUserDesc"))}">${escapeHtml(t("sbExhaustedAskUser"))}</button>
-            </div>
-          </div>`
-        : ""
-    }
-  </section>`;
+    <div class="ui-seg is-3col" role="group" aria-label="${escapeHtml(t("sbExhaustedBehaviorTitle"))}">
+      <button type="button" class="ui-seg-btn ${exhaustedVal === "auto_handback" ? "is-active is-ok-tone" : ""}" data-${dataPrefix}-exhausted="auto_handback" data-opt-tip="${escapeHtml(t("sbExhaustedAutoHandbackDesc"))}">${escapeHtml(t("sbExhaustedAutoHandback"))}</button>
+      <button type="button" class="ui-seg-btn ${exhaustedVal === "wait_for_reset" ? "is-active is-info-tone" : ""}" data-${dataPrefix}-exhausted="wait_for_reset" data-opt-tip="${escapeHtml(t("sbExhaustedWaitResetDesc"))}">${escapeHtml(t("sbExhaustedWaitReset"))}</button>
+      <button type="button" class="ui-seg-btn ${exhaustedVal === "ask_user" ? "is-active is-warn-tone" : ""}" data-${dataPrefix}-exhausted="ask_user" data-opt-tip="${escapeHtml(t("sbExhaustedAskUserDesc"))}">${escapeHtml(t("sbExhaustedAskUser"))}</button>
+    </div>
+  </div>`;
 }
 
 function formatRuleFileSize(bytes: number): string {
@@ -1617,7 +1597,8 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
 
   const profileChoices: { id: string; label: string }[] = [
     { id: "auto", label: t("sbProfileAuto") },
-    ...availableProfiles.map((p) => ({ id: p.id, label: p.label })),
+    { id: "none", label: t("sbProfileNone") },
+    ...availableProfiles.filter((p) => p.id !== "general_auto").map((p) => ({ id: p.id, label: p.label })),
   ];
   if (!profileChoices.some((c) => c.id === profileVal)) {
     profileChoices.push({ id: profileVal, label: profileDisplayLabel(profileVal) });
@@ -1793,18 +1774,21 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
         <button type="button" class="ui-seg-btn ${autonomyVal === "copilot" ? "is-active" : ""}" data-${dataPrefix}-autonomy="copilot" data-opt-tip="${escapeHtml(t("sbAutonomyCopilotDesc"))}">${escapeHtml(t("sbAutonomyCopilot"))}</button>
       </div>
     </div>
+    ${includeQuotaPolicies ? renderExhaustedControl(scope, prefs) : ""}
     ${includeQuotaPolicies ? renderElasticityControl(scope, prefs) : ""}
   </div>`;
 
   // Accordion 1: Selection-only Three-Stage Agent & Connected-Model Pipeline (Design -> Develop -> Verify)
   const isAutoProfile = profileVal === "auto";
-  const effectiveInspectedId =
-    !isAutoProfile
-      ? profileVal
-      : inspectedProfileId && availableProfiles.some((p) => p.id === inspectedProfileId)
-        ? inspectedProfileId
-        : "software_engineering";
-  const inspectedProfileObj = domainProfiles.find((p) => p.id === effectiveInspectedId) || null;
+  const isNoProfile = profileVal === "none";
+  const effectiveInspectedId = isAutoProfile
+    ? "software_engineering"
+    : isNoProfile
+      ? "none"
+      : profileVal;
+  const inspectedProfileObj = isNoProfile
+    ? null
+    : domainProfiles.find((p) => p.id === effectiveInspectedId) || null;
   const inspectedOverride = overridesMap[effectiveInspectedId] || {};
   const hasProfileOverride = Object.keys(inspectedOverride).length > 0;
   const wf = resolveEffectiveTwoStage(inspectedProfileObj, inspectedOverride);
@@ -1838,14 +1822,18 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     const boundEffort = bound?.reasoning_effort || "";
     const effectiveModel = isCodexPool ? boundModel || defaultCodexModel : boundModel || engObj?.default_model || "";
     const effectiveEffort = isCodexPool ? boundEffort || defaultCodexEffort : boundEffort;
+    const usesCustomProvider = isCodexPool && isCustomProviderModel(effectiveModel);
+    const customModels = isCodexPool && Array.isArray(engObj?.custom_models) ? engObj.custom_models : [];
     const modelSupported = isCodexPool || engObj?.capabilities?.model_selection !== false;
-    const effortOptions = isCodexPool
-      ? getSupportedEfforts(effectiveModel)
-      : Array.isArray(engObj?.supported_efforts) && engObj.supported_efforts.length > 0
-        ? engObj.supported_efforts
-        : engObj?.capabilities?.reasoning_effort
-          ? ["low", "medium", "high", "xhigh", "max"]
-          : [];
+    const effortOptions = usesCustomProvider
+      ? ["low", "medium", "high", "xhigh", "max"]
+      : isCodexPool
+        ? getSupportedEfforts(effectiveModel)
+        : Array.isArray(engObj?.supported_efforts) && engObj.supported_efforts.length > 0
+          ? engObj.supported_efforts
+          : engObj?.capabilities?.reasoning_effort
+            ? ["low", "medium", "high", "xhigh", "max"]
+            : [];
     const effortSupported = effortOptions.length > 0;
     const connectedModels = Array.isArray(engObj?.models) ? engObj.models : [];
     const boundModelUnrecognized =
@@ -1859,6 +1847,8 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       effectiveEngineId,
       engObj,
       isCodexPool,
+      usesCustomProvider,
+      customModels,
       defaultCodexModel,
       defaultCodexEffort,
       boundModel,
@@ -1903,7 +1893,36 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       return `<option value="" selected>${escapeHtml(t("stageModelUnsupported"))}</option>`;
     }
     if (info.isCodexPool) {
-      return renderCodexModelOpts(info.effectiveModel);
+      const customList = info.customModels || [];
+      if (!customList.length && !info.usesCustomProvider) {
+        return renderCodexModelOpts(info.effectiveModel);
+      }
+      const seenPool = new Set<string>();
+      const poolOpts: string[] = [];
+      for (const o of modelOptions) {
+        seenPool.add(o.id);
+        poolOpts.push(`<option value="${escapeHtml(o.id)}" ${o.id === info.effectiveModel ? "selected" : ""}>${escapeHtml(o.label)}</option>`);
+      }
+      const customOpts: string[] = [];
+      const seenCustom = new Set<string>();
+      for (const cm of customList) {
+        if (!cm || seenCustom.has(cm)) continue;
+        seenCustom.add(cm);
+        customOpts.push(`<option value="${escapeHtml(cm)}" ${cm === info.effectiveModel ? "selected" : ""}>${escapeHtml(cm)}</option>`);
+      }
+      if (info.effectiveModel && info.usesCustomProvider && !seenCustom.has(info.effectiveModel)) {
+        customOpts.unshift(`<option value="${escapeHtml(info.effectiveModel)}" selected>${escapeHtml(info.effectiveModel)}</option>`);
+      } else if (info.effectiveModel && !info.usesCustomProvider && !seenPool.has(info.effectiveModel)) {
+        poolOpts.unshift(`<option value="${escapeHtml(info.effectiveModel)}" selected>${escapeHtml(info.effectiveModel)}</option>`);
+      }
+      const parts: string[] = [];
+      if (poolOpts.length) {
+        parts.push(`<optgroup label="${escapeHtml(t("stageModelsGroupPool"))}">${poolOpts.join("")}</optgroup>`);
+      }
+      if (customOpts.length) {
+        parts.push(`<optgroup label="${escapeHtml(t("stageModelsGroupCustom"))}">${customOpts.join("")}</optgroup>`);
+      }
+      return parts.join("");
     }
     const connected = Array.isArray(info.engObj?.models) ? info.engObj.models : [];
     const strictSelected = info.engObj?.model_selection_mode === "selected";
@@ -1962,7 +1981,9 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     : `${shortStageTag(planUi)} · ${shortStageTag(execUi)} · ${shortStageTag(reviewUi)}`;
   const headerProfileBadge = isAutoProfile
     ? t("twoStageAutoMatchPill")
-    : profileShortLabel(effectiveInspectedId, inspectedProfileObj);
+    : isNoProfile
+      ? t("sbProfileNoneShort")
+      : profileShortLabel(effectiveInspectedId, inspectedProfileObj);
 
   const stage1Title = (isZh ? wf.design.title_zh : wf.design.title_en) || t("stageLabelDesign");
   const auditTaskLabel = isZh ? wf.design.audit_task_zh : wf.design.audit_task_en;
@@ -2005,12 +2026,25 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     }`;
   };
 
-  const stageAuthPill = (info: ReturnType<typeof resolveStageUi>): string =>
-    `<span class="pill ${info.isCodexPool ? "pill-info" : ""}" title="${escapeHtml(
+  const stageEngineTag = (info: ReturnType<typeof resolveStageUi>): string => {
+    const fullLabel = engineDisplayLabel(info.effectiveEngineId, engineList);
+    const shortLabel =
+      info.effectiveEngineId === "codex"
+        ? "Codex"
+        : engineShortBadgeLabel(info.effectiveEngineId, engineList) || fullLabel;
+    return `<span class="ts-stage-agent-tag" title="${escapeHtml(fullLabel)}">${renderAgentIcon(info.effectiveEngineId, { size: "xs", label: fullLabel })}<span>${escapeHtml(shortLabel)}</span></span>`;
+  };
+
+  const stageAuthPill = (info: ReturnType<typeof resolveStageUi>): string => {
+    if (info.usesCustomProvider) {
+      return `<span class="pill pill-ok" title="${escapeHtml(t("agentsAuthCustomApiNote"))}">${escapeHtml(t("agentsAuthCustomApiShort"))}</span>`;
+    }
+    return `<span class="pill ${info.isCodexPool ? "pill-info" : ""}" title="${escapeHtml(
       info.isCodexPool
         ? t("agentsAuthPoolNote")
         : t("agentsAuthIndepNote", { name: engineDisplayLabel(info.effectiveEngineId, engineList) }),
     )}">${escapeHtml(info.isCodexPool ? t("agentsAuthPoolShort") : t("agentsAuthIndepShort"))}</span>`;
+  };
 
   const threeStageBodyHtml = `<div class="ts-wrap">
     <div class="ts-agy-rec" role="note" aria-label="${escapeHtml(t("twoStageAgyRecTitle"))}">
@@ -2034,7 +2068,10 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span>${escapeHtml(stage1Title)}</span>
             <span class="ts-stage-sub">· ${escapeHtml(auditTaskLabel)}</span>
           </span>
-          ${stageAuthPill(planUi)}
+          <div class="agents-hub-actions">
+            ${stageEngineTag(planUi)}
+            ${stageAuthPill(planUi)}
+          </div>
         </div>
         ${renderStageRowControls(planUi, stage1Title, "design_codex_model", "design_codex_effort")}
       </div>
@@ -2047,6 +2084,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span class="ts-stage-sub">· ${escapeHtml(execTaskLabel)}</span>
           </span>
           <div class="agents-hub-actions">
+            ${stageEngineTag(execUi)}
             ${stageAuthPill(execUi)}
             ${wf.delivery.execute_owner === "antigravity" ? `<span class="pill pill-ok">${escapeHtml(t("twoStageOwnerAgyHint"))}</span>` : ""}
           </div>
@@ -2062,6 +2100,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <span class="ts-stage-sub">· ${escapeHtml(reviewTaskLabel)}</span>
           </span>
           <div class="agents-hub-actions">
+            ${stageEngineTag(reviewUi)}
             ${stageAuthPill(reviewUi)}
             ${lightSkipsSecondReview ? `<span class="pill pill-run">${escapeHtml(t("twoStageLightSkipHint"))}</span>` : ""}
           </div>
@@ -2071,9 +2110,15 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     </div>
 
     ${
-      isAutoProfile || hasProfileOverride || hasStageBindingOverride
+      isAutoProfile || isNoProfile || hasProfileOverride || hasStageBindingOverride
         ? `<div class="ts-foot">
-            <span class="ts-hybrid-note">${escapeHtml(isAutoProfile ? t("twoStageAutoPreviewHint") : t("twoStageAgyHybridNote"))}</span>
+            <span class="ts-hybrid-note">${escapeHtml(
+              isAutoProfile
+                ? t("twoStageAutoPreviewHint")
+                : isNoProfile
+                  ? t("twoStageNoneHint")
+                  : t("twoStageAgyHybridNote"),
+            )}</span>
             <div class="agents-hub-actions">
               ${
                 hasStageBindingOverride
@@ -2108,15 +2153,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
     ${accordions.model ? `<div class="fg-acc-body">${threeStageBodyHtml}</div>` : ""}
   </section>`;
 
-  const exhaustedAccordion = includeQuotaPolicies
-    ? renderExhaustedAccordion({
-        scope,
-        prefs,
-        open: accordions.exhausted,
-      })
-    : "";
-
-  // Accordion 3 (Dashboard only): Domain Profiles Library & Routing Rules
+  // Accordion 2 (Dashboard only): Domain Profiles Library & Routing Rules
   const qs = snapshot?.stats?.quality_summary;
   const firstPassLabel = qs?.first_pass_rate !== null && qs?.first_pass_rate !== undefined ? `${qs.first_pass_rate}%` : "—";
   const maxFiles = prefs.routing_policy?.simple_gate?.max_files ?? 2;
@@ -2192,7 +2229,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
       </section>`
     : "";
 
-  return `${topSwitchStrip}${coreLayerHtml}<div class="cockpit-accordions">${modelAccordion}${exhaustedAccordion}${profilesAccordion}</div>`;
+  return `${topSwitchStrip}${coreLayerHtml}<div class="cockpit-accordions">${modelAccordion}${profilesAccordion}</div>`;
 }
 
 export function renderOverviewIntelligenceCard(snapshot: TelemetrySnapshot): string {
@@ -2284,22 +2321,34 @@ export function renderSidebarReadyCard(opts: {
   const { codexEnabled, quotaUnavailable, prefs, quota = null, domainProfiles = [], engines = null, busy = false } = opts;
   const engId = normalizeExecutionEngine(prefs.execution_engine);
   const independent = isIndependentEngine(engId, engines);
+  const usesCodexPool = isAnyStageCodexPool(prefs, engines);
+  const noQuotaPill = usesCodexPool && quotaUnavailable
+    ? `<span class="pill pill-warn">${escapeHtml(t("sbStatusSwitchQuotaUnavailable"))}</span>`
+    : "";
   if (!codexEnabled) {
     return `<div class="sb-ready-card is-off">
       <div class="sb-ready-actions" style="justify-content:space-between;">
-        <button type="button" class="btn btn-primary sb-ready-enable-btn" id="sb-quick-enable-codex" ${(!independent && quotaUnavailable) || busy ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("sbQuickEnableBtn"))}</span></button>
-        <span class="pill intel-pill-violet mono">v3</span>
+        <button type="button" class="btn btn-primary sb-ready-enable-btn" id="sb-quick-enable-codex" ${busy ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(t("sbQuickEnableBtn"))}</span></button>
+        <div class="sb-ready-meta" style="margin-left:auto;">
+          ${noQuotaPill}
+          <span class="pill intel-pill-violet mono">v3</span>
+        </div>
       </div>
     </div>`;
   }
   const profVal = normalizeDefaultProfile(prefs.default_profile);
-  const targetPid = profVal !== "auto" ? profVal : "software_engineering";
-  const profObj = domainProfiles.find((p) => p.id === targetPid) || null;
+  const targetPid = profVal === "auto" ? "software_engineering" : profVal;
+  const profObj = profVal === "none" ? null : domainProfiles.find((p) => p.id === targetPid) || null;
   const ov = normalizeProfileModelOverrides(prefs.profile_model_overrides)[targetPid];
   const wf = resolveEffectiveTwoStage(profObj, ov);
   const effSummary = resolveEffectiveStageSummary(prefs, wf, quota);
   const agyRec = parseAgyRecommendation(wf.design.agy_model);
-  const profPill = profVal === "auto" ? t("twoStageAutoMatchPill") : profileShortLabel(profVal, profObj);
+  const profPill =
+    profVal === "auto"
+      ? t("twoStageAutoMatchPill")
+      : profVal === "none"
+        ? t("sbProfileNoneShort")
+        : profileShortLabel(profVal, profObj);
   const engineChip = renderEngineBadge(engId, engines);
   const stageChip = independent
     ? t("engAuthIndependentBadge")
@@ -2345,8 +2394,13 @@ export function formatSessionContextText(opts: {
   const engineLabel = engineDisplayLabel(engine, engines);
   const resolvedProf = normalizeDefaultProfile(prefs.default_profile);
   const activePid = resolvedProf === "auto" ? "software_engineering" : resolvedProf;
-  const activeProfObj = domainProfiles.find((prof) => prof.id === activePid) || null;
-  const profileLabel = resolvedProf === "auto" ? t("twoStageAutoMatchPill") : profileShortLabel(resolvedProf, activeProfObj);
+  const activeProfObj = resolvedProf === "none" ? null : domainProfiles.find((prof) => prof.id === activePid) || null;
+  const profileLabel =
+    resolvedProf === "auto"
+      ? t("twoStageAutoMatchPill")
+      : resolvedProf === "none"
+        ? t("sbProfileNoneShort")
+        : profileShortLabel(resolvedProf, activeProfObj);
   const intensityLabel = intensityDisplayLabel(normalizeCollaborationIntensity(prefs.collaboration_intensity));
   const autonomyLabel = autonomyDisplayLabel(normalizeAutonomyLevel(prefs.default_autonomy));
   const elastic = normalizeQuotaElasticity(prefs.quota_elasticity);

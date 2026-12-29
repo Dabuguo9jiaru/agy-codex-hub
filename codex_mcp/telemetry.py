@@ -47,6 +47,19 @@ class TelemetryStore:
     MAX_SNAPSHOT_CHANGED_FILES = 30
     MAX_RECORD_LINE_BYTES = 32_768
 
+    @staticmethod
+    def compact_continuity(value: dict[str, Any]) -> dict[str, Any]:
+        out = {k: value[k] for k in (
+            "logical_task_id", "attempt", "max_attempts", "state", "from_account_id", "to_account_id",
+            "handoff_mode", "mode", "continued_from_thread_id", "job_id", "engine", "tool", "current_account_id",
+        ) if k in value}
+        if value.get("handoff_summary"):
+            out["handoff_summary"] = sanitize(value["handoff_summary"], 600)
+        for key in ("tried_accounts", "external_conflicts", "uncertain_commands"):
+            if key in value:
+                out[key] = [sanitize(item, 240) for item in value[key][:12]]
+        return out
+
     @classmethod
     def _compact_record(
         cls,
@@ -58,6 +71,10 @@ class TelemetryStore:
         limit_files = cls.MAX_RECORD_CHANGED_FILES if max_files is None else max(1, int(max_files))
         out = dict(record)
         changed = False
+
+        if isinstance(record.get("continuity"), dict):
+            out["continuity"] = cls.compact_continuity(record["continuity"])
+            changed = out["continuity"] != record["continuity"]
 
         raw_files = out.get("changed_files")
         if isinstance(raw_files, list):
@@ -132,6 +149,7 @@ class TelemetryStore:
         engine: str | None = None,
         account_id: str | None = None,
         binding_mode: str | None = None,
+        continuity: dict[str, Any] | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -144,6 +162,7 @@ class TelemetryStore:
             "engine": engine or "codex",
             **({"account_id": account_id} if account_id else {}),
             **({"binding_mode": binding_mode} if binding_mode else {}),
+            **({"continuity": self.compact_continuity(continuity)} if continuity else {}),
             "execution_track": execution_track,
             "track_reasons": None,
             "profile_id": profile_id,
@@ -169,7 +188,9 @@ class TelemetryStore:
         return call_id
 
     def update_call(self, call_id: str, **fields: Any) -> None:
-        updates = {key: value for key, value in fields.items() if value is not None}
+        updates = {key: value for key, value in fields.items() if value is not None or key == "thread_id"}
+        if "continuity" in updates:
+            updates["continuity"] = self.compact_continuity(updates["continuity"])
         with self._lock:
             entry = self._active.get(call_id)
             if entry is None or not updates:
@@ -241,6 +262,7 @@ class TelemetryStore:
         engine: str | None = None,
         account_id: str | None = None,
         binding_mode: str | None = None,
+        continuity: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -276,6 +298,8 @@ class TelemetryStore:
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": sanitize(error, 600) if error else error,
             }
+            if info := continuity or active.get("continuity"):
+                record["continuity"] = self.compact_continuity(info)
             if len(raw_changed_files) > self.MAX_RECORD_CHANGED_FILES:
                 record["changed_files_total"] = len(raw_changed_files)
             eff_profile = profile_id or active.get("profile_id")

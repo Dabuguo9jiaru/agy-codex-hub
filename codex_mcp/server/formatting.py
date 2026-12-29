@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Callable
 
+from codex_mcp.prefs import EXECUTION_ENGINES
 from codex_mcp.tool_registry import HANDOFF_INTERNAL_TOOLS as HANDOFF_TOOLS
 from codex_mcp.tool_registry import INTERNAL_TO_PUBLIC, public_name_for
 
@@ -354,9 +355,18 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
         enabled_str = str(enabled).lower() if isinstance(enabled, bool) else "unknown"
         mode = prefs.get("effective_mode") or prefs.get("mode") or "unknown"
         guard = (data.get("quota") or {}).get("quota_guard") or {}
+        default_engine = prefs.get("execution_engine") or "codex"
+        stage_bindings = prefs.get("stage_bindings") or {}
+        uses_codex_pool = any(
+            ((stage_bindings.get(stg) or {}).get("engine_id") or default_engine) in EXECUTION_ENGINES
+            for stg in ("plan", "execute", "review")
+        )
         guard_suffix = ""
-        if guard.get("paused"):
-            guard_suffix = f" | QuotaGuard: PAUSED(5h<={guard.get('threshold_percent', 5)}%, resets_at={guard.get('resets_at_iso') or guard.get('resets_at')})"
+        if uses_codex_pool:
+            if guard.get("paused"):
+                guard_suffix = f" | QuotaGuard: PAUSED(5h<={guard.get('threshold_percent', 5)}%, resets_at={guard.get('resets_at_iso') or guard.get('resets_at')})"
+            elif data.get("codex_quota_unavailable"):
+                guard_suffix += " | CodexQuota: UNAVAILABLE"
         if agy_quota:
             guard_suffix += (
                 f" | AGYQuota: {agy_quota['status']}(action={agy_quota['action_required']}, "
@@ -367,7 +377,7 @@ def _format_tool_output(tool_name: str, data: dict[str, Any]) -> str:
             f"Active: {len(active)} | Today: {stats.get('today_calls', 0)} | "
             f"Total: {stats.get('total_calls', 0)} | Tokens: {stats.get('total_tokens', 0)}{guard_suffix}]"
         )
-        dispositions = (guard.get("disposition"), agy_quota)
+        dispositions = (guard.get("disposition") if uses_codex_pool else None, agy_quota)
         return "\n".join([header, *(_format_quota_disposition(item) for item in dispositions if item)])
 
     if tool_name == "codex_open_monitor":

@@ -12,10 +12,10 @@ import re
 import threading
 from typing import Any
 
-from codex_mcp.git_audit import _git_root
-
 
 PROFILE_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+NO_PROFILE_ID = "none"
+RESERVED_PROFILE_IDS = frozenset({"auto", NO_PROFILE_ID})
 COLLABORATION_PATTERNS = (
     "solo_fast",
     "spec_split_parallel",
@@ -76,6 +76,122 @@ def parse_agy_recommendation(agy_model: str | None) -> dict[str, str]:
             effort_norm = "XHigh"
         return {"raw": raw, "model": match.group(1).strip(), "effort": effort_norm}
     return {"raw": raw, "model": raw, "effort": "High"}
+
+
+SUBAGENT_SUPPORTED_AGY_MODELS: tuple[str, ...] = (
+    "flash_lite",
+    "flash",
+    "pro",
+    "Gemini Neon (XHigh)",
+    "Gemini Neon (High)",
+    "Gemini Neon (Medium)",
+    "Gemini Neon (Low)",
+    "Gemini Carbon (High)",
+    "Gemini Carbon (Medium)",
+    "Gemini Carbon (Low)",
+    "Gemini Helium (XHigh)",
+    "Gemini Helium (High)",
+    "Gemini Helium (Medium)",
+    "Gemini Helium (Low)",
+    "Gemini Hydrogen (XHigh)",
+    "Gemini Hydrogen (High)",
+    "Gemini Hydrogen (Medium)",
+    "Gemini Hydrogen (Low)",
+    "Orchestrator (Neon)",
+    "Orchestrator (Carbon)",
+)
+_SUBAGENT_MODEL_CANONICAL: dict[str, str] = {
+    re.sub(r"\s+", " ", item).strip().lower(): item for item in SUBAGENT_SUPPORTED_AGY_MODELS
+}
+
+
+def resolve_subagent_agy_model(agy_model: str | None) -> str | None:
+    """Return canonical invoke_subagent Model enum value if supported, else None."""
+    if not isinstance(agy_model, str):
+        return None
+    norm = re.sub(r"\s+", " ", agy_model).strip().lower()
+    if not norm:
+        return None
+    return _SUBAGENT_MODEL_CANONICAL.get(norm)
+
+
+def classify_agy_model_family(raw_model: str | None) -> str | None:
+    """Classify a recognizable AGY model display name or ID into its coarse model family."""
+    if not isinstance(raw_model, str):
+        return None
+    norm = raw_model.strip().lower()
+    if not norm or norm == "auto":
+        return None
+    for family, token in (
+        ("carbon", "carbon"),
+        ("neon", "neon"),
+        ("helium", "helium"),
+        ("hydrogen", "hydrogen"),
+        ("claude", "claude"),
+        ("claude", "opus"),
+        ("claude", "sonnet"),
+        ("claude", "haiku"),
+        ("flash", "flash"),
+    ):
+        if re.search(rf"(?<![a-z0-9]){token}(?![a-z0-9])", norm):
+            return family
+    if norm == "pro":
+        return "pro"
+    return None
+
+
+def resolve_profile_agy_recommendation(
+    profile_id: str | None,
+    profile_model_overrides: dict[str, Any] | None = None,
+    *,
+    user_dir: str | Path | None = None,
+) -> dict[str, str] | None:
+    """Fast O(1) lookup of an explicit profile's recommended AGY model (builtin + single user JSON)."""
+    if not isinstance(profile_id, str):
+        return None
+    pid = profile_id.strip()
+    if not pid or pid in RESERVED_PROFILE_IDS or not PROFILE_ID_PATTERN.fullmatch(pid):
+        return None
+
+    profile: dict[str, Any] | None = BUILTIN_PROFILE_MAP.get(pid)
+    if profile is None:
+        if user_dir is not None:
+            base_dir = Path(user_dir)
+        else:
+            env_dir = os.environ.get("CODEX_PROFILES_DIR", "").strip()
+            base_dir = Path(env_dir) if env_dir else (Path.home() / ".agy-codex-hub" / "profiles")
+        candidate = base_dir / f"{pid}.json"
+        if candidate.is_file():
+            try:
+                raw = json.loads(candidate.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and isinstance(raw.get("id"), str) and raw["id"].strip() == pid:
+                    profile = raw
+            except (OSError, ValueError, RecursionError):
+                return None
+    if not isinstance(profile, dict):
+        return None
+
+    wf = profile.get("two_stage_workflow") if isinstance(profile.get("two_stage_workflow"), dict) else {}
+    design = wf.get("design") if isinstance(wf.get("design"), dict) else {}
+    raw_agy = design.get("agy_model")
+    agy_model = raw_agy.strip() if isinstance(raw_agy, str) and raw_agy.strip() else DEFAULT_AGY_MODEL
+
+    if isinstance(profile_model_overrides, dict):
+        ov = profile_model_overrides.get(pid)
+        if isinstance(ov, dict):
+            ov_agy = ov.get("design_agy_model")
+            if isinstance(ov_agy, str) and ov_agy.strip():
+                agy_model = ov_agy.strip()
+
+    name = str(profile.get("name") or pid).strip() or pid
+    name_zh = str(profile.get("name_zh") or name).strip() or name
+    return {
+        "profile_id": pid,
+        "name": name,
+        "name_zh": name_zh,
+        "agy_model": agy_model,
+        "subagent_model": resolve_subagent_agy_model(agy_model) or "",
+    }
 
 
 def _make_two_stage_workflow(
@@ -336,8 +452,8 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
         "id": "research_writing",
         "name": "Research & Technical Writing",
         "name_zh": "学术科研与技术写作",
-        "description": "Research papers, peer review/rebuttal, literature synthesis, technical RFCs, and structured reports.",
-        "description_zh": "论文构思与写作、审稿与 Rebuttal、文献综述、技术 RFC 与深度研究报告。",
+        "description": "Dual-AI academic papers (AGY Carbon plans/writes/revises; Codex runs work-order experiments, data-compliance & peer review), rebuttals, surveys, and RFCs.",
+        "description_zh": "双 AI 科研与论文协作（AGY Carbon 策划/写作/改稿与工程书下发；Codex 按书执行实验、数据合规核查与审稿），覆盖返修 Rebuttal、综述与技术 RFC。",
         "builtin": True,
         "source": "builtin",
         "risk_floor": "low",
@@ -345,23 +461,26 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
             "keywords": [
                 "paper", "manuscript", "abstract", "rebuttal", "reviewer", "literature", "survey",
                 "citation", "bibtex", "latex", "rfc", "design doc", "thesis", "experiment design",
+                "ablation", "sci", "journal", "submission", "methodology", "patent",
                 "论文", "科研", "审稿", "综述", "文献", "实验设计", "引言", "润色", "技术文档", "报告",
+                "改稿", "投稿", "返修", "消融", "选题", "开题", "专利", "工程书", "回执",
             ],
             "file_patterns": ["*.tex", "*.bib", "*.md", "*.rst", "*.docx", "*.pdf"],
             "requires_git": False,
         },
         "capability_split": {
             "antigravity_owns": [
-                "literature_search_and_grounding",
-                "narrative_structure_and_drafting",
+                "research_planning_and_thesis_guard",
+                "work_order_and_acceptance_spec",
+                "manuscript_drafting_and_revision",
+                "receipt_review_and_citation_recheck",
                 "figure_and_visual_synthesis",
-                "citation_and_evidence_mapping",
             ],
             "codex_owns": [
-                "adversarial_reviewer_2_critique",
-                "mathematical_and_logical_verification",
-                "experimental_control_and_ablation_audit",
-                "counterexample_generation",
+                "spec_bound_experiment_and_code_execution",
+                "pre_run_leakage_and_unit_self_check",
+                "data_compliance_and_math_audit",
+                "adversarial_reviewer_2_and_prior_art_check",
             ],
         },
         "default_pattern": "producer_critic",
@@ -372,6 +491,8 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
                 "statistical_validity",
                 "novelty_overlap",
                 "submission_deadline",
+                "data_leakage_or_test_seal",
+                "defensive_scope_creep",
             ],
             "simple_max_files": 2,
             "simple_max_lines": 120,
@@ -387,38 +508,48 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
             "cross_model_preferred": True,
             "reviewer_role": "peer_reviewer",
             "blocker_rubric": [
-                "Unsupported factual/quantitative claims or fabricated/mismatched citations",
-                "Logical gap between problem statement, method mechanism, and evaluation evidence",
-                "Overclaiming beyond experimental evidence or missing critical baselines/ablations",
+                "Unsupported factual/quantitative claims, fabricated or mismatched citations/DOIs, or unverified execution receipts",
+                "Data leakage, unsealed test/val splits, shortcut evaluation, or non-reproducible experiment runs",
+                "Logical gap between thesis claim, method mechanism, and ablation evidence, or overclaiming beyond measured results",
+                "Deviates from locked experiment work-order scope or rewrites academic prose into a dry lab report",
             ],
         },
         "two_stage_workflow": _make_two_stage_workflow(
-            design_title_zh="立意脉络与审校",
-            design_title_en="Framing & Critique",
-            draft_task_zh="文献梳理、主笔撰写与论证整合",
-            draft_task_en="Literature Framing, Prose & Synthesis",
-            design_agy_model=DEFAULT_AGY_MODEL,
-            audit_task_zh="Reviewer #2 逻辑与实验缺口审校",
-            audit_task_en="Reviewer #2 Logic & Ablation Audit",
+            design_title_zh="科研策划与方案审校",
+            design_title_en="Research Plan & Audit",
+            draft_task_zh="策划 · 写作 · 改稿 — 主线把关、工程书下发与回执复核",
+            draft_task_en="Plan · Write · Revise — Thesis Guard, Work-Order & Receipt Review",
+            design_agy_model="Gemini Carbon (High)",
+            audit_task_zh="撞车排查、假设漏洞与工程书边界审校",
+            audit_task_en="Prior-Art, Math/Assumption & Work-Order Audit",
             design_codex_model=DEFAULT_CODEX_STAGE_MODEL,
             design_codex_effort="high",
-            delivery_title_zh="主笔精修与双路审稿",
-            delivery_title_en="Refinement & Dual Review",
-            develop_title_zh="主笔撰写与精修",
-            develop_title_en="Manuscript Drafting & Polish",
-            verify_title_zh="双路终审",
-            verify_title_en="Dual-Track Peer Review",
-            execute_task_zh="AGY 主笔精修 · Codex 核验公式/实验",
-            execute_task_en="AGY Prose Polish · Codex Math/Exp Check",
+            delivery_title_zh="实验执行、成文与双路审稿",
+            delivery_title_en="Execution, Drafting & Cross-Review",
+            develop_title_zh="实验执行与主笔成文",
+            develop_title_en="Experiment Exec & Drafting",
+            verify_title_zh="回执复核与技术审稿",
+            verify_title_en="Receipt Audit & Peer Review",
+            execute_task_zh="AGY 主笔成文改稿 · Codex 按工程书执行实验与自检",
+            execute_task_en="AGY Drafts/Revises Prose · Codex Runs Work-Order Experiments",
             execute_owner="antigravity",
             execute_codex_model=DEFAULT_CODEX_STAGE_MODEL,
             execute_codex_effort="high",
-            review_task_zh="双路终审事实、引用与一致性",
-            review_task_en="Dual-Track Claim & Citation Verification",
-            review_agy_model=DEFAULT_AGY_MODEL,
+            review_task_zh="Codex 技术与数据合规审稿 · AGY 回执复核改稿",
+            review_task_en="Codex Tech/Data-Compliance Audit · AGY Receipt Signoff",
+            review_agy_model="Gemini Carbon (High)",
             review_codex_model=DEFAULT_CODEX_STAGE_MODEL,
             review_codex_effort="xhigh",
-            anti_bloat_directive="聚焦论证主线与实证证据，禁止空泛套话、重复堆砌与过度防御性限定词，保持行文凝练准确。",
+            anti_bloat_directive=(
+                "严格按 AGY 下发的工程书与验收标准执行，每个实验必须服务于证明论文核心结论，"
+                "严禁擅自加码防御性实验或防御性收缩；训练/评测前先做防泄露、切分封存与确定性自检并输出结构化回执；"
+                "成文与改稿严格归 AGY 主笔，禁止将论文改写成实验报告。"
+            ),
+            review_gate_directive=(
+                "聚焦真危险与数据合规红线——仅对事实/引用失真、数据泄露/测试集污染、公式统计硬伤、"
+                "声明与证据断裂判 Fail；只提可验证的技术审核与数据合规意见，"
+                "严禁因风格偏好把论文改写成实验报告或强加无关防御性实验。"
+            ),
         ),
     },
     {
@@ -677,6 +808,46 @@ BUILTIN_PROFILES: tuple[dict[str, Any], ...] = (
 BUILTIN_PROFILE_MAP: dict[str, dict[str, Any]] = {p["id"]: p for p in BUILTIN_PROFILES}
 BUILTIN_PROFILE_IDS: frozenset[str] = frozenset(BUILTIN_PROFILE_MAP.keys())
 
+UNIVERSAL_COLLAB_PROFILE: dict[str, Any] = {
+    "id": NO_PROFILE_ID,
+    "name": "No Profile (Default Dual-Model)",
+    "name_zh": "不使用画像（默认双模型）",
+    "description": "Domain profiles disabled; standard neutral dual-model collaboration without domain bias.",
+    "description_zh": "不使用特定领域画像，默认按通用双模型三阶段协同方式完成任务。",
+    "builtin": True,
+    "source": "builtin",
+    "risk_floor": "low",
+    "match_signals": {"keywords": [], "file_patterns": [], "requires_git": False},
+    "capability_split": {
+        "antigravity_owns": [
+            "discovery_and_synthesis",
+            "spec_drafting_and_integration",
+            "human_decision_gates",
+        ],
+        "codex_owns": [
+            "independent_design_audit",
+            "spec_constrained_execution",
+            "independent_final_review",
+        ],
+    },
+    "default_pattern": "spec_split_parallel",
+    "supported_patterns": list(COLLABORATION_PATTERNS),
+    "risk_rules": {
+        "always_escalate_signals": [],
+        "simple_max_files": 2,
+        "simple_max_lines": 80,
+    },
+    "effort_curve": deepcopy(_DEFAULT_EFFORT_CURVE),
+    "verification": {
+        "mode": "code_diff",
+        "required_evidence": ["tests_run"],
+        "cross_model_preferred": True,
+        "reviewer_role": "skeptic",
+        "blocker_rubric": [],
+    },
+    "two_stage_workflow": deepcopy(DEFAULT_TWO_STAGE_WORKFLOW),
+}
+
 
 def _require_str_list(raw: Any, field: str, *, max_items: int = 32, max_len: int = 240) -> list[str]:
     if raw is None:
@@ -814,8 +985,8 @@ def validate_profile(
     if not isinstance(raw_id, str) or not PROFILE_ID_PATTERN.fullmatch(raw_id.strip()):
         raise ValueError("profile.id must match ^[a-z0-9][a-z0-9_-]{1,47}$.")
     pid = raw_id.strip()
-    if pid == "auto":
-        raise ValueError("profile.id 'auto' is reserved.")
+    if pid in RESERVED_PROFILE_IDS:
+        raise ValueError(f"profile.id '{pid}' is reserved.")
     if not allow_builtin_id and pid in BUILTIN_PROFILE_IDS:
         raise ValueError(f"profile.id '{pid}' conflicts with a built-in profile.")
 
@@ -1009,6 +1180,8 @@ class ProfileStore:
                 if item["id"] not in BUILTIN_PROFILE_IDS:
                     profiles[item["id"]] = item
         if cwd:
+            from codex_mcp.git_audit import _git_root
+
             root = _git_root(cwd) or cwd
             repo_dir = Path(root) / ".agy-codex" / "profiles"
             for item in _load_dir_profiles(repo_dir, source="repo"):
@@ -1020,6 +1193,8 @@ class ProfileStore:
         if not isinstance(profile_id, str) or not profile_id.strip():
             return None
         pid = profile_id.strip()
+        if pid == NO_PROFILE_ID:
+            return deepcopy(UNIVERSAL_COLLAB_PROFILE)
         for profile in self.list_profiles(cwd=cwd):
             if profile["id"] == pid:
                 return profile
@@ -1039,8 +1214,8 @@ class ProfileStore:
         if not isinstance(profile_id, str) or not PROFILE_ID_PATTERN.fullmatch(profile_id.strip()):
             raise ValueError("profile_id must match ^[a-z0-9][a-z0-9_-]{1,47}$.")
         pid = profile_id.strip()
-        if pid in BUILTIN_PROFILE_IDS:
-            raise ValueError(f"Built-in profile '{pid}' cannot be deleted.")
+        if pid in BUILTIN_PROFILE_IDS or pid in RESERVED_PROFILE_IDS:
+            raise ValueError(f"Built-in or reserved profile '{pid}' cannot be deleted.")
         target = self.user_dir / f"{pid}.json"
         with self._lock:
             existed = target.is_file()
@@ -1063,6 +1238,12 @@ class ProfileStore:
 
         if profile_hint is not None:
             hint = profile_hint.strip() if isinstance(profile_hint, str) else ""
+            if hint == NO_PROFILE_ID:
+                return deepcopy(UNIVERSAL_COLLAB_PROFILE), {
+                    "source": "profile_disabled",
+                    "confidence": 1.0,
+                    "matched_signals": [f"hint:{NO_PROFILE_ID}"],
+                }
             if hint and hint != "auto":
                 chosen = by_id.get(hint)
                 if chosen is None:
@@ -1070,6 +1251,13 @@ class ProfileStore:
                         f"Unknown profile_hint '{hint}'. Available: {', '.join(sorted(by_id))}."
                     )
                 return chosen, {"source": "explicit_hint", "confidence": 1.0, "matched_signals": [f"hint:{hint}"]}
+
+        if isinstance(default_profile, str) and default_profile.strip() == NO_PROFILE_ID:
+            return deepcopy(UNIVERSAL_COLLAB_PROFILE), {
+                "source": "profile_disabled",
+                "confidence": 1.0,
+                "matched_signals": [f"default_profile:{NO_PROFILE_ID}"],
+            }
 
         if isinstance(default_profile, str) and default_profile.strip() and default_profile.strip() != "auto":
             chosen = by_id.get(default_profile.strip())

@@ -1068,7 +1068,7 @@ console.log(JSON.stringify({ ok: true }));
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
 
-    def test_codex_quota_known_unavailable_suppresses_chat_context_until_account_added(self) -> None:
+    def test_codex_quota_availability_respects_pins_without_suppressing_chat_context(self) -> None:
         node_bin = shutil.which("node")
         if not node_bin:
             self.skipTest("node is not installed")
@@ -1170,7 +1170,39 @@ assert.equal(
   false,
 );
 
-// 5. decideModelContextAction suppresses ALL Codex context pills when codexQuotaUnavailable=true
+// 5. Pinned sessions never rotate; only matching live data overrides the pool snapshot.
+const active = { id: "default", is_active: true, primary_remaining_percent: 90 };
+const pinned = { id: "acc-2", is_active: false, primary_remaining_percent: 90 };
+const exhausted = { primary_remaining_percent: 0, resets_at: future };
+const paused = { paused: true, resets_at: future };
+const pinInput = { nowSec: now, pinnedAccountId: " acc-2 ", pool: { accounts: [active, pinned] } };
+assert.equal(isCodexQuotaKnownUnavailable({
+  ...pinInput,
+  quota: { account_id: pinned.id, quota_guard: { ...paused, can_rotate: true } },
+}), true);
+assert.equal(isCodexQuotaKnownUnavailable({
+  ...pinInput,
+  quota: { account_id: pinned.id, available: true, primary: { remaining_percent: 0, resets_at: future } },
+}), true);
+assert.equal(isCodexQuotaKnownUnavailable({
+  ...pinInput,
+  pool: { accounts: [{ ...active, ...exhausted }, pinned] },
+  quota: { account_id: active.id, available: true, primary: { remaining_percent: 0 }, quota_guard: paused },
+}), false);
+
+// A pinned guard cannot exhaust the healthy global active account.
+const pool = { accounts: [active, { ...pinned, ...exhausted }] };
+assert.equal(isCodexQuotaKnownUnavailable({ nowSec: now, pool, pinnedAccountId: pinned.id }), true);
+assert.equal(isCodexQuotaKnownUnavailable({
+  nowSec: now, pool, quota: { account_id: pinned.id, quota_guard: paused },
+}), false);
+for (const accounts of [[], [{ ...pinned, enabled: false, ...exhausted }]]) {
+  assert.equal(isCodexQuotaKnownUnavailable({
+    ...pinInput, pool: { accounts }, quota: { account_id: pinned.id, quota_guard: paused },
+  }), false);
+}
+
+// 6. Quota unavailability is informational and does not suppress context attachments.
 const sessionKey = "0933734b-32bf-4b26-93a6-5c3ecc2582db";
 const base = {
   hostBoundSessionKey: sessionKey,
@@ -1186,23 +1218,39 @@ const base = {
     baseline: { codex_enabled: false, delegation_strategy: "balanced", orchestration_note: "" },
   },
   hasAgyAlert: false,
-  hasCodexGuardPaused: true,
-  hasQuotaDecisions: true,
+  hasCodexGuardPaused: false,
+  hasQuotaDecisions: false,
   codexQuotaUnavailable: true,
 };
-assert.deepEqual(decideModelContextAction(base), { kind: "empty" });
+assert.deepEqual(decideModelContextAction(base), { kind: "attach", reason: "pending_config", key: sessionKey });
 assert.deepEqual(
   decideModelContextAction({ ...base, hostBoundSessionKey: "conv-temp123456", prefs: { ...base.prefs, session_key: "conv-temp123456" } }),
-  { kind: "empty" },
+  { kind: "attach", reason: "temp_override", key: "conv-temp123456" },
 );
 assert.deepEqual(
   decideModelContextAction({ ...base, hostBoundSessionKey: null }),
   { kind: "empty" },
 );
-// AGY Gemini alert still attaches even when Codex has no quota
+for (const alert of ["hasCodexGuardPaused", "hasQuotaDecisions", "hasAgyAlert"]) {
+  assert.deepEqual(
+    decideModelContextAction({ ...base, pendingConfigSync: null, [alert]: true }),
+    { kind: "attach", reason: "quota_alert", key: sessionKey },
+  );
+}
+// Even with no paused guard, no pending config, and no AGY alert, codexQuotaUnavailable=true
+// attaches quota_alert when Codex is enabled (so codex_quota=unavailable reaches the model),
+// while remaining silent when Codex is disabled.
 assert.deepEqual(
-  decideModelContextAction({ ...base, hasAgyAlert: true }),
+  decideModelContextAction({ ...base, pendingConfigSync: null }),
   { kind: "attach", reason: "quota_alert", key: sessionKey },
+);
+assert.deepEqual(
+  decideModelContextAction({
+    ...base,
+    pendingConfigSync: null,
+    prefs: { ...base.prefs, codex_enabled: false },
+  }),
+  { kind: "empty" },
 );
 console.log(JSON.stringify({ ok: true }));
 """
@@ -1215,6 +1263,19 @@ console.log(JSON.stringify({ ok: true }));
             timeout=30,
         )
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+        # Verify sidebar.ts preserves persisted paused guards when available=false,
+        # clears stale pinned bindings across session switches, and never rotates pinned accounts.
+        sidebar_src = (UI_DIR / "src" / "sidebar.ts").read_text(encoding="utf-8")
+        self.assertIn("function getMatchedCodexQuotaSnapshot()", sidebar_src)
+        self.assertIn("const matchedQ = getMatchedCodexQuotaSnapshot();", sidebar_src)
+        self.assertIn("codex_quota=unavailable", sidebar_src)
+        self.assertIn("!isPinnedBinding && guard.can_rotate", sidebar_src)
+        self.assertIn("!isPinnedBinding && Boolean(g.can_rotate || disp?.action_required === \"wait_rotation\")", sidebar_src)
+        self.assertIn("if (accountPoolData?.account_binding)", sidebar_src)
+        self.assertIn("const snapshotCompatibleWithBinding =", sidebar_src)
+        self.assertIn("const isEnabled = prefsData.codex_enabled === true;", sidebar_src)
+        self.assertNotIn("prefsData.codex_enabled === true && !quotaUnavailable", sidebar_src)
 
     def test_toast_always_auto_dismisses_and_orb_resolves_handback_and_waiting_states(self) -> None:
         node_bin = shutil.which("node")
@@ -1479,7 +1540,7 @@ assert.equal(staleWithDraft.kind, "sync");
 assert.equal(staleWithDraft.blocks.length, 1);
 assert.equal(staleWithDraft.blocks[0].text, oneLinePrompt);
 
-// 4. Session isolation & codexQuotaUnavailable still allows attaching "/codex-profile".
+// 4. A paused guard still attaches alongside the session's "/codex-profile" draft.
 assert.equal(isProfileCreatorDraftActive({ sessionKey }, otherSessionKey), false);
 assert.equal(isProfileCreatorDraftActive({ sessionKey: null }, null), true);
 const unavailableSys = decideModelContextAction({
@@ -1491,17 +1552,18 @@ const unavailableSys = decideModelContextAction({
   hasQuotaDecisions: false,
   codexQuotaUnavailable: true,
 });
-assert.deepEqual(unavailableSys, { kind: "empty" });
+assert.deepEqual(unavailableSys, { kind: "attach", reason: "quota_alert", key: sessionKey });
 const quotaUnavailableWithDraft = composeModelContextBlocks({
   systemDecision: unavailableSys,
-  systemBlock: null,
+  systemBlock: { reason: "quota_alert", label: "AGY-Codex 配额提醒", text: "[Codex Quota Alert]" },
   profileCreatorDraft: { sessionKey },
   currentSessionKey: sessionKey,
   profileCreatorBlock: profBlock,
 });
 assert.equal(quotaUnavailableWithDraft.kind, "sync");
-assert.equal(quotaUnavailableWithDraft.blocks.length, 1);
-assert.equal(quotaUnavailableWithDraft.blocks[0].text, oneLinePrompt);
+assert.equal(quotaUnavailableWithDraft.blocks.length, 2);
+assert.equal(quotaUnavailableWithDraft.blocks[0].text, "[Codex Quota Alert]");
+assert.equal(quotaUnavailableWithDraft.blocks[1].text, oneLinePrompt);
 
 console.log(JSON.stringify({ ok: true }));
 """
@@ -1524,6 +1586,30 @@ console.log(JSON.stringify({ ok: true }));
         self.assertIn("syncConversationContext", block)
         self.assertNotIn("app.sendMessage", block)
         self.assertIn('t("profContextPrompt")', sidebar_src)
+
+    def test_reset_credit_center_controller_mixed_save_and_auto_resume_writeback(self) -> None:
+        sidebar_src = (UI_DIR / "src" / "sidebar.ts").read_text(encoding="utf-8")
+        dash_src = (UI_DIR / "src" / "dashboard.ts").read_text(encoding="utf-8")
+        rc_src = (UI_DIR / "src" / "reset-credit-center.ts").read_text(encoding="utf-8")
+
+        # 1. Both surfaces delegate to shared ResetCreditCenterController with zero duplicated redeem handlers.
+        self.assertIn("new ResetCreditCenterController(", sidebar_src)
+        self.assertIn("new ResetCreditCenterController(", dash_src)
+        self.assertNotIn("async function redeemResetCredit(", sidebar_src)
+        self.assertNotIn("async function redeemDashboardResetCredit(", dash_src)
+
+        # 2. Both accountOnly save branches write back account_auto_resume_after_switch and preserve unsaved policy drafts.
+        for label, src in (("sidebar.ts", sidebar_src), ("dashboard.ts", dash_src)):
+            self.assertIn("prefsData.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch", src, label)
+            self.assertIn("draftPrefs.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch", src, label)
+            self.assertIn("options.overwritePolicyDraft", src, label)
+
+        # 3. Auto-use toggle in shared controller spreads saved.reset_credit_policy (never unsaved draft scenarios/reserve),
+        #    and redemption forwards expected_account_fingerprint captured at confirmation time.
+        self.assertIn("...saved.reset_credit_policy,", rc_src)
+        self.assertIn("overwritePolicyDraft: false", rc_src)
+        self.assertIn("expected_account_fingerprint", rc_src)
+        self.assertIn("confirmAccountFingerprint", rc_src)
 
 
 if __name__ == "__main__":

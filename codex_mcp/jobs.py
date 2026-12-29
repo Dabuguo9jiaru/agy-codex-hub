@@ -37,7 +37,7 @@ class ExecutionJob(dict):
         self["progress_note"] = "starting"
         for key in (
             "cwd", "sandbox", "model", "reasoning_effort", "engine", "account_policy", "thread_id",
-            "session_key", "account_id", "binding_mode", "prompt", "started_at",
+            "session_key", "account_id", "binding_mode", "prompt", "started_at", "continuity",
         ):
             if key in metadata:
                 self[key] = metadata[key]
@@ -168,6 +168,15 @@ class JobManager:
             )
             return True
 
+    def retarget(self, job: ExecutionJob, account_id: str, continuity: dict[str, Any]) -> bool:
+        """Keep the worker claim, but never carry a remote turn across accounts."""
+        with self._lock:
+            if job["status"] != "running" or job["cancel_requested"]:
+                return False
+            job.update(account_id=account_id, thread_id=None, turn_id=None, turn_started=False,
+                       continuity=continuity, progress_note="resuming on new account")
+            return True
+
     def begin_turn(self, job_id: str | ExecutionJob) -> bool:
         with self._lock:
             job = self._get(job_id)
@@ -192,7 +201,7 @@ class JobManager:
                 key: value for key, value in fields.items()
                 if key in {
                     "thread_id", "turn_id", "model", "reasoning_effort", "engine", "account_policy", "progress_note",
-                    "cwd", "sandbox", "session_key", "account_id", "binding_mode", "allowed_paths", "forbidden_paths",
+                    "cwd", "sandbox", "session_key", "account_id", "binding_mode", "allowed_paths", "forbidden_paths", "continuity",
                 } and value is not None
             })
             return bool(new_turn and job.get("cancel_requested"))
@@ -312,7 +321,7 @@ class JobManager:
             if job.get("cancel_requested"):
                 self._finish(job, "cancelled")
                 return
-            for key in ("model", "reasoning_effort", "engine", "account_policy", "thread_id", "turn_id", "cwd", "sandbox"):
+            for key in ("model", "reasoning_effort", "engine", "account_policy", "thread_id", "turn_id", "cwd", "sandbox", "continuity"):
                 if result.get(key) is not None:
                     job[key] = result[key]
             self._finish(job, "completed", result=result)
@@ -348,7 +357,7 @@ class JobManager:
             "job_id", "tool", "status", "claimed", "account_id", "turn_started", "cancel_requested", "handed_off",
             "handback_to_antigravity", "cwd", "sandbox", "model", "reasoning_effort", "engine", "account_policy",
             "thread_id", "turn_id", "allowed_paths", "forbidden_paths", "result", "error",
-            "quota_disposition", "resets_at", "resets_at_iso", *PROGRESS_FIELDS,
+            "quota_disposition", "resets_at", "resets_at_iso", "continuity", *PROGRESS_FIELDS,
         )
         snapshot = deepcopy({key: job[key] for key in public if key in job})
         end = job.get("completed_at")

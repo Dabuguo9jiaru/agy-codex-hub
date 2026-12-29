@@ -30,7 +30,7 @@ class ExternalActiveTurn:
                 stop_tree(self.proc, self.job)
                 self.proc = None
 
-    def execute(self, argv, cwd, stdin, consume, timeout, idle_timeout, check_cancelled=None):
+    def execute(self, argv, cwd, stdin, consume, timeout, idle_timeout, check_cancelled=None, *, env=None):
         started = last = time.monotonic()
         chunks = Queue(maxsize=64)
         stopped = threading.Event()
@@ -80,7 +80,7 @@ class ExternalActiveTurn:
             check()
             self.job = WinJobObject()
             try:
-                proc = self.proc = launch(argv, cwd, self.config, self.job)
+                proc = self.proc = launch(argv, cwd, self.config, self.job, env=env)
             except (OSError, ValueError):
                 self.job.terminate_and_close()
                 raise

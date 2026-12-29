@@ -314,7 +314,7 @@ def decide_route(
             raise ValueError(f"{name} must be a non-negative integer")
     if subtask_count == 0:
         subtask_count = 1
-    if default_profile != "auto" and (
+    if default_profile not in ("auto", "none") and (
         not isinstance(default_profile, str) or not PROFILE_ID_PATTERN.fullmatch(default_profile.strip())
     ):
         raise ValueError(f"Invalid default_profile: {default_profile!r}")
@@ -517,7 +517,7 @@ def decide_route(
         )
         if design_audit_required:
             next_steps.append(
-                f"Stage 1 (Audit): Run read-only codex-ask(profile_id='{profile['id']}', model='{d_cfg['codex_model']}', reasoning_effort='{efforts['plan']}') to catch detail gaps, then AGY locks final spec."
+                f"Stage 1 (Audit): Run read-only codex-ask(profile_id='{profile['id']}', model='{d_cfg['codex_model']}', reasoning_effort='{efforts['plan']}') for {d_cfg['audit_task_en']}, then AGY locks final spec."
             )
         if pattern == "wave_dag":
             next_steps.append(
@@ -525,7 +525,7 @@ def decide_route(
             )
         elif dl_cfg.get("execute_owner") == "antigravity":
             next_steps.append(
-                f"Stage 2 (Develop): AGY [{d_cfg['agy_model']}] leads primary output; use Codex [{dl_cfg['codex_model']}/{efforts['execute']}] for formal/math/code verification as needed."
+                f"Stage 2 (Develop): {dl_cfg['execute_task_en']} — AGY [{d_cfg['agy_model']}] leads primary output; dispatch bounded work-order execution/verification to Codex [{dl_cfg['codex_model']}/{efforts['execute']}] as needed."
             )
         else:
             next_steps.append(
@@ -533,7 +533,7 @@ def decide_route(
             )
         if review_required:
             next_steps.append(
-                f"Stage 3 (Verify): Run dual-track verification — AGY [{dl_cfg['review_agy_model']}] ∥ codex-review(review_mode='{ver_mode}', profile_id='{profile['id']}', model='{dl_cfg['review_codex_model']}', reasoning_effort='{efforts['review']}')."
+                f"Stage 3 (Verify): Run dual-track verification ({dl_cfg['review_task_en']}) — AGY [{dl_cfg['review_agy_model']}] ∥ codex-review(review_mode='{ver_mode}', profile_id='{profile['id']}', model='{dl_cfg['review_codex_model']}', reasoning_effort='{efforts['review']}')."
             )
         else:
             next_steps.append(

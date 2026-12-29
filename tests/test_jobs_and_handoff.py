@@ -492,9 +492,8 @@ class TestClientHandoff(unittest.TestCase):
             "secondary": {"usedPercent": 30, "resetsAt": candidate_reset + reset_gap},
         }}
 
-    def test_master_enables_rotation_for_one_second_lead_despite_legacy_flag(self):
-        raw = self._configure_proactive(reset_gap=1)
-        self.client.set_prefs({"account_proactive_earliest_reset": False})
+    def test_proactive_switch_at_one_hour_lead_when_enabled(self):
+        raw = self._configure_proactive(reset_gap=3600)
         with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
             sample = self.client.get_rate_limits(force=True)
             self.assertEqual(sample["account_id"], "a")
@@ -516,7 +515,7 @@ class TestClientHandoff(unittest.TestCase):
             "master_off", "unknown_weekly", "api_key", "paused",
         ):
             with self.subTest(veto=veto):
-                raw = self._configure_proactive(reset_gap=0 if veto == "equal_reset" else 1)
+                raw = self._configure_proactive(reset_gap=0 if veto == "equal_reset" else 3600)
                 with mock.patch.object(self.client, "ensure_started"), mock.patch.object(self.client, "_request", return_value=raw):
                     self.client._fetch_rate_limits_live()
                 job = None
@@ -668,7 +667,7 @@ class TestClientHandoff(unittest.TestCase):
             self.client._rotate_after_drain(drained_generation)
         rotate.assert_not_called()
 
-    def test_usage_limit_failover_waits_for_all_turns_and_honors_cooldown(self):
+    def test_usage_limit_failover_keeps_old_turns_alive_and_honors_cooldown(self):
         self._configure_accounts()
         ready = self.client.evaluate_quota_guard(quota=self._low_quota())["disposition"]
         self.assertEqual(ready["rotation_state"], "ready_to_rotate")
@@ -677,18 +676,15 @@ class TestClientHandoff(unittest.TestCase):
         usage_error = {"message": "You've hit your usage limit.", "codexErrorInfo": "usageLimitExceeded"}
         with mock.patch.object(self.client, "_fetch_rate_limits_live", return_value={"available": False}):
             handback = self.client._handle_usage_limit_error(usage_error, admitted=True)
-        self.assertIn("once in-flight work clears", str(handback))
-        self.assertEqual(handback.quota_disposition["rotation_state"], "waiting_drain")
-        self.assertEqual(handback.quota_disposition["action_required"], "wait_rotation")
-        with self.assertRaises(client_module.QuotaBlockedError) as admitted:
-            self.client._ensure_codex_enabled(self.client.get_prefs(), stage="review")
-        self.assertEqual(admitted.exception.quota_disposition["rotation_state"], "waiting_drain")
-        self.assertEqual(admitted.exception.quota_disposition["withdrawn_jobs"], [])
-        self.assertEqual(self.client.get_accounts_status()["auto_switch"]["status"], "waiting_idle")
-
-        self.client._rotate_after_drain(self.client._release_turn())
-        self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
-        self.client._rotate_after_drain(self.client._release_turn())
+        self.assertEqual(handback.quota_disposition["rotation_state"], "rotated")
+        self.assertEqual(handback.quota_disposition["action_required"], "retry_on_rotated_account")
+        self.assertEqual(self.client._global_account_id(), "b")
+        old = self.client._runtime_for("a")
+        self.assertEqual(old.in_flight_turns, 2)
+        self.client._ensure_codex_enabled(self.client.get_prefs(), stage="review")
+        self.client._release_turn(runtime=old)
+        self.client._release_turn(runtime=old)
+        self.assertEqual(old.in_flight_turns, 0)
         status = self.client.get_accounts_status()
         self.assertEqual(status["active_account_id"], "b")
         self.assertEqual(status["auto_switch"]["status"], "cooldown")
@@ -770,9 +766,9 @@ class TestClientHandoff(unittest.TestCase):
             turn.assert_called_once()
             self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
 
-    def test_waiting_worker_can_cancel_or_resume_after_drain(self):
+    def test_waiting_worker_can_cancel_or_resume_after_cooldown(self):
         self._configure_accounts()
-        self.client._in_flight_turns = 1
+        self.client.account_pool.mark_auto_rotated()
         self.client._quota_cache = (time.monotonic(), self._low_quota())
         exited = threading.Event()
         release_worker = self.client.job_manager.release_worker
@@ -790,8 +786,8 @@ class TestClientHandoff(unittest.TestCase):
             self.assertTrue(exited.wait(3))
             self.assertEqual(self.client.task_status(first["job_id"])["status"], "cancelled")
             turn.assert_not_called()
+            self.client.account_pool.mark_auto_rotated(now_ts=int(time.time()) - 61)
             second = self.client.start_task(prompt="Continue", cwd=self.cwd, sandbox="read-only")
-            self.client._rotate_after_drain(self.client._release_turn())
             result = self.client.job_manager.wait(second["job_id"], 5, until_terminal=True)
             self.assertEqual(result["status"], "completed", result.get("error"))
             self.assertEqual(result["account_id"], "b")
@@ -899,8 +895,8 @@ class TestClientHandoff(unittest.TestCase):
                 self.assertTrue(thread_setup.wait(2))
                 self.assertTrue(self.client.task_status(job_id)["claimed"])
                 self.assertEqual(self.client.withdraw_queued_jobs(), [])
-                with self.assertRaisesRegex(RuntimeError, "turn.*still running"):
-                    self.client.switch_account("default")
+                self.client.switch_account("default")
+                self.assertEqual(self.client._in_flight_turns, 1)
                 cancelling = self.client.cancel_task(job_id)
                 self.assertTrue(cancelling["cancel_requested"])
                 self.assertIsNone(cancelling["turn_id"])
@@ -1066,8 +1062,8 @@ class TestClientHandoff(unittest.TestCase):
                 self.assertEqual(self.client.task_status(job_id)["status"], "running")
                 with self.assertRaisesRegex(RuntimeError, "Workspace write conflict"):
                     self.client.start_task(prompt="Conflicting edit", cwd=self.cwd)
-                with self.assertRaisesRegex(RuntimeError, "turn.*still running"):
-                    self.client.switch_account("default")
+                self.client.switch_account("default")
+                self.assertEqual(self.client._in_flight_turns, 1)
             finally:
                 release.set()
             status = self.client.task_status(job_id, 2)

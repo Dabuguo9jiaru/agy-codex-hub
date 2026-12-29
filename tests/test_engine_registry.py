@@ -26,9 +26,10 @@ class TestRegistry(unittest.TestCase):
         for i, summary in enumerate(engines):
             self.assertEqual(set(summary), set((
                 "id name name_zh description description_zh builtin kind account_policy enabled installed ready "
-                "version executable resolved_command auth_hint auth_hint_zh default_model models capabilities "
-                "warnings error revision custom_config discovered_models configured_models supported_efforts "
-                "supports_model_discovery preset_models candidate_models model_selection_mode selected_models"
+                "version executable resolved_command auth_hint auth_hint_zh default_model models pool_models "
+                "custom_models custom_providers capabilities warnings error revision custom_config discovered_models "
+                "configured_models supported_efforts supports_model_discovery preset_models candidate_models "
+                "model_selection_mode selected_models"
             ).split()))
             self.assertTrue(summary["builtin"])
             self.assertEqual(summary["capabilities"]["image_generation"], i == 0)

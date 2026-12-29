@@ -84,7 +84,9 @@ class TestEngineManagement(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ENGINE_REVISION_CONFLICT"):
             self.client.manage_pi_agent(action="engine_models", engine_id="test_cli", models=[], expected_revision=1)
         with patch.object(self.client, "list_models", return_value={"models": [{"id": "live"}]}), \
-             patch("codex_mcp.client.get_pi_status", return_value={"installed": True, "ready": True}):
+             patch("codex_mcp.client.get_pi_status", return_value={"installed": True, "ready": True}), \
+             patch("codex_mcp.engines.registry.discover_pi_custom_providers", return_value={"providers": [], "models": []}), \
+             patch("codex_mcp.engines.registry.discover_codex_custom_providers", return_value={"providers": [], "models": []}):
             for eid in ("pi", "codex"):
                 result = self.call("engine_models", engine_id=eid)
                 self.assertEqual(result["models"], ["live"])

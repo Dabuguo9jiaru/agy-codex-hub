@@ -23,7 +23,7 @@ except ModuleNotFoundError:  # pragma: no cover
 
 from .proc import run_noninteractive
 
-_OWN_TASK_PREFIXES = ("AGYCodexHub-DailyWarmup-", "AGYCodexHub-AgyWarmup-")
+_OWN_TASK_PREFIXES = ("AGYCodexHub-DailyWarmup", "AGYCodexHub-AgyWarmup")
 _CRON_TZ_RE = re.compile(r"^(?:CRON_TZ|TZ)=\S+\s+")
 _NUM_RE = re.compile(r"^\d{1,2}$")
 _WEEKDAY_ZH = {

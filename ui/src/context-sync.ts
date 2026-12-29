@@ -83,6 +83,7 @@ export type DecideModelContextInput = {
 };
 
 export type CodexQuotaAvailabilityInput = {
+  pinnedAccountId?: string | null;
   quota?: {
     available?: boolean;
     mode?: string | null;
@@ -148,33 +149,33 @@ function isQuotaSnapshotKnownExhausted(
 }
 
 /**
- * Returns true ONLY when positive, non-stale quota data shows that every enabled
- * Codex account currently has no usable quota (and no healthy standby exists).
- * Adding a new account (unchecked or with remaining quota) or passing the reset
- * window immediately returns false so Codex configuration becomes available again.
+ * Returns true only when current quota data shows the pinned account is exhausted,
+ * or, without a pin, every enabled account is exhausted.
  */
 export function isCodexQuotaKnownUnavailable(input: CodexQuotaAvailabilityInput): boolean {
   const quota = input.quota;
   if (quota?.mode === "api_key") return false;
   const thresholdPct = Number.isFinite(Number(input.thresholdPct)) ? Number(input.thresholdPct) : 5;
   const nowSec = typeof input.nowSec === "number" && Number.isFinite(input.nowSec) ? input.nowSec : Date.now() / 1000;
+  const pinnedAccountId = input.pinnedAccountId?.trim();
   const guard = quota?.quota_guard;
   const guardPausedNoStandby = Boolean(
     guard?.paused &&
-      !guard?.can_rotate &&
-      !guard?.next_available_account &&
+      (pinnedAccountId || (!guard.can_rotate && !guard.next_available_account)) &&
       isQuotaResetWindowActive(guard?.resets_at, nowSec),
   );
 
-  const enabledAccounts = (input.pool?.accounts || []).filter((acc) => acc.enabled !== false);
+  const enabledAccounts = (input.pool?.accounts || []).filter(
+    (acc) => acc.enabled !== false && (!pinnedAccountId || acc.id === pinnedAccountId),
+  );
+  if (pinnedAccountId && !enabledAccounts.length) return false;
   if (enabledAccounts.length > 0) {
     for (const acc of enabledAccounts) {
-      const matchedLive = Boolean(
-        acc.is_active && quota?.available && (!quota.account_id || quota.account_id === acc.id),
-      );
-      if (acc.is_active && guardPausedNoStandby) {
+      const matchesAccount = (pinnedAccountId || acc.is_active) && (!quota?.account_id || quota.account_id === acc.id);
+      if (matchesAccount && guardPausedNoStandby) {
         continue;
       }
+      const matchedLive = matchesAccount && quota?.available;
       const p5h = matchedLive ? quota?.primary?.remaining_percent : acc.primary_remaining_percent;
       const p7d = matchedLive ? quota?.secondary?.remaining_percent : acc.secondary_remaining_percent;
       const r5h = matchedLive ? quota?.primary?.resets_at : acc.resets_at;
@@ -299,14 +300,10 @@ export function updatePendingConfigSync(
 
 export function decideModelContextAction(input: DecideModelContextInput): ContextSyncDecision {
   const key = input.hostBoundSessionKey;
-  const codexUnavailable = Boolean(input.codexQuotaUnavailable);
   if (key) {
     const isTempKey = key.startsWith("conv-");
     if (input.prefs.session_key !== key) {
       return { kind: "skip_stale" };
-    }
-    if (codexUnavailable) {
-      return input.hasAgyAlert ? { kind: "attach", reason: "quota_alert", key } : { kind: "empty" };
     }
     const tempNeedsMigration =
       isTempKey &&
@@ -325,7 +322,7 @@ export function decideModelContextAction(input: DecideModelContextInput): Contex
     }
     if (
       input.hasAgyAlert ||
-      (input.prefs.codex_enabled && input.hasCodexGuardPaused) ||
+      (input.prefs.codex_enabled && (input.hasCodexGuardPaused || Boolean(input.codexQuotaUnavailable))) ||
       input.hasQuotaDecisions
     ) {
       return { kind: "attach", reason: "quota_alert", key };

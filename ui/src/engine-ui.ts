@@ -1,5 +1,5 @@
 import { getLang, t } from "./i18n.js";
-import { ICONS } from "./icons.js";
+import { renderAgentIcon, type AgentIconStatus } from "./icons.js";
 import {
   escapeHtml,
   engineDisplayLabel,
@@ -373,50 +373,72 @@ export function readCustomEngineDraftFromDom(
 export const ENGINE_UI_STYLES = `
 .engine-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-  gap: 5px;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--fg-surface-2);
+  border: 1px solid var(--fg-border);
+}
+.engine-grid.is-cols-1 { grid-template-columns: minmax(0, 1fr); }
+.engine-grid.is-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.engine-grid.is-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.engine-grid.is-cols-auto { grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); }
+@media (max-width: 360px) {
+  .engine-grid.is-cols-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 .engine-card-btn {
-  display: flex; align-items: center; justify-content: space-between; gap: 6px;
-  min-width: 0; padding: 6px 8px; border-radius: 8px;
-  border: 1px solid var(--fg-border); background: var(--fg-surface);
-  color: var(--fg-text); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
-  cursor: pointer; text-align: left;
-  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+  display: flex; align-items: center; justify-content: flex-start; gap: 7px;
+  min-width: 0; min-height: 32px; padding: 5px 8px; border-radius: 7.5px;
+  border: 1px solid transparent; background: transparent;
+  color: var(--fg-muted); font-family: var(--fg-sans); font-size: var(--fg-fs-xs); font-weight: var(--fg-w-medium);
+  line-height: 1.25; cursor: pointer; text-align: left;
+  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease, box-shadow 150ms ease;
 }
-.engine-card-btn:hover {
-  border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 5%, var(--fg-surface));
+.engine-card-btn:hover:not(.is-active) {
+  color: var(--fg-text);
+  background: color-mix(in srgb, var(--fg-surface) 64%, transparent);
+}
+.engine-card-btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg-accent) 60%, transparent);
+  outline-offset: -1px;
 }
 .engine-card-btn.is-active {
-  border-color: color-mix(in srgb, var(--fg-accent) 62%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface));
+  background: var(--fg-surface);
+  border-color: color-mix(in srgb, var(--fg-accent) 44%, var(--fg-border));
+  color: var(--fg-text);
   font-weight: var(--fg-w-semibold);
-  box-shadow: 0 1px 4px color-mix(in srgb, var(--fg-accent) 16%, transparent);
+  box-shadow: 0 1px 3px rgba(31, 41, 51, 0.08);
+}
+.engine-card-btn.is-active .agent-icon.is-framed {
+  background: var(--fg-surface-2);
+  border-color: color-mix(in srgb, var(--agent-tone, var(--fg-accent)) 30%, var(--fg-border));
 }
 .engine-card-btn.is-active.is-violet-tone {
-  border-color: color-mix(in srgb, var(--fg-violet) 62%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-violet) 11%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-violet) 48%, var(--fg-border));
+}
+.engine-card-btn.is-active.is-claude-tone {
+  border-color: color-mix(in srgb, #d97757 52%, var(--fg-border));
+}
+.engine-card-btn.is-active.is-info-tone {
+  border-color: color-mix(in srgb, var(--fg-info) 48%, var(--fg-border));
 }
 .engine-card-btn.is-active.is-teal-tone {
-  border-color: color-mix(in srgb, var(--fg-ok) 58%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-ok) 10%, var(--fg-surface));
+  border-color: color-mix(in srgb, var(--fg-ok) 46%, var(--fg-border));
 }
 .engine-card-btn.is-unavailable {
-  opacity: 0.78;
+  opacity: 0.72;
 }
 .engine-card-name {
-  min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .engine-card-meta {
   display: inline-flex; align-items: center; gap: 4px; flex: none;
 }
-.engine-dot {
-  width: 6px; height: 6px; border-radius: 999px; flex: none;
-  background: var(--fg-subtle);
+.engine-badge-pill {
+  gap: 4px;
 }
-.engine-dot.is-ready { background: var(--fg-ok); }
-.engine-dot.is-missing { background: var(--fg-warn); }
 .engine-custom-tag {
   font-size: 9px; padding: 1px 4px; border-radius: 4px;
   background: color-mix(in srgb, var(--fg-accent) 12%, transparent);
@@ -654,7 +676,27 @@ export function renderEngineBadge(
   if (norm === "codex") return "";
   const label = engineShortBadgeLabel(norm, engines);
   const cls = norm === "pi" ? "intel-pill-violet" : "pill-ok";
-  return `<span class="pill ${cls} mono">${escapeHtml(label)}</span>`;
+  return `<span class="pill ${cls} mono engine-badge-pill">${renderAgentIcon(norm, { size: "xs", label })}<span>${escapeHtml(label)}</span></span>`;
+}
+
+export function renderEngineChip(
+  engine: string | null | undefined,
+  engines?: EngineSummaryPayload[] | null,
+  opts?: { includeCodex?: boolean; mono?: boolean; labelOverride?: string },
+): string {
+  const norm = normalizeExecutionEngine(engine);
+  if (norm === "codex" && !opts?.includeCodex) return "";
+  const label =
+    opts?.labelOverride ||
+    (norm === "codex"
+      ? "Codex"
+      : norm === "pi"
+        ? t("sbChipEnginePi")
+        : engineShortBadgeLabel(norm, engines));
+  if (!label) return "";
+  const toneCls = norm === "pi" ? "is-mode-auto" : norm === "codex" ? "is-strat-codex" : "is-on";
+  const monoCls = opts?.mono ? " mono" : "";
+  return `<span class="sb-chip ${toneCls}${monoCls}">${renderAgentIcon(norm, { size: "xs", label })}<span>${escapeHtml(label)}</span></span>`;
 }
 
 function engineTooltip(eng: EngineSummaryPayload): string {
@@ -726,7 +768,15 @@ export function renderEngineSelectorGrid(opts: {
   if (!engines.length) {
     return `<div class="engine-empty-hint">${escapeHtml(emptyHint || t("sbEnginesHiddenEmpty"))}</div>`;
   }
-  return `<div class="engine-grid" role="group" aria-label="${escapeHtml(t("sbEngineTitle"))}">
+  const colsCls =
+    engines.length === 1
+      ? "is-cols-1"
+      : engines.length === 2 || engines.length === 4
+        ? "is-cols-2"
+        : engines.length === 3
+          ? "is-cols-3"
+          : "is-cols-auto";
+  return `<div class="engine-grid ${colsCls}" data-engine-count="${engines.length}" role="group" aria-label="${escapeHtml(t("sbEngineTitle"))}">
     ${engines
       .map((eng) => {
         const isActive = eng.id === normSelected;
@@ -742,22 +792,26 @@ export function renderEngineSelectorGrid(opts: {
         const toneCls =
           eng.id === "pi"
             ? "is-violet-tone"
-            : eng.account_policy === "independent"
-              ? "is-teal-tone"
-              : "";
-        const dotCls = !statusKnown
-          ? ""
-          : eng.ready
-            ? "is-ready"
-            : "is-missing";
+            : eng.id === "claude-code"
+              ? "is-claude-tone"
+              : eng.id === "gemini-cli"
+                ? "is-info-tone"
+                : eng.account_policy === "independent"
+                  ? "is-teal-tone"
+                  : "";
+        const iconStatus: AgentIconStatus = !statusKnown
+          ? "unknown"
+          : !eng.enabled
+            ? "disabled"
+            : eng.ready
+              ? "ready"
+              : "missing";
         const unavailableCls = statusKnown && !eng.ready && eng.id !== "codex" && eng.id !== "pi" ? "is-unavailable" : "";
-        return `<button type="button" class="engine-card-btn ${isActive ? `is-active ${toneCls}` : ""} ${unavailableCls}" data-${dataPrefix}-engine="${escapeHtml(eng.id)}" data-opt-tip="${escapeHtml(engineTooltip(eng))}">
+        const tagsHtml = `${isHidden ? `<span class="engine-custom-tag">${escapeHtml(t("sbEngineHiddenTag"))}</span>` : ""}${!eng.builtin ? `<span class="engine-custom-tag">${escapeHtml(t("engCustomTag"))}</span>` : ""}`;
+        return `<button type="button" class="engine-card-btn ${isActive ? `is-active ${toneCls}` : ""} ${unavailableCls}" data-${dataPrefix}-engine="${escapeHtml(eng.id)}" aria-pressed="${isActive}" data-opt-tip="${escapeHtml(engineTooltip(eng))}">
+          ${renderAgentIcon(eng.id, { size: "sm", framed: true, status: iconStatus, label })}
           <span class="engine-card-name">${escapeHtml(label)}</span>
-          <span class="engine-card-meta">
-            ${isHidden ? `<span class="engine-custom-tag">${escapeHtml(t("sbEngineHiddenTag"))}</span>` : ""}
-            ${!eng.builtin ? `<span class="engine-custom-tag">${escapeHtml(t("engCustomTag"))}</span>` : ""}
-            <span class="engine-dot ${dotCls}" aria-hidden="true"></span>
-          </span>
+          ${tagsHtml ? `<span class="engine-card-meta">${tagsHtml}</span>` : ""}
         </button>`;
       })
       .join("")}

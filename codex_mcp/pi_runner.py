@@ -17,6 +17,7 @@ import time
 from typing import Any
 import uuid
 
+from codex_mcp.engines.providers import default_user_pi_agent_dir
 from codex_mcp.pi_runtime import (
     _atomic_write_json,
     _file_lock,
@@ -273,8 +274,9 @@ class PiActiveTurn:
             self.job_obj.terminate_and_close()
 
 
-def _extract_assistant_text(message: dict[str, Any]) -> str:
-    content = message.get("content")
+def _extract_text(content: Any) -> str:
+    if isinstance(content, dict):
+        content = content.get("content", [content] if "type" in content else content.get("text"))
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
@@ -405,12 +407,15 @@ def run_pi_turn(
     progress_cb: Any = None,
     milestone_cb: Any = None,
     progress_snapshot_cb: Any = None,
+    evidence_cb: Callable[[dict[str, Any]], None] | None = None,
+    on_thread_ready: Callable[[str, Path], None] | None = None,
     check_cancelled: Callable[[], bool] | None = None,
     on_register_active: Callable[[str, PiActiveTurn], None] | None = None,
     on_unregister_active: Callable[[str], None] | None = None,
     home_dir: Path | None = None,
     profile_fingerprint: str | None = None,
     allow_api_key: bool = False,
+    custom_provider: str | None = None,
 ) -> dict[str, Any]:
     if not os.path.isdir(cwd):
         raise ValueError(f"Working directory does not exist: {cwd}")
@@ -425,12 +430,16 @@ def run_pi_turn(
             f"PI_NOT_CONFIGURED: Node.js >= 22.19.0 is required for Pi Agent (found: {runtime.get('node_version') or 'none'})."
         )
 
-    auth_res = sync_codex_auth_to_pi(codex_home, account_id, home_dir=home_dir)
-    if not auth_res["ok"]:
-        raise RuntimeError(f"PI_AUTH_REQUIRED: {auth_res.get('error') or 'Codex authentication unavailable for Pi Agent.'}")
-
-    provider = str(auth_res.get("provider") or "openai-codex")
-    agent_dir = Path(auth_res["agent_dir"])
+    clean_custom_provider = custom_provider.strip() if isinstance(custom_provider, str) and custom_provider.strip() else None
+    if clean_custom_provider:
+        provider = clean_custom_provider
+        agent_dir = default_user_pi_agent_dir(home_dir)
+    else:
+        auth_res = sync_codex_auth_to_pi(codex_home, account_id, home_dir=home_dir)
+        if not auth_res["ok"]:
+            raise RuntimeError(f"PI_AUTH_REQUIRED: {auth_res.get('error') or 'Codex authentication unavailable for Pi Agent.'}")
+        provider = str(auth_res.get("provider") or "openai-codex")
+        agent_dir = Path(auth_res["agent_dir"])
     thinking_level = map_reasoning_to_pi_thinking(reasoning_effort)
     thread_reused = bool(thread_id)
     if thread_id:
@@ -461,16 +470,6 @@ def run_pi_turn(
         existing_meta = None
 
     turn_id = f"pi_turn_{uuid.uuid4().hex[:16]}"
-    cmd = build_pi_rpc_args(
-        runtime,
-        provider=provider,
-        model=model,
-        thinking_level=thinking_level,
-        sandbox=sandbox,
-        allow_tools=allow_tools,
-        session_file=session_file,
-        agent_dir=agent_dir,
-    )
     if allow_api_key:
         env = os.environ.copy()
     else:
@@ -479,34 +478,14 @@ def run_pi_turn(
             for k, v in os.environ.items()
             if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
         }
-    env["CODEX_HOME"] = str(codex_home)
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["PI_OFFLINE"] = "1"
+    if not clean_custom_provider:
+        env["CODEX_HOME"] = str(codex_home)
 
     t0 = time.monotonic()
     creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        creationflags=creationflags,
-    )
-    job_obj = _WinJobObject()
-    if os.name == "nt" and os.environ.get("PI_ALLOW_UNBOUND_JOB") != "1":
-        if not job_obj.assign(proc):
-            try:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            except Exception:
-                pass
-            job_obj.terminate_and_close()
-            raise RuntimeError("Failed to bind Pi Agent subprocess to Windows Job Object.")
-    else:
-        job_obj.assign(proc)
-    active = PiActiveTurn(proc, job_obj)
+    active: PiActiveTurn | None = None
 
     stderr_lines: deque[str] = deque(maxlen=60)
     event_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -520,6 +499,8 @@ def run_pi_turn(
                 stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
         except Exception:
             pass
+        finally:
+            stream.close()
 
     def _read_stdout() -> None:
         stream = proc.stdout
@@ -556,12 +537,11 @@ def run_pi_turn(
                     except (UnicodeDecodeError, ValueError):
                         pass
         finally:
+            stream.close()
             event_queue.put(None)
 
     stderr_thread = threading.Thread(target=_read_stderr, daemon=True)
     stdout_thread = threading.Thread(target=_read_stdout, daemon=True)
-    stderr_thread.start()
-    stdout_thread.start()
 
     tracker = TurnProgressTracker(cwd) if progress_snapshot_cb is not None else None
     last_publish = 0.0
@@ -588,8 +568,42 @@ def run_pi_turn(
     turn_usage: dict[str, int] | None = None
     msg_index = 0
     registered = False
-
+    now = time.time()
+    meta = {
+        **(existing_meta or {}),
+        "session_key": session_key,
+        "account_id": account_id,
+        **({"profile_fingerprint": profile_fingerprint} if profile_fingerprint else {}),
+        "model": model,
+        "reasoning_effort": thinking_level,
+        "model_provider": provider,
+        "sandbox": sandbox,
+        "cwd": cwd,
+        "session_file": str(session_file),
+        "created_at": (existing_meta or {}).get("created_at", now),
+        "last_used": now,
+        "turn_count": int((existing_meta or {}).get("turn_count", 0)),
+        "status": "running",
+    }
     try:
+        thread_store.upsert(tid, meta)
+        if on_thread_ready is not None:
+            on_thread_ready(tid, session_file)
+        cmd = build_pi_rpc_args(
+            runtime, provider=provider, model=model, thinking_level=thinking_level,
+            sandbox=sandbox, allow_tools=allow_tools, session_file=session_file, agent_dir=agent_dir,
+        )
+        proc = subprocess.Popen(
+            cmd, cwd=cwd, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, creationflags=creationflags,
+        )
+        job_obj = _WinJobObject()
+        active = PiActiveTurn(proc, job_obj)
+        if not job_obj.assign(proc) and os.name == "nt" and os.environ.get("PI_ALLOW_UNBOUND_JOB") != "1":
+            proc.kill()
+            raise RuntimeError("Failed to bind Pi Agent subprocess to Windows Job Object.")
+        stderr_thread.start()
+        stdout_thread.start()
         if on_register_active is not None:
             registered = True
             on_register_active(turn_id, active)
@@ -639,6 +653,8 @@ def run_pi_turn(
                 tc_id = str(rec.get("toolCallId") or "")
                 tname = str(rec.get("toolName") or "tool")
                 targs = rec.get("args") if isinstance(rec.get("args"), dict) else {}
+                if evidence_cb is not None:
+                    evidence_cb({"type": rtype, "toolCallId": tc_id, "toolName": tname, "args": targs})
                 if tracker is not None:
                     tracker.on_item_started(_pi_tool_to_progress_item(tc_id, tname, targs))
                     publish_progress()
@@ -654,6 +670,12 @@ def run_pi_turn(
                 targs = rec.get("args") if isinstance(rec.get("args"), dict) else {}
                 is_err = bool(rec.get("isError"))
                 dur = rec.get("durationMs") if isinstance(rec.get("durationMs"), int) else None
+                if evidence_cb is not None:
+                    evidence_cb({
+                        "type": rtype, "toolCallId": tc_id, "toolName": tname, "args": targs,
+                        "isError": is_err, "durationMs": dur,
+                        "result_text": _extract_text(rec.get("result") or rec.get("content")),
+                    })
                 if tracker is not None:
                     tracker.on_item_completed(_pi_tool_to_progress_item(tc_id, tname, targs, is_error=is_err, duration_ms=dur))
                     publish_progress()
@@ -680,10 +702,12 @@ def run_pi_turn(
                 msg = rec.get("message")
                 if isinstance(msg, dict) and msg.get("role") == "assistant":
                     msg_index += 1
-                    extracted = _extract_assistant_text(msg)
+                    extracted = _extract_text(msg.get("content"))
                     if extracted:
                         last_assistant_text = extracted
                         delta_text_chunks.clear()
+                        if evidence_cb is not None:
+                            evidence_cb({"type": rtype, "text": extracted})
                     # Deduplicated per-final-message usage aggregation.
                     msg_usage = _normalize_pi_usage(msg.get("usage"))
                     if msg_usage:
@@ -738,32 +762,19 @@ def run_pi_turn(
             raise RuntimeError(last_error)
 
         output_text = last_assistant_text or "".join(delta_text_chunks)
-        now = time.time()
-        meta = {
-            "thread_id": tid,
-            "engine": "pi",
-            "session_key": session_key,
-            "account_id": account_id,
-            **({"profile_fingerprint": profile_fingerprint} if profile_fingerprint else {}),
-            "model": model,
-            "reasoning_effort": thinking_level,
-            "model_provider": provider,
-            "sandbox": sandbox,
-            "cwd": cwd,
-            "session_file": str(session_file),
-            "created_at": existing_meta.get("created_at", now) if existing_meta else now,
-            "last_used": now,
-            "turn_count": int((existing_meta or {}).get("turn_count", 0)) + 1,
-        }
-        thread_store.upsert(tid, meta)
+        thread_store.upsert(tid, {
+            **meta, "status": "completed", "last_used": time.time(), "turn_count": meta["turn_count"] + 1,
+        })
 
+        reported_model = f"{clean_custom_provider}/{model}" if clean_custom_provider else model
         return {
             "status": "completed",
             "engine": "pi",
             "account_id": account_id,
             "thread_id": tid,
             "turn_id": turn_id,
-            "model": model,
+            "model": reported_model,
+            "model_provider": provider,
             "reasoning_effort": thinking_level,
             "sandbox": sandbox,
             "cwd": cwd,
@@ -772,10 +783,22 @@ def run_pi_turn(
             "token_usage_scope": "turn" if turn_usage else None,
             "text": output_text,
         }
+    except BaseException as exc:
+        exc.pi_thread_id = tid
+        exc.pi_session_file = str(session_file)
+        exc.partial_output = "".join(delta_text_chunks) or last_assistant_text
+        try:
+            thread_store.upsert(tid, {**meta, "status": "interrupted", "last_used": time.time()})
+        except OSError:
+            pass  # Preserve the original turn error if the store itself is unavailable.
+        raise
     finally:
-        active.shutdown_process(grace_sec=2.0)
-        stdout_thread.join(timeout=1.5)
-        stderr_thread.join(timeout=1.0)
+        if active is not None:
+            active.shutdown_process(grace_sec=2.0)
+        if stdout_thread.ident is not None:
+            stdout_thread.join(timeout=1.5)
+        if stderr_thread.ident is not None:
+            stderr_thread.join(timeout=1.0)
         if registered and on_unregister_active is not None:
             on_unregister_active(turn_id)
         publish_progress(best_effort=True)

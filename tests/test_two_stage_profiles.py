@@ -35,10 +35,16 @@ class TestTwoStageDomainProfiles(unittest.TestCase):
         self.assertEqual(se["delivery"]["review_codex_effort"], "xhigh")
         self.assertTrue(se["delivery"]["non_blocking_pass"])
 
-        # Research writing keeps AGY as primary writer to avoid bloated prose
+        # Research writing recommends Gemini Carbon (High) as primary planner/writer/reviser
+        # and enforces work-order execution & receipt audit without turning prose into a lab report
         rw = BUILTIN_PROFILE_MAP["research_writing"]["two_stage_workflow"]
+        self.assertEqual(rw["design"]["agy_model"], "Gemini Carbon (High)")
+        self.assertEqual(rw["delivery"]["review_agy_model"], "Gemini Carbon (High)")
         self.assertEqual(rw["delivery"]["execute_owner"], "antigravity")
         self.assertEqual(rw["delivery"]["review_codex_effort"], "xhigh")
+        self.assertIn("工程书", rw["anti_bloat_directive"])
+        self.assertIn("实验报告", rw["anti_bloat_directive"])
+        self.assertIn("数据合规", rw["review_gate_directive"])
 
         # Security audit uses xhigh for both design red-team audit and final review
         sec = BUILTIN_PROFILE_MAP["security_audit"]["two_stage_workflow"]
@@ -283,8 +289,40 @@ class TestTwoStageClientAndMcpBoundary(unittest.TestCase):
                             session_key="conv-prof-1",
                             profile_id="software_engineering",
                         )
+                        client.ask(
+                            prompt="Audit M1 thesis feasibility and prior art",
+                            cwd=tmp,
+                            session_key="conv-prof-1",
+                            profile_id="research_writing",
+                        )
+                        client.ask(
+                            user_request="Design ablation plan independently",
+                            cwd=tmp,
+                            mode="blind_plan",
+                            session_key="conv-prof-1",
+                            profile_id="research_writing",
+                        )
+                        client.run_task(
+                            prompt="Run frozen split ablation per work-order",
+                            cwd=tmp,
+                            session_key="conv-prof-1",
+                            profile_id="research_writing",
+                        )
+                        client.review(
+                            cwd=tmp,
+                            acceptance_criteria="Verify citations and test split sealing",
+                            review_mode="artifact_rubric",
+                            session_key="conv-prof-1",
+                            profile_id="research_writing",
+                        )
                     self.assertIn(DEFAULT_ANTI_BLOAT_DIRECTIVE, captured_prompts[0])
                     self.assertIn(DEFAULT_REVIEW_GATE_DIRECTIVE, captured_prompts[1])
+                    self.assertIn("[Research Audit Focus]", captured_prompts[2])
+                    self.assertIn("撞车排查", captured_prompts[2])
+                    self.assertNotIn("[Research Audit Focus]", captured_prompts[3])
+                    rw_wf = BUILTIN_PROFILE_MAP["research_writing"]["two_stage_workflow"]
+                    self.assertIn(rw_wf["anti_bloat_directive"], captured_prompts[4])
+                    self.assertIn(rw_wf["review_gate_directive"], captured_prompts[5])
 
                     # 5. Launch /codex-profile skill with both 2 template options
                     with mock.patch(
@@ -337,6 +375,125 @@ class TestTwoStageClientAndMcpBoundary(unittest.TestCase):
                     )
                     self.assertFalse(del_res.get("isError"))
                     self.assertEqual(client.get_prefs(session_key="conv-prof-1")["default_profile"], "auto")
+
+                    # 7. research_writing route_task preserves non-Codex engine next_steps rewriting
+                    client.set_prefs({"codex_enabled": True, "execution_engine": "pi"}, session_key="conv-rw-pi")
+                    route_rw = client.route_task(
+                        task_summary="按工程书执行 CVPR 论文消融实验并做数据合规性审稿",
+                        target_paths=["paper/main.tex"],
+                        estimated_files=3,
+                        estimated_lines=150,
+                        risk_level="medium",
+                        session_key="conv-rw-pi",
+                    )
+                    self.assertEqual(route_rw["profile"]["id"], "research_writing")
+                    self.assertEqual(route_rw["agy_recommendation"]["raw"], "Gemini Carbon (High)")
+                    steps_joined = "\n".join(route_rw["next_steps"])
+                    self.assertIn("Pi Agent via codex-ask(", steps_joined)
+                    self.assertIn("Pi Agent [", steps_joined)
+                    self.assertIn("Pi Agent via codex-review(", steps_joined)
+                    self.assertIn("Gemini Carbon (High)", steps_joined)
+
+                    # 8. default_profile='none' disables domain matching and supports overrides & non-git fallback
+                    act_none = run_server.handle_message(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "prof-none",
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agy-codex-profiles",
+                                "arguments": {
+                                    "action": "activate",
+                                    "profile_id": "none",
+                                    "scope": "session",
+                                    "enable_codex": True,
+                                    "session_key": "conv-none-1",
+                                },
+                            },
+                        },
+                    )
+                    self.assertFalse(act_none.get("isError"))
+                    self.assertEqual(act_none["structuredContent"]["default_profile"], "none")
+                    self.assertIsNone(act_none["structuredContent"]["profile"])
+
+                    route_none = client.route_task(
+                        task_summary="Write CVPR paper rebuttal and audit OAuth XSS vulnerability",
+                        target_paths=["paper/main.tex", "auth_security.py"],
+                        estimated_files=4,
+                        estimated_lines=220,
+                        session_key="conv-none-1",
+                        cwd=tmp,
+                    )
+                    self.assertEqual(route_none["profile"]["id"], "none")
+                    self.assertEqual(route_none["profile_match"]["source"], "profile_disabled")
+                    self.assertEqual(route_none["profile"]["verification_mode"], "artifact_rubric")
+                    self.assertEqual(route_none["collaboration_pattern"], "spec_split_parallel")
+                    self.assertEqual(route_none["agy_recommendation"]["raw"], "Gemini Neon (High)")
+
+                    # User can still customize stage models under profile_model_overrides['none']
+                    client.set_prefs(
+                        {"profile_model_overrides": {"none": {"review_codex_effort": "medium"}}},
+                        session_key="conv-none-1",
+                    )
+                    prefs_none = client.get_prefs(session_key="conv-none-1")
+                    _, none_rev_eff = client._resolve_execution_options(
+                        None, None, stage="review", prefs=prefs_none, profile_id=None
+                    )
+                    self.assertEqual(none_rev_eff, "medium")
+
+                    # Actual review() with omitted profile_id honors default_profile='none' in prompt, result, and telemetry
+                    none_rev_prompts: list[str] = []
+
+                    def fake_none_review(*, prompt, **kwargs):
+                        none_rev_prompts.append(prompt)
+                        return {
+                            "thread_id": "th-none-rev",
+                            "turn_id": "turn-none-rev",
+                            "text": '```json\n{"verdict":"pass","summary":"ok","blockers":[],"suggestions":[],"blocker_categories":[],"missing_evidence":[]}\n```',
+                            "model": kwargs.get("model") or "gpt-6.3-astra",
+                            "reasoning_effort": kwargs.get("reasoning_effort") or "medium",
+                            "usage": {},
+                        }
+
+                    with mock.patch.object(client, "_execute_turn", side_effect=fake_none_review):
+                        none_rev = client.review(
+                            cwd=tmp,
+                            acceptance_criteria="Neutral universal review",
+                            review_mode="artifact_rubric",
+                            session_key="conv-none-1",
+                        )
+                    self.assertEqual(none_rev["profile_id"], "none")
+                    self.assertIn("领域画像：`none`", none_rev_prompts[0])
+                    latest_rec = client.telemetry.read_recent_records(limit=10)[-1]
+                    self.assertEqual(latest_rec.get("profile_id"), "none")
+
+                    # Reserved 'none' ID cannot be overwritten or deleted, and failed delete preserves prefs/overrides
+                    with self.assertRaises(ValueError):
+                        ProfileStore(Path(tmp) / "p").save_profile({"id": "none", "name": "Fake None"})
+                    del_none = run_server.handle_message(
+                        client,
+                        {
+                            "jsonrpc": "2.0",
+                            "id": "prof-del-none",
+                            "method": "tools/call",
+                            "params": {
+                                "name": "agy-codex-profiles",
+                                "arguments": {
+                                    "action": "delete",
+                                    "profile_id": "none",
+                                    "session_key": "conv-none-1",
+                                },
+                            },
+                        },
+                    )
+                    self.assertTrue(del_none.get("isError"))
+                    preserved_none = client.get_prefs(session_key="conv-none-1")
+                    self.assertEqual(preserved_none["default_profile"], "none")
+                    self.assertEqual(
+                        preserved_none["profile_model_overrides"].get("none"),
+                        {"review_codex_effort": "medium"},
+                    )
                 finally:
                     client.shutdown()
 

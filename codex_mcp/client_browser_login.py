@@ -170,6 +170,11 @@ def start_browser_account_login(
                     client._clear_tibo_baseline(entry["id"])
                 if ident.get("plan_type"):
                     client.account_pool.update_runtime(entry["id"], {"plan_type": ident["plan_type"]})
+                # Immediately probe the newly signed-in account's 5h/7d quota (matching AGY OAuth login).
+                try:
+                    client.refresh_account_quota(entry["id"], best_effort=True)
+                except Exception:
+                    pass
                 with client._browser_login_lock:
                     if client._browser_login_proc is proc:
                         client._browser_login_proc = None

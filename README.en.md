@@ -38,7 +38,7 @@
 - **Scheduled Low-Token Warmup**: Configurable multi-slot daily warmup for both the active AGY primary account and Codex pool accounts to activate 5h reset windows proactively.
 
 ### 4. Quota Resilience & Clean Task Lifecycle
-- **Global No-Quota Boundary**: Automatically locks Codex activation and clears Codex context pills whenever all enabled Codex accounts have zero usable quota, unlocking once a funded account is added or a reset window arrives (leaving AGY auto-switching untouched).
+- **Non-Blocking No-Quota Hints**: When all enabled Codex accounts have zero usable quota, clear status badges, banners, and runtime quota guards surface the condition and apply the configured exhaustion policy **without turning off the conversation Codex toggle or suppressing session config sync** (leaving AGY auto-switching untouched).
 - **First-Class Handoff & Recovery States**: Unified `Handed Back` (`handed_back`, with configurable `Antigravity` summary or reserved `Codex` 5h wrap-up) and `Awaiting Reset` (`waiting_reset`, auto-resuming after reset), exhausted-quota polling suppression, official reset-credit redemption, and Tibo reset alerts.
 
 ### 5. Zero-Dependency Modular Core & 0-Token Sidebar UI
