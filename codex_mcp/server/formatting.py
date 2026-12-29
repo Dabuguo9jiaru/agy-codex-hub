@@ -135,8 +135,13 @@ def _quota_choice_directive(disposition: dict[str, Any]) -> str:
     if action == "wait_for_reset":
         wait_sec = disposition.get("resume_wait_sec")
         resets_iso = disposition.get("resets_at_iso") or "unknown"
+        standby_note = (
+            f" via standby account '{disposition['reset_account_label']}'"
+            if disposition.get("reset_is_standby") and disposition.get("reset_account_label")
+            else ""
+        )
         return (
-            f"\nAuto-wait policy active (resets_at={resets_iso}, resume_wait_sec={wait_sec}, includes +60s quota refresh buffer). "
+            f"\nAuto-wait policy active (resets_at={resets_iso}{standby_note}, resume_wait_sec={wait_sec}, includes +60s quota refresh buffer). "
             f"Call schedule(DurationSeconds={wait_sec}, Prompt=<self-contained resume brief>) and end your turn with no further tool calls "
             "so Reactive Wakeup automatically continues the task after quota resets without requiring the user to reply."
         )
@@ -144,7 +149,21 @@ def _quota_choice_directive(disposition: dict[str, Any]) -> str:
         return ""
     source = str(disposition.get("source") or "codex").upper()
     choices = json.dumps(disposition["available_choices"], ensure_ascii=False, separators=(",", ":"))
-    return f"\nCall ask_question (source={source}) with the listed available_choices {choices} instead of silently falling back or retrying."
+    standby_note = (
+        f" Earliest pool reset is {disposition.get('resets_at_iso') or 'unknown'} via standby account '{disposition['reset_account_label']}' (use this earliest reset time in the prompt/timer)."
+        if disposition.get("reset_is_standby") and disposition.get("reset_account_label")
+        else ""
+    )
+    manual_note = (
+        " If the user selects manual_resume, sync via agy-codex-resolve-quota-decision(action='manual_resume'), "
+        "do NOT call schedule or hand back locally, and end your turn to wait for the user's manual reply to continue."
+        if "manual_resume" in disposition["available_choices"]
+        else ""
+    )
+    return (
+        f"\nCall ask_question (source={source}) with the listed available_choices {choices} "
+        f"instead of silently falling back or retrying.{standby_note}{manual_note}"
+    )
 
 
 def _format_quota_disposition(disposition: dict[str, Any]) -> str:

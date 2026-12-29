@@ -56,7 +56,7 @@ class TestQuotaDecisions(unittest.TestCase):
                     self.assertEqual(disposition["action_required"], "ask_user_choice")
                     self.assertEqual(disposition["owner"], "awaiting_user_choice")
                     self.assertFalse(disposition["solo_antigravity_mode"])
-                    self.assertEqual(disposition["available_choices"], ["handback_local", "wait_for_reset", "cancel_task"])
+                    self.assertEqual(disposition["available_choices"], ["handback_local", "wait_for_reset", "manual_resume", "cancel_task"])
                 decision_id = queued["quota_disposition"]["decision_id"]
                 self.assertEqual(self.client._decision_store().get(decision_id)["state"], "pending")
                 confirmed = self.client.resolve_quota_decision(decision_id, "handback_local", session_key=session)
@@ -74,7 +74,7 @@ class TestQuotaDecisions(unittest.TestCase):
             self.assertEqual(disposition["agy_availability"], "unknown")
             self.assertEqual(disposition["action_required"], "ask_user_choice")
             self.assertFalse(disposition["solo_antigravity_mode"])
-            self.assertEqual(disposition["available_choices"], ["handback_local", "cancel_task"])
+            self.assertEqual(disposition["available_choices"], ["handback_local", "manual_resume", "cancel_task"])
 
     def test_codex_quota_exhaustion_creates_deduped_decision_and_embeds_id(self) -> None:
         self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:s1")
@@ -1231,6 +1231,237 @@ class TestQuotaDecisions(unittest.TestCase):
         self.assertIsNone(self.client._quota_guard_state)
         self.assertFalse(self.client._quota_guard_path.is_file())
         self.assertFalse(self.client.is_codex_quota_known_unavailable())
+
+    def test_manual_resume_choice_pauses_cleanly_without_auto_resume(self) -> None:
+        self.client.set_prefs({"quota_exhausted_behavior": "ask_user"}, session_key="chat:manual")
+        reset = int(time.time()) + 14400
+        quota = {
+            "available": True,
+            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": reset},
+        }
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=quota):
+            blocked = run_server.handle_message(self.client, {
+                "method": "tools/call",
+                "params": {"name": "codex-ask", "arguments": {"prompt": "Fix settlement", "session_key": "chat:manual"}},
+            })
+        self.assertTrue(blocked["isError"])
+        disp = blocked["structuredContent"]["quota_disposition"]
+        self.assertEqual(disp["available_choices"], ["handback_local", "wait_for_reset", "manual_resume", "cancel_task"])
+        self.assertIn("manual_resume", blocked["content"][0]["text"])
+        self.assertIn("do NOT call schedule or hand back locally", blocked["content"][0]["text"])
+
+        # Also attach a linked continuity task to verify manual_resume prevents background orphan auto-resume.
+        store = self.client._decision_store()
+        logical_id = "lt_manual123456"
+        store.upsert_continuity_task(
+            logical_id, job_id="job_manual", session_key="chat:manual", tool="codex_run_task", engine="codex",
+            binding_mode="follow_global", state="pending", current_account_id="default",
+            resume_spec={"tool": "codex_run_task", "args": {"prompt": "Fix settlement", "cwd": self.tmp}},
+            checkpoint={"cwd": self.tmp, "baseline_status_map": {}, "checkpoint_status_map": {}, "allowed_paths": None, "files_modified": [], "uncertain_commands": []},
+        )
+        rec = store.record_pending(
+            dedupe_key=f"codex:chat:manual:execute:sig:{reset}:{logical_id}",
+            source="codex",
+            session_key="chat:manual",
+            stage="execute",
+            reason="usage_limit_exceeded",
+            resets_at=reset,
+            available_choices=["handback_local", "wait_for_reset", "manual_resume", "cancel_task"],
+            recommended_choice="handback_local",
+            resume_spec={"tool": "codex_run_task", "args": {"prompt": "Fix settlement", "cwd": self.tmp}},
+        )
+
+        reply = run_server.handle_message(self.client, {
+            "method": "tools/call",
+            "params": {
+                "name": "agy-codex-resolve-quota-decision",
+                "arguments": {
+                    "decision_id": rec["decision_id"],
+                    "action": "manual_resume",
+                    "expected_revision": rec["revision"],
+                    "session_key": "chat:manual",
+                },
+            },
+        })
+        self.assertFalse(reply.get("isError"))
+        payload = reply["structuredContent"]
+        self.assertEqual(payload["outcome"], "accepted")
+        self.assertEqual(payload["decision"]["state"], "resolved")
+        self.assertEqual(payload["decision"]["choice"], "manual_resume")
+        self.assertFalse(payload["decision"]["auto_resume"])
+        self.assertIn("Paused for manual reply", payload["next_hint"])
+        # Linked continuity task is cancelled so recovery watcher will never auto-resume behind user's back.
+        self.assertEqual(store.get_continuity_task(logical_id)["state"], "cancelled")
+        self.assertEqual(store.list_recoverable_continuity_tasks(session_key="chat:manual"), [])
+        self.assertFalse(store.has_waiting_decisions())
+
+        # Switching an already-waiting decision to manual_resume also revokes auto-resume cleanly.
+        waiting_row = self.waiting("codex:chat:manual:wait_to_manual", resets_at=reset)
+        switched = self.client.resolve_quota_decision(
+            waiting_row["decision_id"], "manual_resume", expected_revision=waiting_row["revision"],
+            resolved_by="sidebar", session_key="chat:source",
+        )
+        self.assertEqual(switched["outcome"], "accepted")
+        self.assertEqual(switched["decision"]["state"], "resolved")
+        self.assertEqual(switched["decision"]["choice"], "manual_resume")
+        self.assertFalse(switched["decision"]["auto_resume"])
+
+    def test_pool_earliest_standby_reset_drives_disposition_and_auto_rotates_on_recovery(self) -> None:
+        now = int(time.time())
+        active_home = Path(self.tmp) / "codex-active"
+        standby_home = Path(self.tmp) / "codex-standby"
+        manual_home = Path(self.tmp) / "codex-manual"
+        for home in (active_home, standby_home, manual_home):
+            home.mkdir(parents=True, exist_ok=True)
+            (home / "auth.json").write_text('{"tokens":{"id_token":""}}', encoding="utf-8")
+
+        accounts = [
+            {"id": "default", "label": "guet.gemini@gmail.com", "codex_home": str(active_home), "enabled": True, "auto_switch_enabled": True},
+            {"id": "lizhou112358", "label": "lizhou112358", "codex_home": str(standby_home), "enabled": True, "auto_switch_enabled": True},
+            {"id": "manual_only", "label": "manual_only", "codex_home": str(manual_home), "enabled": True, "auto_switch_enabled": False},
+        ]
+        self.client.set_prefs({
+            "codex_accounts": accounts,
+            "account_rotation_enabled": True,
+            "quota_exhausted_behavior": "ask_user",
+        })
+        self.client.account_pool.set_active_account("default", accounts)
+
+        active_reset = now + 3 * 3600 + 54 * 60   # 3h 54m (06:05)
+        standby_reset = now + 1 * 3600 + 34 * 60  # 1h 34m (03:45)
+        manual_reset = now + 20 * 60              # 20m, must be ignored (auto_switch_enabled=False)
+        weekly_reset = now + 6 * 86400
+
+        self.client.account_pool.record_account_quota(
+            "lizhou112358",
+            primary_remaining=0, primary_used=100,
+            secondary_remaining=78, secondary_resets_at=weekly_reset,
+            resets_at=standby_reset, plan_type="plus",
+            paused=True, reason="5h_quota_low", triggered_at=now - 3600,
+            primary_reset_trusted=True,
+        )
+        self.client.account_pool.record_account_quota(
+            "manual_only",
+            primary_remaining=0, primary_used=100,
+            secondary_remaining=90, secondary_resets_at=weekly_reset,
+            resets_at=manual_reset, plan_type="plus",
+            paused=True, reason="5h_quota_low", triggered_at=now - 600,
+            primary_reset_trusted=True,
+        )
+
+        active_quota = {
+            "available": True,
+            "account_id": "default",
+            "primary": {"remaining_percent": 0, "used_percent": 100, "resets_at": active_reset},
+            "secondary": {"remaining_percent": 84, "used_percent": 16, "resets_at": weekly_reset},
+            "fetched_at": now,
+        }
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=active_quota):
+            blocked = run_server.handle_message(self.client, {
+                "method": "tools/call",
+                "params": {"name": "codex-ask", "arguments": {"prompt": "Finish fix", "session_key": "chat:pool-reset"}},
+            })
+        self.assertTrue(blocked["isError"])
+        disp = blocked["structuredContent"]["quota_disposition"]
+        # Must report standby's earlier 1h34m reset (NOT active's 3h54m and NOT manual-only's 20m).
+        self.assertEqual(disp["resets_at"], standby_reset)
+        self.assertTrue(disp["reset_is_standby"])
+        self.assertEqual(disp["reset_account_id"], "lizhou112358")
+        self.assertEqual(disp["reset_account_label"], "lizhou112358")
+        self.assertEqual(disp["active_resets_at"], active_reset)
+        self.assertEqual(disp["recommended_choice"], "wait_for_reset")
+        self.assertIn("lizhou112358", blocked["content"][0]["text"])
+        # Active account's own persisted pause state stays anchored to 06:05 (active_reset).
+        active_rt = self.client._runtime_for("default")
+        self.assertEqual(active_rt.quota_guard_state["resets_at"], active_reset)
+        # Persisted decision also records standby_reset (03:45) so recovery watcher wakes up early.
+        dec = self.client._decision_store().get(disp["decision_id"])
+        self.assertEqual(dec["resets_at"], standby_reset)
+
+        # Pinned session on default MUST still use active_reset (06:05), never standby_reset.
+        self.client.set_prefs({"codex_account_id": "default"}, session_key="chat:pinned-only")
+        with mock.patch.object(self.client, "get_cached_rate_limits", return_value=active_quota):
+            pinned_guard = self.client.evaluate_quota_guard(session_key="chat:pinned-only")
+        self.assertEqual(pinned_guard["resets_at"], active_reset)
+        self.assertFalse(pinned_guard.get("reset_is_standby", False))
+        self.assertEqual(pinned_guard["disposition"]["recommended_choice"], "handback_local")
+
+        # When standby's 03:45 reset arrives while active is still paused until 06:05,
+        # check_waiting_decisions must auto-rotate to lizhou112358 and resume the waiting decision.
+        with mock.patch.object(self.client, "_ensure_recovery_watcher"):
+            resolved = self.client.resolve_quota_decision(
+                dec["decision_id"], "wait_for_reset", expected_revision=dec["revision"],
+                resolved_by="chat", session_key="chat:pool-reset",
+            )
+        self.assertEqual(resolved["outcome"], "accepted")
+        # Simulate time passing standby_reset while active_reset is still in the future.
+        self.client.account_pool.update_runtime("lizhou112358", {"resets_at": now - 10, "paused": True})
+        with self.client._decision_store()._connect(immediate=True) as conn:
+            conn.execute("UPDATE quota_decisions SET resets_at = ? WHERE id = ?", (now - 10, dec["decision_id"]))
+
+        recovered_standby_quota = {
+            "available": True,
+            "account_id": "lizhou112358",
+            "primary": {"remaining_percent": 100, "used_percent": 0, "resets_at": now + 5 * 3600},
+            "secondary": {"remaining_percent": 78, "used_percent": 22, "resets_at": weekly_reset},
+            "fetched_at": now,
+        }
+        dispatched: list[tuple[dict, dict]] = []
+
+        def fake_dispatch(claimed, spec):
+            dispatched.append((claimed, spec))
+            return self.client._decision_store().mark_resumed(
+                claimed["decision_id"], expected_revision=claimed["revision"], resumed_job_id="job_standby_resumed",
+            )
+
+        with (
+            mock.patch.object(
+                self.client,
+                "get_cached_rate_limits",
+                side_effect=lambda **kw: recovered_standby_quota if kw.get("account_id") == "lizhou112358" else active_quota,
+            ),
+            mock.patch.object(self.client, "_dispatch_resumed_codex_spec", side_effect=fake_dispatch),
+        ):
+            progressed = self.client.check_waiting_decisions(allow_live_refresh=True, sources={"codex"})
+
+        self.assertEqual(self.client.account_pool.get_active_account(accounts)["id"], "lizhou112358")
+        self.assertEqual(len(progressed), 1)
+        self.assertEqual(progressed[0]["resumed_job_id"], "job_standby_resumed")
+        self.assertEqual(len(dispatched), 1)
+
+    def test_auth_identity_extracts_account_username_from_id_and_access_tokens(self) -> None:
+        import base64
+        from codex_mcp.account_pool import _read_auth_identity
+
+        def make_jwt(claims: dict) -> str:
+            seg = base64.urlsafe_b64encode(json.dumps(claims).encode("utf-8")).decode("ascii").rstrip("=")
+            return f"eyJhbGciOiJub25lIn0.{seg}.sig"
+
+        home1 = Path(self.tmp) / "auth-id-tok"
+        home1.mkdir(parents=True, exist_ok=True)
+        (home1 / "auth.json").write_text(json.dumps({
+            "tokens": {
+                "id_token": make_jwt({
+                    "email": "guet.gemini@gmail.com",
+                    "name": "Zhou Li",
+                    "https://api.openai.com/auth": {"chatgpt_plan_type": "plus"},
+                }),
+            },
+        }), encoding="utf-8")
+        ident1 = _read_auth_identity(str(home1))
+        self.assertEqual(ident1, {"email": "guet.gemini@gmail.com", "name": "Zhou Li", "plan_type": "plus"})
+
+        home2 = Path(self.tmp) / "auth-access-fallback"
+        home2.mkdir(parents=True, exist_ok=True)
+        (home2 / "auth.json").write_text(json.dumps({
+            "tokens": {
+                "id_token": make_jwt({"email": "lizhou112358@gmail.com"}),
+                "access_token": make_jwt({"https://api.openai.com/profile": {"name": "zhou li", "email": "lizhou112358@gmail.com"}}),
+            },
+        }), encoding="utf-8")
+        ident2 = _read_auth_identity(str(home2))
+        self.assertEqual(ident2["name"], "zhou li")
+        self.assertEqual(ident2["email"], "lizhou112358@gmail.com")
 
 
 if __name__ == "__main__":

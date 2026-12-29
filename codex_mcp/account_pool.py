@@ -133,8 +133,8 @@ def _decode_jwt_payload(jwt_token: str) -> dict[str, Any]:
 
 
 def _read_auth_identity(codex_home: str) -> dict[str, str | None]:
-    """Safely extract read-only display metadata (email, plan_type) from local auth.json."""
-    info: dict[str, str | None] = {"email": None, "plan_type": None}
+    """Safely extract read-only display metadata (email, name, plan_type) from local auth.json."""
+    info: dict[str, str | None] = {"email": None, "name": None, "plan_type": None}
     try:
         path = _auth_file_for_home(codex_home)
         if not path.is_file():
@@ -150,11 +150,27 @@ def _read_auth_identity(codex_home: str) -> dict[str, str | None]:
                 email = claims.get("email")
                 if isinstance(email, str) and "@" in email:
                     info["email"] = email.strip()[:120]
+                name = claims.get("name")
+                if isinstance(name, str) and name.strip():
+                    info["name"] = name.strip()[:120]
                 auth_claim = claims.get("https://api.openai.com/auth")
                 if isinstance(auth_claim, dict):
                     plan = auth_claim.get("chatgpt_plan_type")
                     if isinstance(plan, str) and plan.strip():
                         info["plan_type"] = plan.strip().lower()[:32]
+            access_tok = tokens.get("access_token")
+            if isinstance(access_tok, str) and access_tok and (not info["name"] or not info["email"]):
+                access_claims = _decode_jwt_payload(access_tok)
+                profile = access_claims.get("https://api.openai.com/profile")
+                if isinstance(profile, dict):
+                    if not info["name"]:
+                        p_name = profile.get("name")
+                        if isinstance(p_name, str) and p_name.strip():
+                            info["name"] = p_name.strip()[:120]
+                    if not info["email"]:
+                        p_email = profile.get("email")
+                        if isinstance(p_email, str) and "@" in p_email:
+                            info["email"] = p_email.strip()[:120]
     except Exception:
         pass
     return info
@@ -815,6 +831,76 @@ class AccountPoolStore:
                         earliest = (effective_ts, acc["id"])
         return earliest if earliest is not None else (None, None)
 
+    def earliest_recoverable_reset(
+        self,
+        configured: list[dict[str, Any]] | None,
+        *,
+        active_account_id: str | None = None,
+        min_remaining_percent: float = 5.0,
+        now_ts: float | None = None,
+        exclude_ids: set[str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Return the earliest trusted future recovery across active + auto-switch standbys."""
+        now = time.time() if now_ts is None else now_ts
+        accounts = self.normalize_accounts(configured)
+        active_id = active_account_id or self.get_active_account(accounts, persist=False)["id"]
+        best: dict[str, Any] | None = None
+        with self._lock:
+            for acc in accounts:
+                aid = acc["id"]
+                if not acc["enabled"] or (exclude_ids and aid in exclude_ids):
+                    continue
+                is_standby = aid != active_id
+                if is_standby and (not acc["auto_switch_enabled"] or not _has_auth_file(acc["codex_home"])):
+                    continue
+                rt = self._state["runtime"].get(aid) or {}
+                view = _effective_quota_view(rt, now)
+                eff_p = view["effective_primary_remaining"]
+                constrained = bool(
+                    rt.get("paused")
+                    or view["weekly_exhausted"]
+                    or (eff_p is not None and math.isfinite(eff_p) and eff_p <= min_remaining_percent)
+                )
+                if not constrained:
+                    continue
+                primary_trusted = rt.get("primary_reset_trusted", True)
+                resets_at = rt.get("resets_at")
+                primary_ts = (
+                    int(resets_at)
+                    if primary_trusted and isinstance(resets_at, (int, float)) and float(resets_at) > now
+                    else None
+                )
+                sec_rem = view["effective_secondary_remaining"]
+                sec_resets = rt.get("secondary_resets_at")
+                if sec_rem is not None and sec_rem <= 0 and not view["secondary_estimated_reset"]:
+                    if isinstance(sec_resets, (int, float)) and float(sec_resets) > now:
+                        effective_ts = max(primary_ts or 0, int(sec_resets))
+                        is_weekly = True
+                    else:
+                        continue
+                else:
+                    if is_standby and sec_rem is None and not view["secondary_estimated_reset"]:
+                        # Without observed weekly balance, standby cannot auto-rotate on 5h reset alone.
+                        continue
+                    effective_ts = primary_ts
+                    is_weekly = False
+                if effective_ts is None or effective_ts <= now:
+                    continue
+                if best is None or effective_ts < best["resets_at"] or (
+                    effective_ts == best["resets_at"] and not is_standby and best["is_standby"]
+                ):
+                    email = _read_auth_identity(acc["codex_home"]).get("email")
+                    display_label = email if aid == DEFAULT_ACCOUNT_ID and email else acc["label"]
+                    best = {
+                        "account_id": aid,
+                        "label": display_label,
+                        "resets_at": effective_ts,
+                        "resets_at_iso": datetime.fromtimestamp(effective_ts, tz=timezone.utc).isoformat(),
+                        "is_weekly": is_weekly,
+                        "is_standby": is_standby,
+                    }
+        return best
+
     def build_status(
         self,
         configured: list[dict[str, Any]] | None,
@@ -855,6 +941,7 @@ class AccountPoolStore:
                 else:
                     credits_status = "cached"
                 item.update({
+                    "name": ident["name"],
                     "email": ident["email"],
                     "account_fingerprint": compute_profile_fingerprint(item),
                     "plan_type": rt.get("plan_type") or ident["plan_type"],

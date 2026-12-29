@@ -222,9 +222,14 @@ def _build_quota_disposition(
     else:
         action = "ask_user_choice"
         owner = "awaiting_user_choice"
+    effective_weekly = (
+        bool(guard_state.get("recovery_is_weekly"))
+        if guard_state.get("reset_is_standby")
+        else reason == "weekly_exhausted"
+    )
     recommended = (
         "wait_for_reset" if auto_wait
-        else ("handback_local" if seconds is None or seconds > 7200 or reason == "weekly_exhausted" else "wait_for_reset")
+        else ("handback_local" if seconds is None or seconds > 7200 or effective_weekly else "wait_for_reset")
     )
     choices = ["handback_local"] if resume_wait is None else ["handback_local", "wait_for_reset"]
     if rotation_state in {"waiting_drain", "ready_to_rotate", "waiting_cooldown"}:
@@ -236,17 +241,17 @@ def _build_quota_disposition(
         owner = "codex"
         choices = [action]
     elif rotation_state == "none" and agy_state == "exhausted":
-        choices = ["wait_for_reset", "cancel_task"] if resume_wait is not None else ["cancel_task"]
+        choices = ["wait_for_reset", "manual_resume", "cancel_task"] if resume_wait is not None else ["manual_resume", "cancel_task"]
         recommended = (
             "wait_for_reset"
-            if resume_wait is not None and (auto_wait or (seconds is not None and seconds <= 7200 and reason != "weekly_exhausted"))
-            else "cancel_task"
+            if resume_wait is not None and (auto_wait or (seconds is not None and seconds <= 7200 and not effective_weekly))
+            else "manual_resume"
         )
     elif rotation_state == "none" and auto_wait:
-        choices = ["wait_for_reset", "handback_local", "cancel_task"]
+        choices = ["wait_for_reset", "handback_local", "manual_resume", "cancel_task"]
     elif rotation_state == "none" and ask_user:
-        choices.append("cancel_task")
-    return {
+        choices.extend(["manual_resume", "cancel_task"])
+    result = {
         "source": "codex",
         "policy": policy,
         "action_required": action,
@@ -264,6 +269,15 @@ def _build_quota_disposition(
         "solo_antigravity_mode": rotation_state == "none" and agy_state == "usable",
         "withdrawn_jobs": withdrawn_jobs,
     }
+    if guard_state.get("reset_is_standby"):
+        result.update(
+            reset_is_standby=True,
+            reset_account_id=guard_state.get("reset_account_id"),
+            reset_account_label=guard_state.get("reset_account_label"),
+            active_resets_at=guard_state.get("active_resets_at"),
+            active_resets_at_iso=guard_state.get("active_resets_at_iso"),
+        )
+    return result
 
 
 _AGY_QUOTA_ALERTS = {"low_no_standby", "exhausted_no_standby"}
@@ -284,6 +298,7 @@ def _build_agy_quota_disposition(
     action = choices[0] if choices else "ask_user_choice"
     if resume_wait is not None:
         choices.append("wait_for_reset")
+    choices.append("manual_resume")
     choices.append("cancel_task")
     return {
         "source": "agy",
@@ -1539,9 +1554,14 @@ class CodexAppServerClient:
             next_step = "Ask the user how to proceed."
         else:
             next_step = "In-flight Codex tasks will finish; queued/new tasks are handed back to Antigravity to execute locally."
+        reset_clause = (
+            f"Earliest pool reset at {resets_iso} (resets_at={resets_at}) via standby account '{guard.get('reset_account_label')}'."
+            if guard.get("reset_is_standby") and guard.get("reset_account_label")
+            else f"Quota reset at {resets_iso} (resets_at={resets_at})."
+        )
         raise QuotaBlockedError(
             f"CODEX_QUOTA_PAUSED: {limit_message} "
-            f"{next_step} Quota reset at {resets_iso} (resets_at={resets_at}).{withdrawn_note}",
+            f"{next_step} {reset_clause}{withdrawn_note}",
             disposition,
         )
 
@@ -6108,7 +6128,7 @@ class CodexAppServerClient:
         updated_prefs = False
         next_hint: str | None = None
 
-        if decision is not None and action in {"cancel_task", "handback_local"}:
+        if decision is not None and action in {"cancel_task", "handback_local", "manual_resume"}:
             if outcome == "accepted" or (
                 outcome == "already_resolved" and (decision["state"] == "cancelled" or decision["choice"] == action)
             ):
@@ -6147,6 +6167,12 @@ class CodexAppServerClient:
                 )
             elif action == "switch_secondary_pool":
                 next_hint = "Committed choice: switch the Antigravity model selector to Claude / GPT to continue."
+            elif action == "manual_resume":
+                next_hint = (
+                    "Paused for manual reply; auto-resume revoked and workspace edits preserved. Do NOT call schedule or hand back locally — wait until the user replies in chat (e.g. after switching Codex account, redeeming reset credit, or quota recovery) to continue."
+                    if is_codex_decision
+                    else "Paused for manual reply; auto-resume revoked. Do NOT call schedule — wait until the user replies in chat (e.g. after switching account or quota recovery) to continue."
+                )
             elif action == "cancel_task":
                 next_hint = "Task cancelled; auto-resume revoked and existing workspace edits preserved."
             elif action == "wait_for_reset":
@@ -6597,6 +6623,36 @@ class CodexAppServerClient:
                         prefs=prefs, session_key=row.get("session_key"), account_id=probe_account,
                         allow_live_refresh=True, _defer_withdrawal=True,
                     )
+                    if (
+                        guard.get("paused")
+                        and dec_binding != "pinned"
+                        and prefs.get("account_rotation_enabled", True)
+                    ):
+                        if not guard.get("can_rotate"):
+                            with self._lifecycle_lock:
+                                cur_active_id = self.account_pool.get_active_account(
+                                    prefs.get("codex_accounts"), persist=False,
+                                )["id"]
+                                cur_rt = self._runtime_for(cur_active_id)
+                                cur_identity = (cur_active_id, cur_rt.connection_generation)
+                            cal_threshold = (
+                                guard["threshold_percent"]
+                                if isinstance(guard.get("threshold_percent"), (int, float))
+                                else effective_codex_guard_threshold(prefs)[0]
+                            )
+                            self._calibrate_one_assumed_reset_standby_unlocked(
+                                cur_identity,
+                                session_key=row.get("session_key"),
+                                threshold=cal_threshold,
+                            )
+                        rotated = self._try_rotate_to_next_healthy_account(prefs=prefs)
+                        if rotated is not None:
+                            cur_binding = self.get_account_binding(session_key=row.get("session_key"), prefs=prefs)
+                            switched = bool(dec_account and dec_account != cur_binding.get("effective_account_id"))
+                            guard = self.evaluate_quota_guard(
+                                prefs=prefs, session_key=row.get("session_key"), account_id=None,
+                                allow_live_refresh=True, _defer_withdrawal=True,
+                            )
                     if not self._is_codex_quota_verified_healthy(guard):
                         # Try a live rate-limit refresh when cached state is unknown after reset/restart.
                         if not guard.get("paused") and guard.get("strategy_tier") == "unknown":
@@ -6615,6 +6671,20 @@ class CodexAppServerClient:
                             except Exception:
                                 pass
                     if not self._is_codex_quota_verified_healthy(guard):
+                        continue
+                    if (
+                        switched
+                        and dec_binding == "follow_global"
+                        and not prefs.get("account_auto_resume_after_switch", True)
+                    ):
+                        ready = store.mark_ready_to_resume(
+                            row["decision_id"], expected_revision=row["revision"],
+                            note=(
+                                f"Switched to recovered Codex account '{cur_binding.get('effective_account_label') or cur_binding.get('effective_account_id')}' — ready to continue."
+                            ),
+                        )
+                        if ready:
+                            progressed.append(ready)
                         continue
                     resume_spec = store.get_resume_spec(row["decision_id"])
                     if resume_spec is None:
@@ -7084,8 +7154,17 @@ class CodexAppServerClient:
                 prefs = self.get_prefs(session_key=job.get("session_key"))
             except ValueError:
                 prefs = self.get_prefs()
+            job_binding = job.get("binding_mode") or ("pinned" if prefs.get("codex_account_id") else "follow_global")
+            eff_threshold, _, _ = effective_codex_guard_threshold(prefs)
+            job_state = self._apply_pool_recovery_reset(
+                prefs,
+                {"resets_at": resets_at, "resets_at_iso": resets_at_iso, "reset_estimated": reset_estimated},
+                active_account_id=account_id or self._global_account_id(prefs),
+                binding_mode=job_binding,
+                threshold=eff_threshold,
+            )
             disposition = _build_quota_disposition(
-                prefs, {"resets_at": resets_at, "resets_at_iso": resets_at_iso, "reset_estimated": reset_estimated},
+                prefs, job_state,
                 stage=execution_stage(job.get("tool")), reason=reason, rotation_state="none",
                 withdrawn_jobs=[], agy_availability=agy_state,
             )
@@ -7261,8 +7340,16 @@ class CodexAppServerClient:
         else:
             rotation = "none"
         withdrawn = _withdrawn_jobs_for_session(withdrawn, session_key)
+        disp_state = (
+            self._apply_pool_recovery_reset(
+                prefs, new_state, active_account_id=active["id"],
+                binding_mode=eff_binding_mode, threshold=eff_threshold, now_ts=now,
+            )
+            if rotation == "none"
+            else new_state
+        )
         disposition = _build_quota_disposition(
-            prefs, new_state, stage=stage, reason=reason, rotation_state=rotation, withdrawn_jobs=withdrawn,
+            prefs, disp_state, stage=stage, reason=reason, rotation_state=rotation, withdrawn_jobs=withdrawn,
             agy_availability=agy_state,
         )
         disposition["active_account_id"] = active["id"]
@@ -7280,7 +7367,7 @@ class CodexAppServerClient:
             rotate_note = " No alternative healthy Codex account is available. Ask the user how to proceed."
         elif not admitted:
             rotate_note = (
-                f" No alternative healthy Codex account available. Antigravity should take over and complete the task locally until {resets_iso or 'Codex recovers'}."
+                f" No alternative healthy Codex account available. Antigravity should take over and complete the task locally until {disp_state.get('resets_at_iso') or 'Codex recovers'}."
             )
         else:
             rotate_note = " No alternative healthy Codex account is available."
@@ -7288,10 +7375,16 @@ class CodexAppServerClient:
         partial_note = f" Partial output preserved ({len(partial_output)} chars)." if partial_output else ""
         error_code = "CODEX_QUOTA_EXCEEDED" if admitted else "CODEX_QUOTA_HANDBACK"
         window = "weekly" if weekly_blocked else "5h"
-        reset_note = (
-            f"Recorded {window} reset at {resets_iso} (resets_at={guard_reset})."
-            if guard_reset is not None else f"The {window} reset time is unknown."
-        )
+        if disp_state.get("reset_is_standby") and disp_state.get("reset_account_label"):
+            reset_note = (
+                f"Earliest pool reset at {disp_state['resets_at_iso']} (resets_at={disp_state['resets_at']}) "
+                f"via standby account '{disp_state['reset_account_label']}' "
+                f"(active account {window} resets at {resets_iso or 'unknown'})."
+            )
+        elif guard_reset is not None:
+            reset_note = f"Recorded {window} reset at {resets_iso} (resets_at={guard_reset})."
+        else:
+            reset_note = f"The {window} reset time is unknown."
         return QuotaBlockedError(
             f"{error_code}: Codex account '{active['label']}' hit usage limit ({err_text}). "
             f"{reset_note}{rotate_note}{withdrawn_note}{partial_note}",
@@ -8425,7 +8518,53 @@ class CodexAppServerClient:
                 resets_at=int(reset), resets_at_iso=datetime.fromtimestamp(int(reset), tz=timezone.utc).isoformat(),
                 seconds_until_reset=max(0, int(reset - now)),
             )
+        if guard["paused"] and not is_pinned:
+            guard = self._apply_pool_recovery_reset(
+                prefs, guard, active_account_id=str(account["id"]),
+                binding_mode=binding["mode"], threshold=threshold, now_ts=now,
+            )
         return guard
+
+    def _apply_pool_recovery_reset(
+        self,
+        prefs: dict[str, Any],
+        state: dict[str, Any],
+        *,
+        active_account_id: str,
+        binding_mode: str,
+        threshold: float,
+        now_ts: float | None = None,
+    ) -> dict[str, Any]:
+        """Use the earliest auto-switchable standby reset when it recovers before the active account."""
+        if binding_mode == "pinned" or not prefs.get("account_rotation_enabled", True):
+            return state
+        now = time.time() if now_ts is None else now_ts
+        earliest = self.account_pool.earliest_recoverable_reset(
+            prefs.get("codex_accounts"),
+            active_account_id=active_account_id,
+            min_remaining_percent=threshold,
+            now_ts=now,
+        )
+        if not earliest or not earliest.get("is_standby"):
+            return state
+        active_ts = self._parse_reset_timestamp(state.get("resets_at"))
+        active_trusted = active_ts is not None and not state.get("reset_estimated", False) and active_ts > now
+        if active_trusted and earliest["resets_at"] >= int(active_ts):
+            return state
+        updated = dict(state)
+        updated.update(
+            active_resets_at=int(active_ts) if active_ts is not None else state.get("resets_at"),
+            active_resets_at_iso=state.get("resets_at_iso"),
+            resets_at=earliest["resets_at"],
+            resets_at_iso=earliest["resets_at_iso"],
+            seconds_until_reset=max(0, int(earliest["resets_at"] - now)),
+            reset_estimated=False,
+            reset_account_id=earliest["account_id"],
+            reset_account_label=earliest["label"],
+            reset_is_standby=True,
+            recovery_is_weekly=bool(earliest.get("is_weekly")),
+        )
+        return updated
 
     def evaluate_quota_guard(
         self,
@@ -8504,6 +8643,17 @@ class CodexAppServerClient:
                     base["message"] = "A healthy Codex standby is waiting for the rotation cooldown to end."
                 elif base["can_rotate"]:
                     rotation = "ready_to_rotate"
+            if rotation == "none":
+                pool_resolved = self._apply_pool_recovery_reset(
+                    eff_prefs, base, active_account_id=active_account["id"],
+                    binding_mode=binding["mode"], threshold=threshold, now_ts=now,
+                )
+                if pool_resolved is not base:
+                    base.update(pool_resolved)
+                    base["message"] = (
+                        f"Codex quota paused; earliest pool reset at {base['resets_at_iso']} "
+                        f"via standby '{base['reset_account_label']}'. {next_step}"
+                    )
             base["disposition"] = _build_quota_disposition(
                 eff_prefs, base, stage="other", reason=base["reason"],
                 rotation_state=rotation, withdrawn_jobs=_withdrawn_jobs_for_session(withdrawn or [], session_key),
@@ -8861,7 +9011,9 @@ class CodexAppServerClient:
 
         sec_rem = secondary.get("remaining_percent")
         sec_resets = self._parse_reset_timestamp(secondary.get("resets_at"))
-        guard_resets = self._parse_reset_timestamp(guard.get("resets_at"))
+        guard_resets = self._parse_reset_timestamp(
+            guard.get("active_resets_at") if guard.get("reset_is_standby") else guard.get("resets_at")
+        )
         if type(sec_rem) in (int, float) and sec_rem <= 0:
             ref_resets = sec_resets if sec_resets is not None else (
                 guard_resets if guard.get("reason") == "weekly_quota_exhausted" else None

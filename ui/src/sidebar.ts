@@ -2145,7 +2145,8 @@ function buildAgyAlertLine(agyAlert: ReturnType<AgyAccountsController["getCollap
     ? "AGY Gemini primary pool is low/exhausted with no healthy AGY standby; the secondary AGY pool (Claude / GPT) is usable."
     : `ACTION REQUIRED: Call ask_question before running heavy Antigravity turns. Offer available choices: ${[
         agyAlert.resumeWaitSec !== null ? `wait for AGY reset via schedule(DurationSeconds=${agyAlert.resumeWaitSec})` : null,
-        "cancel / pause manually",
+        "pause for manual reply to continue (manual_resume)",
+        "cancel task (cancel_task)",
       ]
         .filter(Boolean)
         .join(", ")}.`;
@@ -2187,15 +2188,52 @@ function buildModelContextText(
   const agyUsable = agyAvailability === "usable" && !agyCtrl.loadError;
   const agyExhausted = agyAvailability === "exhausted";
   const agyUnknown = !agyUsable && !agyExhausted;
-  const hasKnownReset = Boolean(guard && !guard.reset_estimated && (guard.resets_at_iso || guard.resets_at));
-  const resetText = hasKnownReset ? String(guard?.resets_at_iso || guard?.resets_at) : "unknown";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const canUsePoolEarliest = !isPinnedBinding && p.account_rotation_enabled !== false;
+  const poolEarliestAcc =
+    canUsePoolEarliest && accountPoolData?.earliest_reset_account_id
+      ? (accountPoolData.accounts || []).find((a) => a.id === accountPoolData?.earliest_reset_account_id) || null
+      : null;
+  const poolEarliestEligible =
+    poolEarliestAcc === null || (poolEarliestAcc.enabled !== false && poolEarliestAcc.has_auth !== false);
+  const poolEarliestTs =
+    canUsePoolEarliest &&
+    poolEarliestEligible &&
+    typeof accountPoolData?.earliest_resets_at === "number" &&
+    accountPoolData.earliest_resets_at > nowSec
+      ? accountPoolData.earliest_resets_at
+      : null;
+  const guardResetTs =
+    guard && !guard.reset_estimated && typeof guard.resets_at === "number" && guard.resets_at > nowSec
+      ? guard.resets_at
+      : null;
+  const useAccountsPoolEarliest =
+    poolEarliestTs !== null && (guardResetTs === null || poolEarliestTs < guardResetTs);
+  const effectiveResetTs = useAccountsPoolEarliest ? poolEarliestTs : guardResetTs;
+  const effectiveResetIso = useAccountsPoolEarliest
+    ? accountPoolData?.earliest_resets_at_iso || null
+    : guard && !guard.reset_estimated
+      ? guard.resets_at_iso || null
+      : null;
+  const resetAccountLabel = useAccountsPoolEarliest
+    ? (poolEarliestAcc && !poolEarliestAcc.is_active ? poolEarliestAcc.label : null)
+    : guard?.reset_is_standby
+      ? guard.reset_account_label || backendDisp?.reset_account_label || null
+      : null;
+  const hasKnownReset = Boolean(effectiveResetTs !== null || effectiveResetIso);
+  const resetText = hasKnownReset ? String(effectiveResetIso || effectiveResetTs) : "unknown";
+  const resetAccountPart = resetAccountLabel ? `; reset_account=${resetAccountLabel}` : "";
   const computedWaitSec =
     hasKnownReset
-      ? (typeof backendDisp?.resume_wait_sec === "number"
+      ? useAccountsPoolEarliest && effectiveResetTs !== null
+        ? Math.max(60, effectiveResetTs - nowSec + 60)
+        : typeof backendDisp?.resume_wait_sec === "number"
           ? backendDisp.resume_wait_sec
           : typeof guard?.seconds_until_reset === "number"
             ? Math.max(60, guard.seconds_until_reset + 60)
-            : null)
+            : effectiveResetTs !== null
+              ? Math.max(60, effectiveResetTs - nowSec + 60)
+              : null
       : null;
   const isIndependent = !isAnyStageCodexPool(p, sbEnginesData);
   const guardLine =
@@ -2203,20 +2241,20 @@ function buildModelContextText(
       ? !isPinnedBinding && guard.can_rotate
         ? `\nquota_guard=waiting_rotation(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; next=${guard.next_available_account || "standby"}) | Healthy Codex standby is available; wait for in-flight turn drain/cooldown and automatic account rotation instead of duplicating queued Codex tasks locally.`
         : exhaustedBehavior === "wait_for_reset" && hasKnownReset && computedWaitSec !== null
-          ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; resume_wait_sec=${computedWaitSec}; policy=wait_for_reset; action_required=wait_for_reset) | No eligible Codex standby remains. Auto-wait policy is active (+60s quota refresh buffer): call schedule(DurationSeconds=${computedWaitSec}, Prompt=<self-contained resume brief>) and end the turn with no further tool calls so Reactive Wakeup automatically continues the task after reset without requiring the user to reply.`
+          ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}${resetAccountPart}; resume_wait_sec=${computedWaitSec}; policy=wait_for_reset; action_required=wait_for_reset) | No eligible Codex standby remains. Auto-wait policy is active (+60s quota refresh buffer): call schedule(DurationSeconds=${computedWaitSec}, Prompt=<self-contained resume brief>) and end the turn with no further tool calls so Reactive Wakeup automatically continues the task after reset without requiring the user to reply.`
           : agyExhausted
             ? hasKnownReset
-              ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_exhausted=true) | No eligible Codex standby remains and AGY Gemini is also exhausted. Do NOT offer or execute Antigravity local handback; call ask_question to choose waiting for reset via schedule once resets_at passes${agyAlert?.secondaryPoolUsable ? ", switching to the secondary AGY pool (Claude / GPT)" : ""}, or cancelling.`
-              : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_exhausted=true) | No eligible Codex standby remains and AGY Gemini is also exhausted (reset time unknown). Do NOT call schedule or hand back to Antigravity Gemini; call ask_question to choose ${agyAlert?.secondaryPoolUsable ? "switching to the secondary AGY pool (Claude / GPT) or " : ""}cancelling/pausing manually.`
+              ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}${resetAccountPart}; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_exhausted=true) | No eligible Codex standby remains and AGY Gemini is also exhausted. Do NOT offer or execute Antigravity local handback; call ask_question to choose waiting for reset via schedule once resets_at passes, pausing for manual reply to continue (manual_resume)${agyAlert?.secondaryPoolUsable ? ", switching to the secondary AGY pool (Claude / GPT)" : ""}, or cancelling.`
+              : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_exhausted=true) | No eligible Codex standby remains and AGY Gemini is also exhausted (reset time unknown). Do NOT call schedule or hand back to Antigravity Gemini; call ask_question to choose ${agyAlert?.secondaryPoolUsable ? "switching to the secondary AGY pool (Claude / GPT), " : ""}pausing for manual reply to continue (manual_resume), or cancelling.`
             : agyUnknown
               ? hasKnownReset
-                ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_status=unknown; solo_antigravity_mode=false) | No eligible Codex standby remains and AGY quota status is currently unknown. Do NOT blindly auto-handback; call ask_question so the user can choose between handing back locally, waiting for reset via schedule once resets_at passes, or cancelling.`
-                : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_status=unknown; solo_antigravity_mode=false) | No eligible Codex standby remains, AGY quota status is unknown, and reset time is unknown. Do NOT call schedule or blindly auto-handback; call ask_question so the user can choose between handing back locally or cancelling/pausing manually.`
+                ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}${resetAccountPart}; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_status=unknown; solo_antigravity_mode=false) | No eligible Codex standby remains and AGY quota status is currently unknown. Do NOT blindly auto-handback; call ask_question so the user can choose between handing back locally, waiting for reset via schedule once resets_at passes, pausing for manual reply to continue (manual_resume), or cancelling.`
+                : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}; action_required=ask_user_choice; agy_status=unknown; solo_antigravity_mode=false) | No eligible Codex standby remains, AGY quota status is unknown, and reset time is unknown. Do NOT call schedule or blindly auto-handback; call ask_question so the user can choose between handing back locally, pausing for manual reply to continue (manual_resume), or cancelling.`
               : exhaustedBehavior === "ask_user" || exhaustedBehavior === "wait_for_reset"
                 ? hasKnownReset
-                  ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; resume_wait_sec=${computedWaitSec}; policy=${exhaustedBehavior}) | No eligible Codex standby remains. Call ask_question so the user can choose between handing back to Antigravity locally, waiting and auto-resuming via schedule once resets_at+60s passes, or cancelling.`
-                  : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}) | No eligible Codex standby remains and reset time is unknown. Do NOT call schedule; call ask_question so the user can choose between handing back locally or cancelling/pausing manually.`
-                : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}; policy=auto_handback; solo_antigravity_mode=true) | No eligible Codex standby remains and AGY is confirmed usable. Take over purely in Antigravity solo mode (skip blind dual-plan collision, Codex task delegation, and codex-review; complete tasks locally with Antigravity alone) until 5h quota resets. Re-check via ${MCP_TOOLS.CODEX_LIST_MODELS} after resets_at to resume.`
+                  ? `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}${resetAccountPart}; resume_wait_sec=${computedWaitSec}; policy=${exhaustedBehavior}) | No eligible Codex standby remains. Call ask_question so the user can choose between handing back to Antigravity locally, waiting and auto-resuming via schedule once resets_at+60s passes, pausing for manual reply to continue (manual_resume), or cancelling.`
+                  : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=unknown; policy=${exhaustedBehavior}) | No eligible Codex standby remains and reset time is unknown. Do NOT call schedule; call ask_question so the user can choose between handing back locally, pausing for manual reply to continue (manual_resume), or cancelling.`
+                : `\nquota_guard=paused(5h_remaining=${guard.primary_remaining_percent ?? "?"}%<=${guard.threshold_percent}%; resets_at=${resetText}${resetAccountPart}; policy=auto_handback; solo_antigravity_mode=true) | No eligible Codex standby remains and AGY is confirmed usable. Take over purely in Antigravity solo mode (skip blind dual-plan collision, Codex task delegation, and codex-review; complete tasks locally with Antigravity alone) until 5h quota resets. Re-check via ${MCP_TOOLS.CODEX_LIST_MODELS} after resets_at to resume.`
       : !isIndependent && p.codex_enabled !== false && isSidebarCodexQuotaUnavailable()
         ? "\ncodex_quota=unavailable | No usable Codex quota is currently available (switch remains enabled; follow runtime quota_guard and configured exhaustion policy)."
         : "";
@@ -2904,7 +2942,33 @@ function renderQuotaGuardBanner(): void {
   const matchedQ = getMatchedCodexQuotaSnapshot();
   const g = matchedQ?.quota_guard;
   if (g && g.active && g.paused && !isCodexWindowResetStale(g.resets_at, matchedQ?.fetched_at)) {
-    const resetLabel = formatResetTime(g.resets_at, true) || g.resets_at_iso || "—";
+    const nowSec = Math.floor(Date.now() / 1000);
+    const poolAcc =
+      !isPinnedBinding &&
+      prefsData.account_rotation_enabled !== false &&
+      accountPoolData?.earliest_reset_account_id
+        ? (accountPoolData.accounts || []).find((a) => a.id === accountPoolData?.earliest_reset_account_id) || null
+        : null;
+    const poolEligible = poolAcc === null || (poolAcc.enabled !== false && poolAcc.has_auth !== false);
+    const poolTs =
+      !isPinnedBinding &&
+      prefsData.account_rotation_enabled !== false &&
+      poolEligible &&
+      typeof accountPoolData?.earliest_resets_at === "number" &&
+      accountPoolData.earliest_resets_at > nowSec
+        ? accountPoolData.earliest_resets_at
+        : null;
+    const usePoolTs =
+      poolTs !== null && (typeof g.resets_at !== "number" || poolTs < g.resets_at);
+    const displayTs = usePoolTs ? poolTs : g.resets_at;
+    const displayIso = usePoolTs ? accountPoolData?.earliest_resets_at_iso : g.resets_at_iso;
+    const standbyLabel = usePoolTs
+      ? (poolAcc && !poolAcc.is_active ? poolAcc.label : null)
+      : g.reset_is_standby
+        ? g.reset_account_label || null
+        : null;
+    const baseResetLabel = formatResetTime(displayTs, true) || displayIso || "—";
+    const resetLabel = standbyLabel ? `${baseResetLabel} (${standbyLabel})` : baseResetLabel;
     const disp = g.disposition;
     const waitingRotation = !isPinnedBinding && Boolean(g.can_rotate || disp?.action_required === "wait_rotation");
     const askUser = disp?.action_required === "ask_user_choice";

@@ -7,11 +7,13 @@ import {
   copyWithFeedback,
   escapeHtml,
   extractStructuredPayload,
+  formatAccountDisplayName,
   formatClockTime,
   formatCompactMonthDayTime,
   formatRelativeAge,
   openExternalLink,
   renderExternalSchedulesBanner,
+  resolveRankPillTone,
   showToast,
   type ExternalSchedulesSummary,
 } from "./shared.js";
@@ -1025,12 +1027,12 @@ function autoStatusMeta(auto: AgyAutoSwitchState): { label: string; cls: string 
   }
   switch (auto.status) {
     case "watching": return { label: t("agyAutoStatusWatching"), cls: "is-ok" };
-    case "blocked_no_candidates": return { label: t("agyAutoStatusNoCandidates"), cls: "" };
+    case "blocked_no_candidates": return { label: t("agyAutoStatusNoCandidates"), cls: "is-warn" };
     case "cooldown": return { label: t("agyAutoStatusCooldown"), cls: "is-warn" };
     case "switching": return { label: t("agyAutoStatusSwitching"), cls: "is-accent" };
     case "waiting_idle": return { label: t("agyAutoStatusWaitingIdle"), cls: "is-accent" };
     case "error": return { label: t("agyAutoStatusError"), cls: "is-err" };
-    default: return { label: t("agyAutoStatusDisabled"), cls: "" };
+    default: return { label: t("agyAutoStatusDisabled"), cls: "is-warn" };
   }
 }
 
@@ -2981,7 +2983,7 @@ export class AgyAccountsController {
     const gemini = getGeminiPool(acc);
     const secondary = getSecondaryPool(acc, gemini);
     const exhausted = isGeminiWeeklyExhausted(acc);
-    const displayName = (acc.name || acc.email.split("@")[0] || "?").trim();
+    const displayName = formatAccountDisplayName(acc.name, acc.email, acc.accountId);
     const initial = Array.from(displayName)[0]?.toUpperCase() || "?";
     const isBusy = this.busyAccountId === acc.accountId || this.switchingAccountId === acc.accountId;
     const isSwitching = this.switchingAccountId === acc.accountId;
@@ -3039,7 +3041,7 @@ export class AgyAccountsController {
             : acc.switchBlockReason === "auth_invalid"
               ? t("agyBlockAuthInvalid")
               : t("agyToastSwitchBlocked");
-      actionBtn = `<span class="agy-pill">${escapeHtml(blockText)}</span>`;
+      actionBtn = `<span class="agy-pill is-err">${escapeHtml(blockText)}</span>`;
     } else {
       const btnCls = exhausted ? "btn btn-subtle" : "btn btn-primary";
       const btnText = isSwitching ? t("agySwitchingBtn") : exhausted ? t("agySwitchWeakBtn") : t("agySwitchBtn");
@@ -3075,7 +3077,7 @@ export class AgyAccountsController {
         const pendingCalibration = acc.switchable && acc.switchGroup === "unavailable";
         const label = pendingCalibration ? t("agySwitchOrderPendingCal") : t("agySwitchOrderUnavailable");
         const tip = pendingCalibration ? t("agySwitchOrderPendingCalTip") : t("agySwitchOrderUnavailableTip");
-        orderPillHtml = `<span class="agy-pill is-rank" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
+        orderPillHtml = `<span class="agy-pill ${pendingCalibration ? "is-info" : "is-err"} is-rank" title="${escapeHtml(tip)}">${escapeHtml(label)}</span>`;
       } else if (isNextCand) {
         orderPillHtml = `<span class="agy-pill is-accent is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderNextTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderNext", { n: switchOrder }))}</span>`;
       } else if (isTail) {
@@ -3083,8 +3085,11 @@ export class AgyAccountsController {
       } else if (isLowWeeklyWarning) {
         orderPillHtml = `<span class="agy-pill is-warn is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderLowWeeklyTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: switchOrder }))}</span>`;
       } else {
-        const isEligibleTier = acc.switchGroup === "ready" || acc.switchGroup === "assumed_reset";
-        const toneCls = isEligibleTier ? "is-accent" : "";
+        const toneCls = resolveRankPillTone(acc.switchGroup, {
+          isExhausted: exhausted,
+          isPaused: acc.switchGroup === "five_hour_limited",
+          isAssumedReset: acc.switchGroup === "assumed_reset",
+        });
         orderPillHtml = `<span class="agy-pill ${toneCls} is-rank mono tabular" title="${escapeHtml(t("agySwitchOrderRankTip", { n: switchOrder }))}">${escapeHtml(t("agySwitchOrderRank", { n: switchOrder }))}</span>`;
       }
     }

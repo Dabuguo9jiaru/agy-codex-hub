@@ -498,7 +498,7 @@ class TestAppServerClient(unittest.TestCase):
                 if action == "ask_user_choice":
                     self.assertEqual(len(directive), 1)
                     self.assertIn("Call ask_question", directive[0])
-                    self.assertIn('"handback_local","wait_for_reset","cancel_task"', directive[0])
+                    self.assertIn('"handback_local","wait_for_reset","manual_resume","cancel_task"', directive[0])
                 elif action == "wait_for_reset":
                     self.assertEqual(len(directive), 1)
                     self.assertIn("Auto-wait policy active", directive[0])
@@ -550,7 +550,7 @@ class TestAppServerClient(unittest.TestCase):
                 self.assertEqual(disposition["reason"], "usage_limit_exceeded")
                 self.assertIsNone(disposition["resets_at"])
                 self.assertIsNone(disposition["resume_wait_sec"])
-                self.assertEqual(disposition["available_choices"], ["handback_local", "cancel_task"])
+                self.assertEqual(disposition["available_choices"], ["handback_local", "manual_resume", "cancel_task"])
 
     def test_both_quota_pools_exhausted_prevents_preflight_and_queued_handback(self):
         self.client._quota_guard_path = Path(self.tmp) / "quota-guard.json"
@@ -571,7 +571,7 @@ class TestAppServerClient(unittest.TestCase):
         self.assertEqual(disposition["policy"], "auto_handback")
         self.assertEqual(disposition["action_required"], "ask_user_choice")
         self.assertEqual(disposition["owner"], "awaiting_user_choice")
-        self.assertEqual(disposition["available_choices"], ["wait_for_reset", "cancel_task"])
+        self.assertEqual(disposition["available_choices"], ["wait_for_reset", "manual_resume", "cancel_task"])
         self.assertEqual(disposition["recommended_choice"], "wait_for_reset")
         report = run_server.handle_message(self.client, {
             "method": "tools/call", "params": {"name": "codex-task-status", "arguments": {"job_id": queued.job_id}},
@@ -623,7 +623,7 @@ class TestAppServerClient(unittest.TestCase):
                         self.assertEqual(disposition["resets_at"], 1_900_000_000)
                         self.assertEqual(disposition["secondary_5h_remaining_percent"], 50)
                         self.assertEqual(disposition["available_choices"], [
-                            "switch_secondary_pool", "wait_for_reset", "cancel_task",
+                            "switch_secondary_pool", "wait_for_reset", "manual_resume", "cancel_task",
                         ])
                 with mock.patch.object(run_server, "_call_tool", return_value={"model": "test"}):
                     for tool in ("codex-ask", "codex-run-task", "codex-start-task", "codex-review", "codex-generate-image"):
@@ -662,14 +662,14 @@ class TestAppServerClient(unittest.TestCase):
                 auto = policy == "auto_handback" and expected == "usable"
                 self.assertEqual(disposition["action_required"], "handback_local" if auto else "ask_user_choice")
                 if expected == "unknown":
-                    self.assertEqual(disposition["available_choices"], ["handback_local", "cancel_task"])
+                    self.assertEqual(disposition["available_choices"], ["handback_local", "manual_resume", "cancel_task"])
                 elif expected == "exhausted":
-                    self.assertEqual(disposition["available_choices"], ["cancel_task"])
+                    self.assertEqual(disposition["available_choices"], ["manual_resume", "cancel_task"])
 
     def test_agy_quota_disposition_secondary_and_cancel_choices(self):
         for secondary_usable, action, choices in (
-            (True, "switch_secondary_pool", ["switch_secondary_pool", "cancel_task"]),
-            (False, "ask_user_choice", ["cancel_task"]),
+            (True, "switch_secondary_pool", ["switch_secondary_pool", "manual_resume", "cancel_task"]),
+            (False, "ask_user_choice", ["manual_resume", "cancel_task"]),
         ):
             with self.subTest(secondary_usable=secondary_usable):
                 self.client.agy_quota_provider = lambda: {

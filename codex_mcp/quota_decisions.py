@@ -22,7 +22,7 @@ VALID_STATES = frozenset({
 ACTIVE_STATES = frozenset({"pending", "waiting_reset", "resuming", "ready_to_resume", "action_failed"})
 TERMINAL_STATES = frozenset({"resolved", "cancelled", "superseded"})
 VALID_ACTIONS = frozenset({
-    "wait_for_reset", "handback_local", "offload_to_codex",
+    "wait_for_reset", "handback_local", "manual_resume", "offload_to_codex",
     "switch_secondary_pool", "cancel_task", "dismiss",
 })
 VALID_RESOLVED_BY = frozenset({"sidebar", "chat", "cli", "policy"})
@@ -781,6 +781,10 @@ class QuotaDecisionStore:
                     next_state = "cancelled"
                     next_choice = "cancel_task"
                     auto_resume = 0
+                elif action == "manual_resume":
+                    next_state = "resolved"
+                    next_choice = "manual_resume"
+                    auto_resume = 0
                 elif action == "dismiss" and state == "ready_to_resume":
                     next_state = "resolved"
                     next_choice = current["choice"] or "wait_for_reset"
@@ -802,7 +806,7 @@ class QuotaDecisionStore:
                 # state == 'pending'
                 if action == "dismiss":
                     return {"outcome": "unavailable", "decision": current}
-                if action != "cancel_task" and action not in current["available_choices"]:
+                if action not in {"cancel_task", "manual_resume"} and action not in current["available_choices"]:
                     return {"outcome": "unavailable", "decision": current}
                 if action == "wait_for_reset":
                     next_state = "waiting_reset"

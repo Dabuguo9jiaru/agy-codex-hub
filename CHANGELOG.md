@@ -4,6 +4,33 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.11.1] - 2026-12-30
+
+### 额度耗尽手动回复续跑选项、全账号池最早重置切号与双侧账号卡视觉统一
+- **额度耗尽新增「暂停，手动回复继续（`manual_resume`）」决策项 (`codex_mcp/client.py`, `codex_mcp/quota_decisions.py`, `codex_mcp/server/schemas.py`, `codex_mcp/server/formatting.py`, `ui/src/quota-decisions.ts`, `ui/src/sidebar.ts`, `ui/src/i18n.ts`, `rules/AGENTS.md`, `examples/rules/codex-orchestrator.md`)**：
+  - 在 Codex 与 AGY 额度耗尽决策弹窗（`ask_question`）及侧栏离线决策卡中新增 `manual_resume` 选项；选择后原子提交决策、撤销后台自动续跑并关闭关联 `continuity_task`，保留现有工作区改动、不触发定时等待也不回退本地接管，安静等待用户在切号、兑换重置卡或额度恢复后手动回复继续。
+- **按全账号池最早可恢复时间计算重置点与到点自动切号续跑 (`codex_mcp/account_pool.py`, `codex_mcp/client.py`, `codex_mcp/server/formatting.py`, `ui/src/sidebar.ts`)**：
+  - 新增 `AccountPoolStore.earliest_recoverable_reset()` 与 `Client._apply_pool_recovery_reset()`：在全局自动切号（`follow_global`）模式下，当所有账号均受限时优先取全池最早可恢复的自动切号顺位账号重置时间（忽略仅手动与未知/耗尽周额账号），驱动弹窗文案、推荐策略、`schedule` 定时与侧栏守卫横幅；固定绑定单号（`pinned`）或当前账号自身持久化暂停状态仍严格隔离不串号。
+  - 增强 `check_waiting_decisions()`：当顺位账号先于当前默认账号重置时，自动校准并切换至已恢复的顺位账号续跑等待中的任务。
+- **Codex 与 AGY 账号卡用户名展示与全标签配色统一 (`codex_mcp/account_pool.py`, `ui/src/shared.ts`, `ui/src/agy-accounts.ts`, `ui/src/reset-credit-center.ts`)**：
+  - 扩展 `_read_auth_identity()` 从 Codex `auth.json` 的 `id_token` / `access_token` 提取账号真实用户名（`name`），通过共享 `formatAccountDisplayName()` 让 Codex 与 AGY 卡片主标题统一展示真实用户名、副标题保留完整邮箱。
+  - 新增共享 `resolveRankPillTone()` 统一双侧「顺位」标签语义配色，并补齐「无可用备用」「已关闭」「重置卡 ×0」「已锁定会话数」及阻塞原因等无色灰底标签，同时统一 Codex 与 AGY 卡片徽章排序与额度盒顶栏结构。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Manual-Reply Quota Pause Option, Pool-Earliest Reset Recovery & Unified Account Card UI
+- **New `manual_resume` Option on Quota Exhaustion (`codex_mcp/client.py`, `codex_mcp/quota_decisions.py`, `codex_mcp/server/schemas.py`, `codex_mcp/server/formatting.py`, `ui/src/quota-decisions.ts`, `ui/src/sidebar.ts`, `ui/src/i18n.ts`, `rules/AGENTS.md`, `examples/rules/codex-orchestrator.md`)**:
+  - Added `manual_resume` ("Pause & Reply to Resume") across Codex/AGY exhaustion prompts (`ask_question`) and sidebar quota decision cards; commits cleanly, revokes background auto-resume and linked `continuity_task` records, preserves workspace edits, and waits for the user's manual reply without calling `schedule` or falling back locally.
+- **Pool-Earliest Recoverable Reset & Standby Auto-Rotation on Recovery (`codex_mcp/account_pool.py`, `codex_mcp/client.py`, `codex_mcp/server/formatting.py`, `ui/src/sidebar.ts`)**:
+  - Added `AccountPoolStore.earliest_recoverable_reset()` and `_apply_pool_recovery_reset()` so `follow_global` sessions with auto-rotation enabled compute exhaustion reset times, recommendations, timers, and sidebar banners from the earliest recoverable auto-switchable account across the pool (excluding manual-only and weekly-exhausted accounts) while preserving per-account pause state and `pinned` session isolation.
+  - Enhanced `check_waiting_decisions()` to calibrate and rotate onto the newly recovered standby account when it resets earlier than the active account.
+- **Unified Codex & AGY Account Display Names and Semantic Badge Styling (`codex_mcp/account_pool.py`, `ui/src/shared.ts`, `ui/src/agy-accounts.ts`, `ui/src/reset-credit-center.ts`)**:
+  - Extended `_read_auth_identity()` to extract real account display names (`name`) from Codex `auth.json` JWTs and unified primary titles via `formatAccountDisplayName()`, matching AGY cards (real username on top, full email underneath).
+  - Added shared `resolveRankPillTone()` and semantic color tones for previously unstyled gray badges (rank pills in cooldown, "No Candidates", "Off", reset credit counts, pinned session counts, and switch-blocked tags), aligning badge order and quota box headers across Codex and AGY panels.
+
+</details>
+
 ## [2.11.0] - 2026-12-29
 
 ### AGY 自动切号三档续跑策略、结构化内联交接包 v2 与会话配置自动继承

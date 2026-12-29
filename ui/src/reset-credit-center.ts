@@ -16,6 +16,7 @@ import {
   escapeHtml,
   extractStructuredPayload,
   extractToolError,
+  formatAccountDisplayName,
   formatCompactMonthDayTime,
   formatQuotaPct,
   formatRelativeAge,
@@ -370,9 +371,7 @@ export interface ResetCreditCenterRenderOptions {
 }
 
 function accountDisplayLabel(acc: CodexAccountEntry): string {
-  const email = (acc.email || "").trim();
-  if (email && acc.id === "default") return email.split("@")[0] || email;
-  return acc.label || email || acc.id;
+  return formatAccountDisplayName(acc.name, acc.email, acc.id, acc.label);
 }
 
 function accountEffectiveCredits(
@@ -544,7 +543,7 @@ export function renderResetCreditCenter(opts: ResetCreditCenterRenderOptions): s
               ? `<span class="agy-pill is-err">${escapeHtml(t("rcStatusUnavailable"))}</span>`
               : info.count === null || info.status === "unknown"
                 ? `<span class="agy-pill is-info">${escapeHtml(t("rcStatusUnknown"))}</span>`
-                : `<span class="agy-pill ${info.count > 0 ? "is-warn" : ""} mono tabular">${escapeHtml(t("quotaCredits", { n: info.count }))}</span>`;
+                : `<span class="agy-pill ${info.count > 0 ? "is-warn" : "is-info"} mono tabular">${escapeHtml(t("quotaCredits", { n: info.count }))}</span>`;
 
           const cardSelectHtml =
             availCards.length >= 2
@@ -585,7 +584,7 @@ export function renderResetCreditCenter(opts: ResetCreditCenterRenderOptions): s
             <div class="rc-acc-metrics">
               <span class="agy-pill ${pTone} mono tabular">5H ${pRem === null ? "—" : `${formatQuotaPct(pRem)}%`}</span>
               <span class="agy-pill ${sTone} mono tabular">7D ${sRem === null ? "—" : `${formatQuotaPct(sRem)}%`}</span>
-              ${expiry ? `<span class="agy-pill ${expiry.sbTone === "is-err" ? "is-err" : expiry.sbTone === "is-warn" ? "is-warn" : ""} mono tabular" title="${escapeHtml(expiry.fullTitle)}">${escapeHtml(expiry.label)}</span>` : ""}
+              ${expiry ? `<span class="agy-pill ${expiry.sbTone === "is-err" ? "is-err" : expiry.sbTone === "is-warn" ? "is-warn" : "is-info"} mono tabular" title="${escapeHtml(expiry.fullTitle)}">${escapeHtml(expiry.label)}</span>` : ""}
             </div>
             ${cardSelectHtml}
             ${info.eligibleHint === false && (info.count ?? 0) > 0 ? `<div class="credit-hint-box">${escapeHtml(t("sbCreditNotExhaustedHint"))}</div>` : ""}

@@ -259,7 +259,9 @@ export class QuotaDecisionsController {
             : d.state === "cancelled"
               ? `Already cancelled via ${d.resolved_by || "sidebar"} (do NOT retry or ask again).`
               : d.state === "resolved" && d.choice
-                ? `Already resolved via ${d.resolved_by || "sidebar"} with choice=${d.choice} (honor once, do NOT ask again).`
+                ? d.choice === "manual_resume"
+                  ? `Already paused via ${d.resolved_by || "sidebar"} with choice=manual_resume (do NOT ask again, call schedule, or fall back locally; resume only when the user manually replies to continue).`
+                  : `Already resolved via ${d.resolved_by || "sidebar"} with choice=${d.choice} (honor once, do NOT ask again).`
                 : d.state === "ready_to_resume"
                   ? "Quota recovered and ready to resume."
                   : "";
@@ -396,6 +398,7 @@ export class QuotaDecisionsController {
       return d.can_auto_resume ? t("qdBtnWaitAutoResume") : t("qdBtnWaitReset");
     }
     if (choice === "handback_local") return t("qdBtnHandbackLocal");
+    if (choice === "manual_resume") return t("qdBtnManualResume");
     if (choice === "offload_to_codex") return t("qdBtnOffloadCodex");
     if (choice === "switch_secondary_pool") return t("qdBtnSwitchSecondary");
     if (choice === "cancel_task") return t("qdBtnCancelTask");

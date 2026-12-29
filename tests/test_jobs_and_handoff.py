@@ -184,8 +184,8 @@ class TestClientHandoff(unittest.TestCase):
                 self.assertEqual(result["recommended_choice"], expected)
                 self.assertEqual(result["resume_wait_sec"], seconds + 60 if seconds is not None else None)
                 self.assertEqual(result["available_choices"], [
-                    "handback_local", "wait_for_reset", "cancel_task",
-                ] if seconds is not None else ["handback_local", "cancel_task"])
+                    "handback_local", "wait_for_reset", "manual_resume", "cancel_task",
+                ] if seconds is not None else ["handback_local", "manual_resume", "cancel_task"])
                 self.assertEqual(result["owner"], "awaiting_user_choice")
 
     def test_rotation_actions_take_priority_over_local_fallback_policies(self):

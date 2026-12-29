@@ -835,7 +835,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "annotations": {"readOnlyHint": True},
     },
     "codex_app_resolve_quota_decision": {
-        "description": "App-only tool: atomically commit a user's quota-interrupt choice (wait_for_reset, handback_local, offload_to_codex, switch_secondary_pool, cancel_task, or dismiss) from the sidebar.",
+        "description": "App-only tool: atomically commit a user's quota-interrupt choice (wait_for_reset, handback_local, manual_resume, offload_to_codex, switch_secondary_pool, cancel_task, or dismiss) from the sidebar.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -843,7 +843,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "wait_for_reset", "handback_local", "offload_to_codex",
+                        "wait_for_reset", "handback_local", "manual_resume", "offload_to_codex",
                         "switch_secondary_pool", "cancel_task", "dismiss",
                     ],
                 },
@@ -864,7 +864,7 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                 "action": {
                     "type": "string",
                     "enum": [
-                        "wait_for_reset", "handback_local", "offload_to_codex",
+                        "wait_for_reset", "handback_local", "manual_resume", "offload_to_codex",
                         "switch_secondary_pool", "cancel_task", "dismiss",
                     ],
                 },
