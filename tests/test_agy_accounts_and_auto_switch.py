@@ -1596,3 +1596,277 @@ class TestAutoSwitchManualPriorityAndPreChecks(unittest.TestCase):
         self.assertEqual(st["status"], "blocked_no_candidates")
         self.assertEqual(st["reasonCode"], "no_eligible_candidates")
         self.assertIsNone(st["nextCandidate"])
+
+    def test_explicit_quota_error_commits_with_nonzero_residual_and_still_aborts_real_recovery(self) -> None:
+        # 1. Explicit "Individual quota reached" while 5h summary still reports 0.7% + mobileRemoteGuardEnabled=True
+        #    MUST pass _pre_check and commit (reproduces real-world false quota_block_recovered abort).
+        base_now = 1_800_000_000_000
+        clock = [base_now]
+        active_state = {"h_pct": 0.7, "w_pct": 26.0}
+        commits: list[dict] = []
+        pre_reasons: list[str | None] = []
+
+        def view_nonzero():
+            a = self._acc("a", "active@example.test", active=True, h_pct=active_state["h_pct"], w_pct=active_state["w_pct"], w_reset_offset_h=42.0, now=clock[0], base_now=base_now)
+            a["mobileReady"] = True
+            b = self._acc("b", "standby@example.test", active=False, h_pct=100.0, w_pct=49.0, w_reset_offset_h=10.0, now=clock[0], base_now=base_now)
+            b["mobileReady"] = True
+            return {
+                "active": {"email": "active@example.test", "source": "host_live"},
+                "accounts": [a, b],
+                "directBackupQueryEnabled": False,
+                "mobileRemoteGuardEnabled": True,
+                "switchPending": False,
+            }
+
+        def probe_explicit(err_msg: str, cid: str = "chat-1"):
+            def _probe(**kwargs):
+                if kwargs.get("identity_only"):
+                    return {"activeEmail": "active@example.test"}
+                if kwargs.get("summaries_only"):
+                    return {"trajectories": [{"id": cid, "status": "ERROR", "lastModifiedMs": clock[0]}]}
+                return {
+                    "trajectories": [{
+                        "id": cid,
+                        "status": "ERROR",
+                        "lastModifiedMs": clock[0],
+                        "model": "GEMINI_4_NEON_HIGH",
+                        "steps": [
+                            {"userInput": {"text": "continue"}},
+                            {"timestamp": clock[0], "errorMessage": {"error": err_msg}},
+                        ],
+                    }]
+                }
+            return _probe
+
+        def commit_ok(req):
+            err = req["check"](view_nonzero, "before_credential_write")
+            pre_reasons.append(err)
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl = AutoSwitchController(
+            data_dir=self.data_dir / "explicit-nonzero",
+            read_overview=view_nonzero,
+            probe_trajectories=probe_explicit(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h46m16s."
+            ),
+            read_host_quota=lambda v: next(a for a in v["accounts"] if a["email"] == "active@example.test"),
+            commit_switch=commit_ok,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl.start = lambda: None
+        self.addCleanup(ctrl.close)
+        ctrl.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+
+        ctrl.evaluate_once()  # 1st poll: unconfirmed
+        self.assertEqual(commits, [])
+        clock[0] += 5_000
+        ctrl.evaluate_once()  # 2nd poll: confirmed -> commits despite 0.7% residual & mobileRemoteGuardEnabled
+        self.assertEqual(pre_reasons, [None])
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0]["targetEmail"], "standby@example.test")
+
+        # 2. Explicit RESOURCE_EXHAUSTED with stale cached 15% (not yet refreshed to 0%) MUST also commit.
+        commits.clear()
+        pre_reasons.clear()
+        active_state["h_pct"] = 15.0
+        ctrl_stale = AutoSwitchController(
+            data_dir=self.data_dir / "explicit-stale",
+            read_overview=view_nonzero,
+            probe_trajectories=probe_explicit("RESOURCE_EXHAUSTED", cid="chat-2"),
+            read_host_quota=lambda v: next(a for a in v["accounts"] if a["email"] == "active@example.test"),
+            commit_switch=commit_ok,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl_stale.start = lambda: None
+        self.addCleanup(ctrl_stale.close)
+        ctrl_stale.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+        ctrl_stale.evaluate_once()
+        clock[0] += 5_000
+        ctrl_stale.evaluate_once()
+        self.assertEqual(pre_reasons, [None])
+        self.assertEqual(len(commits), 1)
+
+        # 3. Explicit RESOURCE_EXHAUSTED when window WAS 0% at detect and genuinely recovers to 100% before _pre_check
+        #    MUST abort with quota_block_recovered AND consume the recovered eventKey so subsequent polls never
+        #    re-trigger that old error while it remains inside failure_window_ms.
+        recover_reasons: list[str | None] = []
+        recover_commits: list[dict] = []
+        active_state["h_pct"] = 0.0
+
+        def commit_recover(req):
+            active_state["h_pct"] = 100.0
+            err = req["check"](view_nonzero, "before_credential_write")
+            recover_reasons.append(err)
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            recover_commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl_rec = AutoSwitchController(
+            data_dir=self.data_dir / "explicit-real-recovery",
+            read_overview=view_nonzero,
+            probe_trajectories=probe_explicit("RESOURCE_EXHAUSTED", cid="chat-3"),
+            read_host_quota=lambda v: next(a for a in v["accounts"] if a["email"] == "active@example.test"),
+            commit_switch=commit_recover,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl_rec.start = lambda: None
+        self.addCleanup(ctrl_rec.close)
+        ctrl_rec.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+        ctrl_rec.evaluate_once()
+        clock[0] += 5_000
+        ctrl_rec.evaluate_once()
+        self.assertEqual(recover_reasons, ["quota_block_recovered"])
+        self.assertEqual(recover_commits, [])
+        # Continued polling inside failure_window_ms MUST NOT re-trigger the already-recovered eventKey!
+        for _ in range(3):
+            clock[0] += 5_000
+            ctrl_rec.evaluate_once()
+        self.assertEqual(recover_reasons, ["quota_block_recovered"])
+        self.assertEqual(recover_commits, [])
+
+        # 4. Candidate calibration (on_needs_refresh) reloads view during which active recovers 0% -> 100%:
+        #    pre-refresh exhaustion baseline MUST be preserved so _pre_check still aborts with quota_block_recovered.
+        cal_state = {"active_h": 0.0, "standby_calibrated": False}
+        cal_reasons: list[str | None] = []
+        cal_commits: list[dict] = []
+
+        def view_cal():
+            a = self._acc("a", "active@example.test", active=True, h_pct=cal_state["active_h"], w_pct=26.0, w_reset_offset_h=42.0, now=clock[0], base_now=base_now)
+            a["mobileReady"] = True
+            b = self._acc("b", "standby@example.test", active=False, h_pct=100.0, w_pct=49.0, w_reset_offset_h=10.0, now=clock[0], base_now=base_now)
+            b["mobileReady"] = True
+            if not cal_state["standby_calibrated"]:
+                # Mark standby weekly reset passed so confirmed-only ranking triggers on_needs_refresh.
+                b["pools"][0]["weekly"]["resetAtMs"] = base_now - 60_000
+                b["pools"][0]["weekly"]["isResetPassed"] = True
+            return {
+                "active": {"email": "active@example.test", "source": "host_live"},
+                "accounts": [a, b],
+                "directBackupQueryEnabled": True,
+                "mobileRemoteGuardEnabled": True,
+                "switchPending": False,
+            }
+
+        def on_needs_refresh_cal():
+            cal_state["standby_calibrated"] = True
+            cal_state["active_h"] = 100.0
+
+        def commit_cal(req):
+            err = req["check"](view_cal, "before_credential_write")
+            cal_reasons.append(err)
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            cal_commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl_cal = AutoSwitchController(
+            data_dir=self.data_dir / "explicit-calibration-recovery",
+            read_overview=view_cal,
+            probe_trajectories=probe_explicit("RESOURCE_EXHAUSTED", cid="chat-4"),
+            read_host_quota=lambda v: next(a for a in v["accounts"] if a["email"] == "active@example.test"),
+            commit_switch=commit_cal,
+            on_needs_refresh=on_needs_refresh_cal,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl_cal.start = lambda: None
+        self.addCleanup(ctrl_cal.close)
+        ctrl_cal.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+        ctrl_cal.evaluate_once()
+        clock[0] += 5_000
+        ctrl_cal.evaluate_once()
+        self.assertEqual(cal_reasons, ["quota_block_recovered"])
+        self.assertEqual(cal_commits, [])
+        clock[0] += 5_000
+        ctrl_cal.evaluate_once()
+        self.assertEqual(cal_commits, [])
+
+        # 5. Implicit (non-explicit) Gemini terminal error confirmed via host_quota_exhausted() (host_quota_checked=True):
+        #    cached view is positive, live host read confirms 0%, then window recovers before _pre_check -> MUST abort.
+        imp_state = {"cached_h": 15.0, "live_h": 0.0}
+        imp_reasons: list[str | None] = []
+        imp_commits: list[dict] = []
+
+        def view_imp():
+            a = self._acc("a", "active@example.test", active=True, h_pct=imp_state["cached_h"], w_pct=26.0, w_reset_offset_h=42.0, now=clock[0], base_now=base_now)
+            a["mobileReady"] = True
+            b = self._acc("b", "standby@example.test", active=False, h_pct=100.0, w_pct=49.0, w_reset_offset_h=10.0, now=clock[0], base_now=base_now)
+            b["mobileReady"] = True
+            return {
+                "active": {"email": "active@example.test", "source": "host_live"},
+                "accounts": [a, b],
+                "directBackupQueryEnabled": False,
+                "mobileRemoteGuardEnabled": True,
+                "switchPending": False,
+            }
+
+        def read_host_imp(_view):
+            return self._acc("a", "active@example.test", active=True, h_pct=imp_state["live_h"], w_pct=26.0, w_reset_offset_h=42.0, now=clock[0], base_now=base_now)
+
+        def commit_imp(req):
+            imp_state["cached_h"] = 100.0
+            err = req["check"](view_imp, "before_credential_write")
+            imp_reasons.append(err)
+            if err:
+                return {"status": "blocked", "reason": err}
+            req["onCommit"]()
+            imp_commits.append(req)
+            return {"status": "restart_scheduled"}
+
+        ctrl_imp = AutoSwitchController(
+            data_dir=self.data_dir / "implicit-host-quota-recovery",
+            read_overview=view_imp,
+            probe_trajectories=probe_explicit("Request rejected by Gemini model endpoint", cid="chat-5"),
+            read_host_quota=read_host_imp,
+            commit_switch=commit_imp,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl_imp.start = lambda: None
+        self.addCleanup(ctrl_imp.close)
+        ctrl_imp.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+        ctrl_imp.evaluate_once()
+        clock[0] += 5_000
+        ctrl_imp.evaluate_once()
+        self.assertEqual(imp_reasons, ["quota_block_recovered"])
+        self.assertEqual(imp_commits, [])
+
+        # 6. Pure quota-window exhaustion (non-explicit) recovering 0% -> 100% before _pre_check MUST still abort.
+        win_reasons: list[str | None] = []
+        active_state["h_pct"] = 0.0
+
+        def commit_win_recover(req):
+            active_state["h_pct"] = 100.0
+            err = req["check"](view_nonzero, "before_credential_write")
+            win_reasons.append(err)
+            return {"status": "blocked", "reason": err} if err else {"status": "restart_scheduled"}
+
+        ctrl_win = AutoSwitchController(
+            data_dir=self.data_dir / "window-real-recovery",
+            read_overview=view_nonzero,
+            probe_trajectories=lambda **kw: (
+                {"activeEmail": "active@example.test"} if kw.get("identity_only") else {"trajectories": []}
+            ),
+            read_host_quota=lambda v: next(a for a in v["accounts"] if a["email"] == "active@example.test"),
+            commit_switch=commit_win_recover,
+            now_ms_fn=lambda: clock[0],
+            poll_interval_sec=3600.0,
+        )
+        ctrl_win.start = lambda: None
+        self.addCleanup(ctrl_win.close)
+        ctrl_win.configure({"enabled": True, "lowQuotaThresholdPct": 8})
+        ctrl_win.evaluate_once()
+        clock[0] += 5_000
+        ctrl_win.evaluate_once()
+        self.assertEqual(win_reasons, ["quota_block_recovered"])

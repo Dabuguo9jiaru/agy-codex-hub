@@ -787,6 +787,7 @@ class AutoSwitchController:
         self._thread: threading.Thread | None = None
         self._latest_view: dict[str, Any] | None = None
         self._previous_event: str | None = None
+        self._previous_event_window_exhausted: bool = False
         self._idle_since: float | None = None
         self._last_idle_sample_ms: float | None = None
         self._observed_email: str | None = None
@@ -811,6 +812,7 @@ class AutoSwitchController:
 
     def _reset_evidence(self) -> None:
         self._previous_event = None
+        self._previous_event_window_exhausted = False
         self._reset_idle()
 
     def _sample_idle(self, now_ms: float) -> None:
@@ -1267,11 +1269,18 @@ class AutoSwitchController:
         if not can_commit():
             return
 
+        host_quota_checked = False
+
+        def _host_quota_exhausted() -> bool:
+            nonlocal host_quota_checked
+            host_quota_checked = True
+            return has_exhausted_gemini_window(self._read_host_quota(view), float(self._now_ms()))
+
         observation = detect_quota_block(
             probe_res.get("trajectories") or [],
             now_ms=float(self._now_ms()),
             failure_window_ms=self._failure_window_ms,
-            host_quota_exhausted=lambda: has_exhausted_gemini_window(self._read_host_quota(view), float(self._now_ms())),
+            host_quota_exhausted=_host_quota_exhausted,
         )
         if not can_commit():
             return
@@ -1290,8 +1299,19 @@ class AutoSwitchController:
 
         raw_key = observation.get("eventKey") or live_exhausted_key
         event_key = raw_key if (raw_key and raw_key not in self._config["handledEvents"]) else None
+        explicit_trajectory_block = bool(
+            event_key and event_key == observation.get("eventKey") and not host_quota_checked
+        )
+        # Capture active-window exhaustion baseline BEFORE any candidate refresh mutates `view`.
+        initial_window_exhausted = has_exhausted_gemini_window(active_rec, now_ms)
         confirmed = bool(event_key and event_key == self._previous_event)
+        active_window_exhausted_at_detect = (
+            (self._previous_event_window_exhausted or initial_window_exhausted)
+            if confirmed
+            else bool(event_key and initial_window_exhausted)
+        )
         self._previous_event = event_key
+        self._previous_event_window_exhausted = active_window_exhausted_at_detect if event_key else False
 
         if not observation.get("idleVerified"):
             self._reset_idle()
@@ -1401,7 +1421,15 @@ class AutoSwitchController:
                     return "quota_block_recovered"
             if trigger == "quota_blocked":
                 cur_active = self._active_account(current)
-                if cur_active is not None and not has_exhausted_gemini_window(cur_active, check_now):
+                # Explicit trajectory quota errors (e.g. "Individual quota reached" / RESOURCE_EXHAUSTED)
+                # can fire while Google's quota summary still reports a non-zero residual balance (e.g. 0.7%)
+                # or before the cached snapshot refreshes to 0%. Only treat a non-exhausted window as
+                # recovery when the trigger depended on window exhaustion or transitioned from 0% -> >0%.
+                if (
+                    (not explicit_trajectory_block or active_window_exhausted_at_detect)
+                    and cur_active is not None
+                    and not has_exhausted_gemini_window(cur_active, check_now)
+                ):
                     return "quota_block_recovered"
             live_act = trajectory_activity(
                 (self._probe_trajectories(now_ms=float(self._now_ms()), failure_window_ms=self._failure_window_ms, summaries_only=True)).get("trajectories") or []
@@ -1480,8 +1508,24 @@ class AutoSwitchController:
             self._update_status("waiting_idle", reason)
             return
         outcome = "blocked" if result.get("status") == "blocked" else "failed"
-        self._save(lambda cur: {
+        recovered_explicit_key = (
+            event_key
+            if (
+                reason == "quota_block_recovered"
+                and trigger == "quota_blocked"
+                and explicit_trajectory_block
+                and event_key
+                and not event_key.endswith(":unknown_reset")
+            )
+            else None
+        )
+        saved = self._save(lambda cur: {
             **cur,
+            "handledEvents": (
+                ([k for k in cur["handledEvents"] if k != recovered_explicit_key] + [recovered_explicit_key])[-100:]
+                if recovered_explicit_key
+                else cur["handledEvents"]
+            ),
             "lastEvent": _project_last_event({
                 "trigger": trigger,
                 "atMs": float(self._now_ms()),
@@ -1493,6 +1537,8 @@ class AutoSwitchController:
         if reason in {"generation_in_progress", "idle_unverified", "idle_required"}:
             self._update_status("waiting_idle", reason)
         elif reason == "quota_block_recovered":
+            if saved or not recovered_explicit_key:
+                self._reset_evidence()
             self._update_status("watching", reason)
         else:
             self._update_status("error", reason)
