@@ -587,6 +587,85 @@ def sync_codex_auth_to_pi(
     }
 
 
+def merge_no_proxy_env(env: dict[str, str]) -> None:
+    """Ensure loopback hosts bypass system HTTP/HTTPS proxies for local router calls."""
+    required = ("127.0.0.1", "localhost", "::1")
+    for key in ("NO_PROXY", "no_proxy"):
+        existing = [item.strip() for item in str(env.get(key) or "").split(",") if item.strip()]
+        seen = {item.lower() for item in existing}
+        for host in required:
+            if host not in seen:
+                existing.append(host)
+                seen.add(host)
+        env[key] = ",".join(existing)
+
+
+def ensure_pi_router_agent_dir(
+    route_token: str,
+    router_base_url: str,
+    *,
+    home_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Create a managed PI_CODING_AGENT_DIR pointing openai-codex/openai at LocalAccountRouter."""
+    from .local_router import make_virtual_router_jwt
+
+    agents_root = default_pi_agents_root(home_dir)
+    safe_token = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(route_token or "router")).strip("._-") or "router"
+    agent_dir = agents_root / f"router-{safe_token[:48]}"
+    git_bash = find_git_bash()
+
+    with _file_lock(f"pi-router-agent:{agent_dir}"):
+        _reject_symlink(default_codex_root(home_dir))
+        _reject_symlinks_under(agents_root, agent_dir)
+        shell_path = ensure_pi_settings(agent_dir, git_bash, managed_root=agents_root)
+
+        jwt = make_virtual_router_jwt()
+        auth_payload = {
+            "openai-codex": {
+                "type": "oauth",
+                "access": jwt,
+                "refresh": "rt_agy_local_router",
+                "expires": int((time.time() + 86400 * 365) * 1000),
+                "accountId": "acct_agy_local_router",
+            },
+            "openai": {
+                "type": "api_key",
+                "key": "agy-local-router",
+            },
+        }
+        models_payload = {
+            "providers": {
+                "openai-codex": {
+                    "baseUrl": router_base_url,
+                },
+                "openai": {
+                    "baseUrl": router_base_url,
+                },
+            }
+        }
+        _atomic_write_json(agent_dir / "auth.json", auth_payload, owner_only=True, managed_root=agents_root)
+        _atomic_write_json(agent_dir / "models.json", models_payload, owner_only=False, managed_root=agents_root)
+
+    return {
+        "ok": True,
+        "provider": "openai-codex",
+        "agent_dir": str(agent_dir),
+        "shell_path": shell_path,
+        "router_base_url": router_base_url,
+    }
+
+
+def cleanup_pi_router_agent_dir(agent_dir: Path, *, home_dir: Path | None = None) -> None:
+    """Best-effort cleanup of an ephemeral per-turn Pi router agent directory."""
+    try:
+        agents_root = default_pi_agents_root(home_dir).resolve()
+        target = agent_dir.resolve()
+        if target.parent == agents_root and target.name.startswith("router-") and not agent_dir.is_symlink():
+            shutil.rmtree(target, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def inspect_pi_auth_state(
     codex_home: Path,
     account_id: str | None = "default",

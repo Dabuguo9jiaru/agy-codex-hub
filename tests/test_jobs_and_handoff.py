@@ -190,7 +190,6 @@ class TestClientHandoff(unittest.TestCase):
 
     def test_rotation_actions_take_priority_over_local_fallback_policies(self):
         for rotation, action, owner, options in (
-            ("waiting_drain", "wait_rotation", "codex_rotating", ["wait_rotation"]),
             ("ready_to_rotate", "wait_rotation", "codex_rotating", ["wait_rotation"]),
             ("waiting_cooldown", "wait_rotation", "codex_rotating", ["wait_rotation"]),
             ("rotated", "retry_on_rotated_account", "codex", ["retry_on_rotated_account"]),
@@ -656,16 +655,6 @@ class TestClientHandoff(unittest.TestCase):
             self.assertEqual(self.client.get_accounts_status()["active_account_id"], "a")
             thread.call_args.kwargs["target"]()
         self.assertEqual(self.client.get_accounts_status()["active_account_id"], "b")
-
-    def test_deferred_rotation_is_discarded_after_account_switch(self):
-        self._configure_accounts()
-        self.client._in_flight_turns = 1
-        self.client._pending_rotation_after_drain = self.client._connection_generation
-        drained_generation = self.client._release_turn()
-        self.client.switch_account("b")
-        with mock.patch.object(self.client, "_try_rotate_to_next_healthy_account") as rotate:
-            self.client._rotate_after_drain(drained_generation)
-        rotate.assert_not_called()
 
     def test_usage_limit_failover_keeps_old_turns_alive_and_honors_cooldown(self):
         self._configure_accounts()

@@ -49,3 +49,30 @@ def run_noninteractive(
         check=False,
         **windows_options,
     )
+
+
+def run_noninteractive_bytes(
+    cmd: list[str],
+    *,
+    input_bytes: bytes = b"",
+    cwd: str | Path | None = None,
+    timeout: float | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a one-shot binary stdin/stdout subprocess without inheriting interactive stdin."""
+    windows_options: dict[str, int] = {}
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        if creationflags:
+            windows_options["creationflags"] = creationflags
+
+    return subprocess.run(
+        cmd,
+        input=input_bytes,
+        cwd=cwd,
+        timeout=timeout,
+        env=env,
+        capture_output=True,
+        check=False,
+        **windows_options,
+    )

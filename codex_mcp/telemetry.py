@@ -48,16 +48,13 @@ class TelemetryStore:
     MAX_RECORD_LINE_BYTES = 32_768
 
     @staticmethod
-    def compact_continuity(value: dict[str, Any]) -> dict[str, Any]:
+    def compact_routing(value: dict[str, Any]) -> dict[str, Any]:
         out = {k: value[k] for k in (
-            "logical_task_id", "attempt", "max_attempts", "state", "from_account_id", "to_account_id",
-            "handoff_mode", "mode", "continued_from_thread_id", "job_id", "engine", "tool", "current_account_id",
+            "active_account_id", "from_account_id", "to_account_id",
+            "switched", "failover_count", "reason", "at",
         ) if k in value}
-        if value.get("handoff_summary"):
-            out["handoff_summary"] = sanitize(value["handoff_summary"], 600)
-        for key in ("tried_accounts", "external_conflicts", "uncertain_commands"):
-            if key in value:
-                out[key] = [sanitize(item, 240) for item in value[key][:12]]
+        if isinstance(value.get("account_trail"), list):
+            out["account_trail"] = [sanitize(str(item), 120) for item in value["account_trail"][:12]]
         return out
 
     @classmethod
@@ -72,9 +69,12 @@ class TelemetryStore:
         out = dict(record)
         changed = False
 
-        if isinstance(record.get("continuity"), dict):
-            out["continuity"] = cls.compact_continuity(record["continuity"])
-            changed = out["continuity"] != record["continuity"]
+        if "continuity" in out:
+            out.pop("continuity", None)
+            changed = True
+        if isinstance(record.get("routing"), dict):
+            out["routing"] = cls.compact_routing(record["routing"])
+            changed = changed or (out["routing"] != record["routing"])
 
         raw_files = out.get("changed_files")
         if isinstance(raw_files, list):
@@ -149,7 +149,7 @@ class TelemetryStore:
         engine: str | None = None,
         account_id: str | None = None,
         binding_mode: str | None = None,
-        continuity: dict[str, Any] | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> str:
         call_id = uuid.uuid4().hex[:12]
         now_dt = datetime.now().astimezone()
@@ -162,7 +162,7 @@ class TelemetryStore:
             "engine": engine or "codex",
             **({"account_id": account_id} if account_id else {}),
             **({"binding_mode": binding_mode} if binding_mode else {}),
-            **({"continuity": self.compact_continuity(continuity)} if continuity else {}),
+            **({"routing": self.compact_routing(routing)} if routing else {}),
             "execution_track": execution_track,
             "track_reasons": None,
             "profile_id": profile_id,
@@ -189,8 +189,8 @@ class TelemetryStore:
 
     def update_call(self, call_id: str, **fields: Any) -> None:
         updates = {key: value for key, value in fields.items() if value is not None or key == "thread_id"}
-        if "continuity" in updates:
-            updates["continuity"] = self.compact_continuity(updates["continuity"])
+        if "routing" in updates and isinstance(updates["routing"], dict):
+            updates["routing"] = self.compact_routing(updates["routing"])
         with self._lock:
             entry = self._active.get(call_id)
             if entry is None or not updates:
@@ -262,7 +262,7 @@ class TelemetryStore:
         engine: str | None = None,
         account_id: str | None = None,
         binding_mode: str | None = None,
-        continuity: dict[str, Any] | None = None,
+        routing: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now_dt = datetime.now().astimezone()
         with self._lock:
@@ -298,8 +298,8 @@ class TelemetryStore:
                 "diff_stat": (diff_stat or "")[:1500],
                 "error": sanitize(error, 600) if error else error,
             }
-            if info := continuity or active.get("continuity"):
-                record["continuity"] = self.compact_continuity(info)
+            if info := routing or active.get("routing"):
+                record["routing"] = self.compact_routing(info)
             if len(raw_changed_files) > self.MAX_RECORD_CHANGED_FILES:
                 record["changed_files_total"] = len(raw_changed_files)
             eff_profile = profile_id or active.get("profile_id")

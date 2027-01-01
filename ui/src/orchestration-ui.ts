@@ -1,5 +1,6 @@
 import { getLang, t } from "./i18n.js";
 import { ICONS, renderAgentIcon } from "./icons.js";
+import { renderHelpTip } from "./popover-ui.js";
 import { AGENTS_HUB_STYLES } from "./agents-ui.js";
 import {
   ENGINE_UI_STYLES,
@@ -229,9 +230,7 @@ export function computeQuotaWatermark(
   return { zone: "green", label: t("intelWatermarkGreen"), codex5h: c5, codex7d: c7 };
 }
 
-export function helpTip(text: string): string {
-  return `<span class="fg-help-tip" tabindex="0" role="note" aria-label="${escapeHtml(text)}" data-tip="${escapeHtml(text)}">?</span>`;
-}
+export const helpTip = renderHelpTip;
 
 export function profileDisplayLabel(
   id: string,
@@ -1638,7 +1637,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
             <button type="button" class="btn btn-subtle cm-mini-btn" id="d-prof-close" aria-label="Close">×</button>
           </div>
           <div class="prof-creator-field">
-            <label>${escapeHtml(t("profTplLabel"))}</label>
+            <span class="cockpit-row-title">${escapeHtml(t("profTplLabel"))}${helpTip(t("profTplOverviewTip"))}</span>
             <div class="ui-seg" role="group" aria-label="${escapeHtml(t("profTplLabel"))}">
               <button type="button" class="ui-seg-btn ${profileCreatorTemplate === "template_edit" ? "is-active is-ok-tone" : ""}" data-prof-tpl="template_edit" data-opt-tip="${escapeHtml(t("profTplTemplateEditTip"))}">${escapeHtml(t("profTplTemplateEdit"))}</button>
               <button type="button" class="ui-seg-btn ${profileCreatorTemplate === "distill_custom" ? "is-active is-violet-tone" : ""}" data-prof-tpl="distill_custom" data-opt-tip="${escapeHtml(t("profTplDistillCustomTip"))}">${escapeHtml(t("profTplDistillCustom"))}</button>
@@ -1734,6 +1733,7 @@ export function renderOrchestrationCockpit(opts: OrchestrationCockpitOpts): stri
         !isDash && engineVal === "codex" && codexRt && !codexRt.installed
           ? `<div class="codex-rt-panel">
               ${codexInstallBusy ? `<div class="gr-info-note">${escapeHtml(t("codexRtInstallingHint"))}</div>` : ""}
+              ${codexRt.can_setup === false ? `<div class="gr-err">${escapeHtml(t("codexRtNpmMissingHint"))}</div>` : ""}
               ${codexInstallError ? `<div class="gr-err">${escapeHtml(codexInstallError)}</div>` : ""}
               <div class="gr-actions">
                 <button type="button" class="btn btn-primary" data-codex-runtime-action="install" ${codexRt.can_setup === false ? `data-opt-tip="${escapeHtml(t("codexRtNpmMissingHint"))}"` : ""} ${codexInstallBusy || piAgentLoading || codexRt.can_setup === false ? "disabled" : ""}>${ICONS.bolt}<span>${escapeHtml(codexInstallBusy ? t("codexRtBtnInstalling") : t("codexRtBtnInstall"))}</span></button>

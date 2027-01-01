@@ -59,7 +59,6 @@ DEFAULT_PREFS = {
     "tibo_monitor_enabled": True,
     "slim_codex_runtime": True,
     "account_rotation_enabled": True,
-    "account_auto_resume_after_switch": True,
     "account_proactive_earliest_reset": False,
     "codex_accounts": [],
     "daily_warmup": {
@@ -67,6 +66,8 @@ DEFAULT_PREFS = {
         "times": ["08:00"],
         "account_scope": "all",
         "account_ids": [],
+        "relay_enabled": True,
+        "relay_threshold_percent": 50,
     },
     "orchestration_note": "",
     "reset_credit_policy": {
@@ -111,7 +112,6 @@ ACCOUNT_PREF_FIELDS = {
     "tibo_monitor_enabled",
     "slim_codex_runtime",
     "account_rotation_enabled",
-    "account_auto_resume_after_switch",
     "account_proactive_earliest_reset",
     "codex_accounts",
     "daily_warmup",
@@ -260,7 +260,6 @@ PREFS_UPDATE_SCHEMA = {
         "tibo_monitor_enabled": {"type": "boolean"},
         "slim_codex_runtime": {"type": "boolean"},
         "account_rotation_enabled": {"type": "boolean"},
-        "account_auto_resume_after_switch": {"type": "boolean"},
         "account_proactive_earliest_reset": {"type": "boolean"},
         "codex_accounts": {
             "type": "array",
@@ -277,7 +276,9 @@ PREFS_UPDATE_SCHEMA = {
                     "maxItems": 6,
                     "items": {"type": "string"},
                 },
-                "account_scope": {"type": "string", "enum": ["all", "selected"]},
+                "account_scope": {"type": "string", "enum": ["all", "selected", "active_only"]},
+                "relay_enabled": {"type": "boolean", "default": True},
+                "relay_threshold_percent": {"type": "integer", "minimum": 15, "maximum": 85, "default": 50},
                 "account_ids": {
                     "type": "array",
                     "maxItems": 32,
@@ -350,7 +351,6 @@ _V1_PREFS_SCHEMA = {
                 "tibo_monitor_enabled",
                 "slim_codex_runtime",
                 "account_rotation_enabled",
-                "account_auto_resume_after_switch",
                 "account_proactive_earliest_reset",
                 "codex_accounts",
                 "daily_warmup",
@@ -478,8 +478,9 @@ def _merge(current: Any, updates: Any, schema: dict[str, Any], field: str) -> An
 
 
 def _migrate_legacy_strategy(doc: dict[str, Any], field: str, *, allow_delegation_strategy: bool = True) -> None:
-    """Translate legacy `delegation_strategy` (v1-v3), `execution_bias`, and `active_custom_mode` on read."""
+    """Translate legacy `delegation_strategy` (v1-v3), `execution_bias`, and retired keys on read."""
     doc.pop("active_custom_mode", None)
+    doc.pop("account_auto_resume_after_switch", None)
     if allow_delegation_strategy and "delegation_strategy" in doc:
         raw = doc.pop("delegation_strategy")
         if raw not in ("balanced", "codex_first"):
@@ -875,6 +876,11 @@ def write_prefs(
         raise ValueError("reset_session_override must be a boolean.")
     if not isinstance(updates, dict):
         raise ValueError("prefs updates must be of type object.")
+    if "account_auto_resume_after_switch" in updates:
+        raise ValueError(
+            "Preference 'account_auto_resume_after_switch' has been removed: "
+            "seamless mid-task failover and continuation are now governed solely by 'account_rotation_enabled'."
+        )
     if reset_session_override and (session_key is None or updates):
         raise ValueError("reset_session_override requires session_key and no preference updates.")
     key = validate_session_key(session_key) if session_key is not None else None

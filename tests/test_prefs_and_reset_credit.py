@@ -2396,6 +2396,154 @@ class TestTiboResetMonitor(ClientTestCase):
                 self.assertEqual(tibo.classify_reset_post(text), [])
                 self.assertFalse(self.refresh(self.post(text))["has_alert"])
 
+    def test_enjoy_reset_respects_future_timing_and_terse_schedules(self):
+        for text, kind, scope in (
+            ("Enjoy a full usage reset to start the year in style.", "completed", "global"),
+            ("Enjoy your complete reset", "completed", "global"),
+            ("Enjoy a fresh weekly reset at 5am UTC", "completed", "weekly"),
+            ("Enjoy a full usage reset tomorrow", "scheduled", "global"),
+            ("Enjoy the full reset at 7am UTC", "scheduled", "global"),
+            ("Enjoy a Codex reset in 30 minutes", "scheduled", "global"),
+            ("Enjoy a full reset that will be completed tomorrow", "scheduled", "global"),
+            ("We are resetting weekly limits now", "completed", "weekly"),
+            ("Tomorrow = factory reset", "irrelevant", "unknown"),
+        ):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual((event["kind"], event["scope"]), (kind, scope))
+        for text in ("Tomorrow = Reset", "Today=reset", "Reset = tonight", "Reset=Tomorrow"):
+            with self.subTest(text=text):
+                event = tibo.extract_reset_event(self.post(text))
+                self.assertEqual((event["kind"], event["scope"], event["time_precision"]),
+                                 ("scheduled", "global", "unknown"))
+                self.assertIsNone(event["scheduled_at"])
+
+    def test_cached_new_year_posts_reconcile_once_offline_and_preserve_history(self):
+        dec27, dec28, dec29, jan1, first, second = [tibo._parse_timestamp(ts) for ts in (
+            "2026-12-27T01:10:00Z", "2026-12-28T02:40:00Z", "2026-12-29T03:10:00Z",
+            "2027-01-01T01:10:00Z", "2027-01-01T16:49:00Z", "2027-01-01T18:29:00Z",
+        )]
+        for account, before, at in (("dec28", dec28 - 600, dec28), ("dec29", dec29 - 600, dec29),
+                                    ("A", jan1 - 60, first), ("B", jan1 - 3600, second)):
+            due = at - self.published + 3 * 86400
+            self.clock.return_value = before
+            self.observe(30, account=account, due=due)
+            self.clock.return_value = at
+            self.observe(100, account=account, due=due)
+        cache = json.loads(self.path.read_text())
+        del cache["parser_revision"], cache["official_reset_history"]
+        for raw in cache["inferred_resets"]:
+            if raw["account_id"] != "A":
+                del raw["prev_observed_at"]  # Legacy observations have no poll window.
+        old = self.post("We just reset weekly limits", "27", published_at=dec27, author_verified=True,
+                        reset_at=dec27, kind="completed", url="https://x.com/thsottiaux/status/27")
+        posts = tibo.parse_json_feed(json.dumps([
+            self.post("Enjoy a full usage reset to start the year in style.", "32", published_at=jan1),
+            self.post("Tomorrow = Reset", "31", published_at=jan1 - 12 * 3600),
+        ]))
+        barrier = [jan1 + 60, "33".zfill(20)]
+        cache.update(posts=posts, last_known_reset=old, checked_at=second, ok=False, source="cached mirror",
+                     error="offline", dismissed_ids=["27"], dismissed_fingerprints=[tibo._post_fingerprint(old)],
+                     plan_revision=barrier, tease_revision=barrier)
+        self.path.write_text(json.dumps(cache))
+        self.reload()
+        with mock.patch.object(self.mon, "_record_posts", wraps=self.mon._record_posts) as record:
+            status = self.mon.get_status()
+            self.assertEqual(self.mon.get_status(), status)
+            record.assert_called_once()
+        self.feed.assert_not_called()
+        self.assertFalse(status["has_alert"])
+        self.assertIsNone(status["inferred_reset"])
+        self.assertIsNone(status["unconfirmed_plan"])
+        self.assertEqual(status["last_official_reset"]["reset_at"], jan1)
+        self.assertEqual(status["last_inferred_reset"]["detected_at"], dec29)
+        self.assertEqual((status["last_reset_at"], status["last_reset_iso"], status["last_reset_source"]),
+                         (jan1, "2027-01-01T01:10:00+00:00", "official_post"))
+        self.assertEqual([(r["reset_at"], r["source"], r["interval_hours_from_prev"]) for r in status["recent_resets"]], [
+            (jan1, "official_post", 70.0), (dec29, "inferred_quota", 24.5),
+            (dec28, "inferred_quota", 25.5), (dec27, "official_post", None),
+        ])
+        saved = json.loads(self.path.read_text())
+        self.assertEqual((saved["schema_version"], saved["parser_revision"]), (2, 2))
+        self.assertEqual([p["id"] for p in saved["official_reset_history"]], ["32", "27"])
+        self.assertEqual(saved["last_known_reset"], saved["official_reset_history"][0])
+        for key in ("posts", "checked_at", "ok", "source", "error", "dismissed_ids", "dismissed_fingerprints",
+                    "plan_revision", "tease_revision"):
+            self.assertEqual(saved[key], cache[key], key)
+        self.reload()
+        before = json.dumps(self.mon._state, sort_keys=True)
+        self.assertEqual(self.mon._build_response(self.mon._state, enabled=True), status)
+        self.assertEqual(json.dumps(self.mon._state, sort_keys=True), before)
+
+    def test_cached_posts_reconcile_before_first_quota_dismiss_or_live_replacement(self):
+        posts = tibo.parse_json_feed(json.dumps([self.post("Enjoy a full usage reset")]))
+        for action in ("observe", "dismiss", "replace"):
+            with self.subTest(action=action):
+                self.path = self.root / f"{action}.json"
+                self.path.write_text(json.dumps({
+                    "schema_version": 2, "posts": posts, "parser_revision": 1,
+                    "quota_baselines": {"A": {"observed_at": self.published - 60, "remaining_percent": 15,
+                                             "resets_at": self.published + 3 * 86400}},
+                }))
+                self.reload()
+                if action == "observe":
+                    self.assertIsNone(self.observe(100))
+                elif action == "dismiss":
+                    self.assertTrue(self.mon.dismiss("1")["last_official_reset"]["dismissed"])
+                else:
+                    self.feed.return_value = json.dumps([self.post(self.noise, "2")])
+                    self.assertEqual(self.mon._refresh_live()["posts"][0]["id"], "2")
+                saved = json.loads(self.path.read_text())
+                self.assertEqual(saved["parser_revision"], tibo.PARSER_REVISION)
+                self.assertEqual(saved["last_known_reset"]["id"], "1")
+                status = self.mon.get_status(force=False)
+                self.assertIsNone(status["inferred_reset"])
+                self.assertIsNone(status["last_inferred_reset"])
+
+    def test_completion_supersedes_stale_peer_deadline_and_prefers_x_over_mirror(self):
+        deadline = self.refresh(self.post("Global reset by 10am UTC"))["active_plan"]["scheduled_at"]
+        self.clock.return_value = deadline + 60
+        promoted, = self.mon.get_status(enabled=False)["recent_resets"]
+        self.assertEqual((promoted["reset_at"], promoted["time_precision"], promoted["is_estimated_deadline"]),
+                         (deadline, "approximate", True))
+        stale = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        done = deadline - 3600
+        mirror = self.post("Tibo @thsottiaux WE JUST reset  weekly limits", "bsky:mirror:abc", published_at=done + 120)
+        self.assertEqual(self.refresh(mirror)["last_reset_at"], done + 120)
+        mirror_peer = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        x = self.post("We just reset weekly limits", "2134413765903069224", published_at=done)
+        self.refresh(x)
+        for peer in (stale, mirror_peer):
+            status = peer.dismiss("other")
+            row, = status["recent_resets"]
+            self.assertEqual((row["id"], row["reset_at"], row["is_estimated_deadline"]), (x["id"], done, False))
+            self.assertEqual(status["last_official_reset"]["id"], row["id"])
+            self.assertEqual(status["last_reset_at"], done)
+        saved = json.loads(self.path.read_text())
+        self.assertEqual(saved["official_reset_history"], [saved["last_known_reset"]])
+        self.assertEqual(saved["last_known_reset"]["id"], x["id"])
+
+    def test_official_history_age_verification_order_and_cap(self):
+        now = self.published
+        def entry(at, pid, **kwargs):
+            return self.post(f"Reset just landed! {pid}", pid, published_at=at, reset_at=at,
+                             author_verified=True, **kwargs)
+
+        edge = now - tibo.OFFICIAL_RESET_HISTORY_MAX_AGE_SEC
+        items = [entry(edge, "1"), entry(edge - 1, "2"), entry(now + 300, "3"), entry(now + 301, "4"),
+                 {**entry(now, "5"), "author_verified": False}, {**entry(now, "6"), "reset_at": None}]
+        canonicalize = self.mon._canonicalize_official_history
+        self.assertEqual([p["id"] for p in canonicalize(items, now)], ["3", "1"])
+        many = [entry(now - i * 3600, str(i)) for i in range(22)]
+        self.assertEqual(canonicalize(many[::-1], now), many[:20])
+        plan = entry(now - 12 * 3600, "plan", scheduled_at=now - 12 * 3600)
+        plan["published_at"] -= 3600
+        same = entry(plan["published_at"], "same")
+        self.assertEqual(canonicalize([same, plan], now), [plan, same])
+        self.assertEqual(canonicalize([plan, many[0]], now), [many[0]])
+        late = entry(now + 1, "late")
+        self.assertEqual(canonicalize([plan, late], now), [late, plan])
+
     def test_completed_is_history_only(self):
         text = "We have reset usage limits for all Codex users."
         self.assertTrue(tibo.classify_reset_post(text))
@@ -2494,7 +2642,18 @@ class TestTiboResetMonitor(ClientTestCase):
             "prev_weekly_remaining_percent": 45, "curr_weekly_remaining_percent": 100,
             "prev_weekly_resets_at": self.published + 3 * 86400,
             "curr_weekly_resets_at": self.published + 7 * 86400,
-            "hours_before_normal_reset": 72.0, "dismissed": False,
+            "hours_before_normal_reset": 72.0,
+            "detection_basis": "quota_refill",
+            "shifted_hours": 96.0,
+            "prev_observed_at": self.published, "window_start_at": self.published,
+            "latest_detected_at": self.published, "account_count": 1,
+            "corroborated_accounts": [{
+                "account_id": "A", "account_label": "Work", "detected_at": self.published,
+                "detected_iso": "2026-12-01T06:13:00+00:00", "prev_observed_at": self.published,
+                "prev_weekly_remaining_percent": 45, "curr_weekly_remaining_percent": 100,
+                "hours_before_normal_reset": 72.0,
+            }],
+            "dismissed": False,
         })
         status = self.mon.get_status()
         self.assertTrue(status["has_alert"])
@@ -2519,10 +2678,11 @@ class TestTiboResetMonitor(ClientTestCase):
             ("near", 45, 100, 3599, 7 * 86400, False, 1),
             ("manual", 45, 100, 7200, 7 * 86400, True, 1),
             ("spent", 45, 100, 7200, 7 * 86400, False, 0),
-            ("too small", 98, 99.5, 7200, 7 * 86400, False, 1),
+            ("too small same cycle", 98, 99.5, 7200, 7200, False, 1),
             ("promo same cycle", 20, 60, 7200, 7200, False, 1),
             ("minor same cycle", 88, 96, 7200, 7200, False, 1),
-            ("already full", 99, 100, 7200, 7 * 86400, False, 1),
+            ("already full same cycle", 99, 100, 7200, 7200, False, 1),
+            ("small cycle jitter", 100, 100, 5 * 86400, 5 * 86400 + 7199, False, 1),
         ):
             with self.subTest(account=account):
                 self.observe(initial, account=account, due=due_before)
@@ -2533,6 +2693,76 @@ class TestTiboResetMonitor(ClientTestCase):
         self.assertIsNone(self.observe(100, account="B"))
         self.assertIsNone(self.mon.get_status()["last_inferred_reset"])
         self.assertIsNotNone(self.observe(99.5, account="A", due=3600))
+
+    def test_zero_usage_locked_cycle_shift_detected_and_floating_idle_ignored(self):
+        # 1. Floating idle 100% account (resets_at tracks now + 7d):
+        #    (a) hourly/multi-hour drift must NEVER trigger;
+        #    (b) high-frequency 60s polling for 40 min followed by a 2.5h pause must STILL never confirm anchor or false-positive.
+        t0 = self.clock.return_value
+        for offset in (0, 3600, 4 * 3600, 8 * 3600):
+            self.clock.return_value = t0 + offset
+            ev = self.mon.observe_quota(
+                account_id="idle-float", account_label="Idle", observed_at=self.clock.return_value,
+                secondary={"remaining_percent": 100, "resets_at": self.clock.return_value + 7 * 86400, "window_minutes": 10080},
+            )
+            self.assertIsNone(ev)
+        for minute in range(41):
+            self.clock.return_value = t0 + minute * 60
+            ev = self.mon.observe_quota(
+                account_id="idle-hi-freq", account_label="IdleHF", observed_at=self.clock.return_value,
+                secondary={"remaining_percent": 100, "resets_at": self.clock.return_value + 7 * 86400, "window_minutes": 10080},
+            )
+            self.assertIsNone(ev)
+        self.clock.return_value = t0 + 40 * 60 + 9000
+        self.assertIsNone(self.mon.observe_quota(
+            account_id="idle-hi-freq", account_label="IdleHF", observed_at=self.clock.return_value,
+            secondary={"remaining_percent": 100, "resets_at": self.clock.return_value + 7 * 86400, "window_minutes": 10080},
+        ))
+
+        # 2. Locked 100% account (resets_at already 2 days into 7d cycle): early shift +48h triggers cycle_shift_only.
+        self.clock.return_value = t0
+        self.assertIsNone(self.mon.observe_quota(
+            account_id="locked-100", account_label="Warmed", observed_at=t0,
+            secondary={"remaining_percent": 100, "resets_at": t0 + 5 * 86400, "window_minutes": 10080},
+        ))
+        ev_locked = self.mon.observe_quota(
+            account_id="locked-100", account_label="Warmed", observed_at=t0 + 60,
+            secondary={"remaining_percent": 100, "resets_at": t0 + 7 * 86400, "window_minutes": 10080},
+        )
+        self.assertIsNotNone(ev_locked)
+        self.assertEqual(ev_locked["detection_basis"], "cycle_shift_only")
+        self.assertEqual(ev_locked["prev_weekly_remaining_percent"], 100)
+        self.assertEqual(ev_locked["curr_weekly_remaining_percent"], 100)
+        self.assertEqual(ev_locked["shifted_hours"], 48.0)
+
+        # 3. Frequent polling (every 10 min for 40 min) with fixed resets_at confirms anchor via stability rule,
+        #    then a +3h forward shift triggers cycle_shift_only even though initial snapshot was near 7d.
+        fixed_reset = t0 + 7 * 86400 - 300
+        for step in range(4):
+            self.clock.return_value = t0 + step * 600
+            self.assertIsNone(self.mon.observe_quota(
+                account_id="stable-poll", account_label="Polled", observed_at=self.clock.return_value,
+                secondary={"remaining_percent": 100, "resets_at": fixed_reset, "window_minutes": 10080},
+            ))
+        self.clock.return_value = t0 + 4 * 600
+        ev_stable = self.mon.observe_quota(
+            account_id="stable-poll", account_label="Polled", observed_at=self.clock.return_value,
+            secondary={"remaining_percent": 100, "resets_at": fixed_reset + 3 * 3600, "window_minutes": 10080},
+        )
+        self.assertIsNotNone(ev_stable)
+        self.assertEqual(ev_stable["detection_basis"], "cycle_shift_only")
+        self.assertEqual(ev_stable["id"], ev_locked["id"])
+        self.assertEqual(ev_stable["account_count"], 2)
+        stable = next(e for e in json.loads(self.path.read_text())["inferred_resets"] if e["account_id"] == "stable-poll")
+        self.assertEqual(stable["shifted_hours"], 3.0)
+
+        # 4. 99% -> 100% with +166h shift is detected as cycle_shift_only (not missed anymore).
+        self.clock.return_value = t0
+        self.assertIsNone(self.observe(99, account="used-1pct", due=7200))
+        ev_99 = self.observe(100, account="used-1pct", due=7 * 86400)
+        self.assertIsNotNone(ev_99)
+        self.assertEqual(ev_99["detection_basis"], "cycle_shift_only")
+        self.assertEqual(ev_99["shifted_hours"], 166.0)
 
     def test_silent_reset_detects_post_reset_partial_usage_and_cycle_shift(self):
         # 1. Exhausted 0% -> 99% with weekly reset shifted forward (+4 days): real-world 1% post-reset usage
@@ -2570,19 +2800,158 @@ class TestTiboResetMonitor(ClientTestCase):
 
     def test_same_second_resets_surface_each_undismissed_account(self):
         for first, second in (("A", "B"), ("B", "A")):
-            with self.subTest(dismissed=first):
+            with self.subTest(first=first):
                 self.path = self.root / f"dismiss-{first}.json"
                 self.reload()
-                for aid in ("A", "B"):
-                    self.observe(45, account=aid)
-                    self.observe(100, account=aid)
-                self.assertEqual(self.mon.get_status()["inferred_reset"]["account_id"], "B")
-                status = self.mon.dismiss(f"inferred:{first}:{self.published}")
-                self.assertTrue(status["has_alert"])
-                self.assertEqual(status["inferred_reset"]["account_id"], second)
-                self.assertEqual(status["last_inferred_reset"]["account_id"], "B")
-                self.assertEqual(status["last_inferred_reset"]["dismissed"], first == "B")
-                self.assertFalse(self.mon.dismiss(status["inferred_reset"]["id"])["has_alert"])
+                self.observe(45, account=first)
+                initial = self.observe(100, account=first)
+                self.assertTrue(self.mon.get_status()["has_alert"])
+                self.assertFalse(self.mon.dismiss(initial["id"])["has_alert"])
+                self.reload()
+                self.observe(35, account=second)
+                wave = self.observe(100, account=second)
+                self.assertEqual(wave["account_id"], "A")
+                self.assertEqual(wave["detected_at"], self.published)
+                self.assertEqual([m["account_id"] for m in wave["corroborated_accounts"]], ["A", "B"])
+                self.assertTrue(wave["dismissed"])
+                status = self.mon.get_status()
+                self.assertFalse(status["has_alert"])
+                self.assertEqual(status["inferred_reset"], wave)
+                self.assertEqual(status["last_inferred_reset"], wave)
+                self.assertEqual(len(status["recent_resets"]), 1)
+                self.mon.dismiss(f"inferred:B:{self.published}")
+                self.assertCountEqual(json.loads(self.path.read_text())["dismissed_ids"],
+                                      [f"inferred:{aid}:{self.published}" for aid in ("A", "B")])
+
+    def test_delayed_idle_poll_only_extends_realized_official_coverage(self):
+        self.observe(20)
+        self.refresh(self.post("Enjoy a full usage reset"))
+        self.clock.return_value += 61
+        self.observe(30, account="B")
+        self.clock.return_value = self.published + 20 * 3600
+        self.assertIsNone(self.observe(100))
+        self.assertIsNotNone(self.observe(100, account="B"))
+        status = self.mon.get_status(force=False)
+        self.assertEqual(status["inferred_reset"]["account_id"], "B")
+        self.assertEqual(status["inferred_reset"]["account_count"], 1)
+        self.path = self.root / "unconfirmed.json"
+        self.reload()
+        self.clock.return_value = self.published
+        self.observe(25)
+        self.refresh(self.post("Tomorrow = Reset"))
+        covers = self.mon._official_reset_covers
+        for offset, expected in ((59, False), (60, True), (36 * 3600, True), (36 * 3600 + 1, False)):
+            self.assertEqual(covers(self.mon._state, self.published + offset, prev_observed_at=self.published), expected)
+        self.clock.return_value += 2 * 86400
+        self.assertIsNotNone(self.observe(100))
+
+    def test_idle_corroboration_keeps_earliest_detection_tight_window_and_dismissal(self):
+        t0 = self.published
+        for gap in (100 * 60, 36 * 3600):
+            with self.subTest(gap=gap):
+                self.path = self.root / f"idle-{gap}.json"
+                self.reload()
+                self.clock.return_value = t0 - 600
+                self.observe(40)
+                self.clock.return_value = t0 - 60
+                self.observe(15, account="B")
+                self.clock.return_value = t0
+                first = self.observe(100)
+                self.mon.dismiss(first["id"])
+                self.reload()
+                self.clock.return_value = t0 + gap
+                wave = self.observe(99, account="B")
+                self.assertEqual((wave["id"], wave["detected_at"], wave["prev_observed_at"]), (first["id"], t0, t0 - 600))
+                self.assertEqual((wave["account_count"], wave["window_start_at"], wave["latest_detected_at"]),
+                                 (2, t0 - 60, t0 + gap))
+                self.assertTrue(wave["dismissed"])
+                self.reload()
+                status = self.mon.get_status()
+                self.assertFalse(status["has_alert"])
+                self.assertEqual(status["last_inferred_reset"], wave)
+                self.assertEqual(status["inferred_reset"], wave if gap < 86400 else None)
+                self.assertEqual(status["last_reset_at"], t0)
+                row, = status["recent_resets"]
+                self.assertEqual(row, {
+                    "id": first["id"], "source": "inferred_quota", "reset_at": t0, "reset_iso": tibo._iso(t0),
+                    "window_start_at": t0 - 60, "window_end_at": t0 + gap, "time_precision": "detected_window",
+                    "is_estimated_deadline": False, "label": "Work", "url": None, "account_id": "A",
+                    "account_label": "Work", "account_count": 2, "accounts": wave["corroborated_accounts"],
+                    "detection_basis": "quota_refill", "prev_weekly_remaining_percent": 40,
+                    "curr_weekly_remaining_percent": 100, "hours_before_normal_reset": 72.0, "shifted_hours": 0.0,
+                    "interval_hours_from_prev": None,
+                })
+
+    def test_pre_reset_observation_after_stagger_starts_independent_wave(self):
+        self.observe(25)
+        first = self.observe(100)
+        self.clock.return_value += 2 * 3600 + 1
+        self.observe(40, account="B")
+        self.clock.return_value += 3600
+        second = self.observe(100, account="B")
+        status = self.mon.dismiss(second["id"])
+        self.assertTrue(status["has_alert"])
+        self.assertEqual(status["inferred_reset"], first)
+        self.assertEqual(status["last_inferred_reset"]["id"], second["id"])
+        self.assertEqual([r["account_count"] for r in status["recent_resets"]], [1, 1])
+        self.assertEqual(status["recent_resets"][0]["interval_hours_from_prev"], 3.0)
+
+    def test_wave_gap_boundaries_and_intervening_official_reset(self):
+        t0 = self.published
+        first = {"id": "1", "account_id": "A", "detected_at": t0}
+        for prev, limit in ((None, 12), (t0, 72), (t0 + 7200, 24)):
+            for extra in (0, 1):
+                with self.subTest(prev=prev, limit=limit, extra=extra):
+                    second = {"id": "2", "account_id": "B", "detected_at": t0 + limit * 3600 + extra}
+                    if prev is not None:
+                        second["prev_observed_at"] = prev
+                    waves = self.mon._cluster_inferred_waves([second, first], self.mon._state, set())
+                    self.assertEqual(len(waves), 1 + extra)
+        second = {"id": "2", "account_id": "B", "detected_at": t0 + 20 * 3600, "prev_observed_at": t0}
+        state = {**self.mon._state, "official_reset_history": [{"reset_at": t0 + 7 * 3600, "author_verified": True}]}
+        wave, = self.mon._cluster_inferred_waves([first, second], state, set())
+        self.assertEqual((wave["id"], wave["account_count"]), ("1", 1))
+
+    def test_partial_official_coverage_suppresses_whole_wave(self):
+        self.clock.return_value += 11 * 3600
+        for account in ("A", "B"):
+            self.observe(30, account=account)
+        self.clock.return_value += 55 * 60
+        self.observe(100)
+        self.clock.return_value += 10 * 60
+        self.assertEqual(self.observe(100, account="B")["account_count"], 2)
+        status = self.refresh(self.post("We just reset weekly limits"))
+        self.assertFalse(status["has_alert"])
+        self.assertIsNone(status["inferred_reset"])
+        self.assertIsNone(status["last_inferred_reset"])
+        self.assertEqual([r["source"] for r in status["recent_resets"]], ["official_post"])
+        self.reload()
+        self.assertEqual(self.mon.get_status()["recent_resets"], status["recent_resets"])
+
+    def test_whole_wave_eviction_and_intervals_before_truncation(self):
+        for i in range(21):
+            for account, delay in (("A", 0), ("B", 600)):
+                self.clock.return_value = self.published + i * 86400 + delay
+                self.observe(20, account=account, due=(i + 3) * 86400)
+                wave = self.observe(100, account=account, due=(i + 4) * 86400)
+            self.assertEqual(wave["account_count"], 2)
+            if i == 0:
+                stale = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        status = stale.dismiss("other")
+        raw = json.loads(self.path.read_text())["inferred_resets"]
+        self.assertEqual(len(raw), 40)
+        self.assertEqual(sorted(e["detected_at"] for e in raw), [
+            self.published + i * 86400 + delay for i in range(1, 21) for delay in (0, 600)
+        ])
+        rows = status["recent_resets"]
+        self.assertEqual([r["reset_at"] for r in rows], [self.published + i * 86400 for i in range(20, 10, -1)])
+        self.assertEqual([r["interval_hours_from_prev"] for r in rows], [24.0] * 10)
+        self.assertTrue(all(r["account_count"] == 2 for r in rows))
+        self.clock.return_value = self.published + 31 * 86400 + 1
+        self.mon.get_status(enabled=False)
+        remaining = json.loads(self.path.read_text())["inferred_resets"]
+        self.assertEqual(len(remaining), 38)
+        self.assertEqual(min(e["detected_at"] for e in remaining), self.published + 2 * 86400)
 
     def test_independent_alerts_and_disabled_status(self):
         self.observe(45)
@@ -3142,6 +3511,242 @@ class TestTiboResetMonitor(ClientTestCase):
         self.assertFalse(reconciled["has_alert"])
         self.assertEqual(reconciled["last_reset_source"], "official_post")
 
+    def test_enjoy_your_reset_tomorrow_is_scheduled_and_legacy_last_known_without_reset_at_loads(self):
+        future_enjoy = tibo.extract_reset_event(self.post("Enjoy your reset tomorrow", "901"))
+        self.assertEqual(future_enjoy["scope"], "global")
+        self.assertEqual(future_enjoy["kind"], "scheduled")
+
+        legacy_post = self.post(
+            "We have reset everyone's usage limits", "902",
+            published_at=self.published - 3600, author_verified=True,
+        )
+        self.path.write_text(json.dumps({
+            "schema_version": 2,
+            "parser_revision": tibo.PARSER_REVISION,
+            "checked_at": self.published,
+            "ok": True,
+            "posts": [],
+            "dismissed_ids": [],
+            "last_known_reset": {**legacy_post, "kind": "completed", "scope": "global"},
+            "active_plans": [],
+            "unconfirmed_plan": None,
+            "plan_revision": [self.published - 3600, "902".zfill(20)],
+            "quota_baselines": {},
+            "inferred_resets": [],
+            "baseline_epochs": {},
+        }), encoding="utf-8")
+        self.reload()
+        st = self.mon.get_status(force=False)
+        self.assertIsNotNone(st["last_official_reset"])
+        self.assertEqual(st["last_official_reset"]["reset_at"], self.published - 3600)
+        self.assertEqual(len(st["recent_resets"]), 1)
+        self.assertEqual(st["recent_resets"][0]["reset_at"], self.published - 3600)
+
+    def test_stage3_review_regressions_reparse_out_of_order_cancellation_and_order_independence(self):
+        # 1. Legacy v2 cache with "Enjoy your reset tomorrow" misclassified as completed is corrected on PARSER_REVISION=2 migration.
+        wrong_post = {
+            **self.post("Enjoy your reset tomorrow", "910", published_at=self.published, author_verified=True),
+            "kind": "completed", "scope": "global",
+            "reset_at": self.published, "reset_iso": tibo._iso(self.published),
+        }
+        self.path.write_text(json.dumps({
+            "schema_version": 2, "parser_revision": 0, "checked_at": self.published, "ok": True,
+            "posts": [self.post("Enjoy your reset tomorrow", "910", published_at=self.published, author_verified=True)],
+            "dismissed_ids": [], "last_known_reset": wrong_post, "active_plans": [], "unconfirmed_plan": None,
+            "plan_revision": [self.published, "910".zfill(20)], "quota_baselines": {}, "inferred_resets": [], "baseline_epochs": {},
+        }), encoding="utf-8")
+        self.reload()
+        migrated = self.mon.get_status(force=False)
+        self.assertIsNone(migrated["last_official_reset"])
+        self.assertEqual(migrated["recent_resets"], [])
+        self.assertIsNotNone(migrated["unconfirmed_plan"])
+        self.assertEqual(migrated["unconfirmed_plan"]["id"], "910")
+
+        # 2. Out-of-order late observe_quota(observed_at=T-600) must NOT delete valid official reset at T.
+        self.path = self.root / "out-of-order.json"
+        self.reload()
+        self.clock.return_value = self.published
+        self.refresh(self.post("Enjoy a full usage reset to start the year in style.", "911", published_at=self.published))
+        self.observe(50, account="A")
+        self.assertIsNone(self.mon.observe_quota(
+            account_id="A", account_label="Work", observed_at=self.published - 600,
+            secondary={"remaining_percent": 60, "resets_at": self.published + 3 * 86400},
+        ))
+        self.reload()
+        after_late = self.mon.get_status(force=False)
+        self.assertIsNotNone(after_late["last_official_reset"])
+        self.assertEqual(after_late["last_official_reset"]["id"], "911")
+
+        # 3. Order-independent wave-level official suppression (official first vs observations first).
+        for official_first in (True, False):
+            with self.subTest(official_first=official_first):
+                self.path = self.root / f"order-indep-{official_first}.json"
+                self.reload()
+                t0 = self.published
+                self.clock.return_value = t0
+                if official_first:
+                    self.refresh(self.post("We have reset weekly usage limits", "912", published_at=t0))
+                self.clock.return_value = t0 + 11 * 3600
+                self.observe(40, account="A")
+                self.observe(40, account="B")
+                self.clock.return_value = t0 + 11 * 3600 + 55 * 60
+                res_a = self.observe(100, account="A")
+                self.clock.return_value = t0 + 12 * 3600 + 5 * 60
+                res_b = self.observe(100, account="B")
+                if official_first:
+                    self.assertIsNone(res_a)
+                    self.assertIsNone(res_b)
+                else:
+                    self.refresh(self.post("We have reset weekly usage limits", "912", published_at=t0))
+                st = self.mon.get_status(force=False)
+                self.assertIsNone(st["inferred_reset"])
+                self.assertIsNone(st["last_inferred_reset"])
+                self.assertEqual(len(st["recent_resets"]), 1)
+                self.assertEqual(st["recent_resets"][0]["source"], "official_post")
+
+        # 4. Cancellation post fetched AFTER deadline revokes prematurely promoted official history.
+        self.path = self.root / "late-cancel.json"
+        self.reload()
+        self.clock.return_value = self.published
+        sched_status = self.refresh(self.post("Global reset at 10:00 UTC", "913", published_at=self.published))
+        deadline = sched_status["active_plan"]["scheduled_at"]
+        self.clock.return_value = deadline + 300
+        # Simulate stale TTL wake-up: first get_status promotes deadline, then _refresh_live fetches 09:30 cancellation.
+        self.feed.return_value = json.dumps([
+            self.post("Global reset is cancelled today", "914", published_at=deadline - 1800),
+            self.post("Global reset at 10:00 UTC", "913", published_at=self.published),
+        ])
+        revoked = self.mon.get_status(force=True)
+        self.assertIsNone(revoked["active_plan"])
+        self.assertIsNone(revoked["last_official_reset"])
+        self.assertEqual(revoked["recent_resets"], [])
+
+        # 5. Enjoy phrasing with weekday future time vs non-quota workspace vs today.
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Enjoy a full usage reset on Friday", "915", published_at=self.published))["kind"],
+            "scheduled",
+        )
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Enjoy a full reset of your workspace", "916", published_at=self.published))["kind"],
+            "irrelevant",
+        )
+        self.assertEqual(
+            tibo.extract_reset_event(self.post("Enjoy a full usage reset today", "917", published_at=self.published))["kind"],
+            "completed",
+        )
+
+    def test_round2_review_regressions_migration_isolation_unconfirmed_36h_and_deadline_replacement(self):
+        # 1. Stale pre-migration peer must NOT re-inject a corrected misclassified completed record after peer A migrates.
+        wrong_post = {
+            **self.post("Enjoy your reset tomorrow", "920", published_at=self.published, author_verified=True),
+            "kind": "completed", "scope": "global",
+            "reset_at": self.published, "reset_iso": tibo._iso(self.published),
+        }
+        self.path.write_text(json.dumps({
+            "schema_version": 2, "parser_revision": 0, "checked_at": self.published, "ok": True,
+            "posts": [self.post("Enjoy your reset tomorrow", "920", published_at=self.published, author_verified=True)],
+            "dismissed_ids": [], "last_known_reset": wrong_post, "active_plans": [], "unconfirmed_plan": None,
+            "plan_revision": [self.published, "920".zfill(20)], "quota_baselines": {}, "inferred_resets": [], "baseline_epochs": {},
+        }), encoding="utf-8")
+        peer_a = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        peer_b = tibo.TiboResetMonitor(self.path, fetcher=self.feed)
+        st_a = peer_a.get_status(force=False)
+        self.assertIsNone(st_a["last_official_reset"])
+        self.assertIsNotNone(st_a["unconfirmed_plan"])
+        st_b = peer_b.dismiss("unrelated")
+        self.assertIsNone(st_b["last_official_reset"])
+        self.assertEqual(st_b["recent_resets"], [])
+        self.assertIsNotNone(st_b["unconfirmed_plan"])
+
+        # 2. Offline migration preserves valid contextual "Back to 100%" completion even after prior plan expired.
+        self.path = self.root / "migrate-back-to-100.json"
+        t0 = self.published
+        plan_post = self.post("Weekly reset in 2 hours", "921", published_at=t0, author_verified=True)
+        confirm_post = self.post("Back to 100%.", "922", published_at=t0 + 3600, author_verified=True)
+        done_record = {
+            **confirm_post, "kind": "completed", "scope": "global",
+            "reset_at": t0 + 3600, "reset_iso": tibo._iso(t0 + 3600),
+        }
+        self.clock.return_value = t0 + 3 * 3600
+        self.path.write_text(json.dumps({
+            "schema_version": 2, "parser_revision": 0, "checked_at": t0 + 3 * 3600, "ok": True,
+            "posts": [confirm_post, plan_post], "dismissed_ids": [], "last_known_reset": done_record,
+            "active_plans": [], "unconfirmed_plan": None, "plan_revision": [t0 + 3600, "922".zfill(20)],
+            "quota_baselines": {}, "inferred_resets": [], "baseline_epochs": {},
+        }), encoding="utf-8")
+        self.reload()
+        preserved = self.mon.get_status(force=False)
+        self.assertIsNotNone(preserved["last_official_reset"])
+        self.assertEqual(preserved["last_official_reset"]["id"], "922")
+        self.assertEqual(preserved["last_reset_at"], t0 + 3600)
+
+        # 3. Migration must NOT reset plan_revision barrier and resurrect an already-cancelled plan.
+        self.path = self.root / "migrate-cancelled-barrier.json"
+        self.clock.return_value = t0 + 60
+        x_plan = self.post("Global reset in 12 hours", "923", published_at=t0, author_verified=True)
+        self.path.write_text(json.dumps({
+            "schema_version": 2, "parser_revision": 0, "checked_at": t0 + 60, "ok": True,
+            "posts": [x_plan], "dismissed_ids": [], "last_known_reset": None,
+            "active_plans": [], "unconfirmed_plan": None, "plan_revision": [t0, "923".zfill(20)],
+            "quota_baselines": {}, "inferred_resets": [], "baseline_epochs": {},
+        }), encoding="utf-8")
+        self.reload()
+        still_cancelled = self.mon.get_status(force=False)
+        self.assertIsNone(still_cancelled["active_plan"])
+        self.assertFalse(still_cancelled["has_alert"])
+
+        # 4. Unconfirmed plan (36h cap) must NOT swallow an independent account outside 36h via wave clustering.
+        self.path = self.root / "unconfirmed-36h-wave.json"
+        self.reload()
+        self.clock.return_value = t0
+        self.refresh(self.post("Tomorrow = Reset", "924", published_at=t0))
+        self.clock.return_value = t0 + 34 * 3600
+        self.observe(40, account="A")
+        self.clock.return_value = t0 + 35 * 3600
+        self.assertIsNone(self.observe(100, account="A"))
+        self.clock.return_value = t0 + int(36.5 * 3600)
+        self.observe(40, account="B")
+        self.clock.return_value = t0 + 37 * 3600
+        b_wave = self.observe(100, account="B")
+        self.assertIsNotNone(b_wave)
+        self.assertEqual(b_wave["account_id"], "B")
+        self.assertEqual(b_wave["account_count"], 1)
+
+        # 5. Mixed wave preservation: promoted deadline D superseded later by true completion at D-2h
+        #    yields identical wave account_count and detected_at regardless of completion arrival order.
+        results = []
+        for completion_first in (True, False):
+            with self.subTest(completion_first=completion_first):
+                self.path = self.root / f"deadline-replace-{completion_first}.json"
+                self.reload()
+                self.clock.return_value = t0
+                plan_st = self.refresh(self.post("Global reset landing by 10:00 UTC", "925", published_at=t0))
+                deadline = plan_st["active_plan"]["scheduled_at"]
+                comp_ts = deadline - 2 * 3600
+                comp_post = self.post("We just reset weekly limits", "926", published_at=comp_ts)
+                if completion_first:
+                    self.clock.return_value = comp_ts + 60
+                    self.refresh(comp_post)
+                else:
+                    self.clock.return_value = deadline + 60
+                    self.mon.get_status(force=False)  # promotes deadline D
+                self.clock.return_value = deadline - 3600
+                self.observe(30, account="A", due=deadline + 4 * 86400 - self.published)
+                self.clock.return_value = deadline + 5 * 3600
+                self.observe(30, account="B", due=deadline + 4 * 86400 - self.published)
+                self.clock.return_value = deadline + 20 * 3600
+                self.observe(100, account="A", due=deadline + 4 * 86400 - self.published)
+                self.clock.return_value = deadline + 21 * 3600
+                self.observe(100, account="B", due=deadline + 4 * 86400 - self.published)
+                if not completion_first:
+                    self.refresh(comp_post)
+                st = self.mon.get_status(force=False)
+                inf = st["inferred_reset"]
+                self.assertIsNotNone(inf)
+                results.append((inf["account_id"], inf["detected_at"], inf["account_count"]))
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[0][2], 2)
+
 
 class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
     def setUp(self) -> None:
@@ -3309,7 +3914,6 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
         pool = self.client.account_pool
         self.assertEqual(pool.build_status(None, rotation_enabled=True)["auto_switch"], {
             "enabled": True, "proactive_earliest_reset": False, "status": "blocked_no_candidates",
-            "auto_resume_after_switch": True,
             "low_quota_threshold_percent": 5, "effective_low_quota_threshold_percent": 5,
             "fallback_candidate": None, "upcoming_reset": None,
             "reason_code": "no_eligible_candidates", "cooldown_until": None, "next_candidate": None,
@@ -3330,7 +3934,18 @@ class TestQuotaDrainHandbackAndMultiAccountRotation(ClientTestCase):
             "five_hour_resets_at": NOW + 300, "selection_reason": "only_candidate",
             "weekly_remaining_percent": 75, "tier": "normal", "switch_group": "ready",
         })
-        waiting = pool.build_status(accounts, rotation_enabled=True, pending_rotation=True, in_flight_turns=1)
+        waiting = pool.build_status(
+            accounts,
+            rotation_enabled=True,
+            proactive_earliest_reset=True,
+            in_flight_turns=1,
+            now_ts=NOW,
+            active_quota_snapshot={
+                "available": True, "account_id": "a",
+                "primary": {"remaining_percent": 80},
+                "secondary": {"remaining_percent": 80, "resets_at": NOW + 7200},
+            },
+        )
         self.assertEqual(waiting["auto_switch"]["status"], "waiting_idle")
         pool.record_auto_switch_event("quota_blocked", "blocked", "no_eligible_candidates")
         pool.mark_auto_rotated(now_ts=NOW)

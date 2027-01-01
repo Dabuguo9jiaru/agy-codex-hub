@@ -1,5 +1,6 @@
 import { getLang, t } from "./i18n.js";
 import { ICONS, renderAgentIcon, type AgentIconStatus } from "./icons.js";
+import { renderHelpTip } from "./popover-ui.js";
 import {
   isEngineVisibleInSidebar,
   renderCustomEngineCreatorPanel,
@@ -499,6 +500,11 @@ export const AGENTS_HUB_STYLES = `
 .agents-star-btn.is-active {
   color: var(--fg-warn);
 }
+@media (hover: none), (pointer: coarse) {
+  .agents-star-btn {
+    opacity: 0.85;
+  }
+}
 .agents-model-add-row {
   display: flex; align-items: center; gap: 6px;
 }
@@ -507,16 +513,6 @@ export const AGENTS_HUB_STYLES = `
 }
 .agents-model-add-row .btn {
   flex: none; white-space: nowrap;
-}
-.agents-hub-title .cockpit-help-tip {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 16px; height: 16px; border-radius: 999px;
-  border: 1px solid var(--fg-border-strong); background: var(--fg-surface-2);
-  color: var(--fg-subtle); font-size: 10.5px; font-weight: var(--fg-w-semibold);
-  cursor: help; line-height: 1;
-}
-.agents-hub-title .cockpit-help-tip:hover {
-  border-color: var(--fg-accent); color: var(--fg-accent);
 }
 .agents-test-bar {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
@@ -591,10 +587,6 @@ export interface RenderAgentsHubOpts {
 function shortenPath(p: string | null | undefined): string {
   if (!p) return "—";
   return p.length > 48 ? `…${p.slice(-46)}` : p;
-}
-
-function helpTip(tip: string): string {
-  return `<span class="cockpit-help-tip" tabindex="0" data-opt-tip="${escapeHtml(tip)}" aria-label="${escapeHtml(tip)}">?</span>`;
 }
 
 export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
@@ -1002,6 +994,7 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
                     class="agents-star-btn ${isDef ? "is-active" : ""}"
                     data-agent-model-default="${escapeHtml(m)}"
                     aria-pressed="${isDef}"
+                    aria-label="${escapeHtml(isDef ? t("agentsModelUnsetDefaultTip") : t("agentsModelSetDefaultTip"))}"
                     data-opt-tip="${escapeHtml(isDef ? t("agentsModelUnsetDefaultTip") : t("agentsModelSetDefaultTip"))}"
                     ${disabledAttr}
                   >${isDef ? ICONS.starFill : ICONS.star}</button>
@@ -1176,7 +1169,7 @@ export function renderAgentsHubPage(opts: RenderAgentsHubOpts): string {
   return `<div class="agents-hub">
     <div class="agents-topbar">
       <div class="agents-topbar-left">
-        <span class="agents-hub-title">${ICONS.chip}<span>${escapeHtml(t("agentsHubTitle"))}</span>${helpTip(t("agentsHubSub"))}</span>
+        <span class="agents-hub-title">${ICONS.chip}<span>${escapeHtml(t("agentsHubTitle"))}</span>${renderHelpTip(t("agentsHubSub"))}</span>
         <div class="agents-filter-seg" role="tablist" aria-label="${escapeHtml(t("tabAgents"))}">
           <button type="button" class="agents-filter-btn ${filter === "all" ? "is-active" : ""}" data-agents-filter="all">${escapeHtml(t("agentsFilterAll"))} (${catalog.length})</button>
           <button type="button" class="agents-filter-btn ${filter === "ready" ? "is-active" : ""}" data-agents-filter="ready">${escapeHtml(t("agentsFilterReady"))} (${readyCount})</button>

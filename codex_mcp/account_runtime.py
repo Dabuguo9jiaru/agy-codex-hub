@@ -66,7 +66,6 @@ class AccountRuntime:
         self.quota_refreshing: bool = False
         self.quota_guard_state: dict[str, Any] | None = None
         self.in_flight_turns: int = 0
-        self.pending_rotation_after_drain: int | None = None
         self.reset_credit_in_progress: bool = False
         self.reset_credit_redeemed_refresh: bool = False
         self.disk_loaded: bool = False

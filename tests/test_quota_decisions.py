@@ -1250,17 +1250,10 @@ class TestQuotaDecisions(unittest.TestCase):
         self.assertIn("manual_resume", blocked["content"][0]["text"])
         self.assertIn("do NOT call schedule or hand back locally", blocked["content"][0]["text"])
 
-        # Also attach a linked continuity task to verify manual_resume prevents background orphan auto-resume.
+        # Record a pending decision and verify manual_resume revokes auto-resume cleanly.
         store = self.client._decision_store()
-        logical_id = "lt_manual123456"
-        store.upsert_continuity_task(
-            logical_id, job_id="job_manual", session_key="chat:manual", tool="codex_run_task", engine="codex",
-            binding_mode="follow_global", state="pending", current_account_id="default",
-            resume_spec={"tool": "codex_run_task", "args": {"prompt": "Fix settlement", "cwd": self.tmp}},
-            checkpoint={"cwd": self.tmp, "baseline_status_map": {}, "checkpoint_status_map": {}, "allowed_paths": None, "files_modified": [], "uncertain_commands": []},
-        )
         rec = store.record_pending(
-            dedupe_key=f"codex:chat:manual:execute:sig:{reset}:{logical_id}",
+            dedupe_key=f"codex:chat:manual:execute:sig:{reset}",
             source="codex",
             session_key="chat:manual",
             stage="execute",
@@ -1290,9 +1283,6 @@ class TestQuotaDecisions(unittest.TestCase):
         self.assertEqual(payload["decision"]["choice"], "manual_resume")
         self.assertFalse(payload["decision"]["auto_resume"])
         self.assertIn("Paused for manual reply", payload["next_hint"])
-        # Linked continuity task is cancelled so recovery watcher will never auto-resume behind user's back.
-        self.assertEqual(store.get_continuity_task(logical_id)["state"], "cancelled")
-        self.assertEqual(store.list_recoverable_continuity_tasks(session_key="chat:manual"), [])
         self.assertFalse(store.has_waiting_decisions())
 
         # Switching an already-waiting decision to manual_resume also revokes auto-resume cleanly.

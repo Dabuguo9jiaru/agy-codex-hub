@@ -24,6 +24,7 @@ _CURL_USER = re.compile(
     r"""(?i)((?:^|\s)(?:-u|--user)(?:\s*=\s*|\s+))("[^"]*:[^"]*"?|'[^']*:[^']*'?|[^\s;&|'"]+:[^\s;&|'"]+)"""
 )
 _URL = re.compile(r"(?i)(https?://)[^/\s@]+:[^/\s@]*(@|$)")
+_ROUTER_TOKEN_PATH = re.compile(r"(/r/)[A-Za-z0-9_-]{8,128}(?=/|\s|$|[\"'])")
 _BOLD_PROSE = re.compile(r"\*\*([^\s*/](?:[^*\n]*[^\s*/])?)\*\*")
 _COMPOUND_OP = re.compile(r"(?:&&|\|\||[;|\n])")
 _MAX_ACTIVE_ITEMS = 128
@@ -47,9 +48,28 @@ def _redact(text: str) -> str:
 
     # Retain the colon on an unfinished URL so the next chunk is redacted too.
     text = _URL.sub(lambda m: m[1] + ("[REDACTED]@" if m[2] else "[REDACTED]:"), text)
+    text = _ROUTER_TOKEN_PATH.sub(r"\1[REDACTED]", text)
     text = _JSON_SECRET.sub(mask_json, text)
     text = _CURL_USER.sub(mask, text)
     return _SECRET.sub(mask, text)
+
+
+_AUTH_HEADER = re.compile(
+    r"""(?i)((?:\b|_)authorization["']?\s*[:=]\s*["']?(?:[A-Za-z0-9._-]+\s+)?)[^\r\n"'}]+"""
+)
+_EXTENDED_SECRET = re.compile(
+    r"""(?i)((?:\b|_)(?:authorization|(?:x[-_])?api[-_ ]?key|(?:(?:oauth|access|refresh|id)[-_ ]?)?token)"""
+    r"""["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token|oauth)\s+)?)[^\s"',;&}]+"""
+)
+_RAW_TOKEN = re.compile(r"\b(?:sk-[\w-]+|ya29\.[\w.-]+|eyJ[\w-]+\.[\w-]+\.[\w-]+)")
+
+
+def redact_sensitive_text(text: str) -> str:
+    redacted = _AUTH_HEADER.sub(r"\1[REDACTED]", text)
+    redacted = _EXTENDED_SECRET.sub(r"\1[REDACTED]", redacted)
+    redacted = _RAW_TOKEN.sub("[REDACTED]", redacted)
+    redacted = _ROUTER_TOKEN_PATH.sub(r"\1[REDACTED]", redacted)
+    return _redact(redacted)
 
 
 def sanitize(text: str, limit: int = 240) -> str:

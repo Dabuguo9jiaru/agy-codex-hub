@@ -24,14 +24,17 @@ from codex_mcp.pi_runtime import (
     _reject_symlink,
     _reject_symlinks_under,
     build_pi_launch_cmd,
+    cleanup_pi_router_agent_dir,
     default_codex_root,
     default_pi_sessions_root,
     default_pi_threads_path,
+    ensure_pi_router_agent_dir,
     find_pi_runtime,
     map_reasoning_to_pi_thinking,
+    merge_no_proxy_env,
     sync_codex_auth_to_pi,
 )
-from codex_mcp.progress import TurnProgressTracker
+from codex_mcp.progress import TurnProgressTracker, redact_sensitive_text
 
 
 PI_THREAD_ID_RE = re.compile(r"^pi_[a-f0-9]{16,32}$")
@@ -407,7 +410,6 @@ def run_pi_turn(
     progress_cb: Any = None,
     milestone_cb: Any = None,
     progress_snapshot_cb: Any = None,
-    evidence_cb: Callable[[dict[str, Any]], None] | None = None,
     on_thread_ready: Callable[[str, Path], None] | None = None,
     check_cancelled: Callable[[], bool] | None = None,
     on_register_active: Callable[[str, PiActiveTurn], None] | None = None,
@@ -416,6 +418,9 @@ def run_pi_turn(
     profile_fingerprint: str | None = None,
     allow_api_key: bool = False,
     custom_provider: str | None = None,
+    router_base_url: str | None = None,
+    router_token: str | None = None,
+    binding_mode: str = "follow_global",
 ) -> dict[str, Any]:
     if not os.path.isdir(cwd):
         raise ValueError(f"Working directory does not exist: {cwd}")
@@ -431,15 +436,8 @@ def run_pi_turn(
         )
 
     clean_custom_provider = custom_provider.strip() if isinstance(custom_provider, str) and custom_provider.strip() else None
-    if clean_custom_provider:
-        provider = clean_custom_provider
-        agent_dir = default_user_pi_agent_dir(home_dir)
-    else:
-        auth_res = sync_codex_auth_to_pi(codex_home, account_id, home_dir=home_dir)
-        if not auth_res["ok"]:
-            raise RuntimeError(f"PI_AUTH_REQUIRED: {auth_res.get('error') or 'Codex authentication unavailable for Pi Agent.'}")
-        provider = str(auth_res.get("provider") or "openai-codex")
-        agent_dir = Path(auth_res["agent_dir"])
+    ephemeral_router_dir: Path | None = None
+    routed_pool = bool(router_base_url and not clean_custom_provider and binding_mode != "pinned")
     thinking_level = map_reasoning_to_pi_thinking(reasoning_effort)
     thread_reused = bool(thread_id)
     if thread_id:
@@ -449,17 +447,25 @@ def run_pi_turn(
             raise ValueError(f"Pi thread '{thread_id}' not found.")
         owner_account = existing_meta.get("account_id")
         resolved_owner = owner_account.strip() if isinstance(owner_account, str) and owner_account.strip() else "default"
-        if resolved_owner != account_id:
+        owner_is_custom = resolved_owner.startswith("pi_provider:")
+        target_is_custom = str(account_id or "").startswith("pi_provider:")
+        if owner_is_custom != target_is_custom or (owner_is_custom and resolved_owner != account_id):
             raise ValueError(
-                f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to Codex account '{resolved_owner}', "
-                f"not '{account_id}'. Switch back to '{resolved_owner}' or start a new thread."
+                f"THREAD_PROVIDER_MISMATCH: Pi thread '{thread_id}' belongs to '{resolved_owner}', "
+                f"not '{account_id}'."
             )
-        owner_fp = existing_meta.get("profile_fingerprint")
-        if profile_fingerprint and isinstance(owner_fp, str) and owner_fp and owner_fp != profile_fingerprint:
-            raise ValueError(
-                f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to a different Codex login identity "
-                f"for account '{account_id}'. Start a new thread."
-            )
+        if not (routed_pool and not existing_meta.get("pinned")):
+            if resolved_owner != account_id:
+                raise ValueError(
+                    f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to Codex account '{resolved_owner}', "
+                    f"not '{account_id}'. Switch back to '{resolved_owner}' or start a new thread."
+                )
+            owner_fp = existing_meta.get("profile_fingerprint")
+            if profile_fingerprint and isinstance(owner_fp, str) and owner_fp and owner_fp != profile_fingerprint:
+                raise ValueError(
+                    f"THREAD_ACCOUNT_MISMATCH: Pi thread '{thread_id}' belongs to a different Codex login identity "
+                    f"for account '{account_id}'. Start a new thread."
+                )
         session_file = thread_store.session_file_for(thread_id)
         if not session_file.is_file():
             raise RuntimeError(f"Pi session file missing for thread '{thread_id}': {session_file}")
@@ -468,6 +474,25 @@ def run_pi_turn(
         tid = f"pi_{uuid.uuid4().hex[:20]}"
         session_file = thread_store.session_file_for(tid)
         existing_meta = None
+
+    if clean_custom_provider:
+        provider = clean_custom_provider
+        agent_dir = default_user_pi_agent_dir(home_dir)
+    elif router_base_url:
+        router_res = ensure_pi_router_agent_dir(
+            router_token or uuid.uuid4().hex[:12],
+            router_base_url,
+            home_dir=home_dir,
+        )
+        provider = str(router_res.get("provider") or "openai-codex")
+        agent_dir = Path(router_res["agent_dir"])
+        ephemeral_router_dir = agent_dir
+    else:
+        auth_res = sync_codex_auth_to_pi(codex_home, account_id, home_dir=home_dir)
+        if not auth_res["ok"]:
+            raise RuntimeError(f"PI_AUTH_REQUIRED: {auth_res.get('error') or 'Codex authentication unavailable for Pi Agent.'}")
+        provider = str(auth_res.get("provider") or "openai-codex")
+        agent_dir = Path(auth_res["agent_dir"])
 
     turn_id = f"pi_turn_{uuid.uuid4().hex[:16]}"
     if allow_api_key:
@@ -480,6 +505,8 @@ def run_pi_turn(
         }
     env["PI_CODING_AGENT_DIR"] = str(agent_dir)
     env["PI_OFFLINE"] = "1"
+    if router_base_url:
+        merge_no_proxy_env(env)
     if not clean_custom_provider:
         env["CODEX_HOME"] = str(codex_home)
 
@@ -496,7 +523,7 @@ def run_pi_turn(
             return
         try:
             while raw := stream.readline():
-                stderr_lines.append(raw.decode("utf-8", errors="replace").rstrip("\r\n"))
+                stderr_lines.append(redact_sensitive_text(raw.decode("utf-8", errors="replace").rstrip("\r\n")))
         except Exception:
             pass
         finally:
@@ -526,7 +553,7 @@ def run_pi_turn(
                         if isinstance(rec, dict):
                             event_queue.put(rec)
                     except (UnicodeDecodeError, ValueError):
-                        stderr_lines.append(raw_line.decode("utf-8", errors="replace")[:200])
+                        stderr_lines.append(redact_sensitive_text(raw_line.decode("utf-8", errors="replace")[:200]))
             if buf:
                 raw_line = bytes(buf).rstrip(b"\r")
                 if raw_line:
@@ -573,6 +600,8 @@ def run_pi_turn(
         **(existing_meta or {}),
         "session_key": session_key,
         "account_id": account_id,
+        "routed": routed_pool or bool((existing_meta or {}).get("routed")),
+        "pinned": binding_mode == "pinned",
         **({"profile_fingerprint": profile_fingerprint} if profile_fingerprint else {}),
         "model": model,
         "reasoning_effort": thinking_level,
@@ -653,8 +682,6 @@ def run_pi_turn(
                 tc_id = str(rec.get("toolCallId") or "")
                 tname = str(rec.get("toolName") or "tool")
                 targs = rec.get("args") if isinstance(rec.get("args"), dict) else {}
-                if evidence_cb is not None:
-                    evidence_cb({"type": rtype, "toolCallId": tc_id, "toolName": tname, "args": targs})
                 if tracker is not None:
                     tracker.on_item_started(_pi_tool_to_progress_item(tc_id, tname, targs))
                     publish_progress()
@@ -670,12 +697,6 @@ def run_pi_turn(
                 targs = rec.get("args") if isinstance(rec.get("args"), dict) else {}
                 is_err = bool(rec.get("isError"))
                 dur = rec.get("durationMs") if isinstance(rec.get("durationMs"), int) else None
-                if evidence_cb is not None:
-                    evidence_cb({
-                        "type": rtype, "toolCallId": tc_id, "toolName": tname, "args": targs,
-                        "isError": is_err, "durationMs": dur,
-                        "result_text": _extract_text(rec.get("result") or rec.get("content")),
-                    })
                 if tracker is not None:
                     tracker.on_item_completed(_pi_tool_to_progress_item(tc_id, tname, targs, is_error=is_err, duration_ms=dur))
                     publish_progress()
@@ -706,8 +727,6 @@ def run_pi_turn(
                     if extracted:
                         last_assistant_text = extracted
                         delta_text_chunks.clear()
-                        if evidence_cb is not None:
-                            evidence_cb({"type": rtype, "text": extracted})
                     # Deduplicated per-final-message usage aggregation.
                     msg_usage = _normalize_pi_usage(msg.get("usage"))
                     if msg_usage:
@@ -801,4 +820,6 @@ def run_pi_turn(
             stderr_thread.join(timeout=1.0)
         if registered and on_unregister_active is not None:
             on_unregister_active(turn_id)
+        if ephemeral_router_dir is not None:
+            cleanup_pi_router_agent_dir(ephemeral_router_dir, home_dir=home_dir)
         publish_progress(best_effort=True)

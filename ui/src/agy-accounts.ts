@@ -17,6 +17,7 @@ import {
   showToast,
   type ExternalSchedulesSummary,
 } from "./shared.js";
+import { collectTime24hValues, renderWarmupTime24hControl } from "./warmup-ui.js";
 
 export type AgyActiveSource =
   | "host_live"
@@ -534,67 +535,6 @@ export const AGY_ACCOUNTS_CSS = `
 .agy-pill.is-accent { color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); }
 .agy-pill.is-violet { color: var(--fg-violet); border-color: color-mix(in srgb, var(--fg-violet) 42%, var(--fg-border)); background: color-mix(in srgb, var(--fg-violet) 11%, var(--fg-surface)); }
 .agy-pill.is-rank { font-weight: var(--fg-w-semibold); }
-.warmup-section { display: grid; gap: 6px; padding-top: 4px; border-top: 1px dashed var(--fg-border); }
-.warmup-label { font-size: 11px; font-weight: var(--fg-w-semibold); color: var(--fg-muted); }
-.warmup-slots { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.warmup-slot-pill {
-  display: inline-flex; align-items: center; gap: 3px; padding: 2px 5px;
-  border-radius: 8px; border: 1px solid var(--fg-border-strong); background: var(--fg-surface-2);
-}
-.warmup-time-input {
-  border: none; background: transparent; color: var(--fg-text);
-  font-size: 12px; font-weight: var(--fg-w-medium); padding: 1px 2px; outline: none;
-}
-.warmup-slot-del {
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 18px; height: 18px; border: none; border-radius: 5px;
-  background: transparent; color: var(--fg-subtle); cursor: pointer; font-size: 13px; line-height: 1;
-}
-.warmup-slot-del:hover:not(:disabled) { background: color-mix(in srgb, var(--fg-err) 14%, transparent); color: var(--fg-err); }
-.warmup-slot-del:disabled { opacity: 0.35; cursor: not-allowed; }
-.warmup-scope-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
-.warmup-scope-btn {
-  padding: 3px 9px; border-radius: 7px; font-size: 11.5px; cursor: pointer;
-  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-muted);
-}
-.warmup-scope-btn.is-active {
-  color: var(--fg-accent); border-color: color-mix(in srgb, var(--fg-accent) 45%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); font-weight: var(--fg-w-semibold);
-}
-.warmup-acc-list { display: flex; flex-wrap: wrap; gap: 6px 10px; padding: 4px 2px 2px; }
-.warmup-acc-chk {
-  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--fg-text); cursor: pointer;
-}
-.warmup-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; padding-top: 2px; }
-.warmup-actions-right { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.warmup-ext-banner {
-  display: grid; gap: 5px; padding: 7px 9px; border-radius: var(--fg-radius-sm);
-  border: 1px solid var(--fg-border); background: var(--fg-surface-2);
-  font-size: 11.5px; line-height: 1.45; color: var(--fg-muted);
-}
-.warmup-ext-banner.is-ok {
-  border-color: color-mix(in srgb, var(--fg-ok) 40%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-ok) 9%, var(--fg-surface));
-  color: var(--fg-text);
-}
-.warmup-ext-banner.is-info {
-  border-color: color-mix(in srgb, var(--fg-info) 36%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-info) 7%, var(--fg-surface));
-}
-.warmup-ext-banner.is-empty {
-  padding: 5px 8px; font-size: 11px; color: var(--fg-subtle);
-}
-.warmup-ext-title { font-weight: var(--fg-w-medium); }
-.warmup-ext-banner.is-ok .warmup-ext-title { color: var(--fg-ok); font-weight: var(--fg-w-semibold); }
-.warmup-ext-list { display: flex; flex-wrap: wrap; gap: 4px; }
-.warmup-ext-chip {
-  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
-  font-size: 10.5px; border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-muted);
-}
-.warmup-ext-chip.is-ok {
-  border-color: color-mix(in srgb, var(--fg-ok) 38%, var(--fg-border));
-  color: var(--fg-ok); background: color-mix(in srgb, var(--fg-ok) 8%, var(--fg-surface));
-}
 .agy-quota-box {
   display: grid; gap: 6px; padding: 8px 9px; border-radius: var(--fg-radius-sm);
   border: 1px solid var(--fg-border); background: var(--fg-surface-2);
@@ -1512,25 +1452,17 @@ export class AgyAccountsController {
 
   private collectWarmupDraftStrict(): { draft: { enabled: boolean; times: string[] }; invalid: boolean } {
     const base = this.warmupDraft || this.getSavedWarmupConfig();
-    const inputs = Array.from(this.hostEl?.querySelectorAll<HTMLInputElement>("[data-agy-warmup-time]") || []);
-    if (!inputs.length) {
+    if (!this.hostEl) {
       return { draft: { enabled: base.enabled, times: [...base.times] }, invalid: false };
     }
-    const timeRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
-    const times: string[] = [];
-    let invalid = false;
-    for (const inp of inputs) {
-      const val = (inp.value || "").trim();
-      if (!timeRe.test(val)) {
-        invalid = true;
-        continue;
-      }
-      if (!times.includes(val)) times.push(val);
+    const collected = collectTime24hValues(this.hostEl, "[data-agy-warmup-time]");
+    if (!collected.found) {
+      return { draft: { enabled: base.enabled, times: [...base.times] }, invalid: false };
     }
-    times.sort();
+    const times = [...collected.values].sort();
     return {
       draft: { enabled: base.enabled, times: times.length ? times.slice(0, 6) : ["08:00"] },
-      invalid,
+      invalid: collected.invalid || times.length === 0,
     };
   }
 
@@ -2912,7 +2844,7 @@ export class AgyAccountsController {
     const slotsHtml = slots
       .map(
         (slot, idx) => `<span class="warmup-slot-pill">
-          <input type="time" class="warmup-time-input mono" data-agy-warmup-time data-slot-idx="${idx}" value="${escapeHtml(slot)}" ${busy ? "disabled" : ""} />
+          ${renderWarmupTime24hControl(slot, "data-agy-warmup-time", "", idx, busy)}
           <button type="button" class="warmup-slot-del" data-agy-action="warmup-del-slot" data-slot-idx="${idx}" title="${escapeHtml(t("codexWarmupRemoveSlot"))}" ${busy || slots.length <= 1 ? "disabled" : ""}>×</button>
         </span>`,
       )

@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import unquote, urlparse
 
 from ..pi_runtime import _reject_symlink, _reject_symlinks_under
-from ..task_continuity import redact_sensitive_text
+from ..progress import redact_sensitive_text
 
 DEFAULT_MAX_TAIL_BYTES = 512 * 1024
 DEFAULT_MAX_HANDOFF_BYTES = 5 * 1024

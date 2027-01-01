@@ -7,6 +7,10 @@ import { unknown as unknownResult } from "zod/v4-mini";
 import { getLang, t } from "./i18n.js";
 import { ICONS } from "./icons.js";
 import type { OrbState } from "./particle-orb.js";
+import { normalizeWarmupDraft, renderCodexWarmupCard } from "./warmup-ui.js";
+export { collectWarmupDraftFromDom, nextSuggestedWarmupSlot, normalizeWarmupDraft } from "./warmup-ui.js";
+import { installFloatingTooltips, POPOVER_UI_CSS } from "./popover-ui.js";
+export * from "./popover-ui.js";
 
 export const APP_VERSION = "2.11.1";
 export const DEFAULT_REASONING_EFFORTS = [
@@ -139,22 +143,15 @@ export interface TelemetryModelBucket {
   efforts: Record<string, number>;
 }
 
-export interface TaskContinuityPayload {
-  logical_task_id: string;
-  session_key?: string | null;
-  job_id?: string | null;
-  attempt: number;
-  max_attempts: number;
-  state: "running" | "checkpointing" | "waiting_route" | "reconciling" | "resuming" | "waiting_reset" | "needs_confirmation" | "completed" | "cancelled" | "failed" | string;
+export interface RouteSwitchPayload {
+  active_account_id?: string | null;
   from_account_id?: string | null;
   to_account_id?: string | null;
-  continued_from_thread_id?: string | null;
-  handoff_mode?: "evidence_checkpoint" | "cross_account_handoff" | "native_thread" | string | null;
-  handoff_summary?: string | null;
-  tried_accounts?: string[];
-  external_conflicts?: string[];
-  uncertain_commands?: Array<string | Record<string, unknown>>;
-  updated_at?: number | null;
+  switched?: boolean;
+  failover_count?: number;
+  account_trail?: string[];
+  reason?: string | null;
+  at?: number | null;
 }
 
 export interface ResetCreditHistoryEntry {
@@ -221,7 +218,7 @@ export interface TelemetryRecord {
   wrapup_owner?: "antigravity" | "codex" | string | null;
   resets_at?: number | null;
   resets_at_iso?: string | null;
-  continuity?: TaskContinuityPayload | null;
+  routing?: RouteSwitchPayload | null;
 }
 
 export interface SidebarSessionItem {
@@ -651,7 +648,6 @@ export interface TelemetrySnapshot {
   unchanged?: boolean;
   active_calls: TelemetryRecord[];
   active_waves?: WaveSnapshotPayload[];
-  active_continuities?: TaskContinuityPayload[];
   stats: {
     today_calls: number;
     total_calls: number;
@@ -758,7 +754,7 @@ export interface QuotaGuardDispositionPayload {
   source?: "codex" | "agy" | string;
   policy?: "auto_handback" | "ask_user" | string;
   action_required?: "handback_local" | "ask_user_choice" | "wait_rotation" | "retry_on_rotated_account" | "switch_secondary_pool" | string;
-  rotation_state?: "none" | "waiting_drain" | "waiting_cooldown" | "ready_to_rotate" | "rotated" | string;
+  rotation_state?: "none" | "waiting_cooldown" | "ready_to_rotate" | "rotated" | string;
   agy_availability?: "usable" | "exhausted" | "unknown" | string;
   solo_antigravity_mode?: boolean;
   available_choices?: string[];
@@ -918,11 +914,10 @@ export interface CodexAutoSwitchUpcomingReset {
 
 export interface CodexAutoSwitchState {
   enabled: boolean;
-  auto_resume_after_switch?: boolean;
   proactive_earliest_reset: boolean;
   low_quota_threshold_percent?: number | null;
   effective_low_quota_threshold_percent?: number | null;
-  status: "disabled" | "watching" | "blocked_no_candidates" | "cooldown" | "switching" | "waiting_idle" | string;
+  status: "disabled" | "watching" | "blocked_no_candidates" | "cooldown" | "waiting_idle" | string;
   reason_code?: string | null;
   cooldown_until?: number | null;
   next_candidate?: CodexAutoSwitchCandidate | null;
@@ -934,8 +929,24 @@ export interface CodexAutoSwitchState {
 export interface DailyWarmupConfig {
   enabled: boolean;
   times: string[];
-  account_scope: "all" | "selected";
+  account_scope: "all" | "selected" | "active_only";
   account_ids: string[];
+  relay_enabled?: boolean;
+  relay_threshold_percent?: number;
+}
+
+export interface WarmupRelayEntry {
+  relay_key?: string;
+  active_account_id?: string;
+  active_5h_resets_at?: number | null;
+  active_5h_remaining_percent?: number | null;
+  target_account_id: string;
+  target_label?: string;
+  status: "ok" | "skipped_active_5h" | "skipped_weekly_exhausted" | "probe_failed" | "rate_limited" | "error" | "in_progress" | string;
+  resets_at?: number | null;
+  ran_at?: number | null;
+  updated_at?: number | null;
+  error?: string | null;
 }
 
 export interface WarmupRunEntry {
@@ -1010,12 +1021,12 @@ export interface WarmupStatusPayload {
     failed: number;
     results?: WarmupRunEntry[];
   } | null;
+  last_relay?: WarmupRelayEntry | null;
   external_schedules?: ExternalSchedulesSummary | null;
 }
 
 export interface AccountPoolPayload {
   rotation_enabled: boolean;
-  auto_resume_after_switch?: boolean;
   routing_revision?: number;
   active_account_id: string;
   active_account_label: string;
@@ -1123,19 +1134,60 @@ export interface TiboResetPlan {
   dismissed: boolean;
 }
 
+export interface TiboCorroboratedAccount {
+  account_id: string;
+  account_label?: string | null;
+  detected_at: number;
+  detected_iso?: string | null;
+  prev_observed_at?: number | null;
+  prev_weekly_remaining_percent?: number | null;
+  curr_weekly_remaining_percent?: number | null;
+  hours_before_normal_reset?: number | null;
+}
+
 export interface TiboInferredReset {
   id: string;
   kind: "inferred_from_quota" | string;
+  detection_basis?: "quota_refill" | "cycle_shift_only" | string;
+  shifted_hours?: number | null;
   account_id: string;
   account_label: string;
   detected_at: number;
   detected_iso?: string | null;
+  prev_observed_at?: number | null;
+  window_start_at?: number | null;
+  latest_detected_at?: number | null;
+  account_count?: number;
+  corroborated_accounts?: TiboCorroboratedAccount[];
   prev_weekly_remaining_percent: number;
   curr_weekly_remaining_percent: number;
   prev_weekly_resets_at?: number | null;
   curr_weekly_resets_at?: number | null;
   hours_before_normal_reset: number;
   dismissed: boolean;
+}
+
+export interface TiboResetTimelineItem {
+  id: string;
+  source: "official_post" | "inferred_quota" | string;
+  reset_at: number;
+  reset_iso?: string | null;
+  window_start_at?: number | null;
+  window_end_at?: number | null;
+  time_precision?: "exact" | "approximate" | "detected_window" | string;
+  is_estimated_deadline?: boolean;
+  label?: string | null;
+  url?: string | null;
+  account_id?: string | null;
+  account_label?: string | null;
+  account_count?: number;
+  accounts?: TiboCorroboratedAccount[];
+  detection_basis?: "official_post" | "quota_refill" | "cycle_shift_only" | string;
+  prev_weekly_remaining_percent?: number | null;
+  curr_weekly_remaining_percent?: number | null;
+  hours_before_normal_reset?: number | null;
+  shifted_hours?: number | null;
+  interval_hours_from_prev?: number | null;
 }
 
 export interface TiboStatusIncident {
@@ -1190,9 +1242,10 @@ export interface TiboMonitorPayload {
   tease_signal?: TiboResetPost | null;
   inferred_reset?: TiboInferredReset | null;
   last_inferred_reset?: TiboInferredReset | null;
-  last_official_reset?: (TiboResetPost & { reset_at?: number | null; reset_iso?: string | null; dismissed?: boolean }) | null;
+  last_official_reset?: (TiboResetPost & { reset_at?: number | null; reset_iso?: string | null; scheduled_at?: number | null; dismissed?: boolean }) | null;
   latest_reset_post?: TiboResetPost | null;
   recent_reset_posts?: TiboResetPost[];
+  recent_resets?: TiboResetTimelineItem[];
   last_reset_at?: number | null;
   last_reset_iso?: string | null;
   last_reset_text?: string | null;
@@ -1541,7 +1594,6 @@ export interface UserPrefsPayload {
   tibo_monitor_enabled?: boolean;
   account_rotation_enabled?: boolean;
   account_proactive_earliest_reset?: boolean;
-  account_auto_resume_after_switch?: boolean;
   codex_accounts?: { id: string; label: string; codex_home?: string; enabled?: boolean }[];
   codex_account_id?: string | null;
   daily_warmup?: DailyWarmupConfig;
@@ -1746,110 +1798,6 @@ export function formatClockTime(timestamp: string | number): string {
   return timestamp.match(/T(\d\d:\d\d:\d\d)/)?.[1] || timestamp;
 }
 
-let floatingTipInstalled = false;
-
-export function installFloatingTooltips(): void {
-  if (floatingTipInstalled || typeof document === "undefined") return;
-  floatingTipInstalled = true;
-
-  let tipEl: HTMLDivElement | null = null;
-  let activeAnchor: HTMLElement | null = null;
-  let showTimer: number | null = null;
-
-  const ensureEl = (): HTMLDivElement => {
-    if (!tipEl || !tipEl.isConnected) {
-      tipEl = document.getElementById("fg-floating-tip") as HTMLDivElement | null;
-      if (!tipEl) {
-        tipEl = document.createElement("div");
-        tipEl.id = "fg-floating-tip";
-        tipEl.setAttribute("role", "tooltip");
-        document.body.append(tipEl);
-      }
-    }
-    return tipEl;
-  };
-
-  const hide = (): void => {
-    if (showTimer !== null) {
-      window.clearTimeout(showTimer);
-      showTimer = null;
-    }
-    activeAnchor = null;
-    if (tipEl) tipEl.classList.remove("is-visible");
-  };
-
-  const positionAndShow = (anchor: HTMLElement, text: string): void => {
-    const el = ensureEl();
-    el.textContent = text;
-    el.classList.remove("is-visible");
-    el.style.left = "0px";
-    el.style.top = "0px";
-    const anchorRect = anchor.getBoundingClientRect();
-    const tipRect = el.getBoundingClientRect();
-    const pad = 8;
-    const vw = window.innerWidth || document.documentElement.clientWidth || 420;
-    const vh = window.innerHeight || document.documentElement.clientHeight || 800;
-
-    let left = anchorRect.left + anchorRect.width / 2 - tipRect.width / 2;
-    left = Math.max(pad, Math.min(vw - tipRect.width - pad, left));
-
-    let top = anchorRect.top - tipRect.height - 8;
-    if (top < pad) {
-      top = Math.min(vh - tipRect.height - pad, anchorRect.bottom + 8);
-    }
-
-    el.style.left = `${Math.round(left)}px`;
-    el.style.top = `${Math.round(Math.max(pad, top))}px`;
-    el.classList.add("is-visible");
-  };
-
-  const triggerFor = (target: EventTarget | null, immediate = false): void => {
-    const el = target instanceof HTMLElement ? target.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
-    if (!el) return;
-    const text = (el.getAttribute("data-tip") || el.getAttribute("data-opt-tip") || "").trim();
-    if (!text) return;
-    if (activeAnchor === el && tipEl?.classList.contains("is-visible")) return;
-    if (showTimer !== null) {
-      window.clearTimeout(showTimer);
-      showTimer = null;
-    }
-    activeAnchor = el;
-    if (immediate) {
-      positionAndShow(el, text);
-    } else {
-      showTimer = window.setTimeout(() => {
-        showTimer = null;
-        if (activeAnchor === el && el.isConnected) {
-          positionAndShow(el, text);
-        }
-      }, 90);
-    }
-  };
-
-  document.addEventListener("pointerover", (e) => {
-    const el = e.target instanceof HTMLElement ? e.target.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
-    if (el) triggerFor(el, el.hasAttribute("data-tip"));
-    else if (activeAnchor) hide();
-  }, true);
-
-  document.addEventListener("pointerout", (e) => {
-    if (!activeAnchor) return;
-    const related = e.relatedTarget instanceof HTMLElement ? e.relatedTarget.closest<HTMLElement>("[data-tip], [data-opt-tip]") : null;
-    if (related !== activeAnchor) hide();
-  }, true);
-
-  document.addEventListener("focusin", (e) => {
-    const el = e.target instanceof Element ? e.target : null;
-    if (el && typeof el.matches === "function" && el.matches(":focus-visible")) {
-      triggerFor(el, true);
-    }
-  }, true);
-  document.addEventListener("focusout", () => hide(), true);
-  document.addEventListener("pointerdown", () => hide(), true);
-  document.addEventListener("click", () => hide(), true);
-  document.addEventListener("scroll", () => hide(), true);
-  window.addEventListener("blur", () => hide());
-}
 
 export function applyThemeFromContext(ctx: HostContext | undefined): void {
   installFloatingTooltips();
@@ -2502,7 +2450,6 @@ function codexAutoStatusMeta(auto: CodexAutoSwitchState): { label: string; cls: 
     case "watching": return { label: t("agyAutoStatusWatching"), cls: "is-ok" };
     case "blocked_no_candidates": return { label: t("agyAutoStatusNoCandidates"), cls: "is-warn" };
     case "cooldown": return { label: t("agyAutoStatusCooldown"), cls: "is-warn" };
-    case "switching": return { label: t("agyAutoStatusSwitching"), cls: "is-accent" };
     case "waiting_idle": return { label: t("agyAutoStatusWaitingIdle"), cls: "is-accent" };
     default: return { label: t("agyAutoStatusDisabled"), cls: "is-warn" };
   }
@@ -2514,6 +2461,7 @@ function codexSelectionReasonText(reason: string): string {
     case "earliest_five_hour_reset": return t("agyReasonEarliest5h");
     case "highest_weekly_balance": return t("agyReasonHighestWeekly");
     case "highest_five_hour_balance": return t("agyReasonHighest5h");
+    case "warmed_5h_window": return t("codexReasonWarmed5hWindow");
     case "priority": return t("codexReasonPriority");
     case "pool_order": return t("codexReasonPoolOrder");
     default: return t("agyReasonOnlyCandidate");
@@ -2564,8 +2512,6 @@ export function saveScopedPendingRedeemKey(key: string | null, accountId: string
   }
 }
 
-const WARMUP_TIME_RE = /^([01]\d|2[0-3]):([0-5]\d)$/;
-
 export function renderExternalSchedulesBanner(
   ext: ExternalSchedulesSummary | null | undefined,
   provider: "agy" | "codex",
@@ -2614,69 +2560,6 @@ export function renderExternalSchedulesBanner(
   )}</div>`;
 }
 
-export function normalizeWarmupDraft(raw: Partial<DailyWarmupConfig> | null | undefined): DailyWarmupConfig {
-  const times = Array.isArray(raw?.times)
-    ? Array.from(new Set(raw.times.map((s) => String(s || "").trim()).filter((s) => WARMUP_TIME_RE.test(s)))).sort()
-    : [];
-  return {
-    enabled: Boolean(raw?.enabled),
-    times: times.length ? times.slice(0, 6) : ["08:00"],
-    account_scope: raw?.account_scope === "selected" ? "selected" : "all",
-    account_ids: Array.isArray(raw?.account_ids)
-      ? Array.from(new Set(raw.account_ids.map((s) => String(s || "").trim()).filter(Boolean)))
-      : [],
-  };
-}
-
-export function collectWarmupDraftFromDom(
-  container: ParentNode,
-  prefix: "sb" | "d",
-  base: DailyWarmupConfig,
-): { draft: DailyWarmupConfig; invalidTime: boolean } {
-  const timeInputs = Array.from(container.querySelectorAll<HTMLInputElement>(`[data-codex-warmup-time="${prefix}"]`));
-  let invalidTime = false;
-  const times: string[] = [];
-  if (timeInputs.length > 0) {
-    for (const inp of timeInputs) {
-      const val = (inp.value || "").trim();
-      if (!WARMUP_TIME_RE.test(val)) {
-        invalidTime = true;
-      } else if (!times.includes(val)) {
-        times.push(val);
-      }
-    }
-  } else {
-    times.push(...base.times);
-  }
-  const accCheckboxes = Array.from(container.querySelectorAll<HTMLInputElement>(`[data-codex-warmup-acc="${prefix}"]`));
-  const accountIds =
-    base.account_scope === "selected" && accCheckboxes.length > 0
-      ? accCheckboxes.filter((c) => c.checked).map((c) => c.value).filter(Boolean)
-      : [...base.account_ids];
-  return {
-    draft: {
-      enabled: base.enabled,
-      times: times.length ? [...times].sort().slice(0, 6) : ["08:00"],
-      account_scope: base.account_scope,
-      account_ids: Array.from(new Set(accountIds)),
-    },
-    invalidTime: invalidTime || times.length === 0,
-  };
-}
-
-export function nextSuggestedWarmupSlot(existing: string[]): string {
-  const used = new Set(existing);
-  const last = existing[existing.length - 1] || "08:00";
-  const m = last.match(WARMUP_TIME_RE);
-  const baseMins = m ? Number(m[1]) * 60 + Number(m[2]) : 8 * 60;
-  for (const offset of [300, 360, 240, 180, 120, 60, 30]) {
-    const mins = (baseMins + offset) % (24 * 60);
-    const cand = `${String(Math.floor(mins / 60)).padStart(2, "0")}:${String(mins % 60).padStart(2, "0")}`;
-    if (!used.has(cand)) return cand;
-  }
-  return "13:00";
-}
-
 function formatCodexResetLine(
   resetsAt: number | null | undefined,
   estReset: boolean,
@@ -2707,6 +2590,22 @@ export function renderCodexAccountBadge(accountId?: string | null, bindingMode?:
   const isPinned = bindingMode === "pinned";
   const cls = isPinned ? "pill pill-info mono" : "pill mono";
   return `<span class="${cls}" title="${escapeHtml(isPinned ? `${t("accSessionPinnedBadge")}: ${id}` : id)}">@${escapeHtml(id)}</span>`;
+}
+
+export function renderSeamlessRouteBadge(
+  routing?: RouteSwitchPayload | null,
+  accounts?: CodexAccountEntry[] | null,
+): string {
+  if (!routing?.switched || !routing.from_account_id || !routing.to_account_id) return "";
+  const labelOf = (id: string): string => {
+    const acc = (accounts || []).find((a) => a.id === id);
+    return (acc ? formatAccountDisplayName(acc.name, acc.email, acc.id, acc.label) : id) || id;
+  };
+  const label = t("routerSwitchedBadge", {
+    from: labelOf(routing.from_account_id),
+    to: labelOf(routing.to_account_id),
+  });
+  return `<span class="pill pill-ok mono" title="${escapeHtml(label)}">${escapeHtml(label)}</span>`;
 }
 
 export function formatAccountDisplayName(
@@ -2753,7 +2652,6 @@ export function renderAccountPoolPanel(
   opts: {
     activeQuota?: QuotaPayload | null;
     proactiveEarliestReset?: boolean;
-    autoResumeAfterSwitch?: boolean;
     bufferPct?: number;
     autoSwitchSaving?: boolean;
     autoDetailsOpen?: boolean;
@@ -2795,14 +2693,9 @@ export function renderAccountPoolPanel(
   };
   const effectiveEnabled = Boolean(rotationEnabled);
   const effectiveProactive = Boolean(opts.proactiveEarliestReset ?? autoState.proactive_earliest_reset);
-  const effectiveAutoResume =
-    opts.autoResumeAfterSwitch !== undefined
-      ? Boolean(opts.autoResumeAfterSwitch)
-      : autoState.auto_resume_after_switch !== false;
   const effectiveAuto: CodexAutoSwitchState = {
     ...autoState,
     enabled: effectiveEnabled,
-    auto_resume_after_switch: effectiveAutoResume,
     proactive_earliest_reset: effectiveProactive,
     status: !effectiveEnabled ? "disabled" : autoState.status === "disabled" ? (multi ? "watching" : "blocked_no_candidates") : autoState.status,
   };
@@ -2870,10 +2763,7 @@ export function renderAccountPoolPanel(
     ? (effectiveAuto.next_candidate.email || effectiveAuto.next_candidate.label).split("@")[0] ||
       effectiveAuto.next_candidate.label
     : null;
-  const autoSummaryChips: string[] = [bufferPillHtml];
-  if (effectiveEnabled && effectiveAutoResume) {
-    autoSummaryChips.push(`<span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeChip"))}</span>`);
-  }
+  const autoSummaryChips: string[] = [];
   if (effectiveEnabled && effectiveProactive && !drainMode) {
     autoSummaryChips.push(`<span class="agy-pill is-warn">${escapeHtml(t("agyAutoProactiveChip"))}</span>`);
   }
@@ -2910,18 +2800,6 @@ export function renderAccountPoolPanel(
             <button type="button" class="btn btn-subtle agy-buffer-save" data-codex-buffer-save="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>${escapeHtml(t("agyAutoBufferSave"))}</button>
           </div>
         </div>
-        <div class="agy-toggle-row ${effectiveEnabled ? "" : "is-disabled"}">
-          <div class="agy-toggle-text">
-            <div class="agy-toggle-label-row">
-              <span class="agy-toggle-label">${escapeHtml(t("codexAutoResumeLabel"))}</span>
-              <span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeBadge"))}</span>
-            </div>
-            <span class="agy-toggle-desc">${escapeHtml(t("codexAutoResumeDesc"))}</span>
-          </div>
-          <button type="button" class="agy-switch" role="switch" aria-checked="${effectiveAutoResume}" aria-label="${escapeHtml(t("codexAutoResumeLabel"))}" data-codex-auto-resume-toggle="${prefix}" ${!effectiveEnabled || autoSaving ? "disabled" : ""}>
-            <span class="agy-switch-thumb"></span>
-          </button>
-        </div>
         ${autoMetaLines.length ? `<div class="agy-auto-meta">${autoMetaLines.join("")}</div>` : ""}
       </div>`
     : "";
@@ -2930,7 +2808,7 @@ export function renderAccountPoolPanel(
       <div class="agy-auto-head-left">
         <span class="agy-auto-title">${ICONS.bolt}<span>${escapeHtml(t("codexAutoTitle"))}</span></span>
         <span class="agy-pill ${autoMeta.cls}">${escapeHtml(autoMeta.label)}</span>
-        ${effectiveEnabled && effectiveAutoResume ? `<span class="agy-pill is-ok">${escapeHtml(t("codexAutoResumeChip"))}</span>` : ""}
+        ${effectiveEnabled ? `<span class="agy-pill is-ok">${escapeHtml(t("codexAutoRouterBadge"))}</span>` : ""}
         ${bufferPillHtml}
       </div>
       <div class="agy-auto-head-right">
@@ -2947,112 +2825,20 @@ export function renderAccountPoolPanel(
   </section>`;
 
   const warmupStatus = pool?.warmup || null;
-  const savedWarmup: DailyWarmupConfig = warmupStatus?.config || {
-    enabled: false,
-    times: ["08:00"],
-    account_scope: "all",
-    account_ids: [],
-  };
-  const warmupDraft: DailyWarmupConfig = opts.warmupDraft || savedWarmup;
-  const warmupSlots = warmupDraft.times.length ? warmupDraft.times : ["08:00"];
-  const warmupBusy = Boolean(opts.warmupSaving || opts.warmupRunning || warmupStatus?.running || busy);
-  const warmupRunning = Boolean(opts.warmupRunning || warmupStatus?.running);
+  const savedWarmup = normalizeWarmupDraft(warmupStatus?.config);
   const warmupTargetSet = new Set(warmupStatus?.target_account_ids || []);
-  const osSync = warmupStatus?.os_sync;
-  const warmupMetaLines: string[] = [];
-  if (!savedWarmup.enabled) {
-    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsDisabled"))}</div>`);
-  } else if (osSync?.error) {
-    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsErr", { err: osSync.error }))}</div>`);
-  } else if (osSync?.mode === "windows_schtasks") {
-    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsSynced", { n: osSync.tasks?.length ?? savedWarmup.times.length }))}</div>`);
-  } else {
-    warmupMetaLines.push(`<div>${escapeHtml(t("codexWarmupOsFallback"))}</div>`);
-  }
-  if (warmupStatus?.last_batch?.ran_at) {
-    const lb = warmupStatus.last_batch;
-    const age = formatRelativeAge(lb.ran_at) || "0s";
-    warmupMetaLines.push(
-      `<div>${escapeHtml(t("codexWarmupLastBatch", { slot: lb.slot, age, ok: lb.succeeded, total: lb.total }))}</div>`,
-    );
-  }
-  const warmupSlotsHtml = warmupSlots
-    .map(
-      (slot, idx) => `<span class="warmup-slot-pill">
-        <input type="time" class="warmup-time-input mono" data-codex-warmup-time="${prefix}" data-slot-idx="${idx}" value="${escapeHtml(slot)}" ${warmupBusy ? "disabled" : ""} />
-        <button type="button" class="warmup-slot-del" data-codex-warmup-del-slot="${prefix}" data-slot-idx="${idx}" title="${escapeHtml(t("codexWarmupRemoveSlot"))}" ${warmupBusy || warmupSlots.length <= 1 ? "disabled" : ""}>×</button>
-      </span>`,
-    )
-    .join("");
-  const warmupAccCheckboxesHtml =
-    warmupDraft.account_scope === "selected"
-      ? `<div class="warmup-acc-list">${accounts
-          .map((acc) => {
-            const label = (acc.id === "default" && acc.email ? acc.email.split("@")[0] : acc.label) || acc.id;
-            const checked = warmupDraft.account_ids.includes(acc.id);
-            return `<label class="warmup-acc-chk">
-              <input type="checkbox" data-codex-warmup-acc="${prefix}" value="${escapeHtml(acc.id)}" ${checked ? "checked" : ""} ${warmupBusy ? "disabled" : ""} />
-              <span>${escapeHtml(label)}</span>
-            </label>`;
-          })
-          .join("")}</div>`
-      : "";
-  const warmupDetailsOpen = Boolean(opts.warmupDetailsOpen);
-  const codexExt = warmupStatus?.external_schedules || null;
-  const codexExtRedundant = Boolean(codexExt?.warmup_redundant);
-  const warmupSummarySlots = savedWarmup.times.length <= 2
-    ? savedWarmup.times.join(" · ")
-    : `${savedWarmup.times[0]} +${savedWarmup.times.length - 1}`;
-  const warmupBodyHtml = warmupDetailsOpen
-    ? `<div class="agy-adv-panel">
-        ${renderExternalSchedulesBanner(codexExt, "codex")}
-        <div class="agy-toggle-desc">${escapeHtml(t("codexWarmupDesc"))}</div>
-        <div class="warmup-section">
-          <div class="warmup-label">${escapeHtml(t("codexWarmupTimesLabel"))}</div>
-          <div class="warmup-slots">
-            ${warmupSlotsHtml}
-            ${warmupSlots.length < 6 ? `<button type="button" class="btn btn-subtle" style="height:24px;padding:0 8px;font-size:11px;" data-codex-warmup-add-slot="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupAddSlot"))}</button>` : ""}
-          </div>
-          <div class="warmup-label">${escapeHtml(t("codexWarmupScopeLabel"))}</div>
-          <div class="warmup-scope-row">
-            <button type="button" class="warmup-scope-btn ${warmupDraft.account_scope === "all" ? "is-active" : ""}" data-codex-warmup-scope="${prefix}" data-scope="all" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupScopeAll"))}</button>
-            <button type="button" class="warmup-scope-btn ${warmupDraft.account_scope === "selected" ? "is-active" : ""}" data-codex-warmup-scope="${prefix}" data-scope="selected" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupScopeSelected"))}</button>
-          </div>
-          ${warmupAccCheckboxesHtml}
-          <div class="warmup-actions">
-            <div class="warmup-actions-right">
-              <button type="button" class="btn btn-primary" style="height:26px;padding:0 10px;font-size:11.5px;" data-codex-warmup-save="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(t("codexWarmupSave"))}</button>
-              <button type="button" class="btn btn-subtle" style="height:26px;padding:0 10px;font-size:11.5px;" data-codex-warmup-run="${prefix}" ${warmupBusy ? "disabled" : ""}>${escapeHtml(warmupRunning ? t("codexWarmupRunning") : t("codexWarmupRunNow"))}</button>
-            </div>
-          </div>
-        </div>
-        ${warmupMetaLines.length ? `<div class="agy-auto-meta">${warmupMetaLines.join("")}</div>` : ""}
-      </div>`
-    : "";
-  const warmupHeaderPillHtml = savedWarmup.enabled
-    ? `<span class="agy-pill is-violet">${escapeHtml(t("codexWarmupOn"))}</span>
-       <span class="agy-pill is-violet mono tabular" title="${escapeHtml(savedWarmup.times.join(", "))}">${escapeHtml(warmupSummarySlots)}</span>`
-    : codexExtRedundant
-      ? `<span class="agy-pill is-ok">${escapeHtml(t("warmupExtDetectedPill"))}</span>`
-      : `<span class="agy-pill is-warn">${escapeHtml(t("codexWarmupOff"))}</span>`;
-  const warmupCardHtml = `<section class="agy-auto-card">
-    <div class="agy-auto-head">
-      <div class="agy-auto-head-left">
-        <span class="agy-auto-title">${ICONS.bell}<span>${escapeHtml(t("codexWarmupTitleShort"))}</span></span>
-        ${warmupHeaderPillHtml}
-      </div>
-      <div class="agy-auto-head-right">
-        <button type="button" class="agy-adv-btn ${warmupDetailsOpen ? "is-open" : ""}" data-codex-warmup-details="${prefix}" aria-expanded="${warmupDetailsOpen}">
-          <span>${escapeHtml(warmupDetailsOpen ? t("codexCardDetailsHide") : t("codexCardDetailsBtn"))}</span>
-          <span aria-hidden="true">${warmupDetailsOpen ? "▴" : "▾"}</span>
-        </button>
-        <button type="button" class="agy-switch" role="switch" aria-checked="${warmupDraft.enabled}" aria-label="${escapeHtml(t("codexWarmupTitle"))}" data-codex-warmup-toggle="${prefix}" ${warmupBusy ? "disabled" : ""}>
-          <span class="agy-switch-thumb"></span>
-        </button>
-      </div>
-    </div>
-    ${warmupBodyHtml}
-  </section>`;
+  const warmupCardHtml = renderCodexWarmupCard({
+    prefix,
+    accounts,
+    warmupStatus,
+    busy,
+    state: {
+      warmupDraft: opts.warmupDraft ?? null,
+      warmupDetailsOpen: Boolean(opts.warmupDetailsOpen),
+      warmupSaving: Boolean(opts.warmupSaving),
+      warmupRunning: Boolean(opts.warmupRunning),
+    },
+  });
 
   const nextCodexId = effectiveAuto.next_candidate?.account_id || pool?.best_account_id || null;
   const fallbackCodexId = effectiveAuto.fallback_candidate?.account_id || null;
@@ -3602,8 +3388,19 @@ export function renderTiboLastResetBadge(tibo: TiboMonitorPayload | null | undef
   }
   const dt = formatCompactMonthDayTime(latestTs);
   const age = formatRelativeAge(latestTs) || "0s";
-  const tip = source === "silent" ? t("tiboLastResetSilentTip") : t("tiboLastResetOfficialTip");
-  return `<span class="pill pill-info mono tabular" title="${escapeHtml(tip)}">${escapeHtml(t("tiboLastResetChip", { time: dt, age }))}</span>`;
+  const isEstimated =
+    source === "official" &&
+    Boolean(
+      tibo?.last_official_reset?.scheduled_at &&
+      tibo?.last_official_reset?.reset_at === tibo?.last_official_reset?.scheduled_at,
+    );
+  const tip =
+    source === "silent"
+      ? t("tiboLastResetSilentTip")
+      : isEstimated
+        ? t("tiboLastResetEstimatedTip")
+        : t("tiboLastResetOfficialTip");
+  return `<span class="pill pill-info mono tabular" tabindex="0" data-tip="${escapeHtml(tip)}">${escapeHtml(t("tiboLastResetChip", { time: dt, age }))}</span>`;
 }
 
 export function formatTiboMatchExcerpt(
@@ -3659,6 +3456,486 @@ export function formatTiboMatchExcerpt(
   return `${prefix}${clean.slice(start, end).trim()}${suffix}`;
 }
 
+export function formatTiboAccountSummary(inferred: {
+  account_id?: string | null;
+  account_label?: string | null;
+  account_count?: number;
+  corroborated_accounts?: TiboCorroboratedAccount[];
+  accounts?: TiboCorroboratedAccount[];
+}): string {
+  const base = inferred.account_label || inferred.account_id || "default";
+  const count =
+    typeof inferred.account_count === "number" && inferred.account_count > 1
+      ? inferred.account_count
+      : Array.isArray(inferred.corroborated_accounts) && inferred.corroborated_accounts.length > 1
+        ? inferred.corroborated_accounts.length
+        : Array.isArray(inferred.accounts) && inferred.accounts.length > 1
+          ? inferred.accounts.length
+          : 1;
+  if (count > 1) {
+    return t("tiboAccountMultiLabel", { account: base, count });
+  }
+  return base;
+}
+
+export function formatResetIntervalShort(hours: number | null | undefined): string {
+  if (typeof hours !== "number" || !Number.isFinite(hours) || hours < 0) return "";
+  if (hours < 1) {
+    return `${Math.max(1, Math.round(hours * 60))}m`;
+  }
+  if (hours < 48) {
+    const val = Math.round(hours * 10) / 10;
+    return `${Number.isInteger(val) ? val.toFixed(0) : val.toFixed(1)}h`;
+  }
+  const days = Math.round((hours / 24) * 10) / 10;
+  return `${Number.isInteger(days) ? days.toFixed(0) : days.toFixed(1)}d`;
+}
+
+function formatTiboWindowCaption(startAt?: number | null, endAt?: number | null): string {
+  if (
+    typeof startAt !== "number" ||
+    !Number.isFinite(startAt) ||
+    startAt <= 0 ||
+    typeof endAt !== "number" ||
+    !Number.isFinite(endAt) ||
+    endAt <= startAt
+  ) {
+    return "";
+  }
+  if (endAt - startAt > 24 * 3600) return "";
+  return t("tiboDetectedWindowHint", {
+    start: formatCompactMonthDayTime(startAt),
+    end: formatCompactMonthDayTime(endAt),
+  });
+}
+
+function formatTimelineAxisTick(ts: number): { date: string; time: string } {
+  const full = formatCompactMonthDayTime(ts);
+  const parts = full.split(" ");
+  if (parts.length >= 2) {
+    return { date: parts[0], time: parts.slice(1).join(" ") };
+  }
+  return { date: full, time: "" };
+}
+
+function getCanonicalRecentResets(tibo: TiboMonitorPayload | null | undefined): TiboResetTimelineItem[] {
+  if (Array.isArray(tibo?.recent_resets) && tibo.recent_resets.length > 0) {
+    return tibo.recent_resets
+      .filter((item) => item && typeof item.reset_at === "number" && Number.isFinite(item.reset_at) && item.reset_at > 0)
+      .slice(0, 10);
+  }
+  // Backward-compatible fallback for older backend snapshots without recent_resets.
+  const fallback: TiboResetTimelineItem[] = [];
+  const off = tibo?.last_official_reset;
+  const offAt = off?.reset_at ?? off?.published_at ?? null;
+  if (typeof offAt === "number" && Number.isFinite(offAt) && offAt > 0) {
+    fallback.push({
+      id: off?.id || `official:${offAt}`,
+      source: "official_post",
+      reset_at: offAt,
+      reset_iso: off?.reset_iso || null,
+      is_estimated_deadline: Boolean(off?.scheduled_at && off?.reset_at === off?.scheduled_at),
+      label: off?.text || null,
+      url: off?.url || null,
+      detection_basis: "official_post",
+    });
+  }
+  const inf = tibo?.last_inferred_reset || tibo?.inferred_reset;
+  if (inf && typeof inf.detected_at === "number" && Number.isFinite(inf.detected_at) && inf.detected_at > 0) {
+    fallback.push({
+      id: inf.id,
+      source: "inferred_quota",
+      reset_at: inf.detected_at,
+      reset_iso: inf.detected_iso || null,
+      window_start_at: inf.window_start_at ?? null,
+      window_end_at: inf.latest_detected_at ?? null,
+      time_precision: "detected_window",
+      label: inf.account_label || inf.account_id,
+      account_id: inf.account_id,
+      account_label: inf.account_label,
+      account_count: inf.account_count ?? 1,
+      accounts: inf.corroborated_accounts,
+      detection_basis: inf.detection_basis || "quota_refill",
+      prev_weekly_remaining_percent: inf.prev_weekly_remaining_percent,
+      curr_weekly_remaining_percent: inf.curr_weekly_remaining_percent,
+      hours_before_normal_reset: inf.hours_before_normal_reset,
+      shifted_hours: inf.shifted_hours,
+    });
+  }
+  fallback.sort((a, b) => a.reset_at - b.reset_at);
+  for (let i = 1; i < fallback.length; i += 1) {
+    fallback[i].interval_hours_from_prev = Math.round(((fallback[i].reset_at - fallback[i - 1].reset_at) / 3600) * 10) / 10;
+  }
+  return fallback.reverse();
+}
+
+export function renderTiboResetTimelineStrip(
+  tibo: TiboMonitorPayload | null | undefined,
+  opts?: { compact?: boolean; maxNodes?: number },
+): string {
+  if (!tibo?.enabled) return "";
+  const compact = Boolean(opts?.compact);
+  const maxNodes = opts?.maxNodes ?? (compact ? 5 : 6);
+  const newestFirst = getCanonicalRecentResets(tibo);
+  const plan = tibo.active_plan;
+  const nowSec = Math.floor(Date.now() / 1000);
+  const upcomingPlanAt =
+    plan?.scheduled_at && Number.isFinite(plan.scheduled_at) && plan.scheduled_at > nowSec
+      ? plan.scheduled_at
+      : null;
+
+  if (newestFirst.length === 0 && !upcomingPlanAt) {
+    if (compact) return "";
+    return `<div class="tibo-tl-empty">${escapeHtml(t("tiboTimelineEmpty"))}</div>`;
+  }
+
+  const chrono = newestFirst.slice(0, maxNodes).reverse();
+  const hasOfficial = chrono.some((item) => item.source === "official_post");
+  const hasSilent = chrono.some((item) => item.source !== "official_post");
+
+  type AxisNode = {
+    kind: "official" | "estimated" | "silent" | "now" | "plan";
+    ts: number;
+    pos: number;
+    dateLabel: string;
+    timeLabel: string;
+    title: string;
+    intervalHours?: number | null;
+    isHistorical: boolean;
+  };
+
+  const nodes: AxisNode[] = chrono.map((item, idx) => {
+    const isOfficial = item.source === "official_post";
+    const kind: AxisNode["kind"] = isOfficial
+      ? item.is_estimated_deadline
+        ? "estimated"
+        : "official"
+      : "silent";
+    const tick = formatTimelineAxisTick(item.reset_at);
+    const sourceText =
+      kind === "official"
+        ? t("tiboTimelineSourceOfficial")
+        : kind === "estimated"
+          ? t("tiboTimelineSourceEstimated")
+          : t("tiboTimelineSourceSilent");
+    const age = formatRelativeAge(item.reset_at) || "0s";
+    const gapText =
+      idx > 0 && typeof item.interval_hours_from_prev === "number"
+        ? ` · ${t("tiboTimelineIntervalPrev", { gap: formatResetIntervalShort(item.interval_hours_from_prev) })}`
+        : "";
+    const detail = isOfficial
+      ? formatTiboMatchExcerpt(item.label, undefined, 110)
+      : `${formatTiboAccountSummary(item)}${
+          typeof item.prev_weekly_remaining_percent === "number" &&
+          typeof item.curr_weekly_remaining_percent === "number"
+            ? ` (${item.prev_weekly_remaining_percent}% → ${item.curr_weekly_remaining_percent}%)`
+            : ""
+        }`;
+    const winHint = !isOfficial ? formatTiboWindowCaption(item.window_start_at, item.reset_at) : "";
+    const titleParts = [
+      `${sourceText} · ${formatShortDateTime(item.reset_at)} (${age})${gapText}`,
+      detail,
+      winHint,
+    ].filter(Boolean);
+    return {
+      kind,
+      ts: item.reset_at,
+      pos: 0,
+      dateLabel: tick.date,
+      timeLabel: tick.time,
+      title: titleParts.join("\n"),
+      intervalHours: idx > 0 ? item.interval_hours_from_prev : null,
+      isHistorical: true,
+    };
+  });
+
+  if (upcomingPlanAt) {
+    const tick = formatTimelineAxisTick(upcomingPlanAt);
+    const eta = formatCountdownShort(upcomingPlanAt);
+    nodes.push({
+      kind: "plan",
+      ts: upcomingPlanAt,
+      pos: 0,
+      dateLabel: tick.date,
+      timeLabel: tick.time,
+      title: `${t("tiboTimelineLegendPlan")} · ${formatShortDateTime(upcomingPlanAt)} (${eta})`,
+      isHistorical: false,
+    });
+  } else {
+    nodes.push({
+      kind: "now",
+      ts: nowSec,
+      pos: 0,
+      dateLabel: t("tiboTimelineNow"),
+      timeLabel: "",
+      title: `${t("tiboTimelineNow")} · ${formatShortDateTime(nowSec)}`,
+      isHistorical: false,
+    });
+  }
+
+  // Compute proportional horizontal positions within [7%, 93%] with non-colliding minimum gap.
+  const minX = 7;
+  const maxX = 93;
+  const count = nodes.length;
+  if (count === 1) {
+    nodes[0].pos = 50;
+  } else {
+    const firstTs = nodes[0].ts;
+    const lastTs = nodes[count - 1].ts;
+    const span = lastTs - firstTs;
+    const minGap = Math.min(18, (maxX - minX) / Math.max(count - 1, 1) * 0.72);
+    for (let i = 0; i < count; i += 1) {
+      if (span <= 0) {
+        nodes[i].pos = minX + ((maxX - minX) * i) / (count - 1);
+      } else {
+        nodes[i].pos = minX + ((nodes[i].ts - firstTs) / span) * (maxX - minX);
+      }
+    }
+    // Forward pass: enforce minimum separation.
+    for (let i = 1; i < count; i += 1) {
+      if (nodes[i].pos - nodes[i - 1].pos < minGap) {
+        nodes[i].pos = nodes[i - 1].pos + minGap;
+      }
+    }
+    // Backward pass: keep within maxX while preserving minGap.
+    if (nodes[count - 1].pos > maxX) {
+      nodes[count - 1].pos = maxX;
+      for (let i = count - 2; i >= 0; i -= 1) {
+        if (nodes[i + 1].pos - nodes[i].pos < minGap) {
+          nodes[i].pos = nodes[i + 1].pos - minGap;
+        }
+      }
+      if (nodes[0].pos < minX) {
+        for (let i = 0; i < count; i += 1) {
+          nodes[i].pos = minX + ((maxX - minX) * i) / (count - 1);
+        }
+      }
+    }
+  }
+
+  const segmentsHtml: string[] = [];
+  for (let i = 1; i < count; i += 1) {
+    const prev = nodes[i - 1];
+    const curr = nodes[i];
+    const left = prev.pos;
+    const width = Math.max(0, curr.pos - prev.pos);
+    const isTrailing = !curr.isHistorical;
+    let gapLabel = "";
+    if (width >= 15) {
+      if (curr.isHistorical && typeof curr.intervalHours === "number" && Number.isFinite(curr.intervalHours) && curr.intervalHours >= 0) {
+        gapLabel = formatResetIntervalShort(curr.intervalHours);
+      } else if (isTrailing && curr.ts > prev.ts) {
+        gapLabel = formatResetIntervalShort((curr.ts - prev.ts) / 3600);
+      }
+    }
+    segmentsHtml.push(
+      `<div class="tibo-tl-seg ${isTrailing ? "is-trailing" : ""}" style="left:${left.toFixed(2)}%;width:${width.toFixed(2)}%;">` +
+        `<span class="tibo-tl-line"></span>` +
+        (gapLabel ? `<span class="tibo-tl-gap mono tabular">${escapeHtml(gapLabel)}</span>` : "") +
+      `</div>`,
+    );
+  }
+
+  const nodesHtml = nodes
+    .map(
+      (node) => `<button type="button" class="tibo-tl-node is-${node.kind}" style="left:${node.pos.toFixed(2)}%;" data-tip="${escapeHtml(node.title)}" aria-label="${escapeHtml(node.title)}" aria-expanded="false">
+        <span class="tibo-tl-dot" aria-hidden="true"></span>
+        <span class="tibo-tl-tick mono tabular">
+          <span class="tibo-tl-date">${escapeHtml(node.dateLabel)}</span>
+          ${node.timeLabel ? `<span class="tibo-tl-time">${escapeHtml(node.timeLabel)}</span>` : ""}
+        </span>
+      </button>`,
+    )
+    .join("");
+
+  const legendItems: string[] = [];
+  if (hasOfficial) {
+    legendItems.push(`<span class="tibo-tl-leg"><i class="tibo-tl-dot is-official"></i>${escapeHtml(t("tiboTimelineLegendOfficial"))}</span>`);
+  }
+  if (hasSilent) {
+    legendItems.push(`<span class="tibo-tl-leg"><i class="tibo-tl-dot is-silent"></i>${escapeHtml(t("tiboTimelineLegendSilent"))}</span>`);
+  }
+  if (upcomingPlanAt) {
+    legendItems.push(`<span class="tibo-tl-leg"><i class="tibo-tl-dot is-plan"></i>${escapeHtml(t("tiboTimelineLegendPlan"))}</span>`);
+  }
+
+  return `<div class="tibo-tl-strip ${compact ? "is-compact" : ""}">
+    <div class="tibo-tl-head">
+      <div class="tibo-tl-head-l">
+        <span class="tibo-tl-title">${escapeHtml(t("tiboTimelineTitle"))}</span>
+        ${newestFirst.length > 0 ? `<span class="tibo-tl-count mono tabular">${escapeHtml(t("tiboTimelineCount", { n: newestFirst.length }))}</span>` : ""}
+      </div>
+      ${legendItems.length ? `<div class="tibo-tl-legend">${legendItems.join("")}</div>` : ""}
+    </div>
+    <div class="tibo-tl-track" role="group" aria-label="${escapeHtml(t("tiboTimelineTitle"))}">
+      ${segmentsHtml.join("")}
+      ${nodesHtml}
+    </div>
+  </div>`;
+}
+
+function renderTiboRecentHistorySection(tibo: TiboMonitorPayload | null | undefined): string {
+  const recent = getCanonicalRecentResets(tibo).slice(0, 6);
+  if (recent.length === 0) {
+    return "";
+  }
+  const hasSilent = recent.some((item) => item.source !== "official_post");
+  const rowsHtml = recent
+    .map((item) => {
+      const isOfficial = item.source === "official_post";
+      const badgeCls = isOfficial
+        ? item.is_estimated_deadline
+          ? "tibo-hist-tag is-estimated"
+          : "tibo-hist-tag is-official"
+        : "tibo-hist-tag is-silent";
+      const badgeText = isOfficial
+        ? item.is_estimated_deadline
+          ? t("tiboTimelineSourceEstimated")
+          : t("tiboTimelineSourceOfficial")
+        : t("tiboTimelineSourceSilent");
+      const age = formatRelativeAge(item.reset_at) || "0s";
+      const gapBadge =
+        typeof item.interval_hours_from_prev === "number" && Number.isFinite(item.interval_hours_from_prev)
+          ? `<span class="tibo-hist-gap mono tabular">${escapeHtml(t("tiboTimelineIntervalPrev", { gap: formatResetIntervalShort(item.interval_hours_from_prev) }))}</span>`
+          : "";
+      const safeUrl = isOfficial ? sanitizeTiboExternalUrl(item.url) : null;
+      let detailText = "";
+      if (isOfficial) {
+        detailText = formatTiboMatchExcerpt(item.label, undefined, 130);
+      } else {
+        const accSummary = formatTiboAccountSummary(item);
+        const pct =
+          typeof item.prev_weekly_remaining_percent === "number" &&
+          typeof item.curr_weekly_remaining_percent === "number"
+            ? ` · ${item.prev_weekly_remaining_percent}% → ${item.curr_weekly_remaining_percent}%`
+            : "";
+        const winHint = formatTiboWindowCaption(item.window_start_at, item.reset_at);
+        detailText = `${accSummary}${pct}${winHint ? ` · ${winHint}` : ""}`;
+      }
+      return `<li class="tibo-hist-item">
+        <div class="tibo-hist-top">
+          <span class="${badgeCls}">${escapeHtml(badgeText)}</span>
+          <span class="tibo-hist-time mono tabular">${escapeHtml(formatShortDateTime(item.reset_at))}</span>
+          <span class="tibo-hist-age mono tabular">${escapeHtml(age)}</span>
+          ${gapBadge}
+        </div>
+        <div class="tibo-hist-sub">
+          <span>${escapeHtml(detailText)}</span>
+          ${
+            safeUrl
+              ? ` <button type="button" class="tibo-link-btn" data-open-url="${escapeHtml(safeUrl)}">${ICONS.externalLink}<span>${escapeHtml(t("tiboOpenPost"))}</span></button>`
+              : ""
+          }
+        </div>
+      </li>`;
+    })
+    .join("");
+
+  return `<div class="tibo-insight-stat tibo-insight-history">
+    <div class="tibo-adv-head">
+      <span class="tibo-insight-k">${escapeHtml(t("tiboTimelineTitle"))}</span>
+      <span class="tibo-tl-count mono tabular">${escapeHtml(t("tiboTimelineCount", { n: recent.length }))}</span>
+    </div>
+    <ol class="tibo-hist-list">${rowsHtml}</ol>
+    ${hasSilent ? `<span class="tibo-insight-sub">${escapeHtml(t("tiboTimelineFootNote"))}</span>` : ""}
+  </div>`;
+}
+
+function inferredShiftedHours(inferred: TiboInferredReset): number {
+  if (typeof inferred.shifted_hours === "number" && Number.isFinite(inferred.shifted_hours)) {
+    return inferred.shifted_hours;
+  }
+  if (
+    typeof inferred.curr_weekly_resets_at === "number" &&
+    typeof inferred.prev_weekly_resets_at === "number"
+  ) {
+    return Math.round(((inferred.curr_weekly_resets_at - inferred.prev_weekly_resets_at) / 3600) * 10) / 10;
+  }
+  return inferred.hours_before_normal_reset;
+}
+
+export function formatTiboInferredDetail(
+  inferred: TiboInferredReset,
+  variant: "alert" | "card" = "alert",
+): string {
+  const account = formatTiboAccountSummary(inferred);
+  const isCycleShift = inferred.detection_basis === "cycle_shift_only";
+  const winHint = formatTiboWindowCaption(inferred.window_start_at, inferred.detected_at);
+  let base: string;
+  if (isCycleShift) {
+    const shift = inferredShiftedHours(inferred);
+    const pctChanged = inferred.prev_weekly_remaining_percent !== inferred.curr_weekly_remaining_percent;
+    if (pctChanged) {
+      base = variant === "card"
+        ? t("tiboSilentLastResetDetailCycleShiftChanged", {
+            account,
+            hours: inferred.hours_before_normal_reset,
+            prev: inferred.prev_weekly_remaining_percent,
+            curr: inferred.curr_weekly_remaining_percent,
+            shift,
+          })
+        : t("tiboInferredDetailCycleShiftChanged", {
+            hours: inferred.hours_before_normal_reset,
+            prev: inferred.prev_weekly_remaining_percent,
+            curr: inferred.curr_weekly_remaining_percent,
+            shift,
+          });
+    } else {
+      base = variant === "card"
+        ? t("tiboSilentLastResetDetailCycleShift", {
+            account,
+            hours: inferred.hours_before_normal_reset,
+            curr: inferred.curr_weekly_remaining_percent,
+            shift,
+          })
+        : t("tiboInferredDetailCycleShift", {
+            hours: inferred.hours_before_normal_reset,
+            curr: inferred.curr_weekly_remaining_percent,
+            shift,
+          });
+    }
+  } else {
+    base = variant === "card"
+      ? t("tiboSilentLastResetDetail", {
+          account,
+          hours: inferred.hours_before_normal_reset,
+          prev: inferred.prev_weekly_remaining_percent,
+          curr: inferred.curr_weekly_remaining_percent,
+        })
+      : t("tiboInferredDetail", {
+          hours: inferred.hours_before_normal_reset,
+          prev: inferred.prev_weekly_remaining_percent,
+          curr: inferred.curr_weekly_remaining_percent,
+        });
+  }
+  return winHint ? `${base} ${winHint}` : base;
+}
+
+export function formatTiboInferredTip(inferred: TiboInferredReset): string {
+  const account = formatTiboAccountSummary(inferred);
+  if (inferred.detection_basis === "cycle_shift_only") {
+    const shift = inferredShiftedHours(inferred);
+    if (inferred.prev_weekly_remaining_percent !== inferred.curr_weekly_remaining_percent) {
+      return t("tiboSaysInferredTipCycleShiftChanged", {
+        account,
+        prev: inferred.prev_weekly_remaining_percent,
+        curr: inferred.curr_weekly_remaining_percent,
+        shift,
+      });
+    }
+    return t("tiboSaysInferredTipCycleShift", {
+      account,
+      curr: inferred.curr_weekly_remaining_percent,
+      shift,
+    });
+  }
+  return t("tiboSaysInferredTip", {
+    account,
+    prev: inferred.prev_weekly_remaining_percent,
+    curr: inferred.curr_weekly_remaining_percent,
+  });
+}
+
 export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined): string {
   const plan = tibo?.active_plan;
   const inferred = tibo?.inferred_reset;
@@ -3688,11 +3965,7 @@ export function renderTiboSaysBadge(tibo: TiboMonitorPayload | null | undefined)
     liveDot = true;
   } else if (isInferred && inferred) {
     label = t("tiboSaysInferred");
-    tip = t("tiboSaysInferredTip", {
-      account: inferred.account_label || inferred.account_id,
-      prev: inferred.prev_weekly_remaining_percent,
-      curr: inferred.curr_weekly_remaining_percent,
-    });
+    tip = formatTiboInferredTip(inferred);
     cls = "tibo-says-pill is-live";
     liveDot = true;
   } else if (isUnconfirmed) {
@@ -3742,6 +4015,90 @@ export function sanitizeTiboExternalUrl(raw: string | null | undefined): string 
     return null;
   }
   return null;
+}
+
+export interface TiboSyncCoordinator {
+  isChecking(): boolean;
+  fetchStatus(force?: boolean): Promise<void>;
+  dismiss(postId: string): Promise<void>;
+}
+
+export function createTiboSyncCoordinator(hooks: {
+  callStatus: (force: boolean) => Promise<TiboMonitorPayload | null>;
+  callDismiss: (postId: string) => Promise<TiboMonitorPayload | null>;
+  onData: (data: TiboMonitorPayload, source: "status" | "dismiss") => void;
+  onStatusStateChange?: (checking: boolean) => void;
+  onDismissError?: () => void;
+  onDismissSettled?: () => void;
+}): TiboSyncCoordinator {
+  let reqSeq = 0;
+  let checking = false;
+  let dismissInFlight = 0;
+  let pendingRefresh = false;
+  let pendingForce = false;
+  let needsConvergenceRefresh = false;
+
+  const scheduleConvergenceIfIdle = (): void => {
+    if ((pendingRefresh || needsConvergenceRefresh) && !checking && dismissInFlight === 0) {
+      const nextForce = pendingForce;
+      pendingRefresh = false;
+      pendingForce = false;
+      needsConvergenceRefresh = false;
+      void fetchStatus(nextForce);
+    }
+  };
+
+  const fetchStatus = async (force = false): Promise<void> => {
+    if (checking || dismissInFlight > 0) {
+      pendingRefresh = true;
+      pendingForce = pendingForce || force;
+      return;
+    }
+    const seq = ++reqSeq;
+    checking = true;
+    hooks.onStatusStateChange?.(true);
+    try {
+      const data = await hooks.callStatus(force);
+      if (data && seq === reqSeq) {
+        hooks.onData(data, "status");
+      }
+    } catch {
+      // Ignore transient monitor failures.
+    } finally {
+      checking = false;
+      hooks.onStatusStateChange?.(false);
+      scheduleConvergenceIfIdle();
+    }
+  };
+
+  const dismiss = async (postId: string): Promise<void> => {
+    const seq = ++reqSeq;
+    dismissInFlight += 1;
+    // Any overlap with an in-flight status fetch OR another dismiss can discard a newer server snapshot;
+    // always queue a final converging read once all overlapping operations settle.
+    if (dismissInFlight > 1 || checking) {
+      needsConvergenceRefresh = true;
+      pendingRefresh = true;
+    }
+    try {
+      const data = await hooks.callDismiss(postId);
+      if (data && seq === reqSeq) {
+        hooks.onData(data, "dismiss");
+      }
+      hooks.onDismissSettled?.();
+    } catch {
+      hooks.onDismissError?.();
+    } finally {
+      dismissInFlight = Math.max(0, dismissInFlight - 1);
+      scheduleConvergenceIfIdle();
+    }
+  };
+
+  return {
+    isChecking: () => checking,
+    fetchStatus,
+    dismiss,
+  };
 }
 
 export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefined): string {
@@ -3801,12 +4158,7 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
       })
     : t("tiboSilentNoHistory");
   const silentSub = lastInferred?.detected_at
-    ? t("tiboSilentLastResetDetail", {
-        account: lastInferred.account_label || lastInferred.account_id,
-        hours: lastInferred.hours_before_normal_reset,
-        prev: lastInferred.prev_weekly_remaining_percent,
-        curr: lastInferred.curr_weekly_remaining_percent,
-      })
+    ? formatTiboInferredDetail(lastInferred, "card")
     : t("tiboSilentNoHistoryHint");
 
   // Part 3: Transparent multi-signal reset advisory (@thsottiaux + OpenAI Status incidents)
@@ -3862,6 +4214,7 @@ export function renderTiboInsightsCard(tibo: TiboMonitorPayload | null | undefin
         <span class="tibo-insight-val">${escapeHtml(silentHeadline)}</span>
         <span class="tibo-insight-sub">${escapeHtml(silentSub)}</span>
       </div>
+      ${renderTiboRecentHistorySection(tibo)}
       <div class="tibo-insight-stat tibo-insight-advisory">
         <div class="tibo-adv-head">
           <span class="tibo-insight-k">${escapeHtml(t("tiboPartAdvisoryLabel"))}</span>
@@ -4475,7 +4828,6 @@ export function normalizeSharedUserPrefs(
     tibo_monitor_enabled: src.tibo_monitor_enabled !== false,
     account_rotation_enabled: src.account_rotation_enabled !== false,
     account_proactive_earliest_reset: Boolean(src.account_proactive_earliest_reset),
-    account_auto_resume_after_switch: src.account_auto_resume_after_switch !== false,
     codex_accounts: Array.isArray(src.codex_accounts) ? src.codex_accounts : [],
     codex_account_id:
       typeof src.codex_account_id === "string" && src.codex_account_id.trim()
@@ -4660,46 +5012,19 @@ html, body {
   min-width: 0;
   transition: transform 200ms cubic-bezier(.22,1,.36,1), border-color 180ms ease, box-shadow 200ms ease;
 }
-.fg-lift:hover {
-  transform: translateY(-2px);
-  border-color: var(--fg-border-strong);
-  box-shadow: var(--fg-shadow-lift, var(--fg-shadow));
+@media (hover: hover) {
+  .fg-lift:hover {
+    transform: translateY(-2px);
+    border-color: var(--fg-border-strong);
+    box-shadow: var(--fg-shadow-lift, var(--fg-shadow));
+  }
 }
 .fg-live-glow {
   border-color: color-mix(in srgb, var(--fg-accent) 34%, var(--fg-border));
   box-shadow: var(--fg-shadow), 0 0 0 1px color-mix(in srgb, var(--fg-accent) 14%, transparent);
 }
-.fg-help-tip {
-  position: relative;
-  display: inline-flex; align-items: center; justify-content: center;
-  width: 15px; height: 15px; border-radius: 999px; flex: none;
-  border: 1px solid var(--fg-border-strong);
-  background: var(--fg-surface-2); color: var(--fg-subtle);
-  font-size: 10px; font-weight: var(--fg-w-semibold); line-height: 1;
-  cursor: help; user-select: none;
-  transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
-}
-.fg-help-tip:hover, .fg-help-tip:focus-visible {
-  border-color: color-mix(in srgb, var(--fg-accent) 50%, var(--fg-border));
-  color: var(--fg-accent);
-  background: color-mix(in srgb, var(--fg-accent) 10%, var(--fg-surface));
-  outline: none;
-}
-#fg-floating-tip {
-  position: fixed; left: 0; top: 0; z-index: 9999;
-  max-width: min(268px, calc(100vw - 16px));
-  padding: 7px 10px; border-radius: 9px;
-  background: color-mix(in srgb, var(--fg-text) 95%, #000);
-  color: var(--fg-bg);
-  font-family: var(--fg-sans); font-size: 11.5px; font-weight: var(--fg-w-regular);
-  line-height: 1.5; white-space: normal; text-align: left;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
-  pointer-events: none; opacity: 0; transform: translateY(3px);
-  transition: opacity 130ms ease, transform 130ms cubic-bezier(.22,1,.36,1);
-}
-#fg-floating-tip.is-visible {
-  opacity: 1; transform: translateY(0);
-}
+${POPOVER_UI_CSS}
+
 .fg-accordion {
   display: grid; gap: 0;
   border-radius: 11px;
@@ -5253,6 +5578,140 @@ html, body {
   background: color-mix(in srgb, var(--fg-surface-2) 45%, transparent);
 }
 .tibo-insight-advisory { grid-column: 1 / -1; }
+.tibo-insight-history { grid-column: 1 / -1; }
+.tibo-tl-strip {
+  display: grid; gap: 6px; padding: 8px 10px 6px; border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--fg-border) 82%, transparent);
+  background: color-mix(in srgb, var(--fg-surface-2) 48%, var(--fg-surface));
+}
+.tibo-tl-strip.is-compact { margin-top: 0; }
+.tibo-tl-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+}
+.tibo-tl-head-l { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.tibo-tl-title { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-muted); }
+.tibo-tl-count {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: var(--fg-w-semibold);
+  border: 1px solid var(--fg-border); background: var(--fg-surface); color: var(--fg-subtle);
+}
+.tibo-tl-legend { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.tibo-tl-leg {
+  display: inline-flex; align-items: center; gap: 4px;
+  font-size: 10.5px; color: var(--fg-subtle);
+}
+.tibo-tl-leg .tibo-tl-dot { width: 7px; height: 7px; position: static; transform: none; box-shadow: none; }
+.tibo-tl-track {
+  position: relative; height: 50px; margin: 2px 0 0; min-width: 0;
+}
+.tibo-tl-seg {
+  position: absolute; top: 14px; height: 1px; pointer-events: none;
+}
+.tibo-tl-line {
+  display: block; width: 100%; height: 2px; border-radius: 2px;
+  background: color-mix(in srgb, var(--fg-border-strong) 78%, transparent);
+}
+.tibo-tl-seg.is-trailing .tibo-tl-line {
+  height: 0; border-top: 1.5px dashed color-mix(in srgb, var(--fg-subtle) 55%, transparent); background: transparent;
+}
+.tibo-tl-gap {
+  position: absolute; left: 50%; top: -15px; transform: translateX(-50%);
+  padding: 0 4px; border-radius: 4px; font-size: 10px; line-height: 14px;
+  color: var(--fg-subtle); background: color-mix(in srgb, var(--fg-surface) 92%, transparent);
+  white-space: nowrap;
+}
+.tibo-tl-node {
+  position: absolute; top: 8px; transform: translateX(-50%);
+  display: flex; flex-direction: column; align-items: center; gap: 4px;
+  padding: 2px 3px; border: 0; background: transparent; font: inherit; color: inherit;
+  appearance: none; -webkit-appearance: none;
+  cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+}
+.tibo-tl-node:focus-visible { outline: none; }
+.tibo-tl-node:focus-visible .tibo-tl-dot,
+.tibo-tl-node.is-tip-open .tibo-tl-dot,
+.tibo-tl-node:active .tibo-tl-dot {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--fg-accent) 42%, transparent);
+}
+@media (hover: hover) {
+  .tibo-tl-node:hover .tibo-tl-dot {
+    transform: scale(1.22);
+    box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--fg-accent) 42%, transparent);
+  }
+}
+.tibo-tl-dot {
+  width: 10px; height: 10px; border-radius: 50%; display: inline-block; flex: none;
+  border: 2px solid var(--fg-surface);
+  background: var(--fg-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-accent) 45%, transparent);
+}
+.tibo-tl-node.is-official .tibo-tl-dot, .tibo-tl-dot.is-official {
+  background: var(--fg-accent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-accent) 50%, transparent);
+}
+.tibo-tl-node.is-estimated .tibo-tl-dot, .tibo-tl-dot.is-estimated {
+  background: color-mix(in srgb, var(--fg-accent) 72%, var(--fg-surface));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-accent) 45%, transparent);
+}
+.tibo-tl-node.is-silent .tibo-tl-dot, .tibo-tl-dot.is-silent {
+  background: var(--fg-ok);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-ok) 50%, transparent);
+}
+.tibo-tl-node.is-plan .tibo-tl-dot, .tibo-tl-dot.is-plan {
+  background: var(--fg-warn);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--fg-warn) 55%, transparent);
+}
+.tibo-tl-node.is-now .tibo-tl-dot {
+  width: 8px; height: 8px; margin-top: 1px;
+  background: var(--fg-surface); border: 2px solid var(--fg-subtle); box-shadow: none;
+}
+.tibo-tl-tick {
+  display: flex; flex-direction: column; align-items: center;
+  font-size: 10px; line-height: 1.15; color: var(--fg-muted); white-space: nowrap;
+}
+.tibo-tl-node.is-now .tibo-tl-tick { color: var(--fg-subtle); }
+.tibo-tl-time { color: var(--fg-subtle); font-size: 9.5px; }
+.tibo-tl-empty { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.tibo-hist-list {
+  margin: 2px 0 0; padding: 0; list-style: none; display: grid; gap: 6px;
+}
+.tibo-hist-item {
+  display: grid; gap: 3px; padding: 6px 8px; border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--fg-border) 72%, transparent);
+  background: var(--fg-surface);
+}
+.tibo-hist-top {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+}
+.tibo-hist-tag {
+  display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px;
+  font-size: 10.5px; font-weight: var(--fg-w-semibold);
+  border: 1px solid var(--fg-border); background: var(--fg-surface-2); color: var(--fg-muted);
+}
+.tibo-hist-tag.is-official {
+  border-color: color-mix(in srgb, var(--fg-accent) 50%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 11%, var(--fg-surface)); color: var(--fg-accent);
+}
+.tibo-hist-tag.is-estimated {
+  border-color: color-mix(in srgb, var(--fg-accent) 38%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface)); color: var(--fg-accent);
+}
+.tibo-hist-tag.is-silent {
+  border-color: color-mix(in srgb, var(--fg-ok) 50%, var(--fg-border));
+  background: color-mix(in srgb, var(--fg-ok) 11%, var(--fg-surface)); color: var(--fg-ok);
+}
+.tibo-hist-time { font-size: var(--fg-fs-xs); font-weight: var(--fg-w-semibold); color: var(--fg-text); }
+.tibo-hist-age { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
+.tibo-hist-gap {
+  margin-left: auto; font-size: 10.5px; padding: 0 6px; height: 18px; line-height: 16px;
+  border-radius: 999px; border: 1px solid var(--fg-border);
+  background: var(--fg-surface-2); color: var(--fg-muted);
+}
+.tibo-hist-sub {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 6px; flex-wrap: wrap;
+  font-size: var(--fg-fs-xs); color: var(--fg-muted); line-height: 1.45; overflow-wrap: anywhere;
+}
 .tibo-adv-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
 .tibo-adv-pill {
   display: inline-flex; align-items: center; height: 20px; padding: 0 7px; border-radius: 999px;

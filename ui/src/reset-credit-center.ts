@@ -1,10 +1,9 @@
 /**
- * Shared Reset Credit Center & Task Continuity UI renderer for Sidebar and Dashboard.
+ * Shared Reset Credit Center UI renderer for Sidebar and Dashboard.
  *
  * Single Source of Truth separating:
  *  - Global unified reset intelligence (Tibo monitor) & unified auto-use policy (applies to ALL accounts, never hidden when active account is unavailable/API key)
  *  - Per-account reset credit assets & direct isolated redemption (without switching global default account)
- *  - Cross-account task continuity status card
  */
 
 import { t } from "./i18n.js";
@@ -25,6 +24,7 @@ import {
   renderResetScenarioBuilder,
   renderTiboInsightsCard,
   renderTiboLastResetBadge,
+  renderTiboResetTimelineStrip,
   renderTiboSaysBadge,
   resolveQuotaTone,
   saveScopedPendingRedeemKey,
@@ -40,7 +40,6 @@ import {
   type ResetCreditItem,
   type ResetCreditMetric,
   type ResetCreditPolicy,
-  type TaskContinuityPayload,
   type TiboMonitorPayload,
   type UserPrefsPayload,
 } from "./shared.js";
@@ -288,64 +287,6 @@ export const RESET_CREDIT_CENTER_CSS = `
   flex-wrap: wrap;
   padding-top: 6px;
 }
-.cont-banner {
-  padding: 9px 11px;
-  border-radius: var(--fg-radius-sm, 10px);
-  border: 1px solid color-mix(in srgb, var(--fg-accent) 34%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-accent) 7%, var(--fg-surface));
-  display: grid;
-  gap: 6px;
-  min-width: 0;
-}
-.cont-banner.is-warn {
-  border-color: color-mix(in srgb, var(--fg-warn) 45%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-warn) 8%, var(--fg-surface));
-}
-.cont-banner.is-ok {
-  border-color: color-mix(in srgb, var(--fg-ok) 40%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-ok) 7%, var(--fg-surface));
-}
-.cont-banner.is-err {
-  border-color: color-mix(in srgb, var(--fg-err) 45%, var(--fg-border));
-  background: color-mix(in srgb, var(--fg-err) 8%, var(--fg-surface));
-}
-.cont-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.cont-title {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--fg-text);
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.cont-meta {
-  font-size: 11.5px;
-  color: var(--fg-muted);
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.cont-summary {
-  margin: 0;
-  padding: 7px 8px;
-  border-radius: 7px;
-  border: 1px solid var(--fg-border);
-  background: var(--fg-surface-soft);
-  font-size: 11.5px;
-  color: var(--fg-text);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 140px;
-  overflow: auto;
-}
 `;
 
 export interface ResetCreditCenterRenderOptions {
@@ -483,6 +424,7 @@ export function renderResetCreditCenter(opts: ResetCreditCenterRenderOptions): s
         </button>
       </div>
     </div>
+    ${tiboEnabled ? renderTiboResetTimelineStrip(tiboData, { compact: true }) : ""}
     ${
       opts.tiboDetailsOpen
         ? `<div class="agy-adv-panel">
@@ -742,89 +684,6 @@ export function renderOrchestrationResetJumpCard(
       <span class="rc-jump-desc">${escapeHtml(t("rcOrchJumpDesc"))}</span>
     </div>
     <button type="button" class="btn btn-subtle" data-open-reset-center="d">${escapeHtml(t("rcOrchJumpBtn"))}</button>
-  </div>`;
-}
-
-export function renderContinuityBanner(
-  continuity: TaskContinuityPayload | null | undefined,
-  opts: { expanded?: boolean; toggleId?: string; accountLabelMap?: Record<string, string> } = {},
-): string {
-  if (!continuity) return "";
-  const state = continuity.state || "running";
-  const isErr = state === "failed";
-  const isCancelled = state === "cancelled";
-  const isWarn = state === "needs_confirmation" || state === "waiting_reset" || state === "waiting_route";
-  const isOk = state === "completed";
-  const stateLabel =
-    state === "resuming" || state === "checkpointing" || state === "reconciling"
-      ? t("contStateResuming")
-      : state === "needs_confirmation"
-        ? t("contStateNeedsConfirm")
-        : state === "waiting_reset" || state === "waiting_route"
-          ? t("contStateWaiting")
-          : state === "completed"
-            ? t("contStateCompleted")
-            : state === "failed"
-              ? t("contStateFailed")
-              : state === "cancelled"
-                ? t("contStateCancelled")
-                : t("contStateRunning");
-
-  const labelOf = (id?: string | null): string => {
-    if (!id) return "—";
-    return opts.accountLabelMap?.[id] || id;
-  };
-  const modeLabel =
-    continuity.handoff_mode === "cross_account_handoff"
-      ? t("contModeHandoff")
-      : continuity.handoff_mode === "native_thread"
-        ? t("contModeNative")
-        : t("contModeCheckpoint");
-
-  const conflicts = Array.isArray(continuity.external_conflicts) ? continuity.external_conflicts : [];
-  const uncertain = Array.isArray(continuity.uncertain_commands) ? continuity.uncertain_commands : [];
-  const uncertainLabels = uncertain
-    .map((item) => (typeof item === "string" ? item : String((item as Record<string, unknown>)?.command || "")))
-    .filter(Boolean)
-    .slice(0, 3);
-  const summaryText = (continuity.handoff_summary || "").trim();
-  const toggleAttr = opts.toggleId ? `data-cont-toggle="${escapeHtml(opts.toggleId)}"` : "";
-  const toneCls = isErr ? "is-err" : isWarn ? "is-warn" : isOk ? "is-ok" : "";
-  const pillCls = isErr ? "is-err" : isWarn ? "is-warn" : isOk ? "is-ok" : isCancelled ? "" : "is-accent";
-
-  return `<div class="cont-banner ${toneCls}" role="status" data-continuity-task="${escapeHtml(continuity.logical_task_id)}">
-    <div class="cont-head">
-      <span class="cont-title">
-        ${ICONS.bolt}
-        <span>${escapeHtml(t("contTitle"))}</span>
-        <span class="agy-pill ${pillCls}">${escapeHtml(stateLabel)}</span>
-        <span class="agy-pill mono tabular">${escapeHtml(t("contAttemptBadge", { attempt: continuity.attempt, max: continuity.max_attempts }))}</span>
-      </span>
-      ${
-        summaryText && opts.toggleId
-          ? `<button type="button" class="btn btn-subtle rc-mini-btn" ${toggleAttr}>${escapeHtml(opts.expanded ? t("contHideHandoff") : t("contViewHandoff"))}</button>`
-          : ""
-      }
-    </div>
-    <div class="cont-meta">
-      ${
-        continuity.from_account_id && continuity.to_account_id
-          ? `<span class="mono">${escapeHtml(t("contSwitchLine", { from: labelOf(continuity.from_account_id), to: labelOf(continuity.to_account_id) }))}</span>`
-          : ""
-      }
-      <span class="agy-pill is-info">${escapeHtml(modeLabel)}</span>
-    </div>
-    ${
-      conflicts.length > 0
-        ? `<div class="agy-toggle-desc">${escapeHtml(t("contConflictHint", { files: conflicts.join(", ") }))}</div>`
-        : ""
-    }
-    ${
-      uncertain.length > 0
-        ? `<div class="agy-toggle-desc">${escapeHtml(t("contUncertainHint", { count: uncertain.length, commands: uncertainLabels.join(", ") || "shell" }))}</div>`
-        : ""
-    }
-    ${opts.expanded && summaryText ? `<pre class="cont-summary">${escapeHtml(summaryText)}</pre>` : ""}
   </div>`;
 }
 

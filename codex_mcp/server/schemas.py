@@ -810,7 +810,9 @@ _TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     "maxItems": 6,
                     "items": {"type": "string"},
                 },
-                "account_scope": {"type": "string", "enum": ["all", "selected"]},
+                "account_scope": {"type": "string", "enum": ["all", "selected", "active_only"]},
+                "relay_enabled": {"type": "boolean", "default": True},
+                "relay_threshold_percent": {"type": "integer", "minimum": 15, "maximum": 85, "default": 50},
                 "account_ids": {
                     "type": "array",
                     "maxItems": 32,

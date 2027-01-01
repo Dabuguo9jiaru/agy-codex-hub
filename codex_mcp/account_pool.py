@@ -9,15 +9,27 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
+
+from .warmup_common import (
+    WARMED_SWITCH_ACTIVE_URGENT_WEEKLY_PCT,
+    WARMED_SWITCH_ACTIVE_URGENT_WEEKLY_SEC,
+    WARMED_SWITCH_MIN_PRIMARY_PCT,
+    WARMED_SWITCH_MIN_REMAINING_SEC,
+    WARMED_SWITCH_MIN_WEEKLY_PCT,
+    detect_active_5h_window,
+    is_account_5h_dormant,
+)
 
 
 DEFAULT_ACCOUNT_ID = "default"
@@ -32,6 +44,66 @@ TAIL_WEEKLY_THRESHOLD_PCT = 5.0
 LOW_WEEKLY_WARNING_PCT = 15.0
 ABUNDANT_WEEKLY_PCT = 50.0
 ABUNDANT_SURPLUS_MIN_COUNT = 2
+PRIMARY_QUOTA_PAUSE_REASONS = frozenset({
+    "usage_limit_exceeded",
+    "quota_exhausted",
+    "5h_quota_low",
+})
+QUOTA_PAUSE_REASONS = PRIMARY_QUOTA_PAUSE_REASONS | frozenset({
+    "weekly_quota_exhausted",
+    "ordinary_usage_blocked",
+})
+
+
+def is_account_auto_eligible(account: dict[str, Any], active_id: str | None) -> bool:
+    """Return True if an account participates in automatic pool failover/recovery."""
+    if not account.get("enabled", True):
+        return False
+    return bool(account.get("auto_switch_enabled", True) or account.get("id") == active_id)
+
+
+def atomic_write_secret_bytes(target_path: Path, raw: bytes, *, target_mode: int = 0o600) -> None:
+    """Atomically write a sensitive file with owner-only permissions (0600 on POSIX)."""
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = -1
+    try:
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+        if hasattr(os, "O_BINARY"):
+            flags |= os.O_BINARY
+        restrictive_mode = (target_mode & 0o600) if target_mode else 0o600
+        if restrictive_mode == 0:
+            restrictive_mode = 0o600
+        fd = os.open(str(tmp_path), flags, restrictive_mode)
+        if os.name != "nt":
+            try:
+                os.fchmod(fd, restrictive_mode)
+            except OSError:
+                pass
+        written = 0
+        while written < len(raw):
+            written += os.write(fd, raw[written:])
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_path, target_path)
+        if os.name != "nt":
+            try:
+                os.chmod(target_path, restrictive_mode)
+            except OSError:
+                pass
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
 _SWITCH_GROUP_ORDER = {
     "active": 0, "ready": 1, "assumed_reset": 2, "low_weekly_warning": 3,
     "tail_fallback": 4, "five_hour_limited": 5, "weekly_exhausted": 6,
@@ -174,6 +246,61 @@ def _read_auth_identity(codex_home: str) -> dict[str, str | None]:
     except Exception:
         pass
     return info
+
+
+def compute_quota_account_fingerprint(
+    codex_home: str | None, *, fallback_account: dict[str, Any] | None = None,
+) -> str | None:
+    """Hash stable identifiers from auth.json, overlaying live identity only on absence or contradiction."""
+    try:
+        auth = json.loads(_auth_file_for_home(codex_home or "").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        auth = {}
+    if not isinstance(auth, dict):
+        auth = {}
+    tokens = auth.get("tokens")
+    tokens = tokens if isinstance(tokens, dict) else {}
+    token = tokens.get("id_token")
+    claims = _decode_jwt_payload(token) if isinstance(token, str) else {}
+    claims_identity = {"email": claims.get("email"), "user_id": claims.get("sub")}
+    canonical_groups = (
+        ("email", ("email",)),
+        ("user_id", ("user_id", "userId")),
+        ("account_id", ("account_id", "accountId")),
+        ("id", ("id",)),
+    )
+    fields: dict[str, str] = {}
+    for prefix, identity in (("auth.", auth), ("tokens.", tokens), ("claims.", claims_identity)):
+        for canonical, group_keys in canonical_groups:
+            for key in group_keys:
+                value = str(identity.get(key) or "").strip()
+                if value:
+                    fields[prefix + canonical] = value.casefold() if canonical == "email" else value
+                    break
+    if isinstance(fallback_account, dict) and fallback_account:
+        has_auth_identity = bool(fields)
+        for canonical, group_keys in canonical_groups:
+            live_norm = ""
+            for key in group_keys:
+                raw = str(fallback_account.get(key) or "").strip()
+                if raw:
+                    live_norm = raw.casefold() if canonical == "email" else raw
+                    break
+            if not live_norm:
+                continue
+            if not has_auth_identity:
+                fields["live." + canonical] = live_norm
+                continue
+            auth_vals = {
+                fields[p + canonical]
+                for p in ("auth.", "tokens.", "claims.")
+                if (p + canonical) in fields
+            }
+            if auth_vals and live_norm not in auth_vals:
+                fields["live." + canonical] = live_norm
+    if not fields:
+        return None
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode("utf-8")).hexdigest()
 
 
 def _effective_quota_view(rt: dict[str, Any], now: float) -> dict[str, Any]:
@@ -460,6 +587,149 @@ class AccountPoolStore:
                 )
             return self.update_runtime(account_id, patch)
 
+    def record_router_quota_headers(
+        self,
+        account_id: str,
+        *,
+        parsed: dict[str, Any],
+        mark_exhausted: bool = False,
+        resets_at: int | None = None,
+        primary_reset_trusted: bool = True,
+        now_ts: float | None = None,
+    ) -> tuple[dict[str, Any], int | None]:
+        """Atomically merge partial x-codex-* headers without clobbering unrelated cached fields.
+
+        Returns ``(updated_runtime, effective_blocking_reset_ts)``.
+        """
+        now_f = time.time() if now_ts is None else float(now_ts)
+        now_int = int(now_f)
+        with self._lock:
+            existing = dict(self._state["runtime"].get(account_id) or {})
+            patch: dict[str, Any] = {
+                "obs_seq": int(existing.get("obs_seq") or 0) + 1,
+                "last_checked_at": now_int,
+            }
+            if parsed.get("plan_type"):
+                patch["plan_type"] = parsed["plan_type"]
+
+            has_sec = "secondary_remaining" in parsed
+            if has_sec:
+                sec_rem = parsed["secondary_remaining"]
+                patch["secondary_remaining_percent"] = sec_rem
+                if "secondary_used" in parsed:
+                    patch["secondary_used_percent"] = parsed["secondary_used"]
+                sec_reset = parsed.get("secondary_resets_at")
+                patch["secondary_resets_at"] = sec_reset
+                patch["secondary_resets_at_iso"] = (
+                    datetime.fromtimestamp(sec_reset, tz=timezone.utc).isoformat() if sec_reset else None
+                )
+                patch["secondary_last_checked_at"] = now_int
+            elif "secondary_resets_at" in parsed and parsed["secondary_resets_at"] is not None:
+                sec_reset = parsed["secondary_resets_at"]
+                patch["secondary_resets_at"] = sec_reset
+                patch["secondary_resets_at_iso"] = datetime.fromtimestamp(sec_reset, tz=timezone.utc).isoformat()
+
+            effective_view = _effective_quota_view({**existing, **patch}, now_f)
+            eff_sec_rem = effective_view["effective_secondary_remaining"]
+            eff_sec_reset = patch.get("secondary_resets_at", existing.get("secondary_resets_at"))
+            weekly_blocked = bool(
+                eff_sec_rem is not None
+                and eff_sec_rem <= 0
+                and not effective_view["secondary_estimated_reset"]
+                and (not isinstance(eff_sec_reset, (int, float)) or float(eff_sec_reset) > now_f)
+            )
+            prev_paused = bool(existing.get("paused"))
+            prev_reason = str(existing.get("reason") or "")
+            non_primary_pause = prev_paused and prev_reason not in (PRIMARY_QUOTA_PAUSE_REASONS | {""})
+
+            if mark_exhausted:
+                eff_pri_reset = resets_at if resets_at is not None else parsed.get("resets_at")
+                trusted = bool(primary_reset_trusted and eff_pri_reset is not None)
+                if eff_pri_reset is None:
+                    eff_pri_reset = int(now_f + 5 * 3600)
+                if non_primary_pause and not weekly_blocked:
+                    reason = prev_reason
+                else:
+                    reason = "weekly_quota_exhausted" if weekly_blocked else "usage_limit_exceeded"
+                patch.update({
+                    "primary_remaining_percent": 0,
+                    "primary_used_percent": 100,
+                    "paused": True,
+                    "primary_reset_cleared": False,
+                    "resets_at": int(eff_pri_reset),
+                    "resets_at_iso": datetime.fromtimestamp(int(eff_pri_reset), tz=timezone.utc).isoformat(),
+                    "primary_reset_trusted": trusted,
+                    "reason": reason,
+                    "triggered_at": existing.get("triggered_at") if non_primary_pause else now_int,
+                })
+                updated = self.update_runtime(account_id, patch)
+                if weekly_blocked:
+                    if isinstance(eff_sec_reset, (int, float)) and float(eff_sec_reset) > now_f:
+                        blocking_reset: int | None = max(int(eff_pri_reset), int(eff_sec_reset))
+                    else:
+                        blocking_reset = None
+                else:
+                    blocking_reset = int(eff_pri_reset)
+                return updated, blocking_reset
+
+            # Partial 2xx telemetry update: only touch fields actually observed in headers.
+            if "primary_remaining" in parsed:
+                pri_rem = parsed["primary_remaining"]
+                patch["primary_remaining_percent"] = pri_rem
+                if "primary_used" in parsed:
+                    patch["primary_used_percent"] = parsed["primary_used"]
+                patch["primary_reset_cleared"] = False
+                if pri_rem <= 0:
+                    patch["paused"] = True
+                    if non_primary_pause and not weekly_blocked:
+                        patch["reason"] = prev_reason
+                    else:
+                        patch["reason"] = "weekly_quota_exhausted" if weekly_blocked else "usage_limit_exceeded"
+                    patch["triggered_at"] = existing.get("triggered_at") or now_int
+                elif prev_paused and not weekly_blocked and not non_primary_pause:
+                    patch["paused"] = False
+                    patch["reason"] = None
+                    patch["triggered_at"] = None
+            if "resets_at" in parsed and parsed["resets_at"] is not None:
+                pri_r = int(parsed["resets_at"])
+                patch["resets_at"] = pri_r
+                patch["resets_at_iso"] = datetime.fromtimestamp(pri_r, tz=timezone.utc).isoformat()
+                patch["primary_reset_trusted"] = True
+            if weekly_blocked and not prev_paused:
+                patch["paused"] = True
+                patch["reason"] = "weekly_quota_exhausted"
+                patch["triggered_at"] = existing.get("triggered_at") or now_int
+
+            updated = self.update_runtime(account_id, patch)
+            return updated, parsed.get("resets_at")
+
+    def routing_revision(self) -> int:
+        with self._lock:
+            return int(self._state.get("routing_revision", 0))
+
+    def try_sync_router_active_account(
+        self,
+        account_id: str,
+        configured: list[dict[str, Any]] | None,
+        *,
+        expected_routing_revision: int | None = None,
+        expected_from_account: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Sync global active account after router failover unless user manually switched meanwhile."""
+        now_ts = time.time()
+        with self._lock:
+            if self.manual_pin_until(now_ts=now_ts) is not None:
+                return None
+            cur_rev = int(self._state.get("routing_revision", 0))
+            cur_active = self._state.get("active_account_id")
+            if (
+                expected_routing_revision is not None
+                and cur_rev != expected_routing_revision
+                and (expected_from_account is None or cur_active != expected_from_account)
+            ):
+                return None
+        return self.set_active_account(account_id, configured)
+
     def can_auto_rotate(self, *, now_ts: float | None = None, cooldown_sec: int = AUTO_ROTATE_COOLDOWN_SEC) -> bool:
         """Anti-flap guardrail: prevent rapid automated switching bursts that could trigger rate-limit heuristics."""
         return self.auto_rotate_cooldown_until(now_ts=now_ts, cooldown_sec=cooldown_sec) is None
@@ -689,6 +959,26 @@ class AccountPoolStore:
             ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent, exclude_ids)
         return next((item for _, _, item in ranked if item["switch_group"] == "assumed_reset"), None)
 
+    def pick_relay_warmup_candidate(
+        self, configured: list[dict[str, Any]] | None, *, now_ts: float | None = None,
+        min_remaining_percent: float = 5.0,
+    ) -> dict[str, Any] | None:
+        now = time.time() if now_ts is None else now_ts
+        accounts = self.normalize_accounts(configured)
+        with self._lock:
+            ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent)
+        for _, _, item in ranked:
+            if item["is_active"] or not (item["enabled"] and item["auto_switch_enabled"] and item["has_auth"]):
+                continue
+            group = item["switch_group"]
+            if group in {"ready", "assumed_reset", "low_weekly_warning", "tail_fallback"} or (
+                group == "unavailable" and not item["paused"]
+                and item["effective_secondary_remaining"] is None
+                and item["projected_weekly_resets_at"] is None
+            ):
+                return item.copy()
+        return None
+
     def calibration_candidate_ids(
         self, configured: list[dict[str, Any]] | None, *,
         exclude_ids: set[str] | None = None, now_ts: float | None = None,
@@ -794,6 +1084,119 @@ class AccountPoolStore:
             and type(candidate_weekly) in (int, float) and candidate_weekly >= TAIL_WEEKLY_THRESHOLD_PCT
         )
 
+    def pick_warmed_window_candidate(
+        self,
+        configured: list[dict[str, Any]] | None,
+        *,
+        now_ts: float | None = None,
+        min_remaining_percent: float = 0.0,
+        recent_ok_provider: Callable[[str, int], int | None] | None = None,
+        preferred_account_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Pick a healthy standby with a ticking 5h window when the active account is dormant.
+
+        Guards:
+        - Active account must be enabled, auto-switchable, unpaused, and have positive evidence
+          of a dormant (reset/unstarted) 5h window.
+        - Active account must NOT have urgent expiring weekly quota (<24h to reset and >10% left).
+        - Standby must be `ready` (normal tier, >=15% weekly), unpaused, >=20% 5h remaining,
+          and have at least 20 minutes left in its ticking 5h window.
+        """
+        now = time.time() if now_ts is None else float(now_ts)
+        now_int = int(now)
+        if self.manual_pin_until(now_ts=now) is not None or not self.can_auto_rotate(now_ts=now):
+            return None
+        self.clear_expired_pauses(now)
+        accounts = self.normalize_accounts(configured)
+        if len(accounts) < 2:
+            return None
+        with self._lock:
+            active_preview = self.get_active_account(accounts, persist=False)
+            active_preview_id = active_preview["id"]
+            if not active_preview.get("enabled", True) or not active_preview.get("auto_switch_enabled", True):
+                return None
+            has_other_auto = any(
+                acc["id"] != active_preview_id and acc.get("enabled", True) and acc.get("auto_switch_enabled", True)
+                for acc in accounts
+            )
+            if not has_other_auto:
+                return None
+        recent_ok_map: dict[str, int | None] = {}
+        if recent_ok_provider is not None:
+            for acc in accounts:
+                recent_ok_map[acc["id"]] = recent_ok_provider(acc["id"], now_int)
+        with self._lock:
+            active = self.get_active_account(accounts, persist=False)
+            active_id = active["id"]
+            if not active.get("enabled", True) or not active.get("auto_switch_enabled", True):
+                return None
+            active_rt = dict(self._state["runtime"].get(active_id) or {})
+            active_recent_ok = recent_ok_map.get(active_id)
+            if not is_account_5h_dormant(active_rt, now_ts=now, recent_ok_ran_at=active_recent_ok):
+                return None
+            active_view = _effective_quota_view(active_rt, now)
+            active_sec_reset = active_rt.get("secondary_resets_at")
+            active_sec_rem = active_view["effective_secondary_remaining"]
+            if (
+                not active_view["secondary_estimated_reset"]
+                and isinstance(active_sec_reset, (int, float))
+                and 0 < (float(active_sec_reset) - now) < WARMED_SWITCH_ACTIVE_URGENT_WEEKLY_SEC
+                and isinstance(active_sec_rem, (int, float))
+                and float(active_sec_rem) > WARMED_SWITCH_ACTIVE_URGENT_WEEKLY_PCT
+            ):
+                return None
+
+            eff_floor = max(float(min_remaining_percent), WARMED_SWITCH_MIN_PRIMARY_PCT)
+            ranked = self._classify_accounts_locked(accounts, now, min_remaining_percent)
+            best_row: tuple[tuple[float, float, float], dict[str, Any], int] | None = None
+            for _, verified_tier, item in ranked:
+                if item["is_active"] or verified_tier != "normal":
+                    continue
+                if item["switch_group"] != "ready" or item["primary_estimated_reset"] or item["paused"]:
+                    continue
+                cid = item["id"]
+                if preferred_account_id is not None and cid != preferred_account_id:
+                    continue
+                cand_rt = self._state["runtime"].get(cid) or {}
+                cand_recent_ok = recent_ok_map.get(cid)
+                ticking_reset = detect_active_5h_window(cand_rt, now_ts=now, recent_ok_ran_at=cand_recent_ok)
+                if ticking_reset is None or (ticking_reset - now) < WARMED_SWITCH_MIN_REMAINING_SEC:
+                    continue
+                eff_p = item["effective_primary_remaining"]
+                eff_s = item["effective_secondary_remaining"]
+                if not isinstance(eff_p, (int, float)) or float(eff_p) < eff_floor:
+                    continue
+                if not isinstance(eff_s, (int, float)) or float(eff_s) < WARMED_SWITCH_MIN_WEEKLY_PCT:
+                    continue
+                w_reset = item["secondary_resets_at"]
+                w_sort = float(w_reset) if isinstance(w_reset, (int, float)) and float(w_reset) > now else math.inf
+                sort_key = (float(ticking_reset), w_sort, -float(eff_p))
+                if best_row is None or sort_key < best_row[0]:
+                    best_row = (sort_key, item, int(ticking_reset))
+
+            if best_row is None:
+                return None
+            _, chosen, chosen_5h_reset = best_row
+            w_reset = chosen["secondary_resets_at"]
+            return {
+                **chosen,
+                "email": _read_auth_identity(chosen["codex_home"])["email"],
+                "weekly_resets_at": int(w_reset) if isinstance(w_reset, (int, float)) and float(w_reset) > now else None,
+                "five_hour_resets_at": chosen_5h_reset,
+                "tier": "normal",
+                "weekly_remaining_percent": chosen["effective_secondary_remaining"],
+                "selection_reason": "warmed_5h_window",
+            }
+
+    def auto_eligible_accounts(
+        self,
+        configured: list[dict[str, Any]] | None,
+    ) -> list[dict[str, Any]]:
+        """Return enabled accounts eligible for automatic failover or recovery."""
+        accounts = self.normalize_accounts(configured)
+        active_id = self.get_active_account(accounts, persist=False)["id"]
+        return [acc for acc in accounts if is_account_auto_eligible(acc, active_id)]
+
     def earliest_reset_timestamp(
         self,
         configured: list[dict[str, Any]] | None,
@@ -807,7 +1210,7 @@ class AccountPoolStore:
         earliest: tuple[int, str] | None = None
         with self._lock:
             for acc in accounts:
-                if not acc["enabled"] or (not acc["auto_switch_enabled"] and acc["id"] != active_id):
+                if not is_account_auto_eligible(acc, active_id):
                     continue
                 rt = self._state["runtime"].get(acc["id"]) or {}
                 if not rt.get("paused"):
@@ -906,13 +1309,11 @@ class AccountPoolStore:
         configured: list[dict[str, Any]] | None,
         *,
         rotation_enabled: bool,
-        auto_resume_after_switch: bool = True,
         in_flight_turns: int = 0,
         now_ts: float | None = None,
         proactive_earliest_reset: bool = False,
         min_remaining_percent: float = 5.0,
         effective_min_remaining_percent: float | None = None,
-        pending_rotation: bool = False,
         active_quota_snapshot: dict[str, Any] | None = None,
         active_jobs: bool = False,
     ) -> dict[str, Any]:
@@ -985,10 +1386,6 @@ class AccountPoolStore:
             auto_status, reason = "disabled", None
         elif cooldown_until is not None:
             auto_status, reason = "cooldown", "cooldown_active"
-        elif pending_rotation and (candidate or fallback):
-            auto_status, reason = (
-                ("waiting_idle", "idle_required") if in_flight_turns else ("switching", None)
-            )
         elif candidate is None:
             auto_status, reason = "blocked_no_candidates", "only_tail_fallback" if fallback else "no_eligible_candidates"
         elif (in_flight_turns or active_jobs) and self.proactive_switch_ready(
@@ -1002,7 +1399,6 @@ class AccountPoolStore:
             last_event = self._state["last_auto_switch_event"]
         return {
             "rotation_enabled": bool(rotation_enabled),
-            "auto_resume_after_switch": bool(auto_resume_after_switch),
             "routing_revision": routing_revision,
             "reset_credit_history": history,
             "active_account_id": active["id"],
@@ -1021,7 +1417,6 @@ class AccountPoolStore:
             "accounts": items,
             "auto_switch": {
                 "enabled": bool(rotation_enabled),
-                "auto_resume_after_switch": bool(auto_resume_after_switch),
                 "proactive_earliest_reset": bool(rotation_enabled and proactive_earliest_reset and eff_min > 0),
                 "low_quota_threshold_percent": min_remaining_percent,
                 "effective_low_quota_threshold_percent": eff_min,

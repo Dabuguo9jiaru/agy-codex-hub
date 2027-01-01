@@ -1598,10 +1598,11 @@ console.log(JSON.stringify({ ok: true }));
         self.assertNotIn("async function redeemResetCredit(", sidebar_src)
         self.assertNotIn("async function redeemDashboardResetCredit(", dash_src)
 
-        # 2. Both accountOnly save branches write back account_auto_resume_after_switch and preserve unsaved policy drafts.
+        # 2. Both accountOnly save branches write back account_rotation_enabled (and omit retired auto_resume) while preserving unsaved policy drafts.
         for label, src in (("sidebar.ts", sidebar_src), ("dashboard.ts", dash_src)):
-            self.assertIn("prefsData.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch", src, label)
-            self.assertIn("draftPrefs.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch", src, label)
+            self.assertIn("prefsData.account_rotation_enabled = normalized.account_rotation_enabled", src, label)
+            self.assertIn("draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled", src, label)
+            self.assertNotIn("account_auto_resume_after_switch", src, label)
             self.assertIn("options.overwritePolicyDraft", src, label)
 
         # 3. Auto-use toggle in shared controller spreads saved.reset_credit_policy (never unsaved draft scenarios/reserve),
@@ -1610,6 +1611,1021 @@ console.log(JSON.stringify({ ok: true }));
         self.assertIn("overwritePolicyDraft: false", rc_src)
         self.assertIn("expected_account_fingerprint", rc_src)
         self.assertIn("confirmAccountFingerprint", rc_src)
+
+    def test_tibo_reset_timeline_rendering_and_multi_account_summary(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node is required to execute UI renderer tests")
+        shared_src = UI_DIR / "src" / "shared.ts"
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const srcPath = process.env.SHARED_SRC;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+globalThis.window = { localStorage: { getItem: () => null, setItem: () => {} } };
+globalThis.document = { documentElement: { lang: "zh" } };
+
+const built = await esbuild.build({
+  entryPoints: [srcPath],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const code = built.outputFiles[0].text;
+const mod = await import(`data:text/javascript;base64,${Buffer.from(code, "utf8").toString("base64")}`);
+const {
+  createTiboSyncCoordinator,
+  formatTiboAccountSummary,
+  renderTiboInsightsCard,
+  renderTiboResetTimelineStrip,
+} = mod;
+
+// 1. Disabled monitor hides compact timeline strip even when cached recent_resets exist.
+const nowSec = Math.floor(Date.now() / 1000);
+const disabledHtml = renderTiboResetTimelineStrip({
+  enabled: false,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [{ id: "1", source: "official_post", reset_at: nowSec - 3600 }],
+}, { compact: true });
+assert.equal(disabledHtml, "");
+
+// 2. Enabled with zero resets renders empty in compact mode and empty-hint in non-compact mode.
+const emptyCompact = renderTiboResetTimelineStrip({
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [],
+}, { compact: true });
+assert.equal(emptyCompact, "");
+const emptyFull = renderTiboResetTimelineStrip({
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [],
+}, { compact: false });
+assert.ok(emptyFull.includes("tibo-tl-empty"));
+
+// 2b. True single-node timeline (upcoming plan only, zero history) & zero-span (reset_at === nowSec).
+const planOnlyHtml = renderTiboResetTimelineStrip({
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: true,
+  active_plan: {
+    id: "p1", url: "https://x.com/thsottiaux/status/1", text: "Reset in 2h",
+    published_at: nowSec - 60, scheduled_at: nowSec + 7200,
+    time_precision: "exact", scope: "global", dismissed: false,
+  },
+  recent_resets: [],
+}, { compact: true });
+assert.ok(planOnlyHtml.includes("is-plan"));
+assert.ok(planOnlyHtml.includes("left:50.00%"));
+assert.ok(!planOnlyHtml.includes("NaN"));
+
+const zeroSpanHtml = renderTiboResetTimelineStrip({
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [{ id: "off0", source: "official_post", reset_at: nowSec, label: "Reset landed" }],
+}, { compact: true });
+assert.ok(zeroSpanHtml.includes("tibo-tl-strip"));
+assert.ok(!zeroSpanHtml.includes("NaN"));
+
+// 2c. Single historical reset + Now node renders cleanly without NaN positions.
+const singleHtml = renderTiboResetTimelineStrip({
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [{ id: "off1", source: "official_post", reset_at: nowSec - 7200, label: "Reset landed" }],
+}, { compact: true });
+assert.ok(singleHtml.includes("tibo-tl-strip"));
+assert.ok(!singleHtml.includes("NaN"));
+assert.ok(singleHtml.includes("is-official"));
+assert.ok(singleHtml.includes("is-now"));
+
+// 3. Multi-point timeline & insights card escape labels, sanitize URLs, and show intervals.
+const payload = {
+  enabled: true,
+  handle: "thsottiaux",
+  display_name: "Tibo",
+  profile_url: "https://x.com/thsottiaux",
+  ok: true,
+  has_alert: false,
+  recent_resets: [
+    {
+      id: "off-new",
+      source: "official_post",
+      reset_at: nowSec - 3600 * 6,
+      label: "Enjoy a full usage reset",
+      url: "https://x.com/thsottiaux/status/123",
+      interval_hours_from_prev: 73.6,
+    },
+    {
+      id: "inf-2",
+      source: "inferred_quota",
+      reset_at: nowSec - 3600 * 80,
+      window_start_at: nowSec - 3600 * 82,
+      account_id: "acc1",
+      account_label: "<script>bad</script>",
+      account_count: 2,
+      prev_weekly_remaining_percent: 62,
+      curr_weekly_remaining_percent: 100,
+      interval_hours_from_prev: 19.9,
+    },
+    {
+      id: "off-old",
+      source: "official_post",
+      reset_at: nowSec - 3600 * 100,
+      is_estimated_deadline: true,
+      label: "Second reset landing tomorrow by 4pm PST",
+      url: "javascript:alert(1)",
+      interval_hours_from_prev: null,
+    },
+  ],
+};
+const multiStrip = renderTiboResetTimelineStrip(payload, { compact: true });
+assert.ok(multiStrip.includes("is-official"));
+assert.ok(multiStrip.includes("is-silent"));
+assert.ok(multiStrip.includes("is-estimated"));
+assert.ok(!multiStrip.includes("<script>bad</script>"));
+assert.ok(multiStrip.includes("&lt;script&gt;bad&lt;/script&gt;"));
+
+const cardHtml = renderTiboInsightsCard(payload);
+assert.ok(cardHtml.includes("tibo-hist-list"));
+assert.ok(cardHtml.includes("https://x.com/thsottiaux/status/123"));
+assert.ok(!cardHtml.includes("javascript:alert(1)"));
+assert.ok(cardHtml.includes("3.1d"));
+assert.ok(cardHtml.includes("19.9h"));
+
+const multiLabel = formatTiboAccountSummary({ account_id: "a", account_label: "Work", account_count: 2 });
+assert.ok(multiLabel.includes("Work"));
+assert.ok(multiLabel.includes("2"));
+
+// 4. Promise-controlled concurrency tests for createTiboSyncCoordinator:
+// 4a. Single dismiss overlapping an in-flight fetchStatus(true): dismiss resolves first with stale snapshot,
+//     in-flight fetchStatus resolves later with fresh announcement and is discarded by seq -> MUST trigger convergence fetch.
+function deferred() {
+  let resolve;
+  const promise = new Promise((r) => { resolve = r; });
+  return { promise, resolve };
+}
+{
+  const statusCalls = [];
+  const dismissCalls = [];
+  let latest = null;
+  const s1 = deferred();
+  const s2 = deferred();
+  const d1 = deferred();
+  const coord = createTiboSyncCoordinator({
+    callStatus: (force) => {
+      statusCalls.push(force);
+      return statusCalls.length === 1 ? s1.promise : s2.promise;
+    },
+    callDismiss: (id) => {
+      dismissCalls.push(id);
+      return d1.promise;
+    },
+    onData: (data) => { latest = data; },
+  });
+  const pFetch = coord.fetchStatus(true);
+  const pDismiss = coord.dismiss("alert-1");
+  d1.resolve({ enabled: true, ok: true, has_alert: false, source: "stale-after-dismiss" });
+  await pDismiss;
+  assert.equal(latest.source, "stale-after-dismiss");
+  assert.equal(statusCalls.length, 1);
+  s1.resolve({ enabled: true, ok: true, has_alert: true, source: "fresh-discarded-by-seq" });
+  await pFetch;
+  assert.equal(statusCalls.length, 2, "must fire converging status refresh after overlap settles");
+  s2.resolve({ enabled: true, ok: true, has_alert: true, source: "converged-final" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.source, "converged-final");
+}
+
+// 4b. In-flight fetchStatus + two overlapping dismissals resolving out of order (B before A) -> converges to final state.
+{
+  const statusCalls = [];
+  let latest = null;
+  const s1 = deferred();
+  const s2 = deferred();
+  const dA = deferred();
+  const dB = deferred();
+  const coord = createTiboSyncCoordinator({
+    callStatus: (force) => {
+      statusCalls.push(force);
+      return statusCalls.length === 1 ? s1.promise : s2.promise;
+    },
+    callDismiss: (id) => (id === "A" ? dA.promise : dB.promise),
+    onData: (data) => { latest = data; },
+  });
+  const pFetch = coord.fetchStatus(false);
+  const pA = coord.dismiss("A");
+  const pB = coord.dismiss("B");
+  dB.resolve({ enabled: true, ok: true, has_alert: true, source: "B-still-has-A" });
+  await pB;
+  dA.resolve({ enabled: true, ok: true, has_alert: false, source: "A-discarded-old-seq" });
+  await pA;
+  assert.equal(latest.source, "B-still-has-A");
+  assert.equal(statusCalls.length, 1);
+  s1.resolve({ enabled: true, ok: true, has_alert: true, source: "s1-discarded" });
+  await pFetch;
+  assert.equal(statusCalls.length, 2, "must fire converging status refresh once fetch + both dismissals finish");
+  s2.resolve({ enabled: true, ok: true, has_alert: false, source: "converged-both-dismissed" });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(latest.source, "converged-both-dismissed");
+}
+
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={**dict(__import__("os").environ), "UI_DIR": str(UI_DIR), "SHARED_SRC": str(shared_src)},
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+        # Verify sidebar delegates Tibo status & dismiss concurrency to createTiboSyncCoordinator.
+        sidebar_src = (UI_DIR / "src" / "sidebar.ts").read_text(encoding="utf-8")
+        self.assertIn("createTiboSyncCoordinator(", sidebar_src)
+        self.assertIn("await tiboSync.fetchStatus(force);", sidebar_src)
+        self.assertIn("await tiboSync.dismiss(button.dataset.tiboDismiss);", sidebar_src)
+
+    def test_cross_platform_floating_tooltips_and_touch_popovers(self) -> None:
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node binary not available")
+        shared_src = UI_DIR / "src" / "shared.ts"
+        orch_src = UI_DIR / "src" / "orchestration-ui.ts"
+        driver = r"""
+import assert from "node:assert/strict";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const uiDir = process.env.UI_DIR;
+const sharedPath = process.env.SHARED_SRC;
+const orchPath = process.env.ORCH_SRC;
+const require = createRequire(path.join(uiDir, "package.json"));
+const esbuild = require("esbuild");
+
+const builtShared = await esbuild.build({
+  entryPoints: [sharedPath],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const sharedMod = await import(`data:text/javascript;base64,${Buffer.from(builtShared.outputFiles[0].text, "utf8").toString("base64")}`);
+
+const builtOrch = await esbuild.build({
+  entryPoints: [orchPath],
+  bundle: true,
+  format: "esm",
+  write: false,
+  target: ["es2022"],
+});
+const orchMod = await import(`data:text/javascript;base64,${Buffer.from(builtOrch.outputFiles[0].text, "utf8").toString("base64")}`);
+
+const {
+  createChartTooltipController,
+  createFloatingTooltipController,
+  createStepTipController,
+  notifyFloatingOverlayOpen,
+  renderHelpTip,
+  renderTiboResetTimelineStrip,
+  renderTiboLastResetBadge,
+} = sharedMod;
+const { helpTip } = orchMod;
+
+// 1. Semantic markup verification (single shared renderHelpTip primitive).
+assert.equal(helpTip.name, "renderHelpTip", "orchestration-ui helpTip must be the shared renderHelpTip primitive");
+const helpHtml = renderHelpTip("Test help explanation");
+assert.equal(helpTip("Test help explanation"), helpHtml, "helpTip output must match renderHelpTip identically");
+assert.ok(helpHtml.startsWith("<button type=\"button\""), "helpTip must be a semantic button");
+assert.ok(helpHtml.includes("aria-expanded=\"false\""));
+assert.ok(helpHtml.includes("data-tip=\"Test help explanation\""));
+
+const nowSec = Math.floor(Date.now() / 1000);
+const tlHtml = renderTiboResetTimelineStrip({
+  enabled: true,
+  ok: true,
+  recent_resets: [{ source: "official_post", reset_at: nowSec - 3600, label: "Reset!" }],
+});
+assert.ok(tlHtml.includes('role="group"'), "timeline track must use role=group instead of role=img");
+assert.ok(tlHtml.includes('<button type="button" class="tibo-tl-node'), "timeline nodes must be semantic buttons");
+assert.ok(tlHtml.includes('data-tip="'), "timeline nodes must use data-tip for cross-platform tooltips");
+
+const badgeHtml = renderTiboLastResetBadge({
+  enabled: true,
+  ok: true,
+  last_reset_at: nowSec - 3600,
+  last_reset_source: "official_post",
+});
+assert.ok(badgeHtml.includes('data-tip="'), "last reset badge must use data-tip");
+
+// 2. Minimal DOM harness for createFloatingTooltipController FSM tests.
+class MockClassList {
+  constructor() { this.set = new Set(); }
+  add(...names) { names.forEach((n) => this.set.add(n)); }
+  remove(...names) { names.forEach((n) => this.set.delete(n)); }
+  toggle(name, force) {
+    if (force === undefined) {
+      if (this.set.has(name)) { this.set.delete(name); return false; }
+      this.set.add(name); return true;
+    }
+    if (force) this.set.add(name); else this.set.delete(name);
+    return Boolean(force);
+  }
+  contains(name) { return this.set.has(name); }
+}
+
+class MockElement {
+  constructor(tag, attrs = {}, opts = {}) {
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.attrs = new Map(Object.entries(attrs));
+    this.classList = new MockClassList();
+    if (attrs.class) attrs.class.split(/\s+/).filter(Boolean).forEach((c) => this.classList.add(c));
+    this.parentNode = null;
+    this.children = [];
+    this.isConnected = opts.connected !== false;
+    this.focusVisible = Boolean(opts.focusVisible);
+    this.textContent = "";
+    this.style = {};
+    this.id = attrs.id || "";
+    this._rect = opts.rect || { left: 100, top: 200, width: 20, height: 20, bottom: 220, right: 120 };
+    this.scrollWidth = opts.scrollWidth ?? 100;
+    this.clientWidth = opts.clientWidth ?? 100;
+    this.scrollHeight = opts.scrollHeight ?? 20;
+    this.clientHeight = opts.clientHeight ?? 20;
+    this.offsetWidth = opts.offsetWidth ?? 180;
+    this.offsetHeight = opts.offsetHeight ?? 60;
+    this.dataset = {};
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k.startsWith("data-")) {
+        const camel = k.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[camel] = String(v);
+      }
+    }
+    this._listeners = new Map();
+  }
+  get lastElementChild() { return this.children.length ? this.children[this.children.length - 1] : null; }
+  addEventListener(type, fn, opts) {
+    const list = this._listeners.get(type) || [];
+    const entry = { fn };
+    list.push(entry);
+    this._listeners.set(type, list);
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        const arr = this._listeners.get(type) || [];
+        const idx = arr.indexOf(entry);
+        if (idx >= 0) arr.splice(idx, 1);
+      });
+    }
+  }
+  dispatchEvent(evt) {
+    const list = [...(this._listeners.get(evt.type) || [])];
+    for (const item of list) item.fn(evt);
+    return true;
+  }
+  remove() {
+    this.isConnected = false;
+    if (this.parentNode) {
+      const idx = this.parentNode.children.indexOf(this);
+      if (idx >= 0) this.parentNode.children.splice(idx, 1);
+      this.parentNode = null;
+    }
+  }
+  querySelector(sel) {
+    return this.querySelectorAll(sel)[0] || null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = (node) => {
+      for (const ch of node.children) {
+        if (ch.matches(sel)) out.push(ch);
+        walk(ch);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  append(...nodes) {
+    for (const n of nodes) {
+      n.parentNode = this;
+      this.children.push(n);
+    }
+  }
+  getAttribute(k) { return this.attrs.has(k) ? this.attrs.get(k) : null; }
+  hasAttribute(k) { return this.attrs.has(k); }
+  setAttribute(k, v) { this.attrs.set(k, String(v)); if (k === "id") this.id = String(v); }
+  removeAttribute(k) { this.attrs.delete(k); }
+  contains(node) {
+    let cur = node;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+  matches(sel) {
+    if (sel === ":focus-visible") return this.focusVisible;
+    return sel.split(",").map((s) => s.trim()).some((part) => {
+      if (part === "[data-tip]") return this.hasAttribute("data-tip");
+      if (part === "[data-opt-tip]") return this.hasAttribute("data-opt-tip");
+      if (part === "[title]") return this.hasAttribute("title");
+      if (part === "[data-step-tip]") return this.hasAttribute("data-step-tip");
+      if (part === ".chart-col") return this.classList.contains("chart-col");
+      if (part === "#sb-step-tip-text") return this.id === "sb-step-tip-text";
+      if (part.startsWith(".")) return this.classList.contains(part.slice(1));
+      if (part === "button") return this.tagName === "BUTTON";
+      if (part === "a[href]") return this.tagName === "A" && this.hasAttribute("href");
+      if (part === "label") return this.tagName === "LABEL";
+      if (part === "input") return this.tagName === "INPUT";
+      if (part === "select") return this.tagName === "SELECT";
+      if (part === "textarea") return this.tagName === "TEXTAREA";
+      if (part === "summary") return this.tagName === "SUMMARY";
+      if (part.startsWith("[role='")) {
+        const val = part.slice(7, -2);
+        return this.getAttribute("role") === val;
+      }
+      if (part.startsWith("[contenteditable]")) {
+        return this.hasAttribute("contenteditable") && this.getAttribute("contenteditable") !== "false";
+      }
+      return false;
+    });
+  }
+  closest(sel) {
+    let cur = this;
+    while (cur) {
+      if (typeof cur.matches === "function" && cur.matches(sel)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+  getBoundingClientRect() { return this._rect; }
+}
+
+function makeEnv() {
+  const docListeners = new Map();
+  const winListeners = new Map();
+  let nextTimerId = 1;
+  const timers = new Map();
+  const body = new MockElement("body");
+  const doc = {
+    body,
+    documentElement: { clientWidth: 390, clientHeight: 844 },
+    createElement: (tag) => {
+      const el = new MockElement(tag, {}, { rect: { left: 0, top: 0, width: 160, height: 48, bottom: 48, right: 160 } });
+      Object.defineProperty(el, "innerHTML", {
+        set(html) {
+          el.children = [];
+          if (String(html).includes("sb-step-tip-text")) {
+            const btn = new MockElement("button", { type: "button", class: "btn btn-subtle" });
+            btn.append(new MockElement("span", {}));
+            const txt = new MockElement("div", { id: "sb-step-tip-text" });
+            el.append(btn, txt);
+          }
+        },
+        get() { return ""; },
+      });
+      return el;
+    },
+    getElementById: (id) => body.children.find((c) => c.id === id) || null,
+    addEventListener(type, fn, opts) {
+      const list = docListeners.get(type) || [];
+      const entry = { fn };
+      list.push(entry);
+      docListeners.set(type, list);
+      if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          const arr = docListeners.get(type) || [];
+          const idx = arr.indexOf(entry);
+          if (idx >= 0) arr.splice(idx, 1);
+        });
+      }
+    },
+    dispatchEvent(evt) {
+      const list = [...(docListeners.get(evt.type) || [])];
+      for (const item of list) item.fn(evt);
+      return true;
+    },
+  };
+  const win = {
+    innerWidth: 390,
+    innerHeight: 844,
+    matchMedia: () => ({ matches: false }),
+    setTimeout(fn, ms) {
+      const id = nextTimerId++;
+      timers.set(id, { fn, ms });
+      return id;
+    },
+    clearTimeout(id) { timers.delete(id); },
+    addEventListener(type, fn, opts) {
+      const list = winListeners.get(type) || [];
+      const entry = { fn };
+      list.push(entry);
+      winListeners.set(type, list);
+      if (opts && opts.signal) {
+        opts.signal.addEventListener("abort", () => {
+          const arr = winListeners.get(type) || [];
+          const idx = arr.indexOf(entry);
+          if (idx >= 0) arr.splice(idx, 1);
+        });
+      }
+    },
+  };
+  function makeEvt(type, props = {}) {
+    return {
+      type,
+      defaultPrevented: false,
+      propagationStopped: false,
+      preventDefault() { this.defaultPrevented = true; },
+      stopPropagation() { this.propagationStopped = true; },
+      ...props,
+    };
+  }
+  function flushTimers() {
+    for (const [id, entry] of [...timers.entries()]) {
+      timers.delete(id);
+      entry.fn();
+    }
+  }
+  return { doc, win, body, timers, docListeners, makeEvt, flushTimers };
+}
+
+// Scenario A: Touch tap on ? help button toggles open once, second tap closes, preserves existing aria-describedby.
+{
+  const { doc, win, body, makeEvt } = makeEnv();
+  const ctrl = createFloatingTooltipController(doc, win);
+  const helpBtn = new MockElement("button", {
+    class: "fg-help-tip",
+    "data-tip": "Help details",
+    "aria-expanded": "false",
+    "aria-describedby": "existing-hint",
+  });
+  body.append(helpBtn);
+
+  // Touch browsers fire pointerover -> pointerdown -> click
+  doc.dispatchEvent(makeEvt("pointerover", { target: helpBtn, pointerType: "touch" }));
+  assert.equal(ctrl.getState().state, "idle", "touch pointerover must not open hover preview");
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpBtn, pointerType: "touch" }));
+  const click1 = makeEvt("click", { target: helpBtn });
+  doc.dispatchEvent(click1);
+  assert.equal(click1.defaultPrevented, true);
+  assert.equal(click1.propagationStopped, true);
+  assert.equal(ctrl.getState().state, "pinned");
+  assert.equal(ctrl.getState().text, "Help details");
+  assert.equal(helpBtn.getAttribute("aria-expanded"), "true");
+  assert.equal(helpBtn.getAttribute("aria-describedby"), "existing-hint fg-floating-tip");
+  assert.equal(helpBtn.classList.contains("is-tip-open"), true);
+
+  // Touch pointerout must not close pinned tooltip
+  doc.dispatchEvent(makeEvt("pointerout", { target: helpBtn, relatedTarget: body, pointerType: "touch" }));
+  assert.equal(ctrl.getState().state, "pinned");
+
+  // Second tap on same help button toggles closed (pointerdown must NOT pre-hide it!)
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpBtn, pointerType: "touch" }));
+  assert.equal(ctrl.getState().state, "pinned");
+  doc.dispatchEvent(makeEvt("click", { target: helpBtn }));
+  assert.equal(ctrl.getState().state, "idle");
+  assert.equal(helpBtn.getAttribute("aria-expanded"), "false");
+  assert.equal(helpBtn.getAttribute("aria-describedby"), "existing-hint", "must preserve pre-existing aria-describedby token");
+  assert.equal(helpBtn.classList.contains("is-tip-open"), false);
+  ctrl.dispose();
+}
+
+// Scenario B: Desktop hover -> click -> click (preview -> pinned -> idle), and pinned resists incidental hover.
+{
+  const { doc, win, body, makeEvt, flushTimers } = makeEnv();
+  const ctrl = createFloatingTooltipController(doc, win);
+  const helpA = new MockElement("button", { "data-tip": "Tip A", "aria-expanded": "false" });
+  const helpB = new MockElement("button", { "data-tip": "Tip B", "aria-expanded": "false" });
+  body.append(helpA, helpB);
+
+  doc.dispatchEvent(makeEvt("pointerover", { target: helpA, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "preview");
+
+  // Clicking hovered helpA promotes preview -> pinned (does not close!)
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpA, pointerType: "mouse" }));
+  doc.dispatchEvent(makeEvt("click", { target: helpA }));
+  assert.equal(ctrl.getState().state, "pinned");
+
+  // Hovering helpB while helpA is pinned must NOT clobber helpA
+  doc.dispatchEvent(makeEvt("pointerover", { target: helpB, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "pinned");
+  assert.equal(ctrl.getState().anchor, helpA);
+  assert.equal(helpA.getAttribute("aria-describedby"), "fg-floating-tip");
+
+  // Clicking helpB switches directly to pinned helpB and cleanly removes aria-describedby from helpA (even after preview -> pinned!)
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpB, pointerType: "mouse" }));
+  doc.dispatchEvent(makeEvt("click", { target: helpB }));
+  assert.equal(ctrl.getState().state, "pinned");
+  assert.equal(ctrl.getState().anchor, helpB);
+  assert.equal(helpA.getAttribute("aria-expanded"), "false");
+  assert.equal(helpA.getAttribute("aria-describedby"), null, "preview -> pinned -> switch must fully remove controller aria-describedby from previous anchor");
+  assert.equal(helpB.getAttribute("aria-expanded"), "true");
+  assert.equal(helpB.getAttribute("aria-describedby"), "fg-floating-tip");
+
+  // Outside pointerdown dismisses pinned tooltip and removes aria-describedby
+  doc.dispatchEvent(makeEvt("pointerdown", { target: body, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "idle");
+  assert.equal(helpB.getAttribute("aria-describedby"), null);
+
+  // Pending 90ms hover whose anchor detaches before timer fires must reset to idle and NOT consume Escape
+  const optC = new MockElement("button", { "data-opt-tip": "Delayed C" });
+  body.append(optC);
+  doc.dispatchEvent(makeEvt("pointerover", { target: optC, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "pending");
+  optC.isConnected = false;
+  flushTimers();
+  assert.equal(ctrl.getState().state, "idle", "detached pending anchor must return to idle on timer expiry");
+  const escAfterDetach = makeEvt("keydown", { key: "Escape" });
+  doc.dispatchEvent(escAfterDetach);
+  assert.equal(escAfterDetach.propagationStopped, false, "Escape must not be consumed after pending anchor detached");
+
+  // Pending 90ms hover whose anchor detaches via MutationObserver/reconcile BEFORE timer fires must immediately reset & cancel timer
+  const optD = new MockElement("button", { "data-opt-tip": "Delayed D" });
+  body.append(optD);
+  doc.dispatchEvent(makeEvt("pointerover", { target: optD, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "pending");
+  optD.isConnected = false;
+  ctrl.reconcile();
+  assert.equal(ctrl.getState().state, "idle", "reconcile during pending must immediately reset to idle");
+  const escAfterReconcile = makeEvt("keydown", { key: "Escape" });
+  doc.dispatchEvent(escAfterReconcile);
+  assert.equal(escAfterReconcile.propagationStopped, false, "Escape must not be consumed after pending reconcile");
+  flushTimers();
+  assert.equal(ctrl.getState().state, "idle");
+  ctrl.dispose();
+}
+
+// Scenario C: Category B action button (with nested SVG) - desktop hover works without flicker, touch tap never pins or prevents click.
+{
+  const { doc, win, body, timers, makeEvt, flushTimers } = makeEnv();
+  const ctrl = createFloatingTooltipController(doc, win);
+  const actionBtn = new MockElement("button", { "data-opt-tip": "Strict mode desc" });
+  const svgIcon = new MockElement("svg", {});
+  const svgPath = new MockElement("path", {});
+  svgIcon.append(svgPath);
+  actionBtn.append(svgIcon);
+  body.append(actionBtn);
+
+  // Touch tap on action button: no tooltip, click not prevented
+  doc.dispatchEvent(makeEvt("pointerover", { target: svgPath, pointerType: "touch" }));
+  doc.dispatchEvent(makeEvt("pointerdown", { target: svgPath, pointerType: "touch" }));
+  const touchClick = makeEvt("click", { target: svgPath });
+  doc.dispatchEvent(touchClick);
+  assert.equal(ctrl.getState().state, "idle");
+  assert.equal(touchClick.defaultPrevented, false);
+  assert.equal(touchClick.propagationStopped, false);
+
+  // Desktop hover over SVG child schedules 90ms timer; moving to sibling inside same button does not restart timer
+  doc.dispatchEvent(makeEvt("pointerover", { target: svgPath, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "pending");
+  assert.equal(timers.size, 1);
+  const firstTimerId = [...timers.keys()][0];
+  doc.dispatchEvent(makeEvt("pointerout", { target: svgPath, relatedTarget: svgIcon, pointerType: "mouse" }));
+  doc.dispatchEvent(makeEvt("pointerover", { target: svgIcon, pointerType: "mouse" }));
+  assert.equal([...timers.keys()][0], firstTimerId, "moving inside same anchor must not restart pending timer");
+
+  // Escape during pending cancels timer -> flushTimers must NOT reopen
+  const esc = makeEvt("keydown", { key: "Escape" });
+  doc.dispatchEvent(esc);
+  assert.equal(esc.propagationStopped, true);
+  assert.equal(ctrl.getState().state, "idle");
+  flushTimers();
+  assert.equal(ctrl.getState().state, "idle");
+  ctrl.dispose();
+}
+
+// Scenario D: Touch-only native [title] fallback works for passive badges, skips elements inside buttons.
+{
+  const { doc, win, body, makeEvt } = makeEnv();
+  const ctrl = createFloatingTooltipController(doc, win);
+  const badge = new MockElement("span", { title: "Rank #1 next account" });
+  const drawerBtn = new MockElement("button", {});
+  const chipInsideBtn = new MockElement("span", { title: "Inside button" });
+  drawerBtn.append(chipInsideBtn);
+  body.append(badge, drawerBtn);
+
+  // Mouse click on passive title badge does NOT hijack native title
+  doc.dispatchEvent(makeEvt("pointerdown", { target: badge, pointerType: "mouse" }));
+  doc.dispatchEvent(makeEvt("click", { target: badge }));
+  assert.equal(ctrl.getState().state, "idle");
+
+  // Touch tap on passive title badge opens floating tooltip
+  doc.dispatchEvent(makeEvt("pointerdown", { target: badge, pointerType: "touch" }));
+  doc.dispatchEvent(makeEvt("click", { target: badge }));
+  assert.equal(ctrl.getState().state, "pinned");
+  assert.equal(ctrl.getState().text, "Rank #1 next account");
+
+  // Touch tap on chip INSIDE a button dismisses old tooltip and never hijacks the button
+  doc.dispatchEvent(makeEvt("pointerdown", { target: chipInsideBtn, pointerType: "touch" }));
+  const btnClick = makeEvt("click", { target: chipInsideBtn });
+  doc.dispatchEvent(btnClick);
+  assert.equal(ctrl.getState().state, "idle");
+  assert.equal(btnClick.defaultPrevented, false);
+  ctrl.dispose();
+}
+
+// Scenario E: Scroll inside pinned tooltip keeps open; scroll outside dismisses; detached anchor reconciles; overlay mutual exclusion & dispose cleanup.
+{
+  const { doc, win, body, timers, docListeners, makeEvt, flushTimers } = makeEnv();
+  const ctrl = createFloatingTooltipController(doc, win);
+  const helpBtn = new MockElement("button", { "data-tip": "Scrollable tip", "aria-expanded": "false" });
+  body.append(helpBtn);
+
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpBtn, pointerType: "touch" }));
+  doc.dispatchEvent(makeEvt("click", { target: helpBtn }));
+  assert.equal(ctrl.getState().state, "pinned");
+  const tipEl = doc.getElementById("fg-floating-tip");
+  assert.ok(tipEl);
+  assert.equal(tipEl.classList.contains("is-pinned"), true);
+
+  // Scroll inside tipEl keeps open
+  doc.dispatchEvent(makeEvt("scroll", { target: tipEl }));
+  assert.equal(ctrl.getState().state, "pinned");
+
+  // Scroll outside tipEl dismisses
+  doc.dispatchEvent(makeEvt("scroll", { target: body }));
+  assert.equal(ctrl.getState().state, "idle");
+
+  // Reopen, then detach anchor -> reconcile() cleans up
+  doc.dispatchEvent(makeEvt("click", { target: helpBtn }));
+  assert.equal(ctrl.getState().state, "pinned");
+  helpBtn.isConnected = false;
+  ctrl.reconcile();
+  assert.equal(ctrl.getState().state, "idle");
+
+  // Mutual exclusion with other overlays (e.g. step-tip or chart-tip)
+  helpBtn.isConnected = true;
+  doc.dispatchEvent(makeEvt("click", { target: helpBtn }));
+  assert.equal(ctrl.getState().state, "pinned");
+  notifyFloatingOverlayOpen("step-tip", doc);
+  assert.equal(ctrl.getState().state, "idle");
+
+  // Dispose cancels pending timers and removes all document listeners
+  const optBtn = new MockElement("button", { "data-opt-tip": "Delayed" });
+  body.append(optBtn);
+  doc.dispatchEvent(makeEvt("pointerover", { target: optBtn, pointerType: "mouse" }));
+  assert.equal(ctrl.getState().state, "pending");
+  ctrl.dispose();
+  flushTimers();
+  assert.equal(ctrl.getState().state, "idle");
+  assert.equal((docListeners.get("click") || []).length, 0, "dispose must abort all document listeners");
+}
+
+// Scenario F: createChartTooltipController - desktop hover, pin, cross-column exclusion, Escape while hovered, touch tap toggle, and mutual exclusion with floating tips.
+{
+  const { doc, win, body, makeEvt } = makeEnv();
+  const rootListeners = new Map();
+  const rootEl = new MockElement("div", { id: "app" });
+  rootEl.addEventListener = (type, fn, opts) => {
+    const list = rootListeners.get(type) || [];
+    const entry = { fn };
+    list.push(entry);
+    rootListeners.set(type, list);
+    if (opts && opts.signal) {
+      opts.signal.addEventListener("abort", () => {
+        const arr = rootListeners.get(type) || [];
+        const idx = arr.indexOf(entry);
+        if (idx >= 0) arr.splice(idx, 1);
+      });
+    }
+  };
+  rootEl.dispatchEvent = (evt) => {
+    const list = [...(rootListeners.get(evt.type) || [])];
+    for (const item of list) item.fn(evt);
+    return true;
+  };
+  const colA = new MockElement("div", { class: "chart-col", "aria-expanded": "false" });
+  const colB = new MockElement("div", { class: "chart-col", "aria-expanded": "false" });
+  const helpBtn = new MockElement("button", { "data-tip": "Chart help", "aria-expanded": "false" });
+  rootEl.append(colA, colB, helpBtn);
+  body.append(rootEl);
+
+  const floatCtrl = createFloatingTooltipController(doc, win);
+  const chartCtrl = createChartTooltipController(rootEl, doc);
+
+  // Desktop hover colA -> opens preview (not pinned)
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: colA, pointerType: "mouse" }));
+  assert.equal(chartCtrl.getState().activeCol, colA);
+  assert.equal(chartCtrl.getState().pinned, false);
+  assert.equal(colA.classList.contains("is-tip-open"), true);
+
+  // Click colA -> promotes to pinned
+  doc.dispatchEvent(makeEvt("pointerdown", { target: colA, pointerType: "mouse" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: colA }));
+  assert.equal(chartCtrl.getState().activeCol, colA);
+  assert.equal(chartCtrl.getState().pinned, true);
+
+  // Hovering colB while colA is pinned must NOT open colB (zero double tooltips)
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: colB, pointerType: "mouse" }));
+  assert.equal(chartCtrl.getState().activeCol, colA);
+  assert.equal(colB.classList.contains("is-tip-open"), false);
+
+  // Escape closes pinned colA even while mouse remains hovered on colA
+  const escChart = makeEvt("keydown", { key: "Escape" });
+  doc.dispatchEvent(escChart);
+  assert.equal(escChart.propagationStopped, true);
+  assert.equal(chartCtrl.getState().activeCol, null);
+  assert.equal(colA.classList.contains("is-tip-open"), false);
+
+  // Touch tap on colB toggles open and second tap toggles closed
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: colB, pointerType: "touch" }));
+  assert.equal(chartCtrl.getState().activeCol, null);
+  doc.dispatchEvent(makeEvt("pointerdown", { target: colB, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: colB }));
+  assert.equal(chartCtrl.getState().activeCol, colB);
+  assert.equal(chartCtrl.getState().pinned, true);
+  assert.equal(colB.classList.contains("is-tip-open"), true);
+  doc.dispatchEvent(makeEvt("pointerdown", { target: colB, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: colB }));
+  assert.equal(chartCtrl.getState().activeCol, null);
+  assert.equal(chartCtrl.getState().pinned, false);
+  assert.equal(colB.classList.contains("is-tip-open"), false);
+
+  // Reopen colB via touch tap, then opening floating help tip closes active chart tooltip via mutual exclusion
+  doc.dispatchEvent(makeEvt("pointerdown", { target: colB, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: colB }));
+  assert.equal(chartCtrl.getState().activeCol, colB);
+  doc.dispatchEvent(makeEvt("pointerdown", { target: helpBtn, pointerType: "touch" }));
+  doc.dispatchEvent(makeEvt("click", { target: helpBtn }));
+  assert.equal(floatCtrl.getState().state, "pinned");
+  assert.equal(chartCtrl.getState().activeCol, null);
+
+  // Reopening chart tooltip via mouse hover closes floating tooltip
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: colA, pointerType: "mouse" }));
+  assert.equal(chartCtrl.getState().activeCol, colA);
+  assert.equal(floatCtrl.getState().state, "idle");
+
+  // Reconcile cleans up detached chart column
+  colA.isConnected = false;
+  chartCtrl.reconcile();
+  assert.equal(chartCtrl.getState().activeCol, null);
+
+  chartCtrl.dispose();
+  floatCtrl.dispose();
+}
+
+// Scenario G: createStepTipController behavioral tests (touch tap toggle, copy button preservation, .md-file-pill touch safety, clamped .sb-prompt-text overflow, data-step-key refresh restoration, mutual exclusion, Escape).
+{
+  const { doc, win, body, makeEvt, flushTimers } = makeEnv();
+  const rootEl = new MockElement("div", { id: "app" });
+  body.append(rootEl);
+  const copied = [];
+  const floatCtrl = createFloatingTooltipController(doc, win);
+  const stepCtrl = createStepTipController({
+    root: rootEl,
+    doc,
+    win,
+    copyIconHtml: "",
+    getCopyLabel: () => "Copy",
+    onCopy: (text) => { copied.push(text); },
+  });
+
+  // 1. Clamped .sb-prompt-text overflow detected even when outer .sb-prompt-quote has identical label & detail
+  const promptQuote = new MockElement("div", { id: "sb-prompt", class: "sb-prompt-quote" });
+  const promptText = new MockElement("div", { class: "sb-prompt-text" }, { scrollHeight: 80, clientHeight: 40 });
+  promptQuote.textContent = "Long truncated prompt";
+  promptQuote.append(promptText);
+  const filePill = new MockElement("button", { class: "md-file-pill", "data-step-tip": "full/path/file.ts" });
+  filePill.textContent = "file.ts";
+  const footGrid = new MockElement("div", { class: "foot-grid", "data-step-key": "foot-grid:call-1", "data-step-tip": "Total 12,345 tokens" });
+  footGrid.textContent = "12.3K";
+  const helpBtn = new MockElement("button", { "data-tip": "Help tip", "aria-expanded": "false" });
+  rootEl.append(promptQuote, filePill, footGrid, helpBtn);
+
+  // Touch tap on .md-file-pill must NOT open step-tip (nor focusin without :focus-visible)
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: filePill, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("focusin", { target: filePill }));
+  rootEl.dispatchEvent(makeEvt("click", { target: filePill }));
+  flushTimers();
+  assert.equal(stepCtrl.getState().open, false, "touch tap on .md-file-pill must never open step-tip");
+
+  // Touch tap on clamped .sb-prompt-quote opens pinned step-tip immediately
+  doc.dispatchEvent(makeEvt("pointerdown", { target: promptText, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: promptText }));
+  assert.equal(stepCtrl.getState().open, true, "clamped .sb-prompt-text must qualify and open on touch tap");
+  assert.equal(stepCtrl.getState().pinned, true);
+  assert.equal(stepCtrl.getState().text, "Long truncated prompt");
+
+  // Tapping Copy button inside #sb-step-tip copies text and keeps popover open
+  const tipDom = doc.getElementById("sb-step-tip");
+  const copyBtn = tipDom.querySelector("button");
+  doc.dispatchEvent(makeEvt("pointerdown", { target: copyBtn, pointerType: "touch" }));
+  assert.equal(stepCtrl.getState().open, true, "pointerdown on copy button inside popover must not dismiss it");
+  copyBtn.dispatchEvent(makeEvt("click", { target: copyBtn }));
+  assert.deepEqual(copied, ["Long truncated prompt"]);
+
+  // Second tap on same anchor closes pinned step-tip
+  doc.dispatchEvent(makeEvt("pointerdown", { target: promptText, pointerType: "touch" }));
+  rootEl.dispatchEvent(makeEvt("click", { target: promptText }));
+  assert.equal(stepCtrl.getState().open, false);
+
+  // Open on foot-grid, replace DOM during telemetry refresh -> refresh() restores anchor via data-step-key and updates text
+  rootEl.dispatchEvent(makeEvt("click", { target: footGrid }));
+  assert.equal(stepCtrl.getState().open, true);
+  assert.equal(stepCtrl.getState().text, "Total 12,345 tokens");
+  footGrid.remove();
+  const footGrid2 = new MockElement("div", { class: "foot-grid", "data-step-key": "foot-grid:call-1", "data-step-tip": "Total 15,000 tokens" });
+  footGrid2.textContent = "15.0K";
+  rootEl.append(footGrid2);
+  stepCtrl.refresh();
+  assert.equal(stepCtrl.getState().open, true);
+  assert.equal(stepCtrl.getState().anchor, footGrid2, "refresh() must rebind detached footer anchor by data-step-key");
+  assert.equal(stepCtrl.getState().text, "Total 15,000 tokens");
+
+  // Opening floating help tip via hover (no pointerdown) closes step-tip purely via fg-overlay-open mutual exclusion
+  doc.dispatchEvent(makeEvt("pointerover", { target: helpBtn, pointerType: "mouse" }));
+  assert.equal(floatCtrl.getState().state, "preview");
+  assert.equal(stepCtrl.getState().open, false, "floating help tip hover must close step-tip via fg-overlay-open");
+
+  // Pending hover on footGrid2 replaced by footGrid3 before 180ms timer fires -> refresh() rebinds and timer opens cleanly on footGrid3
+  rootEl.dispatchEvent(makeEvt("pointerover", { target: footGrid2, pointerType: "mouse" }));
+  footGrid2.remove();
+  const footGrid3 = new MockElement("div", { class: "foot-grid", "data-step-key": "foot-grid:call-1", "data-step-tip": "Total 18,000 tokens" });
+  footGrid3.textContent = "18.0K";
+  rootEl.append(footGrid3);
+  stepCtrl.refresh();
+  flushTimers();
+  assert.equal(stepCtrl.getState().open, true, "rebound pending step-tip anchor must open cleanly when timer fires");
+  assert.equal(stepCtrl.getState().anchor, footGrid3);
+  assert.equal(stepCtrl.getState().text, "Total 18,000 tokens");
+
+  // Escape closes step-tip and consumes event
+  const escStep = makeEvt("keydown", { key: "Escape" });
+  doc.dispatchEvent(escStep);
+  assert.equal(escStep.propagationStopped, true);
+  assert.equal(stepCtrl.getState().open, false);
+
+  stepCtrl.dispose();
+  floatCtrl.dispose();
+}
+
+console.log(JSON.stringify({ ok: true }));
+"""
+        proc = subprocess.run(
+            [node_bin, "--input-type=module", "-e", driver],
+            cwd=str(REPO_ROOT),
+            env={
+                **dict(__import__("os").environ),
+                "UI_DIR": str(UI_DIR),
+                "SHARED_SRC": str(shared_src),
+                "ORCH_SRC": str(orch_src),
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+
+        # Verify thin caller delegation to unified popover-ui controllers (no duplicated inline state machines or helpTip copies).
+        sidebar_src = (UI_DIR / "src" / "sidebar.ts").read_text(encoding="utf-8")
+        self.assertIn("createStepTipController(", sidebar_src)
+        self.assertIn("disposeFloatingTooltips()", sidebar_src)
+        self.assertIn('data-step-key="foot-grid:', sidebar_src)
+        self.assertIn('data-step-key="foot-ctx:', sidebar_src)
+
+        dashboard_src = (UI_DIR / "src" / "dashboard.ts").read_text(encoding="utf-8")
+        self.assertIn("@media (hover: hover)", dashboard_src)
+        self.assertNotIn(".chart-col:hover .chart-tooltip", dashboard_src)
+        self.assertIn("createChartTooltipController(root, document)", dashboard_src)
+        self.assertIn("chartTooltipCtrl.reconcile()", dashboard_src)
+        self.assertIn("installFloatingTooltips();", dashboard_src)
+
+        agents_src = (UI_DIR / "src" / "agents-ui.ts").read_text(encoding="utf-8")
+        self.assertIn('renderHelpTip(t("agentsHubSub"))', agents_src)
+        self.assertNotIn("function helpTip(", agents_src)
+        self.assertIn("@media (hover: none), (pointer: coarse)", agents_src)
 
 
 if __name__ == "__main__":

@@ -40,7 +40,15 @@ DEFAULT_CACHE_TTL_SEC = 30 * 60
 DEFAULT_LOOKBACK_HOURS = 24
 OFFICIAL_RESET_HISTORY_MAX_AGE_DAYS = 30
 OFFICIAL_RESET_HISTORY_MAX_AGE_SEC = OFFICIAL_RESET_HISTORY_MAX_AGE_DAYS * 86400
+MAX_OFFICIAL_HISTORY = 20
+MAX_INFERRED_WAVES = 20
 MAX_DISMISSED_IDS = 50
+PARSER_REVISION = 2
+DEFAULT_WEEKLY_WINDOW_MINUTES = 7 * 1440
+WEEKLY_IDLE_ANCHOR_MARGIN_SEC = 1800
+ANCHOR_STABLE_MIN_AGE_SEC = 1800
+ANCHOR_DRIFT_TOLERANCE_SEC = 120
+CYCLE_SHIFT_ONLY_MIN_SHIFT_SEC = 7200
 
 RESET_EXPLANATION_ZH = (
     "重置提醒分为三部分：① Tibo (@thsottiaux) 官方发文公告的重置计划、疑似信号与重置记录；"
@@ -250,7 +258,10 @@ _RESET = re.compile(r"\breset(?:s|ting)?\b")
 _WEEKLY = re.compile(r"\b(?:weekly|week[- ]long|7[- ]?(?:days?|d))\b")
 _FIVE = re.compile(r"\b(?:5|five)[ -]?(?:hours?|hrs?|h)\b")
 _LIMIT = r"(?:rate[ -]?limits?|usage(?: limits?)?|quotas?|limits?)"
+_ENJOY_RESET = re.compile(r"\benjoy\s+(?:a\s+|the\s+|your\s+)?(?:(?:full|complete|global|weekly|usage|codex|fresh)\s+)*reset\b")
 _TARGET = re.compile(
+    r"\b(?:tomorrow|today|tonight)\s*=\s*reset\b|\breset\s*=\s*(?:tomorrow|today|tonight)\b|"
+    r"\benjoy\s+(?:a\s+|the\s+|your\s+)?(?:full|complete|global|weekly|usage|codex)\s+reset\b|"
     rf"\b(?:global|codex|{_LIMIT})\s+(?:(?:codex|global|{_LIMIT}|will|be|have|been|are|were)\s+){{0,5}}reset(?:s|ting)?\b|"
     rf"\breset(?:s|ting)?\s+(?:(?:the|our|all|your|everyone's|codex|global)\s+)*(?:{_LIMIT}|codex)\b|"
     r"\breset(?:s|ting)?\s+(?:for everyone|globally|again|by eod|"
@@ -267,7 +278,7 @@ _DONE = re.compile(
     r"\b(?:(?:have|has|just|already|we've|been|did)\s+(?:just |now |already )?reset|"
     r"completed|done|live now|is live|rolled out|right now|is out|happened|yesterday|landed|dropped|"
     r"reset (?:is )?(?:complete|live|now)|(?:limits|quotas) (?:are|were) reset|"
-    r"enjoy (?:the |your )?reset|resetting\b.{0,40}\bnow)\b"
+    r"resetting\b.{0,40}\bnow)\b"
 )
 _FUTURE = re.compile(
     r"\b(?:will|we'll|going to|scheduled|rescheduled|moving|moved|planning to|resetting|coming|upcoming|"
@@ -359,7 +370,7 @@ def _extract_reset_clause(raw: str, post: dict[str, Any]) -> dict[str, Any]:
                  scheduled_iso=None, time_precision="unknown", source_timezone=None, time_phrase=None)
     if not reset or re.search(
         r"\b(?:passwords?|settings?|git|context|cache|sessions?|factory|devices?|branch(?:es)?|repos?|workspaces?)\s+reset\b|"
-        r"\breset(?:ting)? (?:your |the )?(?:passwords?|settings?|context|cache|sessions?|devices?|branch(?:es)?|repos?|workspaces?)\b", text
+        r"\breset(?:ting)?(?:\s+(?:of|for))?\s+(?:(?:your|the|my|our|this|a)\s+)?(?:passwords?|settings?|git|context|cache|sessions?|factory|devices?|branch(?:es)?|repos?|workspaces?)\b", text
     ):
         return event
 
@@ -421,7 +432,16 @@ def _extract_reset_clause(raw: str, post: dict[str, Any]) -> dict[str, Any]:
         timing = _schedule_time(raw, published, future=future)
         past_clock = (not future and published is not None and timing["scheduled_at"] is not None
                       and timing["scheduled_at"] <= published)
-        if past_clock or (_DONE.search(text) and not _FUTURE_PASSIVE.search(text)):
+        has_future_time_phrase = bool(
+            timing["time_phrase"] and not re.fullmatch(r"today", str(timing["time_phrase"]).strip(), re.I)
+        )
+        enjoy_now = (
+            _ENJOY_RESET.search(text)
+            and not future
+            and not has_future_time_phrase
+            and (timing["scheduled_at"] is None or past_clock)
+        )
+        if past_clock or ((_DONE.search(text) or enjoy_now) and not _FUTURE_PASSIVE.search(text)):
             event["kind"] = "completed"
         elif future or timing["time_phrase"]:
             event.update(timing, kind="scheduled")
@@ -1053,7 +1073,9 @@ class TiboResetMonitor:
     @staticmethod
     def _empty_state() -> dict[str, Any]:
         return {
-            "schema_version": 2, "checked_at": None, "ok": False, "source": None, "error": None,
+            "schema_version": 2, "parser_revision": 0, "official_reset_history": [],
+            "cancelled_resets": [],
+            "checked_at": None, "ok": False, "source": None, "error": None,
             "posts": [], "dismissed_ids": [], "last_known_reset": None, "active_plans": [],
             "unconfirmed_plan": None, "plan_revision": [0, ""], "quota_baselines": {}, "inferred_resets": [],
             "baseline_epochs": {}, "tease_signal": None, "tease_revision": [0, ""],
@@ -1074,6 +1096,12 @@ class TiboResetMonitor:
             for key in state:
                 if key in data and (state[key] is None or isinstance(data[key], type(state[key]))):
                     state[key] = data[key]
+            if not state["official_reset_history"] and isinstance(state["last_known_reset"], dict):
+                legacy = state["last_known_reset"]
+                if "reset_at" not in legacy and type(legacy.get("published_at")) in (int, float) and legacy["published_at"] > 0:
+                    ts = int(legacy["published_at"])
+                    legacy = {**legacy, "reset_at": ts, "reset_iso": _iso(ts)}
+                state["official_reset_history"] = [legacy]
             state["dismissed_fingerprints"] = [
                 fp for fp in state["dismissed_fingerprints"] if isinstance(fp, dict)
                 and isinstance(fp.get("hash"), str) and isinstance(fp.get("published_at"), int)
@@ -1109,7 +1137,7 @@ class TiboResetMonitor:
         return state
 
     @contextmanager
-    def _transaction(self) -> Iterator[None]:
+    def _transaction(self, now: int | None = None) -> Iterator[bool]:
         with _locked_cache(self._cache_path):
             disk = self._load_disk_cache()
             local = self._state
@@ -1130,11 +1158,20 @@ class TiboResetMonitor:
                 if disk["tease_signal"] and _cmp_revision(disk["plan_revision"], disk["tease_revision"]) >= 0:
                     disk["tease_signal"] = None
                     disk["tease_revision"] = disk["plan_revision"]
-                last = local["last_known_reset"]
-                last_ts = self._official_reset_ts(last)
-                disk_ts = self._official_reset_ts(disk["last_known_reset"])
-                if last and last_ts > disk_ts:
-                    disk["last_known_reset"] = last
+                if local["parser_revision"] == disk["parser_revision"]:
+                    disk["official_reset_history"] = [
+                        *local["official_reset_history"], *disk["official_reset_history"],
+                        local["last_known_reset"], disk["last_known_reset"],
+                    ]
+                elif local["parser_revision"] > disk["parser_revision"]:
+                    disk["parser_revision"] = local["parser_revision"]
+                    disk["official_reset_history"] = [*local["official_reset_history"], local["last_known_reset"]]
+                    for key in ("active_plans", "unconfirmed_plan", "plan_revision"):
+                        disk[key] = local[key]
+                disk["cancelled_resets"] = sorted(set(
+                    int(ts) for ts in (*local["cancelled_resets"], *disk["cancelled_resets"])
+                    if type(ts) in (int, float) and ts > 0
+                ))[-MAX_OFFICIAL_HISTORY:]
                 for key in ("dismissed_ids", "dismissed_fingerprints"):
                     older = [value for value in local[key] if value not in disk[key]]
                     disk[key] = (older + disk[key])[-MAX_DISMISSED_IDS:]
@@ -1148,7 +1185,14 @@ class TiboResetMonitor:
                         disk["quota_baselines"][aid] = baseline
             self._state = disk
             try:
-                yield
+                # Reconcile legacy parser_revision before canonicalizing/pruning merged history.
+                prune_now = int(time.time()) if now is None else now
+                checked_at = disk.get("checked_at")
+                if type(checked_at) in (int, float) and checked_at > prune_now:
+                    prune_now = int(checked_at)
+                dirty = self._reconcile_cached_posts_if_needed(prune_now)
+                dirty |= self._prune_plans(prune_now)
+                yield dirty
             except Exception:
                 # Don't merge a failed write back into the next transaction.
                 self._state = local
@@ -1167,20 +1211,129 @@ class TiboResetMonitor:
             epochs[account_id] = epochs.get(account_id, 0) + 1
             self._save_disk_cache(self._state)
 
+    def _reconcile_cached_posts_if_needed(self, now: int) -> bool:
+        state = self._state
+        if state["parser_revision"] >= PARSER_REVISION:
+            return False
+        posts = state["posts"]
+        if posts:
+            # Index cached verified posts by id and fingerprint so we only drop entries that were
+            # genuinely misclassified as completed (never wiping valid contextual "Back to 100%"
+            # completions or resetting revision barriers on already-cancelled plans).
+            cached_posts: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for post in posts:
+                if (isinstance(post, dict) and post.get("author_verified")
+                        and isinstance(post.get("id"), str) and isinstance(post.get("text"), str)
+                        and type(post.get("published_at")) in (int, float) and post["published_at"] > 0):
+                    cached_posts.append((post, _post_fingerprint(post)))
+
+            def _find_matching_post(item: dict[str, Any]) -> dict[str, Any] | None:
+                iid = item.get("id")
+                for post, _ in cached_posts:
+                    if post["id"] == iid:
+                        return post
+                if isinstance(item.get("text"), str) and type(item.get("published_at")) in (int, float):
+                    fp = _post_fingerprint(item)
+                    for post, other in cached_posts:
+                        if other["hash"] == fp["hash"] and abs(other["published_at"] - fp["published_at"]) <= 120:
+                            return post
+                return None
+
+            dropped_revs: set[tuple[int, str]] = set()
+            kept_history: list[dict[str, Any]] = []
+            for item in state["official_reset_history"]:
+                if not isinstance(item, dict):
+                    continue
+                matched = _find_matching_post(item)
+                is_misclassified_completed = (
+                    matched is not None
+                    and not item.get("scheduled_at")
+                    and not _BACK_TO_FULL.search(str(item.get("text") or ""))
+                    and extract_reset_event(matched)["kind"] != "completed"
+                )
+                if is_misclassified_completed:
+                    dropped_revs.add((int(matched["published_at"]), matched["id"].zfill(20)))
+                    if type(item.get("published_at")) in (int, float) and isinstance(item.get("id"), str):
+                        dropped_revs.add((int(item["published_at"]), item["id"].zfill(20)))
+                    continue
+                kept_history.append(item)
+            state["official_reset_history"] = kept_history
+            # Reset plan_revision ONLY when it pointed to a dropped misclassified completed post.
+            cur_rev = state["plan_revision"]
+            if (not state["active_plans"] and state["unconfirmed_plan"] is None
+                    and isinstance(cur_rev, list) and len(cur_rev) == 2
+                    and (int(cur_rev[0]), str(cur_rev[1])) in dropped_revs):
+                state["plan_revision"] = [0, ""]
+            self._record_posts(state, posts, now)
+        state["parser_revision"] = PARSER_REVISION
+        return True
+
     @staticmethod
-    def _official_reset_ts(item: dict[str, Any] | None) -> int:
-        if not isinstance(item, dict):
-            return 0
-        raw = item.get("reset_at") or item.get("published_at")
-        return int(raw) if isinstance(raw, (int, float)) and raw > 0 else 0
+    def _canonicalize_official_history(
+        items: list[dict[str, Any]], now: int, *, cancelled_timestamps: list[int] | tuple[int, ...] = (),
+    ) -> list[dict[str, Any]]:
+        valid = [
+            item for item in items if isinstance(item, dict) and item.get("author_verified")
+            and isinstance(item.get("id"), str) and isinstance(item.get("text"), str)
+            and type(item.get("published_at")) in (int, float)
+            and type(item.get("reset_at")) in (int, float)
+            and now - OFFICIAL_RESET_HISTORY_MAX_AGE_SEC <= item["reset_at"] <= now + 300
+            and not (
+                not item.get("scheduled_at")
+                and not _BACK_TO_FULL.search(item["text"])
+                and extract_reset_event(item)["kind"] == "scheduled"
+            )
+        ]
+
+        def order(item):
+            return item["reset_at"], item["published_at"], item["id"]
+
+        # Choose X over its mirrors regardless of which instance committed last.
+        valid.sort(key=lambda p: (p["id"].isascii() and p["id"].isdigit(), order(p)), reverse=True)
+        seen: dict[str, list[int]] = {}
+        unique = []
+        for item in valid:
+            fp = _post_fingerprint(item)
+            times = seen.setdefault(fp["hash"], [])
+            if any(abs(ts - fp["published_at"]) <= 120 for ts in times):
+                continue
+            times.append(fp["published_at"])
+            unique.append(item)
+
+        superseding_ts = [
+            *[p["published_at"] for p in unique if not p.get("scheduled_at")],
+            *[int(ts) for ts in cancelled_timestamps if type(ts) in (int, float) and ts > 0],
+        ]
+        history = [
+            p for p in unique if not p.get("scheduled_at") or not any(
+                p["published_at"] < ts <= p["scheduled_at"] + _OFFICIAL_POST_ROLLOUT_SEC for ts in superseding_ts
+            )
+        ]
+        return sorted(history, key=order, reverse=True)[:MAX_OFFICIAL_HISTORY]
 
     @classmethod
-    def _is_recent_official_history(cls, item: dict[str, Any] | None, now: float) -> bool:
-        ts = cls._official_reset_ts(item)
-        return ts > 0 and 0 <= (now - ts) <= OFFICIAL_RESET_HISTORY_MAX_AGE_SEC
+    def _update_official_history(cls, state: dict[str, Any], now: int) -> bool:
+        cancelled = sorted(set(
+            int(ts) for ts in state.get("cancelled_resets") or ()
+            if type(ts) in (int, float) and now - OFFICIAL_RESET_HISTORY_MAX_AGE_SEC <= ts <= now + 300
+        ))[-MAX_OFFICIAL_HISTORY:]
+        history = cls._canonicalize_official_history(
+            state["official_reset_history"], now, cancelled_timestamps=cancelled,
+        )
+        last = history[0] if history else None
+        changed = (
+            cancelled != state.get("cancelled_resets")
+            or history != state["official_reset_history"]
+            or last != state["last_known_reset"]
+        )
+        state.update(cancelled_resets=cancelled, official_reset_history=history, last_known_reset=last)
+        return changed
 
-    @classmethod
-    def _official_reset_covers(cls, state: dict[str, Any], detected_at: int) -> bool:
+    @staticmethod
+    def _official_reset_covers(
+        state: dict[str, Any], detected_at: int, *,
+        prev_observed_at: int | None = None, include_unconfirmed: bool = True,
+    ) -> bool:
         """Return True if an observed early quota refill falls inside an announced official reset wave."""
         if detected_at <= 0:
             return False
@@ -1201,21 +1354,136 @@ class TiboResetMonitor:
             if _covers_scheduled(plan):
                 return True
 
-        pending = state.get("unconfirmed_plan")
-        if isinstance(pending, dict) and pending.get("author_verified"):
-            pub = int(pending.get("published_at") or 0)
-            if pub > 0 and pub + 60 <= detected_at <= pub + _UNCONFIRMED_ROLLOUT_SEC:
-                return True
+        if include_unconfirmed:
+            pending = state.get("unconfirmed_plan")
+            if isinstance(pending, dict) and pending.get("author_verified"):
+                pub = int(pending.get("published_at") or 0)
+                if pub > 0 and pub + 60 <= detected_at <= pub + _UNCONFIRMED_ROLLOUT_SEC:
+                    return True
 
-        last = state.get("last_known_reset")
-        if isinstance(last, dict) and last.get("author_verified"):
-            if _covers_scheduled(last):
+        for item in state.get("official_reset_history") or [state.get("last_known_reset")]:
+            if not item or not item.get("author_verified"):
+                continue
+            if _covers_scheduled(item):
                 return True
-            reset_at = cls._official_reset_ts(last)
-            if reset_at > 0 and (reset_at - _OFFICIAL_EARLY_ROLLOUT_SEC) <= detected_at <= (reset_at + _OFFICIAL_POST_ROLLOUT_SEC):
+            reset_at = item.get("reset_at") or 0
+            if reset_at <= 0 or detected_at < reset_at - _OFFICIAL_EARLY_ROLLOUT_SEC:
+                continue
+            if detected_at <= reset_at + _OFFICIAL_POST_ROLLOUT_SEC:
                 return True
-
+            if (isinstance(prev_observed_at, (int, float)) and 0 < prev_observed_at <= detected_at
+                    and prev_observed_at <= reset_at + 60):
+                return True
         return False
+
+    @staticmethod
+    def _inferred_wave_members(raw_events: list[dict[str, Any]], state: dict[str, Any]) -> list[list[dict[str, Any]]]:
+        official_ts = [p["reset_at"] for p in state["official_reset_history"]]
+        waves: list[list[dict[str, Any]]] = []
+        for event in sorted(raw_events, key=lambda e: (e["detected_at"], e["id"])):
+            at = event["detected_at"]
+            prev = event.get("prev_observed_at")
+            for members in reversed(waves):
+                start = members[0]["detected_at"]
+                gap = at - start
+                if any(start < ts <= at for ts in official_ts):
+                    break
+                if type(prev) is int and 0 < prev <= at:
+                    if prev > start + 2 * 3600:
+                        break
+                    max_gap = (72 if prev <= start else 24) * 3600
+                else:
+                    max_gap = 12 * 3600
+                if gap > max_gap or any(m["account_id"] == event["account_id"] for m in members):
+                    continue
+                members.append(event)
+                break
+            else:
+                waves.append([event])
+                continue
+            if members[-1] is not event:
+                waves.append([event])
+        return waves
+
+    @classmethod
+    def _uncovered_wave_members(cls, members: list[dict[str, Any]], state: dict[str, Any]) -> list[dict[str, Any]]:
+        """Filter officially covered observations from a wave while preserving active post-reset accounts."""
+        # Whole-wave suppression applies only to confirmed scheduled plans and realized official resets;
+        # unconfirmed plans strictly filter only members inside their own 36h window.
+        if any(cls._official_reset_covers(state, m["detected_at"], include_unconfirmed=False) for m in members):
+            return []
+        after_unconfirmed = [
+            m for m in members
+            if not cls._official_reset_covers(state, m["detected_at"], include_unconfirmed=True)
+        ]
+        if not after_unconfirmed:
+            return []
+        has_delayed_idle = any(
+            cls._official_reset_covers(state, m["detected_at"], prev_observed_at=m.get("prev_observed_at"),
+                                       include_unconfirmed=False)
+            for m in after_unconfirmed
+        )
+        if not has_delayed_idle:
+            return after_unconfirmed
+        # Delayed-idle coverage absorbs covered accounts and legacy (no prev_observed_at) peers in the same wave,
+        # but never swallows an account whose prev_observed_at proves activity after the official reset.
+        return [
+            m for m in after_unconfirmed
+            if type(m.get("prev_observed_at")) is int and m["prev_observed_at"] > 0
+            and not cls._official_reset_covers(state, m["detected_at"], prev_observed_at=m.get("prev_observed_at"),
+                                               include_unconfirmed=False)
+        ]
+
+    @classmethod
+    def _prune_inferred_resets(cls, state: dict[str, Any], now: int) -> bool:
+        raw = state["inferred_resets"]
+        waves = cls._inferred_wave_members(raw, state)
+        cutoff = now - OFFICIAL_RESET_HISTORY_MAX_AGE_SEC
+        covered_cutoff = now - 72 * 3600
+        uncovered_waves: list[list[dict[str, Any]]] = []
+        covered_waves: list[list[dict[str, Any]]] = []
+        for wave in waves:
+            remaining = cls._uncovered_wave_members(wave, state)
+            if not remaining:
+                if wave[-1]["detected_at"] >= covered_cutoff:
+                    covered_waves.append(wave)
+            else:
+                if wave[0]["detected_at"] >= cutoff:
+                    # Preserve whole waves so a later completion superseding a promoted deadline never loses members.
+                    uncovered_waves.append(wave)
+        surviving = sorted(
+            [*uncovered_waves[-MAX_INFERRED_WAVES:], *covered_waves[-MAX_INFERRED_WAVES:]],
+            key=lambda w: (w[0]["detected_at"], w[0]["id"]),
+        )
+        kept = [m for wave in surviving for m in wave]
+        if len(kept) == len(raw) and [m["id"] for m in kept] == [m["id"] for m in raw]:
+            return False
+        state["inferred_resets"] = kept
+        return True
+
+    @classmethod
+    def _cluster_inferred_waves(cls, raw_events: list[dict[str, Any]], state: dict[str, Any],
+                                dismissed_ids: set[str]) -> list[dict[str, Any]]:
+        waves = []
+        account_fields = ("account_id", "account_label", "detected_at", "detected_iso", "prev_observed_at",
+                          "prev_weekly_remaining_percent", "curr_weekly_remaining_percent", "hours_before_normal_reset")
+        for raw_members in cls._inferred_wave_members(raw_events, state):
+            members = cls._uncovered_wave_members(raw_members, state)
+            if not members:
+                continue
+            rep = members[0]
+            starts = (m.get("prev_observed_at") for m in members)
+            waves.append({
+                **rep, "prev_observed_at": rep.get("prev_observed_at"),
+                "window_start_at": max((ts for ts in starts if type(ts) is int and 0 < ts <= rep["detected_at"]), default=None),
+                "latest_detected_at": members[-1]["detected_at"], "account_count": len(members),
+                "corroborated_accounts": [
+                    {key: m.get(key) for key in account_fields}
+                    for m in sorted(members, key=lambda m: (m["detected_at"], m["account_id"]))
+                ],
+                "dismissed": any(m["id"] in dismissed_ids for m in members),
+            })
+        return waves
 
     @classmethod
     def _record_posts(cls, state: dict[str, Any], posts: list[dict[str, Any]], now: int) -> None:
@@ -1270,15 +1538,9 @@ class TiboResetMonitor:
                 continue
             if event["kind"] == "completed":
                 completed = {**item, "reset_at": published, "reset_iso": _iso(published)}
-                prev_last = state["last_known_reset"]
-                supersedes_promoted_deadline = (
-                    isinstance(prev_last, dict)
-                    and bool(prev_last.get("scheduled_at"))
-                    and published > int(prev_last.get("published_at") or 0)
-                    and published <= int(prev_last.get("scheduled_at") or 0) + _OFFICIAL_POST_ROLLOUT_SEC
-                )
-                if published > cls._official_reset_ts(prev_last) or supersedes_promoted_deadline:
-                    state["last_known_reset"] = completed
+                state["official_reset_history"].append(completed)
+            elif event["kind"] == "cancelled":
+                state["cancelled_resets"].append(int(published))
             if event["kind"] in {"scheduled", "cancelled", "completed"}:
                 # Keep revisions after cancellation/expiry so stale mirrors cannot resurrect signals.
                 mixed_tie = plan_order == 0 and revision != state["plan_revision"]
@@ -1311,11 +1573,7 @@ class TiboResetMonitor:
                         state["unconfirmed_plan"] = item
                     elif event["scheduled_at"] > now:
                         state["active_plans"] = [item]
-        if state["inferred_resets"]:
-            state["inferred_resets"] = [
-                e for e in state["inferred_resets"]
-                if not cls._official_reset_covers(state, int(e.get("detected_at") or 0))
-            ]
+        cls._update_official_history(state, now)
 
     def _prune_plans(self, now: int) -> bool:
         changed = False
@@ -1332,31 +1590,20 @@ class TiboResetMonitor:
                 and plan.get("time_precision") in {"exact", "approximate"}
                 and sched > 0
                 and 0 <= (now - sched) <= OFFICIAL_RESET_HISTORY_MAX_AGE_SEC
-                and sched > self._official_reset_ts(self._state.get("last_known_reset"))
             ):
-                self._state["last_known_reset"] = {
+                self._state["official_reset_history"].append({
                     **plan,
                     "kind": "completed",
                     "reset_at": int(sched),
                     "reset_iso": _iso(int(sched)),
-                }
+                })
         self._state["active_plans"] = kept
         tease = self._state["tease_signal"]
         if tease and now - tease["published_at"] > _TEASE_TTL_SEC:
             self._state["tease_signal"] = None
             changed = True
-        last = self._state.get("last_known_reset")
-        if last is not None and not self._is_recent_official_history(last, now):
-            self._state["last_known_reset"] = None
-            changed = True
-        inferred_before = self._state.get("inferred_resets") or []
-        inferred_kept = [
-            e for e in inferred_before
-            if not self._official_reset_covers(self._state, int(e.get("detected_at") or 0))
-        ]
-        if len(inferred_kept) != len(inferred_before):
-            self._state["inferred_resets"] = inferred_kept
-            changed = True
+        changed |= self._update_official_history(self._state, now)
+        changed |= self._prune_inferred_resets(self._state, now)
         return changed
 
     def observe_quota(
@@ -1371,28 +1618,64 @@ class TiboResetMonitor:
         minutes = secondary.get("window_minutes")
         if isinstance(minutes, (int, float)) and 0 < minutes < 4 * 24 * 60:
             return None
+        eff_window_minutes = (
+            int(minutes) if isinstance(minutes, (int, float)) and minutes > 0 else DEFAULT_WEEKLY_WINDOW_MINUTES
+        )
+        window_sec = eff_window_minutes * 60
         remaining = secondary.get("remaining_percent")
         if type(remaining) not in (float, int) or not 0 <= remaining <= 100:
             return None
         now = int(time.time() if observed_at is None else observed_at)
+        prune_now = max(now, int(time.time()))
         resets_at = _parse_timestamp(secondary.get("resets_at"))
-        with self._transaction():
+        with self._transaction(prune_now) as dirty:
+            dirty |= self._reconcile_cached_posts_if_needed(prune_now)
             baselines = self._state["quota_baselines"]
             prev = baselines.get(account_id, {})
-            if prev.get("observed_at", 0) > now:
+            prev_observed_at = _parse_timestamp(prev.get("observed_at"))
+            if prev_observed_at is not None and prev_observed_at > now:
+                if dirty:
+                    self._save_disk_cache(self._state)
                 return None
+            prev_rem = prev.get("remaining_percent")
+            due = prev.get("resets_at")
+            same_account = prev.get("account_fingerprint") == account_fingerprint
+            prev_anchor_resets_at = prev.get("anchor_resets_at")
+            if prev_anchor_resets_at is None:
+                prev_anchor_resets_at = due
+            same_anchor_window = bool(
+                same_account and resets_at is not None and prev_anchor_resets_at is not None
+                and abs(resets_at - prev_anchor_resets_at) <= ANCHOR_DRIFT_TOLERANCE_SEC
+            )
+            prev_anchor_first_seen = prev.get("anchor_first_seen_at")
+            if prev_anchor_first_seen is None:
+                prev_anchor_first_seen = prev.get("observed_at")
+            anchor_resets_at = prev_anchor_resets_at if same_anchor_window else resets_at
+            anchor_first_seen_at = (
+                prev_anchor_first_seen if same_anchor_window and prev_anchor_first_seen is not None
+                else (now if resets_at is not None else None)
+            )
+            prev_was_anchored = bool(prev.get("anchor_confirmed"))
+            # An idle account can report a rolling full window until its cycle starts.
+            anchor_confirmed = False if resets_at is None else bool(
+                remaining < 100
+                or 0 < (resets_at - now) <= window_sec - WEEKLY_IDLE_ANCHOR_MARGIN_SEC
+                or (same_anchor_window and prev_was_anchored)
+                or (same_anchor_window and anchor_first_seen_at is not None
+                    and now - anchor_first_seen_at >= ANCHOR_STABLE_MIN_AGE_SEC)
+            )
             baselines[account_id] = {
                 "account_fingerprint": account_fingerprint,
                 "remaining_percent": remaining, "resets_at": resets_at,
+                "window_minutes": eff_window_minutes, "anchor_resets_at": anchor_resets_at,
+                "anchor_first_seen_at": anchor_first_seen_at,
+                "anchor_confirmed": anchor_confirmed,
                 "reset_credits_available": reset_credits_available, "observed_at": now,
             }
-            prev_rem = prev.get("remaining_percent")
-            due = prev.get("resets_at")
             credits = prev.get("reset_credits_available")
             redeemed = credits is not None and reset_credits_available is not None and reset_credits_available < credits
             history = self._state["inferred_resets"]
             event = None
-            same_account = prev.get("account_fingerprint") == account_fingerprint
             early_before_due = due is not None and due - now >= 3600
             cycle_shifted = resets_at is not None and due is not None and resets_at - due >= 3600
             delta = (remaining - prev_rem) if prev_rem is not None else None
@@ -1403,31 +1686,49 @@ class TiboResetMonitor:
                 prev_rem is not None and prev_rem <= 98 and delta is not None
                 and ((remaining >= 99 and delta >= 2) or (remaining >= 95 and delta >= 10))
             )
+            quota_refill = cycle_shifted_refill or in_place_refill
+            locked_cycle_shifted = bool(
+                prev_was_anchored and resets_at is not None and due is not None
+                and (resets_at - due) >= CYCLE_SHIFT_ONLY_MIN_SHIFT_SEC
+            )
+            covered_ids = {
+                m["id"]
+                for members in self._inferred_wave_members(history, self._state)
+                if not self._uncovered_wave_members(members, self._state)
+                for m in members
+            }
             if (
                 same_account
                 and early_before_due
-                and (cycle_shifted_refill or in_place_refill)
+                and (quota_refill or locked_cycle_shifted)
                 and not was_manual_reset_credit and not redeemed
-                and not self._official_reset_covers(self._state, now)
                 and not any(
                     item["account_id"] == account_id and (
-                        now - item["detected_at"] < 3600 or item["prev_weekly_resets_at"] == due
+                        item["prev_weekly_resets_at"] == due
+                        or (item["id"] not in covered_ids and now - item["detected_at"] < 3600)
                     ) for item in history
                 )
             ):
                 pid = f"inferred:{account_id}:{now}"
-                event = {
+                raw_event = {
                     "id": pid, "kind": "inferred_from_quota",
                     "account_id": account_id, "account_label": account_label or account_id,
                     "detected_at": now, "detected_iso": _iso(now),
                     "prev_weekly_remaining_percent": prev_rem, "curr_weekly_remaining_percent": remaining,
                     "prev_weekly_resets_at": due, "curr_weekly_resets_at": resets_at,
                     "hours_before_normal_reset": round((due - now) / 3600.0, 1),
-                    "dismissed": pid in self._state["dismissed_ids"],
+                    "detection_basis": "quota_refill" if quota_refill else "cycle_shift_only",
+                    "shifted_hours": (
+                        round((resets_at - due) / 3600.0, 1) if (resets_at is not None and due is not None) else None
+                    ),
+                    "prev_observed_at": prev_observed_at,
                 }
-                # Retain the latest event plus all waves still eligible for deduplication.
-                history = [e for e in history if e["prev_weekly_resets_at"] > now or e["detected_at"] > now - 86400]
-                self._state["inferred_resets"] = [*history, event.copy()]
+                history.append(raw_event)
+                self._prune_inferred_resets(self._state, prune_now)
+                waves = self._cluster_inferred_waves(self._state["inferred_resets"], self._state, set(self._state["dismissed_ids"]))
+                event = next((w for w in waves if any(
+                    m["account_id"] == account_id and m["detected_at"] == now for m in w["corroborated_accounts"]
+                )), None)
             self._save_disk_cache(self._state)
             return event
 
@@ -1464,7 +1765,7 @@ class TiboResetMonitor:
         with self._transaction():
             disk_checked = int(self._state.get("checked_at") or 0)
             commit_now = max(int(time.time()), feed_ts, status_ts, disk_checked)
-            self._prune_plans(commit_now)
+            self._reconcile_cached_posts_if_needed(commit_now)
             if context is not None and status_ts > (self._state["status_context"].get("checked_at") or 0):
                 self._state["status_context"] = context
             if feed_ts >= disk_checked:
@@ -1517,36 +1818,49 @@ class TiboResetMonitor:
                 active = {**plan, "dismissed": _is_dismissed(plan, dismissed, fingerprints)}
                 break
 
-        history = [
-            {**e, "dismissed": e["id"] in dismissed}
-            for e in state["inferred_resets"]
-            if not self._official_reset_covers(state, int(e.get("detected_at") or 0))
-        ]
-        latest = max(history, key=lambda e: (e["detected_at"], e["id"]), default=None)
+        history = self._cluster_inferred_waves(state["inferred_resets"], state, dismissed)
+        latest = history[-1] if history else None
         inferred = max(
             (e for e in history if 0 <= now - e["detected_at"] < 86400),
             key=lambda e: (not e["dismissed"], e["detected_at"], e["id"]),
             default=None,
         )
-        last_post = state["last_known_reset"]
-        if not self._is_recent_official_history(last_post, now):
-            last_post = None
-        last_official = (
-            {
-                **last_post,
-                "reset_at": self._official_reset_ts(last_post),
-                "reset_iso": _iso(self._official_reset_ts(last_post)),
-                "dismissed": _is_dismissed(last_post, dismissed, fingerprints),
-            }
-            if last_post
-            else None
-        )
-        last_reset_at = last_official["reset_at"] if last_official else None
-        last_source = "official_post" if last_official else None
-        if latest and latest["detected_at"] > (last_reset_at or 0):
-            last_reset_at = latest["detected_at"]
-            last_source = "inferred_quota"
-            last_post = None
+        official = state["official_reset_history"]
+        last_post = official[0] if official else None
+        last_official = ({**last_post, "reset_iso": _iso(last_post["reset_at"]),
+                          "dismissed": _is_dismissed(last_post, dismissed, fingerprints)} if last_post else None)
+        recent_resets = []
+        for item in reversed(official):
+            estimated = bool(item.get("scheduled_at") and _DEADLINE_PHRASE.search(item.get("time_phrase") or ""))
+            recent_resets.append({
+                "id": item["id"], "source": "official_post", "reset_at": item["reset_at"],
+                "reset_iso": _iso(item["reset_at"]),
+                "time_precision": "approximate" if estimated else (item.get("time_precision") or "exact"),
+                "is_estimated_deadline": estimated, "label": item.get("text"), "url": item.get("url"),
+                "account_count": 0, "accounts": [], "detection_basis": "official_post",
+            })
+        for wave in history:
+            recent_resets.append({
+                "id": wave["id"], "source": "inferred_quota", "reset_at": wave["detected_at"],
+                "reset_iso": wave["detected_iso"], "window_start_at": wave["window_start_at"],
+                "window_end_at": wave["latest_detected_at"], "time_precision": "detected_window",
+                "is_estimated_deadline": False, "label": wave["account_label"], "url": None,
+                "account_id": wave["account_id"], "account_label": wave["account_label"],
+                "account_count": wave["account_count"], "accounts": wave["corroborated_accounts"],
+                "detection_basis": wave.get("detection_basis") or "quota_refill",
+                "prev_weekly_remaining_percent": wave["prev_weekly_remaining_percent"],
+                "curr_weekly_remaining_percent": wave["curr_weekly_remaining_percent"],
+                "hours_before_normal_reset": wave["hours_before_normal_reset"], "shifted_hours": wave.get("shifted_hours"),
+            })
+        recent_resets.sort(key=lambda row: row["reset_at"])
+        previous = None
+        for row in recent_resets:
+            row["interval_hours_from_prev"] = None if previous is None else round((row["reset_at"] - previous) / 3600.0, 1)
+            previous = row["reset_at"]
+        recent_resets = recent_resets[::-1][:10]
+        last_reset = recent_resets[0] if recent_resets else None
+        last_reset_at = last_reset["reset_at"] if last_reset else None
+        last_source = last_reset["source"] if last_reset else None
 
         advisory = _build_reset_advisory(
             active_plan=active, unconfirmed_plan=unconfirmed, tease_signal=tease,
@@ -1593,11 +1907,12 @@ class TiboResetMonitor:
             "last_official_reset": last_official,
             "latest_reset_post": reset_posts[0] if reset_posts else None,
             "recent_reset_posts": recent_posts[:5],
+            "recent_resets": recent_resets,
             "last_reset_at": last_reset_at,
-            "last_reset_iso": _iso(last_reset_at),
+            "last_reset_iso": last_reset["reset_iso"] if last_reset else None,
             "last_reset_source": last_source,
-            "last_reset_text": last_post["text"] if last_post else None,
-            "last_reset_url": last_post["url"] if last_post else None,
+            "last_reset_text": last_reset["label"] if last_source == "official_post" else None,
+            "last_reset_url": last_reset["url"] if last_reset else None,
             "avg_interval_days": None,
             "predicted_next_reset_at": None,
             "predicted_next_reset_iso": None,
@@ -1610,8 +1925,9 @@ class TiboResetMonitor:
         }
 
     def get_status(self, *, enabled: bool = True, force: bool = False) -> dict[str, Any]:
-        with self._transaction():
-            if self._prune_plans(int(time.time())):
+        now = int(time.time())
+        with self._transaction(now) as dirty:
+            if self._reconcile_cached_posts_if_needed(now) or dirty:
                 self._save_disk_cache(self._state)
             snapshot = dict(self._state)
         if not enabled:
@@ -1632,12 +1948,19 @@ class TiboResetMonitor:
             self._state.get("tease_signal"),
             *self._state.get("posts", []),
         ]
-        with self._transaction():
-            dismissed = list(self._state.get("dismissed_ids") or [])
-            if pid not in dismissed:
-                dismissed.append(pid)
-                dismissed = dismissed[-MAX_DISMISSED_IDS:]
-            self._state["dismissed_ids"] = dismissed
+        now = int(time.time())
+        with self._transaction(now):
+            self._reconcile_cached_posts_if_needed(now)
+            ids = [pid]
+            for members in self._inferred_wave_members(self._state["inferred_resets"], self._state):
+                if any(m["id"] == pid for m in members):
+                    ids = [m["id"] for m in members[1:] if m["id"] != pid]
+                    ids.append(members[0]["id"])
+                    if pid != members[0]["id"]:
+                        ids.append(pid)
+                    break
+            dismissed = [value for value in self._state["dismissed_ids"] if value not in ids]
+            self._state["dismissed_ids"] = (dismissed + ids)[-MAX_DISMISSED_IDS:]
             candidates = [*self._state["active_plans"], self._state["unconfirmed_plan"],
                           self._state["tease_signal"], *self._state["posts"], *pre_candidates]
             for post in candidates:

@@ -15,7 +15,7 @@ from ..discovery import _default_codex_home
 
 CUSTOM_CODEX_RUNTIME_ID = "__codex_custom__"
 CUSTOM_CODEX_RUNTIME_PREFIX = "__codex_custom__:"
-CODEX_POOL_PROVIDER_NAMES = frozenset({"openai", "openai-codex"})
+CODEX_POOL_PROVIDER_NAMES = frozenset({"openai", "openai-codex", "agy_router"})
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _PI_LIST_ROW_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\s+(\S+)")
 

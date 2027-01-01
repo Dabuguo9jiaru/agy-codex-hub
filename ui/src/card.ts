@@ -21,6 +21,7 @@ import {
   formatDuration,
   formatTokens,
   FROSTED_BASE_CSS,
+  installFloatingTooltips,
   openFileInAuxPane,
   renderColorizedDiff,
   renderEffortPips,
@@ -358,6 +359,7 @@ app.ontoolcancelled = ({ reason }) => {
   renderCard({}, "CANCELLED", reason ? `<div class="err-box">${escapeHtml(reason)}</div>` : "", "");
 };
 bindThemeLifecycle(app);
+installFloatingTooltips();
 
 await app.connect();
 applyThemeFromContext(app.getHostContext());

@@ -15,78 +15,84 @@ Ownership:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager, suppress
-from datetime import datetime, timedelta
-from decimal import Decimal
+from contextlib import suppress
+from datetime import datetime
+from functools import partial
 import json
-import math
 import os
 from pathlib import Path
-import queue
-import re
-import shutil
-import signal
 import subprocess
 import sys
-import tempfile
 import threading
-import time
-from typing import Any, Callable, Iterator
-from xml.sax.saxutils import escape as _xml_escape
+from typing import Any, Callable
 
 from codex_mcp.account_pool import (
     AccountPoolStore,
     DEFAULT_ACCOUNT_ID,
     _has_auth_file,
-    is_usage_limit_error,
+    compute_quota_account_fingerprint,
 )
-from codex_mcp.client_reset_credits import parse_rate_limit_reset_credits
 from codex_mcp.prefs import DEFAULT_PREFS, read_prefs
-from codex_mcp.proc import run_noninteractive
 from codex_mcp.schedule_detector import detect_codex_external_schedules
+from codex_mcp.tibo_monitor import TiboResetMonitor, _parse_timestamp as _parse_reset_ts
+from codex_mcp.warmup_common import (
+    DEFAULT_WARMUP_TIME,
+    FIVE_HOUR_SEC,
+    FLOATING_IDLE_MARGIN_SEC,
+    HISTORY_RETENTION_DAYS as _HISTORY_RETENTION_DAYS,
+    MAX_ROLLOVER_RETRIES,
+    MAX_WARMUP_SLOTS,
+    NEXT_SLOT_COVER_MARGIN_SEC,
+    POST_RESET_BUFFER_SEC,
+    SINGLE_WINDOW_MIN_REMAINING_SEC,
+    STALE_CLAIM_SEC,
+    TIME_RE as _TIME_RE,
+    WARMED_SWITCH_MIN_PRIMARY_PCT,
+    WARMED_SWITCH_MIN_WEEKLY_PCT,
+    atomic_write_json,
+    build_oneshot_task_xml as _build_oneshot_task_xml,
+    compute_next_slot_hhmm,
+    compute_next_slot_timestamp,
+    detect_active_5h_window,
+    discover_existing_windows_tasks,
+    is_finite_num as _is_finite_num,
+    locked_file,
+    normalize_warmup_time,
+    normalize_warmup_times_list,
+    prune_old_runs,
+    relay_window_bucket,
+    resolve_background_python as _resolve_background_python,
+    run_schtasks as _run_schtasks,
+    subprocess_no_window_kwargs as _subprocess_no_window_kwargs,
+    sync_daily_os_schedule,
+    sync_os_post_reset_task,
+    task_name_for_slot,
+)
+from codex_mcp.warmup_probe import (
+    _codex_exec_argv as _probe_exec_argv,
+    _format_oneshot_rate_limits,
+    _isolated_codex_env,
+    _kill_process_tree,
+    _resolve_default_codex_exe,
+    probe_account_rate_limits_oneshot,
+    run_minimal_codex_warmup,
+)
+from codex_mcp.warmup_relay import (
+    RELAY_FAILURE_COOLDOWN_SEC,
+    _QUOTA_CACHE_FRESH_SEC,
+    execute_relay_warmup_check,
+    prune_relay_runs,
+)
 
 
 WARMUP_STATE_FILENAME = "codex-mcp-warmup-state.json"
 WARMUP_LAUNCHER_FILENAME = "codex-mcp-warmup-launch.pyw"
 OS_TASK_PREFIX = "AGYCodexHub-DailyWarmup-"
 OS_POST_RESET_TASK_NAME = "AGYCodexHub-DailyWarmupPostReset"
-DEFAULT_WARMUP_TIME = "08:00"
-MAX_WARMUP_SLOTS = 6
-POST_RESET_BUFFER_SEC = 60
-NEXT_SLOT_COVER_MARGIN_SEC = 120
-FIVE_HOUR_SEC = 5 * 3600
-FLOATING_IDLE_MARGIN_SEC = 120
-STALE_CLAIM_SEC = 300
-MAX_ROLLOVER_RETRIES = 2
-_QUOTA_CACHE_FRESH_SEC = 300
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_HISTORY_RETENTION_DAYS = 7
 _TERMINAL_SLOT_STATUSES = frozenset({"ok", "rate_limited", "deferred", "skipped"})
 _WARMUP_LOCK = threading.Lock()
-
-
-def _is_finite_num(value: Any) -> bool:
-    return type(value) in (int, float) and math.isfinite(float(value))
-
-
-def compute_next_slot_timestamp(times: list[str], now_dt: datetime) -> tuple[str | None, int | None]:
-    """Return `(slot_hhmm, unix_ts)` for the next configured slot strictly after `now_dt` (DST-safe)."""
-    if not times:
-        return None, None
-    local_now = now_dt if now_dt.tzinfo is not None else now_dt.astimezone()
-    tz = local_now.tzinfo
-    cur_date = local_now.date()
-    for day_offset in (0, 1):
-        target_date = cur_date + timedelta(days=day_offset)
-        for slot in times:
-            norm = normalize_warmup_time(slot)
-            if not norm:
-                continue
-            hh, mm = map(int, norm.split(":"))
-            cand = datetime(target_date.year, target_date.month, target_date.day, hh, mm, tzinfo=tz)
-            if cand > local_now:
-                return norm, int(cand.timestamp())
-    return None, None
+_locked_file = partial(locked_file, thread_lock=_WARMUP_LOCK)
+_discover_existing_windows_tasks = partial(discover_existing_windows_tasks, OS_TASK_PREFIX)
 
 
 def detect_active_5h_reset_codex(
@@ -96,132 +102,7 @@ def detect_active_5h_reset_codex(
     recent_ok_ran_at: int | None = None,
 ) -> int | None:
     """Return active 5h reset Unix timestamp iff the account's 5h window is genuinely ticking."""
-    if not isinstance(snapshot, dict):
-        return None
-    if snapshot.get("primary_reset_trusted") is False:
-        return None
-    win_mins = snapshot.get("window_minutes")
-    if _is_finite_num(win_mins) and int(win_mins) > 0 and abs(int(win_mins) - 300) > 15:
-        return None
-    raw_reset = snapshot.get("resets_at")
-    if not _is_finite_num(raw_reset):
-        return None
-    resets_at = int(round(float(raw_reset)))
-    if resets_at <= now_ts or resets_at > now_ts + FIVE_HOUR_SEC + 300:
-        return None
-
-    used = snapshot.get("primary_used_percent")
-    rem = snapshot.get("primary_remaining_percent")
-    has_usage = (
-        (_is_finite_num(used) and float(used) > 0.0)
-        or (_is_finite_num(rem) and float(rem) < 100.0)
-    )
-    if has_usage:
-        return resets_at
-
-    observed_raw = snapshot.get("observed_at")
-    if _is_finite_num(observed_raw):
-        observed_at = float(observed_raw)
-        if 0 < (resets_at - observed_at) < (FIVE_HOUR_SEC - FLOATING_IDLE_MARGIN_SEC):
-            return resets_at
-
-    if _is_finite_num(recent_ok_ran_at):
-        ran_at = float(recent_ok_ran_at)
-        if abs((resets_at - ran_at) - FIVE_HOUR_SEC) <= 600:
-            return resets_at
-
-    return None
-
-
-def _build_oneshot_task_xml(*, start_dt: datetime, command: str, arguments: str) -> str:
-    boundary = start_dt.strftime("%Y-%m-%dT%H:%M:%S")
-    cmd_xml = _xml_escape(command)
-    arg_xml = _xml_escape(arguments)
-    return (
-        '<?xml version="1.0" encoding="UTF-16"?>\n'
-        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
-        "  <Triggers>\n"
-        "    <TimeTrigger>\n"
-        f"      <StartBoundary>{boundary}</StartBoundary>\n"
-        "      <Enabled>true</Enabled>\n"
-        "    </TimeTrigger>\n"
-        "  </Triggers>\n"
-        "  <Settings>\n"
-        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n"
-        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n"
-        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n"
-        "    <StartWhenAvailable>true</StartWhenAvailable>\n"
-        "    <Enabled>true</Enabled>\n"
-        "    <Hidden>true</Hidden>\n"
-        "  </Settings>\n"
-        "  <Actions Context=\"Author\">\n"
-        "    <Exec>\n"
-        f"      <Command>{cmd_xml}</Command>\n"
-        f"      <Arguments>{arg_xml}</Arguments>\n"
-        "    </Exec>\n"
-        "  </Actions>\n"
-        "</Task>\n"
-    )
-
-
-def sync_os_post_reset_task(
-    run_at: int | None,
-    *,
-    task_name: str,
-    state_dir: Path,
-    repo_root: Path,
-    launcher_writer: Callable[[Path, Path], Path],
-    runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
-    tzinfo: Any = None,
-) -> dict[str, Any]:
-    """Register or remove a locale-independent Windows one-shot post-reset wakeup task."""
-    if os.name != "nt" and runner is None:
-        return {"ok": True, "mode": "in_process_only", "task": None, "run_at": run_at, "error": None}
-    exec_cmd = runner or _run_schtasks
-    if run_at is None:
-        try:
-            res = exec_cmd(["/Delete", "/TN", task_name, "/F"])
-            if res.returncode != 0:
-                msg = (res.stderr or res.stdout or "").strip()
-                if msg and "cannot find" not in msg.lower() and "找不到" not in msg:
-                    return {"ok": False, "mode": "in_process_only", "task": None, "run_at": None, "error": msg[:160]}
-        except (OSError, subprocess.SubprocessError) as exc:
-            return {"ok": False, "mode": "in_process_only", "task": None, "run_at": None, "error": str(exc)[:160]}
-        return {"ok": True, "mode": "windows_schtasks", "task": None, "run_at": None, "error": None}
-
-    xml_path: Path | None = None
-    try:
-        launcher = launcher_writer(state_dir, repo_root)
-        py_exe = _resolve_background_python()
-        start_dt = datetime.fromtimestamp(int(run_at), tz=tzinfo) if tzinfo is not None else datetime.fromtimestamp(int(run_at)).astimezone()
-        xml_text = _build_oneshot_task_xml(
-            start_dt=start_dt,
-            command=py_exe,
-            arguments=f'"{launcher}" --post-reset',
-        )
-        state_dir.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            prefix="agy-warmup-once-",
-            suffix=".xml",
-            dir=str(state_dir),
-            delete=False,
-        ) as tmp:
-            tmp.write(xml_text.encode("utf-16"))
-            xml_path = Path(tmp.name)
-        res = exec_cmd(["/Create", "/F", "/TN", task_name, "/XML", str(xml_path)])
-        if res.returncode == 0:
-            return {"ok": True, "mode": "windows_schtasks", "task": task_name, "run_at": int(run_at), "error": None}
-        msg = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
-        return {"ok": False, "mode": "in_process_only", "task": None, "run_at": int(run_at), "error": msg[:160]}
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {"ok": False, "mode": "in_process_only", "task": None, "run_at": int(run_at), "error": str(exc)[:160]}
-    finally:
-        if xml_path is not None:
-            try:
-                xml_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+    return detect_active_5h_window(snapshot, now_ts=now_ts, recent_ok_ran_at=recent_ok_ran_at)
 
 
 def default_daily_warmup_config() -> dict[str, Any]:
@@ -230,15 +111,9 @@ def default_daily_warmup_config() -> dict[str, Any]:
         "times": [DEFAULT_WARMUP_TIME],
         "account_scope": "all",
         "account_ids": [],
+        "relay_enabled": True,
+        "relay_threshold_percent": 50,
     }
-
-
-def normalize_warmup_time(raw: Any) -> str | None:
-    text = str(raw or "").strip()
-    m = _TIME_RE.fullmatch(text)
-    if not m:
-        return None
-    return f"{m.group(1)}:{m.group(2)}"
 
 
 def normalize_daily_warmup_config(raw: Any, *, strict: bool = False) -> dict[str, Any]:
@@ -261,39 +136,25 @@ def normalize_daily_warmup_config(raw: Any, *, strict: bool = False) -> dict[str
     else:
         enabled_bool = bool(enabled)
 
-    raw_times = raw.get("times")
-    if raw_times is None and "time" in raw and raw.get("time") is not None:
-        raw_times = [raw.get("time")]
-    if raw_times is None:
-        times = [DEFAULT_WARMUP_TIME]
-    else:
-        if not isinstance(raw_times, list):
-            if strict:
-                raise ValueError("daily_warmup.times must be an array of HH:MM strings.")
-            raw_times = []
-        if strict and len(raw_times) > MAX_WARMUP_SLOTS:
-            raise ValueError(f"daily_warmup.times cannot contain more than {MAX_WARMUP_SLOTS} slots.")
-        cleaned: list[str] = []
-        for idx, item in enumerate(raw_times[:MAX_WARMUP_SLOTS]):
-            norm = normalize_warmup_time(item)
-            if norm is None:
-                if strict:
-                    raise ValueError(f"daily_warmup.times[{idx}] must be a valid 24h HH:MM time.")
-                continue
-            if norm not in cleaned:
-                cleaned.append(norm)
-        cleaned.sort()
-        if not cleaned:
-            if strict and enabled_bool:
-                raise ValueError("daily_warmup.times must include at least one HH:MM time slot when enabled.")
-            cleaned = [DEFAULT_WARMUP_TIME]
-        times = cleaned
-
+    times = normalize_warmup_times_list(
+        raw.get("times"), fallback_single_time=raw.get("time"), strict=strict, enabled_bool=enabled_bool,
+    )
     scope = raw.get("account_scope", "all")
-    if scope not in ("all", "selected"):
+    if scope not in ("all", "selected", "active_only"):
         if strict:
-            raise ValueError("daily_warmup.account_scope must be 'all' or 'selected'.")
+            raise ValueError("daily_warmup.account_scope must be 'all', 'selected' or 'active_only'.")
         scope = "all"
+
+    relay_enabled = raw.get("relay_enabled", base["relay_enabled"])
+    if type(relay_enabled) is not bool:
+        if strict:
+            raise ValueError("daily_warmup.relay_enabled must be a boolean.")
+        relay_enabled = base["relay_enabled"]
+    threshold = raw.get("relay_threshold_percent", base["relay_threshold_percent"])
+    if type(threshold) is not int or not 15 <= threshold <= 85:
+        if strict:
+            raise ValueError("daily_warmup.relay_threshold_percent must be an integer from 15 to 85.")
+        threshold = max(15, min(85, threshold)) if type(threshold) is int else base["relay_threshold_percent"]
 
     raw_ids = raw.get("account_ids", [])
     if raw_ids is None:
@@ -313,6 +174,8 @@ def normalize_daily_warmup_config(raw: Any, *, strict: bool = False) -> dict[str
         "times": times,
         "account_scope": scope,
         "account_ids": account_ids,
+        "relay_enabled": relay_enabled,
+        "relay_threshold_percent": threshold,
     }
 
 
@@ -321,12 +184,15 @@ def resolve_warmup_target_accounts(
     configured_accounts: list[dict[str, Any]] | None,
     *,
     explicit_account_ids: list[str] | None = None,
+    active_account_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return normalized accounts targeted by the warmup configuration."""
     normalized = AccountPoolStore.normalize_accounts(configured_accounts)
     if explicit_account_ids is not None:
         wanted = {str(aid).strip() for aid in explicit_account_ids if str(aid).strip()}
         return [acc for acc in normalized if acc["id"] in wanted]
+    if config.get("account_scope") == "active_only":
+        return [acc for acc in normalized if acc["id"] == active_account_id and acc["enabled"]]
     if config.get("account_scope") == "selected":
         wanted = set(config.get("account_ids") or ())
         return [acc for acc in normalized if acc["id"] in wanted and acc.get("enabled", True)]
@@ -334,23 +200,7 @@ def resolve_warmup_target_accounts(
 
 
 def os_task_name_for_slot(slot: str) -> str:
-    hhmm = slot.replace(":", "")
-    return f"{OS_TASK_PREFIX}{hhmm}"
-
-
-def _subprocess_no_window_kwargs() -> dict[str, Any]:
-    if os.name == "nt":
-        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
-    return {}
-
-
-def _resolve_background_python() -> str:
-    exe = Path(sys.executable)
-    if os.name == "nt" and exe.name.lower() == "python.exe":
-        pythonw = exe.with_name("pythonw.exe")
-        if pythonw.is_file():
-            return str(pythonw)
-    return str(exe)
+    return task_name_for_slot(OS_TASK_PREFIX, slot)
 
 
 def _write_launcher_script(state_dir: Path, repo_root: Path) -> Path:
@@ -368,29 +218,6 @@ def _write_launcher_script(state_dir: Path, repo_root: Path) -> Path:
     return launcher
 
 
-def _run_schtasks(args: list[str], *, timeout_sec: float = 15.0) -> subprocess.CompletedProcess[str]:
-    return run_noninteractive(["schtasks", *args], timeout=timeout_sec)
-
-
-def _discover_existing_windows_tasks(tracked_names: list[str] | None = None) -> set[str]:
-    names = {n for n in (tracked_names or []) if isinstance(n, str) and n.startswith(OS_TASK_PREFIX)}
-    if os.name != "nt":
-        return names
-    try:
-        proc = _run_schtasks(["/Query", "/FO", "CSV", "/NH"], timeout_sec=10.0)
-        if proc.returncode == 0 and proc.stdout:
-            for line in proc.stdout.splitlines():
-                parts = line.split(",")
-                if not parts:
-                    continue
-                raw_name = parts[0].strip().strip('"').lstrip("\\")
-                if raw_name.startswith(OS_TASK_PREFIX):
-                    names.add(raw_name)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return names
-
-
 def sync_os_schedule(
     config: dict[str, Any],
     *,
@@ -405,424 +232,15 @@ def sync_os_schedule(
     returns `mode='in_process_only'` cleanly so the MCP daemon handles execution.
     """
     norm = normalize_daily_warmup_config(config)
-    now_ts = int(time.time())
-    if os.name != "nt" and runner is None:
-        return {
-            "ok": True,
-            "mode": "in_process_only",
-            "synced_at": now_ts,
-            "tasks": [],
-            "error": None,
-        }
-
-    exec_cmd = runner or _run_schtasks
-    existing = _discover_existing_windows_tasks(tracked_tasks) if runner is None else set(tracked_tasks or [])
-    desired: dict[str, str] = {}
-    if norm["enabled"]:
-        for slot in norm["times"]:
-            desired[os_task_name_for_slot(slot)] = slot
-
-    errors: list[str] = []
-    # 1. Remove disabled or removed slots first.
-    for old_name in sorted(existing - set(desired)):
-        try:
-            res = exec_cmd(["/Delete", "/TN", old_name, "/F"])
-            if res.returncode != 0:
-                msg = (res.stderr or res.stdout or "").strip()
-                # Ignore "cannot find the file specified" when already deleted manually.
-                if "cannot find" not in msg.lower() and "找不到" not in msg:
-                    errors.append(f"delete {old_name}: {msg or f'exit {res.returncode}'}")
-        except (OSError, subprocess.SubprocessError) as exc:
-            errors.append(f"delete {old_name}: {exc}")
-
-    created: list[str] = []
-    if desired:
-        try:
-            launcher = _write_launcher_script(state_dir, repo_root)
-            py_exe = _resolve_background_python()
-        except OSError as exc:
-            return {
-                "ok": False,
-                "mode": "in_process_only",
-                "synced_at": now_ts,
-                "tasks": [],
-                "error": f"launcher write failed: {exc}",
-            }
-
-        for task_name, slot in desired.items():
-            tr_cmd = f'"{py_exe}" "{launcher}" --slot {slot}'
-            try:
-                res = exec_cmd(["/Create", "/F", "/SC", "DAILY", "/TN", task_name, "/ST", slot, "/TR", tr_cmd])
-                if res.returncode == 0:
-                    created.append(task_name)
-                else:
-                    msg = (res.stderr or res.stdout or "").strip()
-                    errors.append(f"create {task_name}: {msg or f'exit {res.returncode}'}")
-            except (OSError, subprocess.SubprocessError) as exc:
-                errors.append(f"create {task_name}: {exc}")
-
-    return {
-        "ok": not errors,
-        "mode": "windows_schtasks" if (not errors or created) else "in_process_only",
-        "synced_at": now_ts,
-        "tasks": sorted(created),
-        "error": "; ".join(errors[:3]) if errors else None,
-    }
-
-
-def _resolve_default_codex_exe(explicit: str | None = None) -> str:
-    """Resolve an executable Codex CLI path so standalone OS scheduled runs never hit WinError 2."""
-    raw = str(explicit or "").strip()
-    if raw and os.path.isfile(raw):
-        return raw
-    env_override = (os.environ.get("CODEX_CLI_PATH") or os.environ.get("CODEX_BIN") or "").strip()
-    explicit_arg: str | None = None
-    if raw and raw.lower() not in {"codex", "codex.exe", "codex.cmd"}:
-        explicit_arg = raw
-    elif env_override:
-        explicit_arg = env_override
-    try:
-        from codex_mcp.discovery import find_codex_exe
-
-        return find_codex_exe(explicit_path=explicit_arg)
-    except Exception:
-        pass
-    which_bin = shutil.which(raw or env_override or "codex")
-    if which_bin:
-        return which_bin
-    return raw or env_override or "codex"
+    return sync_daily_os_schedule(
+        task_prefix=OS_TASK_PREFIX, launcher_writer=_write_launcher_script,
+        state_dir=state_dir, repo_root=repo_root, enabled=norm["enabled"], times=norm["times"],
+        fallback_mode="in_process_only", tracked_tasks=tracked_tasks, runner=runner,
+    )
 
 
 def _codex_exec_argv(codex_exe: str, args: list[str]) -> list[str]:
-    resolved = str(codex_exe or "").strip()
-    if not resolved or (
-        resolved.lower() in {"codex", "codex.exe", "codex.cmd"} and not os.path.isfile(resolved)
-    ):
-        resolved = _resolve_default_codex_exe(resolved)
-    if sys.platform == "win32" and Path(resolved).suffix.lower() in {".cmd", ".bat"}:
-        return ["cmd.exe", "/d", "/s", "/c", resolved, *args]
-    return [resolved, *args]
-
-
-def _isolated_codex_env(codex_home: str) -> dict[str, str]:
-    env = {
-        k: v
-        for k, v in os.environ.items()
-        if k.upper() not in {"OPENAI_API_KEY", "CODEX_API_KEY"}
-    }
-    if codex_home:
-        env["CODEX_HOME"] = codex_home
-    return env
-
-
-def run_minimal_codex_warmup(
-    *,
-    codex_exe: str,
-    codex_home: str,
-    model: str | None = None,
-    timeout_sec: float = 90.0,
-) -> dict[str, Any]:
-    """Execute a minimal-token, ephemeral, read-only `codex exec` ping for one account."""
-    started = time.monotonic()
-    env = _isolated_codex_env(codex_home)
-    with tempfile.TemporaryDirectory(prefix="codex-warmup-") as tmpdir:
-        base_cmd = _codex_exec_argv(
-            codex_exe,
-            [
-                "exec",
-                "--ephemeral",
-                "--skip-git-repo-check",
-                "--ignore-user-config",
-                "--ignore-rules",
-                "-s",
-                "read-only",
-                "-C",
-                tmpdir,
-                "-c",
-                "model_reasoning_effort=low",
-            ],
-        )
-        attempts: list[str | None] = [model, None] if model else [None]
-        last_err = ""
-        used_model = model
-        for chosen_model in attempts:
-            cmd = list(base_cmd)
-            if chosen_model:
-                cmd.extend(["-m", chosen_model])
-            cmd.append("Reply with OK only.")
-            try:
-                proc = run_noninteractive(
-                    cmd,
-                    cwd=tmpdir,
-                    env=env,
-                    timeout=timeout_sec,
-                )
-            except subprocess.TimeoutExpired:
-                return {
-                    "status": "error",
-                    "model": chosen_model,
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "error": f"codex exec timed out after {int(timeout_sec)}s",
-                }
-            except OSError as exc:
-                return {
-                    "status": "error",
-                    "model": chosen_model,
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "error": str(exc),
-                }
-
-            combined = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()
-            if proc.returncode == 0:
-                return {
-                    "status": "ok",
-                    "model": chosen_model or "default",
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "error": None,
-                }
-            if is_usage_limit_error(combined):
-                return {
-                    "status": "rate_limited",
-                    "model": chosen_model or "default",
-                    "duration_ms": int((time.monotonic() - started) * 1000),
-                    "error": combined[-240:] or "Usage limit reached",
-                }
-            last_err = combined[-240:] or f"codex exec exited with code {proc.returncode}"
-            used_model = chosen_model
-            # Only retry without `-m` when an explicit model flag failed.
-            if not chosen_model:
-                break
-
-    return {
-        "status": "error",
-        "model": used_model or "default",
-        "duration_ms": int((time.monotonic() - started) * 1000),
-        "error": last_err,
-    }
-
-
-def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Force-terminate a probe subprocess and any child processes holding stdout."""
-    pid = getattr(proc, "pid", None)
-    if isinstance(pid, int) and pid > 0:
-        if sys.platform == "win32":
-            with suppress(OSError, subprocess.SubprocessError):
-                run_noninteractive(
-                    ["taskkill", "/F", "/T", "/PID", str(pid)],
-                    timeout=3.0,
-                )
-        elif hasattr(os, "killpg"):
-            with suppress(OSError):
-                os.killpg(pid, signal.SIGKILL)
-    with suppress(OSError):
-        proc.kill()
-
-
-def probe_account_rate_limits_oneshot(
-    *,
-    codex_exe: str,
-    codex_home: str,
-    timeout_sec: float = 15.0,
-) -> dict[str, Any] | None:
-    """Read live 5h/7d rate limits for an isolated CODEX_HOME via a short-lived app-server."""
-    env = _isolated_codex_env(codex_home)
-    popen_kwargs: dict[str, Any] = _subprocess_no_window_kwargs()
-    if sys.platform != "win32":
-        popen_kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen(
-            [codex_exe, "app-server"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
-            **popen_kwargs,
-        )
-    except FileNotFoundError:
-        fallback_argv = _codex_exec_argv(codex_exe, ["app-server"])
-        if fallback_argv == [codex_exe, "app-server"]:
-            return None
-        try:
-            proc = subprocess.Popen(
-                fallback_argv,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=env,
-                **popen_kwargs,
-            )
-        except (OSError, subprocess.SubprocessError):
-            return None
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-    # A launcher wrapper can spawn grandchildren that inherit stdout and never send EOF.
-    # Read lines in a daemon thread + queue so the caller never blocks past deadline,
-    # and kill the entire process tree on timeout or cleanup.
-    deadline = time.monotonic() + timeout_sec
-    line_queue: queue.Queue[str | None] = queue.Queue()
-
-    def _stdout_reader() -> None:
-        try:
-            assert proc.stdout is not None
-            for raw_line in iter(proc.stdout.readline, ""):
-                line_queue.put(raw_line)
-        except (OSError, ValueError):
-            pass
-        finally:
-            line_queue.put(None)
-            with suppress(OSError):
-                if proc.stdout:
-                    proc.stdout.close()
-
-    def _read_line_before_deadline() -> str | None:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        try:
-            return line_queue.get(timeout=remaining)
-        except queue.Empty:
-            return None
-
-    killed = threading.Event()
-
-    def _kill_once() -> None:
-        if not killed.is_set():
-            killed.set()
-            _kill_process_tree(proc)
-
-    watchdog = threading.Timer(timeout_sec, _kill_once)
-    reader: threading.Thread | None = None
-    try:
-        watchdog.start()
-        assert proc.stdin is not None and proc.stdout is not None
-        reader = threading.Thread(target=_stdout_reader, name="codex-oneshot-stdout", daemon=True)
-        reader.start()
-
-        init_req = {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {"clientInfo": {"name": "agy-codex-warmup", "version": "1.0"}},
-        }
-        proc.stdin.write(json.dumps(init_req) + "\n")
-        proc.stdin.flush()
-
-        initialized = False
-        while time.monotonic() < deadline:
-            line = _read_line_before_deadline()
-            if not line:
-                return None
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") == 1:
-                if "error" in msg:
-                    return None
-                initialized = True
-                break
-        if not initialized:
-            return None
-
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n")
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}) + "\n")
-        proc.stdin.flush()
-
-        while time.monotonic() < deadline:
-            line = _read_line_before_deadline()
-            if not line:
-                return None
-            try:
-                msg = json.loads(line)
-            except ValueError:
-                continue
-            if msg.get("id") == 2:
-                raw = msg.get("result")
-                if not isinstance(raw, dict):
-                    return None
-                return _format_oneshot_rate_limits(raw)
-        return None
-    except (OSError, subprocess.SubprocessError):
-        return None
-    finally:
-        watchdog.cancel()
-        # Close stdin and terminate/kill the process tree BEFORE joining/closing stdout so
-        # a blocked readline thread never deadlocks cleanup on Python's buffered-reader lock.
-        with suppress(OSError):
-            if proc.stdin:
-                proc.stdin.close()
-        try:
-            remaining_wait = max(0.0, min(1.5, deadline - time.monotonic()))
-            if killed.is_set():
-                with suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.5)
-            elif remaining_wait > 0:
-                proc.terminate()
-                proc.wait(timeout=remaining_wait)
-            else:
-                _kill_once()
-                with suppress(OSError, subprocess.SubprocessError):
-                    proc.wait(timeout=0.5)
-        except (OSError, subprocess.SubprocessError):
-            _kill_once()
-            with suppress(OSError, subprocess.SubprocessError):
-                proc.wait(timeout=0.5)
-        if reader is not None:
-            reader.join(timeout=0.5)
-        else:
-            with suppress(OSError):
-                if proc.stdout:
-                    proc.stdout.close()
-
-
-def _format_oneshot_rate_limits(raw: dict[str, Any]) -> dict[str, Any]:
-    rl = raw.get("rateLimits") or {}
-
-    def _percent(value: Decimal) -> int | float:
-        return int(value) if value == int(value) else float(value)
-
-    def _fmt(win: Any) -> dict[str, Any] | None:
-        if not isinstance(win, dict):
-            return None
-        used = win.get("usedPercent")
-        if type(used) not in (int, float) or not math.isfinite(used):
-            return None
-        used_clamped = max(Decimal(0), min(Decimal(100), Decimal(str(used))))
-        return {
-            "used_percent": _percent(used_clamped),
-            "remaining_percent": _percent(Decimal(100) - used_clamped),
-            "window_minutes": int(win.get("windowDurationMins") or 0),
-            "resets_at": win.get("resetsAt"),
-        }
-
-    primary = _fmt(rl.get("primary"))
-    secondary = _fmt(rl.get("secondary"))
-    return {
-        "available": primary is not None or secondary is not None,
-        "mode": "chatgpt_official",
-        "plan_type": rl.get("planType") or raw.get("planType"),
-        "primary": primary,
-        "secondary": secondary,
-        **parse_rate_limit_reset_credits(
-            raw, primary_used=(primary or {}).get("used_percent"), secondary_used=(secondary or {}).get("used_percent"),
-        ),
-        "fetched_at": int(time.time()),
-    }
-
-
-@contextmanager
-def _locked_file(path: Path) -> Iterator[None]:
-    from .fs_utils import interprocess_lock
-
-    with interprocess_lock(path, thread_lock=_WARMUP_LOCK):
-        yield
+    return _probe_exec_argv(codex_exe, args, resolver=_resolve_default_codex_exe)
 
 
 class DailyWarmupManager:
@@ -840,6 +258,8 @@ class DailyWarmupManager:
         account_quota_refresher: Callable[[str], dict[str, Any] | None] | None = None,
         warmup_executor: Callable[..., dict[str, Any]] | None = None,
         quota_prober: Callable[..., dict[str, Any] | None] | None = None,
+        quota_observer: Callable[[dict[str, Any], dict[str, Any]], None] | None = None,
+        on_prefer_active_account: Callable[[str | None], Any] | None = None,
         os_sync_runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
         now_provider: Callable[[], datetime] | None = None,
     ) -> None:
@@ -853,6 +273,13 @@ class DailyWarmupManager:
         self._account_quota_refresher = account_quota_refresher
         self._warmup_executor = warmup_executor or run_minimal_codex_warmup
         self._quota_prober = quota_prober or probe_account_rate_limits_oneshot
+        self._quota_observer = quota_observer
+        self._on_prefer_active_account = on_prefer_active_account
+        self._recent_ok_cache_lock = threading.Lock()
+        self._recent_ok_cache_sig: tuple[int, int] | None = None
+        self._recent_ok_cache_state: dict[str, Any] | None = None
+        self._relay_inflight_lock = threading.Lock()
+        self._relay_inflight_keys: set[tuple[str, int]] = set()
         self._os_sync_runner = os_sync_runner
         self._now_provider = now_provider or (lambda: datetime.now().astimezone())
         self._running = False
@@ -876,6 +303,8 @@ class DailyWarmupManager:
             },
             "runs": {},
             "deferred_runs": {},
+            "relay_runs": {},
+            "last_relay": None,
             "reconciled_resets": {},
             "last_by_account": {},
             "last_batch": None,
@@ -895,18 +324,11 @@ class DailyWarmupManager:
         return state
 
     def _save_state_unlocked(self, state: dict[str, Any]) -> None:
-        from .fs_utils import atomic_write_json
+        atomic_write_json(self._state_path, state)
 
-        atomic_write_json(self._state_path, state, indent=2, ensure_ascii=False, trailing_newline=False)
-
-    @staticmethod
-    def _prune_old_runs(runs: dict[str, Any], today_str: str) -> dict[str, Any]:
-        try:
-            today = datetime.strptime(today_str, "%Y-%m-%d").date()
-            cutoff = (today - timedelta(days=_HISTORY_RETENTION_DAYS)).isoformat()
-        except ValueError:
-            return runs
-        return {k: v for k, v in runs.items() if str(k).split("|", 1)[0] >= cutoff}
+    _prune_old_runs = staticmethod(prune_old_runs)
+    _prune_relay_runs = staticmethod(prune_relay_runs)
+    _compute_next_slot = staticmethod(compute_next_slot_hhmm)
 
     def _current_prefs(self) -> dict[str, Any]:
         if self._prefs_provider is not None:
@@ -1003,8 +425,9 @@ class DailyWarmupManager:
         """Synchronize OS scheduled tasks with `config` and persist sync status."""
         norm = normalize_daily_warmup_config(config)
         now_dt = self._now_provider()
-        prefs = self._current_prefs()
-        targets = resolve_warmup_target_accounts(norm, prefs.get("codex_accounts"))
+        accounts_cfg = self._current_prefs().get("codex_accounts")
+        active_id = self._get_account_pool().get_active_account(accounts_cfg, persist=False)["id"]
+        targets = resolve_warmup_target_accounts(norm, accounts_cfg, active_account_id=active_id)
         target_ids = {a["id"] for a in targets}
         with _locked_file(self._state_path):
             state = self._load_state_unlocked()
@@ -1032,7 +455,8 @@ class DailyWarmupManager:
         prefs = self._current_prefs() if (config is None or configured_accounts is None) else {}
         norm = normalize_daily_warmup_config(config if config is not None else prefs.get("daily_warmup"))
         accounts_cfg = configured_accounts if configured_accounts is not None else prefs.get("codex_accounts")
-        targets = resolve_warmup_target_accounts(norm, accounts_cfg)
+        active_id = self._get_account_pool().get_active_account(accounts_cfg, persist=False)["id"]
+        targets = resolve_warmup_target_accounts(norm, accounts_cfg, active_account_id=active_id)
         target_ids = [a["id"] for a in targets]
         target_id_set = set(target_ids)
         now_dt = self._now_provider()
@@ -1093,30 +517,103 @@ class DailyWarmupManager:
             "today_by_account": today_by_account,
             "deferred_by_account": deferred_by_account,
             "last_batch": state.get("last_batch"),
+            "last_relay": state.get("last_relay"),
             "external_schedules": external_schedules,
         }
 
     @staticmethod
-    def _compute_next_slot(config: dict[str, Any], now_dt: datetime) -> str | None:
-        if not config.get("enabled"):
-            return None
-        times = config.get("times") or []
-        if not times:
-            return None
-        cur_hhmm = now_dt.strftime("%H:%M")
-        for slot in times:
-            if slot > cur_hhmm:
-                return slot
-        return times[0]
-
-    @staticmethod
     def _recent_ok_ran_at(state: dict[str, Any], account_id: str, now_ts: int) -> int | None:
+        best: int | None = None
         last_entry = (state.get("last_by_account") or {}).get(account_id)
         if isinstance(last_entry, dict) and last_entry.get("status") == "ok":
             ran_at = last_entry.get("ran_at")
             if _is_finite_num(ran_at) and 0 <= (now_ts - int(ran_at)) <= FIVE_HOUR_SEC + 300:
-                return int(ran_at)
-        return None
+                best = int(ran_at)
+        for relay in (state.get("relay_runs") or {}).values():
+            if not isinstance(relay, dict) or relay.get("target_account_id") != account_id or relay.get("status") != "ok":
+                continue
+            ran_at = relay.get("ran_at")
+            if _is_finite_num(ran_at) and 0 <= (now_ts - int(ran_at)) <= FIVE_HOUR_SEC + 300:
+                cand = int(ran_at)
+                if best is None or cand > best:
+                    best = cand
+        return best
+
+    def get_recent_ok_ran_at(self, account_id: str, now_ts: int | None = None) -> int | None:
+        """Read-only mtime-cached lookup of the latest successful warmup timestamp within 5h."""
+        ts = int(self._now_provider().timestamp()) if now_ts is None else int(now_ts)
+        try:
+            st = self._state_path.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+        with self._recent_ok_cache_lock:
+            if sig == self._recent_ok_cache_sig and self._recent_ok_cache_state is not None:
+                return self._recent_ok_ran_at(self._recent_ok_cache_state, account_id, ts)
+        with _locked_file(self._state_path):
+            state = self._load_state_unlocked()
+            try:
+                st2 = self._state_path.stat()
+                sig = (st2.st_mtime_ns, st2.st_size)
+            except OSError:
+                sig = None
+        with self._recent_ok_cache_lock:
+            self._recent_ok_cache_sig = sig
+            self._recent_ok_cache_state = state
+        return self._recent_ok_ran_at(state, account_id, ts)
+
+    def _find_other_active_5h_account(
+        self,
+        *,
+        pool: AccountPoolStore,
+        accounts_cfg: list[dict[str, Any]] | None,
+        exclude_account_id: str,
+        now_ts: int,
+        state_snapshot: dict[str, Any],
+        min_remaining_sec: int = SINGLE_WINDOW_MIN_REMAINING_SEC,
+    ) -> tuple[dict[str, Any], int] | None:
+        """In `active_only` stagger mode, find another healthy auto-switch standby already running a 5h window."""
+        normalized = AccountPoolStore.normalize_accounts(accounts_cfg)
+        best: tuple[int, dict[str, Any]] | None = None
+        for other in normalized:
+            oid = other["id"]
+            if oid == exclude_account_id:
+                continue
+            if not other.get("enabled", True) or not other.get("auto_switch_enabled", True):
+                continue
+            if not _has_auth_file(str(other.get("codex_home") or "")):
+                continue
+            rt = pool.get_runtime(oid)
+            if not isinstance(rt, dict) or not rt or rt.get("paused"):
+                continue
+            sec_rem = rt.get("secondary_remaining_percent")
+            if _is_finite_num(sec_rem) and float(sec_rem) < WARMED_SWITCH_MIN_WEEKLY_PCT:
+                continue
+            pri_rem = rt.get("primary_remaining_percent")
+            if _is_finite_num(pri_rem) and float(pri_rem) < WARMED_SWITCH_MIN_PRIMARY_PCT:
+                continue
+            recent_ok = self._recent_ok_ran_at(state_snapshot, oid, now_ts)
+            resets_at = detect_active_5h_window(rt, now_ts=now_ts, recent_ok_ran_at=recent_ok)
+            if resets_at is None or (resets_at - now_ts) < min_remaining_sec:
+                continue
+            if best is None or resets_at < best[0]:
+                best = (resets_at, other)
+        if best is None:
+            return None
+        return best[1], best[0]
+
+    def _observe_probed_quota(self, account: dict[str, Any], probed: dict[str, Any]) -> None:
+        # Live refreshers already report their observations; only one-shot probes come here.
+        with suppress(Exception):
+            if self._quota_observer is not None:
+                self._quota_observer(account, probed)
+                return
+            TiboResetMonitor(self._state_dir / "codex-mcp-tibo-cache.json").observe_quota(
+                account_id=account["id"], account_label=account.get("label"),
+                account_fingerprint=compute_quota_account_fingerprint(account.get("codex_home")),
+                secondary=probed.get("secondary"), reset_credits_available=probed.get("reset_credits_available"),
+                observed_at=probed.get("fetched_at"),
+            )
 
     def _inspect_account_5h_snapshot(
         self,
@@ -1141,6 +638,7 @@ class DailyWarmupManager:
                 "primary_reset_trusted": rt.get("primary_reset_trusted", True),
                 "primary_remaining_percent": rt.get("primary_remaining_percent"),
                 "primary_used_percent": rt.get("primary_used_percent"),
+                "secondary_remaining_percent": rt.get("secondary_remaining_percent"),
                 "observed_at": int(checked_raw) if _is_finite_num(checked_raw) else None,
                 "window_minutes": 300,
             }
@@ -1149,9 +647,10 @@ class DailyWarmupManager:
             cached
             and cached.get("primary_reset_trusted") is not False
             and _is_finite_num(cached.get("resets_at"))
-            and int(cached["resets_at"]) > now_ts
+            and now_ts < cached["resets_at"] <= now_ts + FIVE_HOUR_SEC + 300
+            and (_is_finite_num(cached["primary_remaining_percent"]) or _is_finite_num(cached["primary_used_percent"]))
             and _is_finite_num(cached.get("observed_at"))
-            and (now_ts - int(cached["observed_at"])) <= _QUOTA_CACHE_FRESH_SEC
+            and 0 <= now_ts - cached["observed_at"] <= _QUOTA_CACHE_FRESH_SEC
         )
         if not force_fresh and cached_valid_fresh:
             return cached
@@ -1171,22 +670,76 @@ class DailyWarmupManager:
                 cand = self._quota_prober(codex_exe=codex_exe, codex_home=codex_home)
                 if isinstance(cand, dict) and cand.get("available"):
                     live = cand
+                    account = next((a for a in accounts_cfg or [] if a.get("id") == account_id), None)
+                    self._observe_probed_quota(account or {"id": account_id, "codex_home": codex_home}, cand)
         except Exception:
             live = None
 
         if isinstance(live, dict) and live.get("available"):
             pri = live.get("primary") if isinstance(live.get("primary"), dict) else {}
             resets_raw = pri.get("resets_at")
+            parsed_reset = _parse_reset_ts(resets_raw) if resets_raw is not None else None
+            reset_unparseable = resets_raw is not None and parsed_reset is None
             fetched_raw = live.get("fetched_at")
+            minutes = pri.get("window_minutes")
             return {
-                "resets_at": int(resets_raw) if _is_finite_num(resets_raw) else None,
-                "primary_reset_trusted": _is_finite_num(resets_raw),
+                "resets_at": int(parsed_reset) if parsed_reset is not None else None,
+                "primary_reset_trusted": parsed_reset is not None and (
+                    not _is_finite_num(minutes) or minutes <= 0 or abs(minutes - 300) <= 15
+                ),
                 "primary_remaining_percent": pri.get("remaining_percent"),
                 "primary_used_percent": pri.get("used_percent"),
+                "secondary_remaining_percent": (live.get("secondary") or {}).get("remaining_percent"),
                 "observed_at": int(fetched_raw) if _is_finite_num(fetched_raw) else now_ts,
-                "window_minutes": pri.get("window_minutes"),
+                "window_minutes": minutes,
+                "probe_live": True,
+                "primary_present": isinstance(live.get("primary"), dict),
+                "reset_unparseable": reset_unparseable,
             }
+        if cached is not None:
+            cached["probe_failed"] = True
         return cached
+
+    def maybe_trigger_relay_warmup(
+        self, *, active_account_id: str, active_5h_resets_at: int,
+        active_5h_remaining_percent: float, min_remaining_percent: float = 5.0,
+    ) -> bool:
+        """Keep pool selection, file locking and probes off the live quota read path."""
+        key = (active_account_id, relay_window_bucket(active_5h_resets_at))
+        with self._relay_inflight_lock:
+            if key in self._relay_inflight_keys or self._stop_event.is_set():
+                return False
+            self._relay_inflight_keys.add(key)
+
+        def worker() -> None:
+            try:
+                self.run_relay_warmup_check(
+                    active_account_id=active_account_id, active_5h_resets_at=active_5h_resets_at,
+                    active_5h_remaining_percent=active_5h_remaining_percent, min_remaining_percent=min_remaining_percent,
+                )
+            finally:
+                with self._relay_inflight_lock:
+                    self._relay_inflight_keys.discard(key)
+
+        try:
+            threading.Thread(target=worker, name="codex-relay-warmup", daemon=True).start()
+        except RuntimeError:
+            with self._relay_inflight_lock:
+                self._relay_inflight_keys.discard(key)
+            return False
+        return True
+
+    def run_relay_warmup_check(
+        self, *, active_account_id: str, active_5h_resets_at: int,
+        active_5h_remaining_percent: float, min_remaining_percent: float = 5.0,
+    ) -> dict[str, Any]:
+        """Pre-warm the first eligible standby at most once per active 5h window."""
+        return execute_relay_warmup_check(
+            self, lock_file=_locked_file, normalize_config=normalize_daily_warmup_config,
+            detect_active_reset=detect_active_5h_reset_codex,
+            active_account_id=active_account_id, active_5h_resets_at=active_5h_resets_at,
+            active_5h_remaining_percent=active_5h_remaining_percent, min_remaining_percent=min_remaining_percent,
+        )
 
     def run_warmup(
         self,
@@ -1216,9 +769,11 @@ class DailyWarmupManager:
                     eff_slot = now_dt.strftime("%H:%M")
 
                 accounts_cfg = configured_accounts if configured_accounts is not None else prefs.get("codex_accounts")
-                targets = resolve_warmup_target_accounts(norm, accounts_cfg, explicit_account_ids=account_ids)
                 pool = self._get_account_pool()
                 active_acc = pool.get_active_account(accounts_cfg, persist=False)
+                targets = resolve_warmup_target_accounts(
+                    norm, accounts_cfg, explicit_account_ids=account_ids, active_account_id=active_acc["id"],
+                )
                 codex_exe = self._codex_exe_provider()
                 _, next_slot_ts = compute_next_slot_timestamp(norm["times"], now_dt)
 
@@ -1250,6 +805,25 @@ class DailyWarmupManager:
                                         "error": None,
                                     })
                                     continue
+                            relay_busy = any(
+                                isinstance(r, dict)
+                                and r.get("target_account_id") == aid
+                                and r.get("status") == "in_progress"
+                                and _is_finite_num(r.get("updated_at") or r.get("ran_at"))
+                                and (now_ts - int(r.get("updated_at") or r.get("ran_at"))) < STALE_CLAIM_SEC
+                                for r in (state.get("relay_runs") or {}).values()
+                            )
+                            if relay_busy:
+                                results.append({
+                                    "account_id": aid,
+                                    "label": acc.get("label") or aid,
+                                    "slot": eff_slot,
+                                    "status": "skipped",
+                                    "reason": "relay_in_progress",
+                                    "ran_at": now_ts,
+                                    "error": None,
+                                })
+                                continue
                             # Reserve slot immediately under cross-process lock to prevent parallel double-fire.
                             state["runs"][run_key] = {
                                 "account_id": aid,
@@ -1354,6 +928,84 @@ class DailyWarmupManager:
                             results.append(entry)
                             continue
 
+                        if norm["account_scope"] == "active_only":
+                            with _locked_file(self._state_path):
+                                pool_state_snap = self._load_state_unlocked()
+                            other_active = self._find_other_active_5h_account(
+                                pool=pool,
+                                accounts_cfg=accounts_cfg,
+                                exclude_account_id=aid,
+                                now_ts=now_ts,
+                                state_snapshot=pool_state_snap,
+                            )
+                            if other_active is not None:
+                                other_acc, other_resets_at = other_active
+                                if self._on_prefer_active_account is not None:
+                                    with suppress(Exception):
+                                        self._on_prefer_active_account(other_acc["id"])
+                                eff_active_id = pool.get_active_account(accounts_cfg, persist=False)["id"]
+                                run_at = other_resets_at + POST_RESET_BUFFER_SEC
+                                target_dt = datetime.fromtimestamp(run_at, tz=now_dt.tzinfo) if now_dt.tzinfo is not None else datetime.fromtimestamp(run_at).astimezone()
+                                target_hhmm = target_dt.strftime("%H:%M")
+                                if next_slot_ts is not None and run_at >= next_slot_ts - NEXT_SLOT_COVER_MARGIN_SEC:
+                                    entry = {
+                                        "account_id": aid,
+                                        "label": acc.get("label") or aid,
+                                        "slot": eff_slot,
+                                        "date": today_str,
+                                        "status": "skipped",
+                                        "reason": "standby_active_5h_window",
+                                        "covered_by_account_id": other_acc["id"],
+                                        "resets_at": other_resets_at,
+                                        "model": None,
+                                        "duration_ms": 0,
+                                        "ran_at": now_ts,
+                                        "manual": False,
+                                        "error": None,
+                                    }
+                                    results.append(entry)
+                                    self._record_account_result(run_key, aid, entry, today_str, record_slot=True)
+                                    continue
+
+                                entry = {
+                                    "account_id": aid,
+                                    "label": acc.get("label") or aid,
+                                    "slot": eff_slot,
+                                    "date": today_str,
+                                    "status": "deferred",
+                                    "reason": "standby_active_5h_window",
+                                    "covered_by_account_id": other_acc["id"],
+                                    "resets_at": other_resets_at,
+                                    "deferred_until": run_at,
+                                    "target_hhmm": target_hhmm,
+                                    "model": None,
+                                    "duration_ms": 0,
+                                    "ran_at": now_ts,
+                                    "manual": False,
+                                    "error": None,
+                                }
+                                pending_record = {
+                                    "account_id": eff_active_id,
+                                    "date": today_str,
+                                    "source_slot": eff_slot,
+                                    "resets_at": other_resets_at,
+                                    "run_at": run_at,
+                                    "target_hhmm": target_hhmm,
+                                    "next_slot_ts": next_slot_ts,
+                                    "created_at": now_ts,
+                                    "status": "pending",
+                                    "retries": 0,
+                                }
+                                with _locked_file(self._state_path):
+                                    state = self._load_state_unlocked()
+                                    state["runs"][run_key] = entry
+                                    state["deferred_runs"][eff_active_id] = pending_record
+                                    state["runs"] = self._prune_old_runs(state.get("runs") or {}, today_str)
+                                    self._save_state_unlocked(state)
+                                deferred_changed = True
+                                results.append(entry)
+                                continue
+
                     outcome = self._warmup_executor(codex_exe=codex_exe, codex_home=codex_home)
                     quota_refreshed = False
                     if outcome.get("status") in {"ok", "rate_limited"}:
@@ -1362,6 +1014,7 @@ class DailyWarmupManager:
                             account_id=aid,
                             codex_exe=codex_exe,
                             codex_home=codex_home,
+                            account_label=acc.get("label"),
                             is_active=(aid == active_acc.get("id")),
                         )
                     entry = {
@@ -1430,10 +1083,14 @@ class DailyWarmupManager:
             exec_date = now_dt.strftime("%Y-%m-%d")
             exec_hhmm = now_dt.strftime("%H:%M")
             accounts_cfg = configured_accounts if configured_accounts is not None else prefs.get("codex_accounts")
+            pool = self._get_account_pool()
+            active_id = pool.get_active_account(accounts_cfg, persist=False)["id"]
             configured_target_ids = {
-                a["id"] for a in resolve_warmup_target_accounts(norm, accounts_cfg)
+                a["id"] for a in resolve_warmup_target_accounts(norm, accounts_cfg, active_account_id=active_id)
             }
-            targets = resolve_warmup_target_accounts(norm, accounts_cfg, explicit_account_ids=account_ids)
+            targets = resolve_warmup_target_accounts(
+                norm, accounts_cfg, explicit_account_ids=account_ids, active_account_id=active_id,
+            )
             target_map = {a["id"]: a for a in targets}
 
             claimed: list[dict[str, Any]] = []
@@ -1468,8 +1125,6 @@ class DailyWarmupManager:
 
             self._running = True
             try:
-                pool = self._get_account_pool()
-                active_acc = pool.get_active_account(accounts_cfg, persist=False)
                 codex_exe = self._codex_exe_provider()
                 results: list[dict[str, Any]] = []
 
@@ -1521,7 +1176,7 @@ class DailyWarmupManager:
                         account_id=aid,
                         codex_exe=codex_exe,
                         codex_home=codex_home,
-                        is_active=(aid == active_acc.get("id")),
+                        is_active=(aid == active_id),
                         now_ts=now_ts,
                         force_fresh=True,
                     )
@@ -1577,6 +1232,63 @@ class DailyWarmupManager:
                             })
                             continue
 
+                    if norm["account_scope"] == "active_only":
+                        cur_active_id = pool.get_active_account(accounts_cfg, persist=False)["id"]
+                        if aid != cur_active_id:
+                            entry = {
+                                "account_id": aid,
+                                "label": acc.get("label") or aid,
+                                "slot": exec_hhmm,
+                                "deferred_from": source_slot,
+                                "date": exec_date,
+                                "status": "skipped",
+                                "reason": "no_longer_active",
+                                "ran_at": now_ts,
+                                "manual": False,
+                                "error": None,
+                            }
+                            with _locked_file(self._state_path):
+                                state = self._load_state_unlocked()
+                                if _matches_claim((state.get("deferred_runs") or {}).get(aid)):
+                                    state["deferred_runs"].pop(aid, None)
+                                state["runs"][post_run_key] = entry
+                                self._save_state_unlocked(state)
+                            results.append(entry)
+                            continue
+                        with _locked_file(self._state_path):
+                            post_state_snap = self._load_state_unlocked()
+                        other_active = self._find_other_active_5h_account(
+                            pool=pool,
+                            accounts_cfg=accounts_cfg,
+                            exclude_account_id=aid,
+                            now_ts=now_ts,
+                            state_snapshot=post_state_snap,
+                        )
+                        if other_active is not None:
+                            other_acc, other_resets_at = other_active
+                            entry = {
+                                "account_id": aid,
+                                "label": acc.get("label") or aid,
+                                "slot": exec_hhmm,
+                                "deferred_from": source_slot,
+                                "date": exec_date,
+                                "status": "skipped",
+                                "reason": "pool_already_has_active_5h_window",
+                                "covered_by_account_id": other_acc["id"],
+                                "resets_at": other_resets_at,
+                                "ran_at": now_ts,
+                                "manual": False,
+                                "error": None,
+                            }
+                            with _locked_file(self._state_path):
+                                state = self._load_state_unlocked()
+                                if _matches_claim((state.get("deferred_runs") or {}).get(aid)):
+                                    state["deferred_runs"].pop(aid, None)
+                                state["runs"][post_run_key] = entry
+                                self._save_state_unlocked(state)
+                            results.append(entry)
+                            continue
+
                     outcome = self._warmup_executor(codex_exe=codex_exe, codex_home=codex_home)
                     quota_refreshed = False
                     if outcome.get("status") in {"ok", "rate_limited"}:
@@ -1585,7 +1297,8 @@ class DailyWarmupManager:
                             account_id=aid,
                             codex_exe=codex_exe,
                             codex_home=codex_home,
-                            is_active=(aid == active_acc.get("id")),
+                            account_label=acc.get("label"),
+                            is_active=(aid == active_id),
                         )
                     entry = {
                         "account_id": aid,
@@ -1635,7 +1348,9 @@ class DailyWarmupManager:
         norm = normalize_daily_warmup_config(prefs.get("daily_warmup"))
         if not norm["enabled"]:
             return False
-        targets = resolve_warmup_target_accounts(norm, prefs.get("codex_accounts"))
+        accounts_cfg = prefs.get("codex_accounts")
+        active_id = self._get_account_pool().get_active_account(accounts_cfg, persist=False)["id"]
+        targets = resolve_warmup_target_accounts(norm, accounts_cfg, active_account_id=active_id)
         if account_id not in {a["id"] for a in targets}:
             return False
 
@@ -1670,6 +1385,17 @@ class DailyWarmupManager:
 
         with _locked_file(self._state_path):
             state = self._load_state_unlocked()
+            if norm["account_scope"] == "active_only":
+                pool = self._get_account_pool()
+                other_active = self._find_other_active_5h_account(
+                    pool=pool,
+                    accounts_cfg=accounts_cfg,
+                    exclude_account_id=account_id,
+                    now_ts=now_ts,
+                    state_snapshot=state,
+                )
+                if other_active is not None and other_active[1] >= active_resets_at + SINGLE_WINDOW_MIN_REMAINING_SEC:
+                    return False
             reconciled = state.get("reconciled_resets")
             if not isinstance(reconciled, dict):
                 reconciled = {}
@@ -1741,6 +1467,7 @@ class DailyWarmupManager:
         codex_exe: str,
         codex_home: str,
         is_active: bool,
+        account_label: str | None = None,
     ) -> bool:
         try:
             if is_active and self._active_quota_refresher is not None:
@@ -1749,6 +1476,7 @@ class DailyWarmupManager:
                     return True
             probed = self._quota_prober(codex_exe=codex_exe, codex_home=codex_home)
             if isinstance(probed, dict) and probed.get("available"):
+                self._observe_probed_quota({"id": account_id, "codex_home": codex_home, "label": account_label}, probed)
                 pri = probed.get("primary") if isinstance(probed.get("primary"), dict) else {}
                 sec = probed.get("secondary") if isinstance(probed.get("secondary"), dict) else {}
                 pri_rem = pri.get("remaining_percent")
@@ -1805,6 +1533,9 @@ class DailyWarmupManager:
             self._wake_event.clear()
 
     def _check_due_slots_once(self) -> None:
+        if self._on_prefer_active_account is not None:
+            with suppress(Exception):
+                self._on_prefer_active_account(None)
         prefs = self._current_prefs()
         cfg = normalize_daily_warmup_config(prefs.get("daily_warmup"))
         if not cfg["enabled"]:

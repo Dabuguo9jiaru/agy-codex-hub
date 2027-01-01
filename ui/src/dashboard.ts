@@ -61,18 +61,18 @@ import {
 import {
   RESET_CREDIT_CENTER_CSS,
   ResetCreditCenterController,
-  renderContinuityBanner,
   renderOrchestrationResetJumpCard,
 } from "./reset-credit-center.js";
+import { CodexWarmupController, WARMUP_UI_CSS } from "./warmup-ui.js";
 import { formatPublicToolName, isCodexAskTool, MCP_TOOLS } from "./tool-names.js";
 import {
   APP_VERSION,
   applyThemeFromContext,
   clampQuotaRaw,
   CODEX_MARK_SVG,
-  collectWarmupDraftFromDom,
   confirmDialog,
   copyWithFeedback,
+  createChartTooltipController,
   DEFAULT_CODEX_FALLBACK_MODEL,
   DEFAULT_REASONING_EFFORTS,
   engineDisplayLabel,
@@ -91,13 +91,12 @@ import {
   formatWindowLastResetLabel,
   FROSTED_BASE_CSS,
   GITHUB_REPO_URL,
+  installFloatingTooltips,
   installInFlightToolQueue,
   isCustomProviderModel,
   isIndependentEngine,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
-  nextSuggestedWarmupSlot,
-  normalizeWarmupDraft,
   shouldAutoRefreshQuota,
   normalizeAutonomyLevel,
   normalizeCollaborationIntensity,
@@ -116,6 +115,7 @@ import {
   pulseReloaded,
   renderAccountPoolPanel,
   renderCodexAccountBadge,
+  renderSeamlessRouteBadge,
   renderColorizedDiff,
   renderEffortPips,
   renderFileChips,
@@ -164,6 +164,7 @@ import {
 const DASHBOARD_CSS = `
 ${FROSTED_BASE_CSS}
 ${AGY_ACCOUNTS_CSS}
+${WARMUP_UI_CSS}
 ${RESET_CREDIT_CENTER_CSS}
 ${ORCH_UI_CSS}
 ${PROGRESS_UI_CSS}
@@ -365,7 +366,8 @@ body { padding: clamp(12px, 2vw, 22px); }
 }
 .chart-gridlines i { display: block; border-top: 1px dashed var(--fg-border); }
 .chart-bars { position: relative; z-index: 1; flex: 1; display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 8px; align-items: end; }
-.chart-col { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; height: 100%; }
+.chart-col { position: relative; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; gap: 6px; height: 100%; cursor: pointer; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+.chart-col:focus-visible { outline: none; }
 .chart-val { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .chart-col.is-today .chart-val { color: var(--fg-text); font-weight: var(--fg-w-semibold); }
 .chart-bar-wrap { width: 100%; flex: 1; min-height: 110px; display: flex; align-items: flex-end; justify-content: center; }
@@ -377,13 +379,14 @@ body { padding: clamp(12px, 2vw, 22px); }
 .chart-col.is-today .chart-bar {
   background: linear-gradient(180deg, var(--fg-bar-1), color-mix(in srgb, var(--fg-bar-1) 78%, #1d4ed8));
 }
-.chart-col:hover .chart-bar { filter: brightness(1.1); transform: scaleX(1.06); }
+.chart-col.is-tip-open .chart-bar { filter: brightness(1.1); transform: scaleX(1.06); }
 .chart-day { font-size: var(--fg-fs-xs); color: var(--fg-subtle); }
 .chart-tooltip {
   position: absolute; bottom: calc(100% + 6px); left: 50%;
   transform: translateX(-50%) translateY(4px);
   opacity: 0; pointer-events: none; z-index: 30;
   padding: 7px 10px; border-radius: 10px; white-space: nowrap;
+  max-width: min(240px, calc(100vw - 24px));
   background: color-mix(in srgb, var(--fg-surface) 94%, transparent);
   backdrop-filter: blur(10px);
   border: 1px solid var(--fg-border-strong);
@@ -391,11 +394,17 @@ body { padding: clamp(12px, 2vw, 22px); }
   color: var(--fg-text); font-size: var(--fg-fs-xs); line-height: 1.48;
   transition: opacity 150ms ease, transform 150ms cubic-bezier(.22,1,.36,1);
 }
-.chart-col:hover .chart-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
+@media (max-width: 520px) {
+  .chart-tooltip { white-space: normal; }
+}
+.chart-col.is-tip-open .chart-tooltip { opacity: 1; transform: translateX(-50%) translateY(0); }
 .chart-col:first-child .chart-tooltip { left: 0; transform: translateY(4px); }
-.chart-col:first-child:hover .chart-tooltip { transform: translateY(0); }
+.chart-col:first-child.is-tip-open .chart-tooltip { transform: translateY(0); }
 .chart-col:last-child .chart-tooltip { left: auto; right: 0; transform: translateY(4px); }
-.chart-col:last-child:hover .chart-tooltip { transform: translateY(0); }
+.chart-col:last-child.is-tip-open .chart-tooltip { transform: translateY(0); }
+@media (hover: hover) {
+  .chart-col:hover .chart-bar { filter: brightness(1.1); transform: scaleX(1.06); }
+}
 
 .model-row { display: grid; gap: 6px; }
 .model-row + .model-row { border-top: 1px solid var(--fg-border); padding-top: 10px; }
@@ -700,7 +709,6 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   codex_wrapup_reserve_percent: 3,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
-  account_auto_resume_after_switch: true,
   account_proactive_earliest_reset: false,
   codex_accounts: [],
   orchestration_note: "",
@@ -779,12 +787,7 @@ let accountPoolLoading = false;
 let accountBusy = false;
 let loginPollTimer: number | null = null;
 let lastNotifiedLoginTs: number | null = null;
-let warmupDraft: DailyWarmupConfig | null = null;
-let warmupSaving = false;
-let warmupRunning = false;
 let codexAutoDetailsOpen = false;
-let codexWarmupDetailsOpen = false;
-const dExpandedContinuityIds = new Set<string>();
 let dAccOpen = { model: true, exhausted: false, profiles: false, rules: false, pi: false };
 let globalRulesData: GlobalRulesPayload | null = null;
 let globalRulesLoading = false;
@@ -831,6 +834,16 @@ let orbInstance = null as ParticleOrb | null;
 let activeOrbPhase: OrbState = "idle";
 
 const app = new App({ name: "AGY-Codex Hub", version: APP_VERSION }, {});
+const dashWarmupCtrl = new CodexWarmupController({
+  app,
+  prefix: "d",
+  getContainer: () => document,
+  getPool: () => accountPoolData,
+  setPool: (pool) => { accountPoolData = pool; },
+  getFallbackConfig: () => prefsData.daily_warmup,
+  render: () => renderDashboardCodexAccounts(),
+  refreshQuotaAfterRun: async () => { await fetchQuota(true); },
+});
 installInFlightToolQueue(app, 3);
 const agyCtrl = new AgyAccountsController({
   app,
@@ -1453,13 +1466,9 @@ function renderDashboardCodexAccounts(): void {
   const nextHtml = renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "d", {
     activeQuota: quotaData,
     proactiveEarliestReset: Boolean(prefsData.account_proactive_earliest_reset) && codexBufferPct > 0,
-    autoResumeAfterSwitch: prefsData.account_auto_resume_after_switch !== false,
     bufferPct: codexBufferPct,
     autoDetailsOpen: codexAutoDetailsOpen,
-    warmupDetailsOpen: codexWarmupDetailsOpen,
-    warmupDraft: warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup),
-    warmupSaving,
-    warmupRunning,
+    ...dashWarmupCtrl.getViewState(),
     error: accountPoolError,
     loading: accountPoolLoading,
   });
@@ -1806,6 +1815,7 @@ function renderLive(calls: TelemetryRecord[]): string {
           <div class="controls">
             <span class="pill pill-run"><span class="dot dot-pulse"></span>${escapeHtml(formatPublicToolName(call.tool))}</span>
             ${renderTaskRoleChip(call)}
+            ${renderSeamlessRouteBadge(call.routing, accountPoolData?.accounts)}
             ${renderModelBadge(call.model)}${renderEffortPips(call.reasoning_effort)}
             ${renderCompactPlanBadge(call)}
           </div>
@@ -1854,7 +1864,7 @@ function renderChart(days: TelemetryDay[]): string {
             const val = chartMetric === "calls" ? day.calls : day.tokens;
             const pct = val > 0 ? Math.max(8, Math.round((val / maxVal) * 100)) : 3;
             const labelVal = chartMetric === "calls" ? String(day.calls) : formatTokens(day.tokens);
-            return `<div class="chart-col ${i === lastIdx ? "is-today" : ""}">
+            return `<div class="chart-col ${i === lastIdx ? "is-today" : ""}" tabindex="0" role="button" aria-expanded="false">
               <div class="chart-tooltip mono tabular">
                 <div style="font-weight:var(--fg-w-semibold);margin-bottom:2px;">${escapeHtml(day.date)}</div>
                 <div>${escapeHtml(t("chartCalls"))}: <b>${day.calls}</b> · ${escapeHtml(t("filterFailed"))}: <b>${day.failed}</b></div>
@@ -2199,27 +2209,12 @@ function renderOverview(): void {
   const extraCalls = stickyOverviewPrimaryCallId
     ? scopedForLive.filter((c) => c.call_id !== stickyOverviewPrimaryCallId)
     : scopedForLive.slice(1);
-  const accLabelMap: Record<string, string> = {};
-  for (const a of accountPoolData?.accounts || []) {
-    accLabelMap[a.id] = (a.id === "default" && a.email ? a.email.split("@")[0] : a.label) || a.email || a.id;
-  }
-  const activeConts = snapshot.active_continuities || [];
-  const contHtml = activeConts
-    .map((c) =>
-      renderContinuityBanner(c, {
-        expanded: dExpandedContinuityIds.has(`d:${c.logical_task_id}`),
-        toggleId: `d:${c.logical_task_id}`,
-        accountLabelMap: accLabelMap,
-      }),
-    )
-    .join("");
   setHtmlIfChanged(
     "live-overview",
     JSON.stringify([
       extraCalls.map((c) => [c.call_id, computeProgressSignature(c), cancellingJobIds.has(c.job_id || "")]),
-      activeConts.map((c) => [c.logical_task_id, c.attempt, c.state, dExpandedContinuityIds.has(`d:${c.logical_task_id}`)]),
     ]),
-    `${contHtml}${renderLive(extraCalls)}`,
+    renderLive(extraCalls),
   );
 
   setHtmlIfChanged("overview-quota", quotaCardRenderKey(), renderQuotaCard());
@@ -2272,6 +2267,7 @@ function renderOverview(): void {
     JSON.stringify([chartMetric, stats.daily_7d]),
     renderChart(stats.daily_7d || []),
   );
+  chartTooltipCtrl.reconcile();
 
   setHtmlIfChanged(
     "overview-intel",
@@ -2491,6 +2487,7 @@ function renderTimeline(): void {
                 <span class="pill ${pillCls}"><span class="dot"></span>${escapeHtml(formatPublicToolName(rec.tool))}</span>
                 ${renderEngineBadge(rec.engine, dEnginesData)}
                 ${renderCodexAccountBadge(rec.account_id, rec.binding_mode)}
+                ${renderSeamlessRouteBadge(rec.routing, accountPoolData?.accounts)}
                 ${stateTag}
                 ${renderCompactPlanBadge(rec)}
                 ${renderTrackBadge(rec.execution_track, rec.track_reasons)}
@@ -3076,6 +3073,8 @@ async function switchDashboardTab(nextTab: Tab): Promise<void> {
   }
 }
 
+const chartTooltipCtrl = createChartTooltipController(root, document);
+
 root.addEventListener("click", async (event) => {
   const button = (event.target as HTMLElement).closest("button");
   if (!button) return;
@@ -3086,13 +3085,6 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.agyAction) {
     await agyCtrl.handleClick(button);
-    return;
-  }
-  if (button.dataset.contToggle) {
-    const key = button.dataset.contToggle;
-    if (dExpandedContinuityIds.has(key)) dExpandedContinuityIds.delete(key);
-    else dExpandedContinuityIds.add(key);
-    if (snapshot) renderOverview();
     return;
   }
   if (button.dataset.openResetCenter === "d") {
@@ -3700,13 +3692,7 @@ root.addEventListener("click", async (event) => {
     renderDashboardCodexAccounts();
     return;
   }
-  if (button.dataset.codexWarmupDetails === "d") {
-    if (codexWarmupDetailsOpen) {
-      const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-      warmupDraft = collectWarmupDraftFromDom(document, "d", base).draft;
-    }
-    codexWarmupDetailsOpen = !codexWarmupDetailsOpen;
-    renderDashboardCodexAccounts();
+  if (await dashWarmupCtrl.handleClick(button)) {
     return;
   }
   if (button.dataset.codexAutoToggle === "d") {
@@ -3737,153 +3723,6 @@ root.addEventListener("click", async (event) => {
       );
     } finally {
       accountBusy = false;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexAutoResumeToggle === "d") {
-    if (accountBusy) return;
-    accountBusy = true;
-    renderDashboardCodexAccounts();
-    try {
-      const next = !(prefsData.account_auto_resume_after_switch !== false);
-      await saveDashboardPrefs(
-        { account_auto_resume_after_switch: next },
-        { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") },
-      );
-    } finally {
-      accountBusy = false;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupToggle === "d") {
-    if (warmupSaving || warmupRunning) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft, invalidTime } = collectWarmupDraftFromDom(document, "d", base);
-    const nextEnabled = !draft.enabled;
-    if (nextEnabled && invalidTime) {
-      showToast(t("codexWarmupInvalidTime"), true);
-      return;
-    }
-    if (nextEnabled && draft.account_scope === "selected" && draft.account_ids.length === 0) {
-      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
-    }
-    const nextCfg: DailyWarmupConfig = { ...draft, enabled: nextEnabled };
-    warmupDraft = nextCfg;
-    warmupSaving = true;
-    renderDashboardCodexAccounts();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: { action: "configure", ...nextCfg },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
-        showToast(nextEnabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
-      }
-    } finally {
-      warmupSaving = false;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupAddSlot === "d") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(document, "d", base);
-    if (draft.times.length < 6) {
-      draft.times = [...draft.times, nextSuggestedWarmupSlot(draft.times)].sort();
-      warmupDraft = draft;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupDelSlot === "d") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(document, "d", base);
-    const idx = Number(button.dataset.slotIdx);
-    if (draft.times.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < draft.times.length) {
-      draft.times = draft.times.filter((_, i) => i !== idx);
-      warmupDraft = draft;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupScope === "d") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(document, "d", base);
-    const nextScope = button.dataset.scope === "selected" ? "selected" : "all";
-    draft.account_scope = nextScope;
-    if (nextScope === "selected" && draft.account_ids.length === 0) {
-      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
-    }
-    warmupDraft = draft;
-    renderDashboardCodexAccounts();
-    return;
-  }
-  if (button.dataset.codexWarmupSave === "d") {
-    if (warmupSaving || warmupRunning) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft, invalidTime } = collectWarmupDraftFromDom(document, "d", base);
-    if (invalidTime) {
-      showToast(t("codexWarmupInvalidTime"), true);
-      return;
-    }
-    if (draft.account_scope === "selected" && draft.account_ids.length === 0) {
-      showToast(t("codexWarmupSelectAccountErr"), true);
-      return;
-    }
-    warmupDraft = draft;
-    warmupSaving = true;
-    renderDashboardCodexAccounts();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: { action: "configure", ...draft },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
-        showToast(draft.enabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
-      }
-    } finally {
-      warmupSaving = false;
-      renderDashboardCodexAccounts();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupRun === "d") {
-    if (warmupRunning || warmupSaving) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(document, "d", base);
-    const targetIds = draft.account_scope === "selected" && draft.account_ids.length > 0 ? draft.account_ids : undefined;
-    warmupRunning = true;
-    renderDashboardCodexAccounts();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: targetIds ? { action: "run_now", account_ids: targetIds } : { action: "run_now" },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; batch?: { succeeded?: number; total?: number } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        await fetchQuota(true);
-        showToast(t("codexWarmupRunDoneToast", { ok: payload?.batch?.succeeded ?? 0, total: payload?.batch?.total ?? 0 }));
-      }
-    } finally {
-      warmupRunning = false;
       renderDashboardCodexAccounts();
     }
     return;
@@ -4859,6 +4698,7 @@ app.onhostcontextchanged = (ctx) => {
   orbInstance?.redraw();
 };
 renderShell();
+installFloatingTooltips();
 
 await app.connect();
 applyThemeFromContext(app.getHostContext());
@@ -5052,7 +4892,6 @@ function saveDashboardPrefs(
           prefsData.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
           prefsData.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
           prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
-          prefsData.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch;
           prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
           draftPrefs.auto_check_update = normalized.auto_check_update;
           draftPrefs.dismissed_update_version = normalized.dismissed_update_version;
@@ -5060,7 +4899,6 @@ function saveDashboardPrefs(
           draftPrefs.quota_guard_5h_min_remaining_percent = normalized.quota_guard_5h_min_remaining_percent;
           draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
           draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
-          draftPrefs.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch;
           draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
           void fetchQuota(false);
           void fetchDashboardTiboStatus(false);
@@ -6034,6 +5872,9 @@ async function fetchDashboardTiboStatus(force = false): Promise<void> {
 root.addEventListener("change", (event) => {
   const target = event.target as HTMLSelectElement | HTMLInputElement | null;
   if (!target) return;
+  if (dashWarmupCtrl.handleDomChange(target)) {
+    return;
+  }
   if (target.id === "d-auto-check-update") {
     void saveDashboardPrefs({ auto_check_update: (target as HTMLInputElement).checked }, { accountOnly: true });
     return;

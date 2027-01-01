@@ -483,14 +483,17 @@ def _handle_warmup(client: Any, _name: str, args: dict[str, Any], _req_at: float
     if action == "status":
         return {"ok": True, "warmup": client.get_warmup_status()}
     if action == "configure":
-        cfg = {k: args[k] for k in ("enabled", "times", "account_scope", "account_ids") if k in args}
+        keys = ("enabled", "times", "account_scope", "account_ids", "relay_enabled", "relay_threshold_percent")
+        cfg = {k: args[k] for k in keys if k in args}
         return client.configure_daily_warmup(cfg)
     if action == "run_now":
         acc_ids = args.get("account_ids")
         if acc_ids is not None and not isinstance(acc_ids, list):
             raise ValueError("account_ids must be an array of strings.")
         slot = str(args["slot"]).strip() if args.get("slot") is not None else None
-        return client.run_warmup_now(account_ids=acc_ids, slot=slot)
+        raw_scope = args.get("account_scope")
+        account_scope = str(raw_scope).strip() if isinstance(raw_scope, str) and raw_scope.strip() else None
+        return client.run_warmup_now(account_ids=acc_ids, slot=slot, account_scope=account_scope)
     raise ValueError(f"Unsupported warmup action: {action}")
 
 

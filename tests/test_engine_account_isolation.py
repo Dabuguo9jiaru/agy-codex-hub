@@ -58,7 +58,6 @@ class TestAccountIsolation(unittest.TestCase):
         self.assertIn("org/reviewer", " ".join(route["next_steps"]))
         with patch.object(c, "_resolve_session_account", side_effect=AssertionError("account")), \
              patch.object(c, "_ensure_codex_enabled", side_effect=AssertionError("quota")), \
-             patch.object(c, "_rotate_after_drain") as rotate, \
              patch.object(c, "_execute_turn", return_value={"text": "ok"}) as turn:
             for tool, runner, stage in (
                 ("codex_ask", lambda: c.ask(prompt="plan", cwd=self.cwd, session_key="chat"), "plan"),
@@ -69,7 +68,6 @@ class TestAccountIsolation(unittest.TestCase):
                 self.assertEqual(turn.call_args.kwargs["engine"], stages[stage]["engine_id"])
                 self.assertEqual(turn.call_args.kwargs["model"], stages[stage]["model"])
                 self.assertEqual(turn.call_args.kwargs["stage_binding"].account_policy, "independent")
-            rotate.assert_not_called()
         with patch.object(c, "_ensure_codex_enabled", side_effect=RuntimeError("pool guard")) as guard:
             with self.assertRaisesRegex(RuntimeError, "pool guard"):
                 c.run_task(prompt="execute", cwd=self.cwd, session_key="chat")
@@ -117,7 +115,6 @@ class TestAccountIsolation(unittest.TestCase):
         with patch.object(c, "_resolve_session_account", side_effect=AssertionError("account lookup")), \
              patch.object(c, "_ensure_codex_enabled", side_effect=AssertionError("quota")), \
              patch.object(c, "_runtime_for", side_effect=AssertionError("runtime")), \
-             patch.object(c, "_rotate_after_drain") as rotate, \
              patch.object(c, "_maybe_proactive_rotate_earliest_reset") as proactive:
             result = c.run_with_handoff("codex_ask", lambda: c.ask(prompt="test", cwd=self.cwd, session_key="chat"),
                                         metadata={"session_key":"chat"}, handoff_sec=0)
@@ -129,7 +126,6 @@ class TestAccountIsolation(unittest.TestCase):
             self.assertEqual(snap["status"], "completed", snap)
             self.assertEqual(snap["account_policy"], "independent")
             self.assertEqual(snap["result"]["text"], "['-m', 'own', '-r', 'abc']")
-            rotate.assert_not_called()
             proactive.assert_not_called()
 
     def test_all_independent_engines_bypass_pool_and_withdrawal(self):

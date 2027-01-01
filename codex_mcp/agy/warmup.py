@@ -13,30 +13,41 @@ Safety guarantees:
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
 from datetime import datetime
+from functools import partial
 import json
-import os
 from pathlib import Path
-import re
 import subprocess
-import sys
 import threading
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
-from ..proc import run_noninteractive
 from ..schedule_detector import detect_agy_external_schedules
-from ..warmup import (
+from ..warmup_common import (
+    DEFAULT_WARMUP_TIME,
     FIVE_HOUR_SEC,
     FLOATING_IDLE_MARGIN_SEC,
+    HISTORY_RETENTION_DAYS as _HISTORY_RETENTION_DAYS,
     MAX_ROLLOVER_RETRIES,
+    MAX_WARMUP_SLOTS,
     NEXT_SLOT_COVER_MARGIN_SEC,
     POST_RESET_BUFFER_SEC,
     STALE_CLAIM_SEC,
-    _is_finite_num,
+    TIME_RE as _TIME_RE,
+    atomic_write_json as _atomic_write_json,
+    compute_next_slot_hhmm,
     compute_next_slot_timestamp,
+    discover_existing_windows_tasks,
+    is_finite_num as _is_finite_num,
+    locked_file,
+    normalize_warmup_time as normalize_agy_warmup_time,
+    normalize_warmup_times_list,
+    prune_old_runs,
+    resolve_background_python as _resolve_background_python,
+    run_schtasks as _run_schtasks,
+    sync_daily_os_schedule,
     sync_os_post_reset_task,
+    task_name_for_slot,
 )
 from .accounts import default_data_dir
 from .host_api import (
@@ -51,13 +62,11 @@ AGY_WARMUP_STATE_FILENAME = "agy-warmup-state.json"
 AGY_WARMUP_LAUNCHER_FILENAME = "agy-warmup-launch.pyw"
 AGY_OS_TASK_PREFIX = "AGYCodexHub-AgyWarmup-"
 AGY_OS_POST_RESET_TASK_NAME = "AGYCodexHub-AgyWarmupPostReset"
-DEFAULT_WARMUP_TIME = "08:00"
-MAX_WARMUP_SLOTS = 6
-_TIME_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-_HISTORY_RETENTION_DAYS = 7
 _EXTERNAL_CACHE_TTL_SEC = 30.0
 _TERMINAL_SLOT_STATUSES = frozenset({"ok", "deferred", "skipped"})
 _LOCK = threading.Lock()
+_locked_file = partial(locked_file, thread_lock=_LOCK, ensure_nonempty=True)
+_discover_existing_agy_windows_tasks = partial(discover_existing_windows_tasks, AGY_OS_TASK_PREFIX)
 
 
 def detect_active_5h_reset_agy(
@@ -113,14 +122,6 @@ def default_agy_warmup_config() -> dict[str, Any]:
     }
 
 
-def normalize_agy_warmup_time(raw: Any) -> str | None:
-    text = str(raw or "").strip()
-    m = _TIME_RE.fullmatch(text)
-    if not m:
-        return None
-    return f"{m.group(1)}:{m.group(2)}"
-
-
 def normalize_agy_warmup_config(raw: Any, *, strict: bool = False) -> dict[str, Any]:
     base = default_agy_warmup_config()
     if raw is None:
@@ -140,51 +141,15 @@ def normalize_agy_warmup_config(raw: Any, *, strict: bool = False) -> dict[str, 
     else:
         enabled_bool = bool(enabled)
 
-    raw_times = raw.get("times")
-    if raw_times is None and "time" in raw and raw.get("time") is not None:
-        raw_times = [raw.get("time")]
-    if raw_times is None:
-        times = [DEFAULT_WARMUP_TIME]
-    else:
-        if not isinstance(raw_times, list):
-            if strict:
-                raise ValueError("agy warmup times must be an array of HH:MM strings.")
-            raw_times = []
-        if strict and len(raw_times) > MAX_WARMUP_SLOTS:
-            raise ValueError(f"agy warmup times cannot contain more than {MAX_WARMUP_SLOTS} slots.")
-        cleaned: list[str] = []
-        for idx, item in enumerate(raw_times[:MAX_WARMUP_SLOTS]):
-            norm = normalize_agy_warmup_time(item)
-            if norm is None:
-                if strict:
-                    raise ValueError(f"agy warmup times[{idx}] must be a valid 24h HH:MM time.")
-                continue
-            if norm not in cleaned:
-                cleaned.append(norm)
-        cleaned.sort()
-        if not cleaned:
-            if strict and enabled_bool:
-                raise ValueError("agy warmup times must include at least one HH:MM slot when enabled.")
-            cleaned = [DEFAULT_WARMUP_TIME]
-        times = cleaned
-
-    return {
-        "enabled": enabled_bool,
-        "times": times,
-    }
+    times = normalize_warmup_times_list(
+        raw.get("times"), fallback_single_time=raw.get("time"), strict=strict,
+        enabled_bool=enabled_bool, label_prefix="agy warmup",
+    )
+    return {"enabled": enabled_bool, "times": times}
 
 
 def os_task_name_for_agy_slot(slot: str) -> str:
-    return f"{AGY_OS_TASK_PREFIX}{slot.replace(':', '')}"
-
-
-def _resolve_background_python() -> str:
-    exe = Path(sys.executable)
-    if os.name == "nt" and exe.name.lower() == "python.exe":
-        pythonw = exe.with_name("pythonw.exe")
-        if pythonw.is_file():
-            return str(pythonw)
-    return str(exe)
+    return task_name_for_slot(AGY_OS_TASK_PREFIX, slot)
 
 
 def _write_agy_launcher_script(data_dir: Path, repo_root: Path) -> Path:
@@ -201,29 +166,6 @@ def _write_agy_launcher_script(data_dir: Path, repo_root: Path) -> Path:
     return launcher
 
 
-def _run_schtasks(args: list[str], *, timeout_sec: float = 15.0) -> subprocess.CompletedProcess[str]:
-    return run_noninteractive(["schtasks", *args], timeout=timeout_sec)
-
-
-def _discover_existing_agy_windows_tasks(tracked_names: list[str] | None = None) -> set[str]:
-    names = {n for n in (tracked_names or []) if isinstance(n, str) and n.startswith(AGY_OS_TASK_PREFIX)}
-    if os.name != "nt":
-        return names
-    try:
-        proc = _run_schtasks(["/Query", "/FO", "CSV", "/NH"], timeout_sec=10.0)
-        if proc.returncode == 0 and proc.stdout:
-            for line in proc.stdout.splitlines():
-                parts = line.split(",")
-                if not parts:
-                    continue
-                raw_name = parts[0].strip().strip('"').lstrip("\\")
-                if raw_name.startswith(AGY_OS_TASK_PREFIX):
-                    names.add(raw_name)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    return names
-
-
 def sync_agy_os_schedule(
     config: dict[str, Any],
     *,
@@ -233,80 +175,11 @@ def sync_agy_os_schedule(
     runner: Callable[[list[str]], subprocess.CompletedProcess[str]] | None = None,
 ) -> dict[str, Any]:
     norm = normalize_agy_warmup_config(config)
-    now_ts = int(time.time())
-    if os.name != "nt" and runner is None:
-        return {
-            "ok": True,
-            "mode": "in_process_only",
-            "synced_at": now_ts,
-            "tasks": [],
-            "error": None,
-        }
-
-    exec_cmd = runner or _run_schtasks
-    existing = _discover_existing_agy_windows_tasks(tracked_tasks) if runner is None else set(tracked_tasks or [])
-    desired: dict[str, str] = {}
-    if norm["enabled"]:
-        for slot in norm["times"]:
-            desired[os_task_name_for_agy_slot(slot)] = slot
-
-    errors: list[str] = []
-    for old_name in sorted(existing - set(desired)):
-        try:
-            proc = exec_cmd(["/Delete", "/TN", old_name, "/F"])
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout or "").strip()
-                if detail and "cannot find" not in detail.lower() and "找不到" not in detail:
-                    errors.append(f"delete {old_name}: {detail[:120]}")
-        except Exception as exc:
-            errors.append(f"delete {old_name}: {exc}")
-
-    created_names: list[str] = []
-    if desired:
-        try:
-            launcher = _write_agy_launcher_script(data_dir, repo_root)
-            py_exe = _resolve_background_python()
-        except Exception as exc:
-            return {
-                "ok": False,
-                "mode": "in_process_fallback",
-                "synced_at": now_ts,
-                "tasks": [],
-                "error": f"launcher_write_failed: {exc}",
-            }
-        for task_name, slot in sorted(desired.items()):
-            tr_cmd = f'"{py_exe}" "{launcher}" --slot {slot}'
-            try:
-                proc = exec_cmd(["/Create", "/F", "/SC", "DAILY", "/ST", slot, "/TN", task_name, "/TR", tr_cmd])
-                if proc.returncode == 0:
-                    created_names.append(task_name)
-                else:
-                    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                    errors.append(f"create {task_name}: {detail[:140]}")
-            except Exception as exc:
-                errors.append(f"create {task_name}: {exc}")
-
-    return {
-        "ok": len(errors) == 0,
-        "mode": "windows_schtasks" if (len(errors) == 0 and (created_names or not desired)) else "in_process_fallback",
-        "synced_at": now_ts,
-        "tasks": created_names,
-        "error": "; ".join(errors) if errors else None,
-    }
-
-
-@contextmanager
-def _locked_file(path: Path) -> Iterator[None]:
-    from ..fs_utils import interprocess_lock
-
-    with interprocess_lock(path, thread_lock=_LOCK, ensure_nonempty=True):
-        yield
-
-
-def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
-    from ..fs_utils import atomic_write_json
-
-    atomic_write_json(path, data, indent=2, ensure_ascii=False, trailing_newline=False)
+    return sync_daily_os_schedule(
+        task_prefix=AGY_OS_TASK_PREFIX, launcher_writer=_write_agy_launcher_script,
+        state_dir=data_dir, repo_root=repo_root, enabled=norm["enabled"], times=norm["times"],
+        fallback_mode="in_process_fallback", tracked_tasks=tracked_tasks, runner=runner,
+    )
 
 
 def run_agy_primary_warmup_ping(
@@ -453,35 +326,8 @@ class AgyWarmupManager:
     def _save_state_unlocked(self, state: dict[str, Any]) -> None:
         _atomic_write_json(self._state_path, state)
 
-    @staticmethod
-    def _prune_old_runs(runs: dict[str, Any], today_str: str) -> dict[str, Any]:
-        try:
-            today_dt = datetime.strptime(today_str, "%Y-%m-%d")
-        except ValueError:
-            return dict(runs)
-        kept: dict[str, Any] = {}
-        for key, val in runs.items():
-            date_part = str(key).split("|", 1)[0]
-            try:
-                dt = datetime.strptime(date_part, "%Y-%m-%d")
-                if (today_dt - dt).days <= _HISTORY_RETENTION_DAYS:
-                    kept[key] = val
-            except ValueError:
-                continue
-        return kept
-
-    @staticmethod
-    def _compute_next_slot(config: dict[str, Any], now_dt: datetime) -> str | None:
-        if not config.get("enabled"):
-            return None
-        times = config.get("times") or []
-        if not times:
-            return None
-        cur_hhmm = now_dt.strftime("%H:%M")
-        for slot in times:
-            if slot > cur_hhmm:
-                return slot
-        return times[0]
+    _prune_old_runs = staticmethod(partial(prune_old_runs, validate_dates=True))
+    _compute_next_slot = staticmethod(compute_next_slot_hhmm)
 
     def _get_external_schedules(self, *, force: bool = False) -> dict[str, Any]:
         now = time.monotonic()

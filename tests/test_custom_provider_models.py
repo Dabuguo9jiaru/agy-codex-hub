@@ -253,10 +253,9 @@ class TestDualEngineBindingsStoreAndExecution(unittest.TestCase):
                     self.assertTrue(mock_start_rt.call_args.kwargs.get("allow_custom_provider"))
                     self.assertEqual(mock_start_rt.call_args.args[0].account_id, custom_codex_runtime_id("custom"))
 
-                    # Cross-domain thread handoff from custom provider to pool account is blocked
+                    # Cross-domain thread resume from custom provider to pool account is blocked
                     with self.assertRaisesRegex(ValueError, "THREAD_PROVIDER_MISMATCH"):
-                        client._thread_handoff(
-                            client.get_prefs(session_key="conv-cust-1"),
+                        client._validate_thread_account_policy(
                             "codex",
                             "th-cust-1",
                             "default",

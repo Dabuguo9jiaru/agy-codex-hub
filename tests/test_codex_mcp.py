@@ -636,7 +636,7 @@ class TestAppServerClient(unittest.TestCase):
                             self.assertEqual(reply["structuredContent"]["agy_quota_disposition"]["source"], "agy")
 
     def test_solo_handback_only_when_rotation_is_unavailable_and_agy_can_work(self):
-        for rotation in ("none", "waiting_drain", "ready_to_rotate", "waiting_cooldown", "rotated"):
+        for rotation in ("none", "ready_to_rotate", "waiting_cooldown", "rotated"):
             for exhausted in (True, False):
                 disposition = codex_mcp_client._build_quota_disposition(
                     {}, {}, stage="execute", reason="5h_quota_low", rotation_state=rotation,
@@ -797,7 +797,6 @@ class TestAppServerClient(unittest.TestCase):
             "available": True, "account_id": "default",
             "primary": {"remaining_percent": 2, "used_percent": 98, "resets_at": reset},
         })
-        client._pending_rotation_after_drain = client._connection_generation
         calls = [
             self.enterContext(mock.patch.object(client, name))
             for name in (
@@ -822,7 +821,6 @@ class TestAppServerClient(unittest.TestCase):
         for call in calls:
             call.assert_not_called()
         self.assertIsNone(client._quota_guard_state)
-        self.assertEqual(client._pending_rotation_after_drain, client._connection_generation)
         self.assertEqual(queued["status"], "running")
         self.assertFalse(queued["claimed"])
         self.assertFalse(queued["done_event"].is_set())
@@ -2054,7 +2052,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
                 "mode", "manual_model", "manual_reasoning_effort", "auto_primary_model",
                 "auto_review_model", "auto_effort_by_stage", "block_high_cost_models",
                 "auto_check_update", "dismissed_update_version", "sidebar_default_view", "quota_guard_5h_min_remaining_percent",
-                "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_auto_resume_after_switch", "account_proactive_earliest_reset", "codex_accounts",
+                "tibo_monitor_enabled", "slim_codex_runtime", "account_rotation_enabled", "account_proactive_earliest_reset", "codex_accounts",
                 "daily_warmup",
                 "orchestration_note", "reset_credit_policy", "quota_exhausted_behavior",
                 "handback_wrapup_owner", "codex_wrapup_reserve_percent",
@@ -2064,7 +2062,7 @@ class TestMcpFramingAndApps(unittest.TestCase):
         set_prefs_schema = by_name["agy-codex-app-set-prefs"]["inputSchema"]["properties"]
         self.assertEqual(set(set_prefs_schema["auto_effort_by_stage"]["properties"]), {"plan", "execute", "review"})
         self.assertEqual(set_prefs_schema["codex_enabled"], {"type": "boolean"})
-        self.assertEqual(set_prefs_schema["account_auto_resume_after_switch"], {"type": "boolean"})
+        self.assertNotIn("account_auto_resume_after_switch", set_prefs_schema)
         self.assertEqual(set_prefs_schema["account_proactive_earliest_reset"], {"type": "boolean"})
         self.assertEqual(set_prefs_schema["session_key"], {"type": "string"})
         self.assertEqual(set_prefs_schema["reset_session_override"], {"type": "boolean"})

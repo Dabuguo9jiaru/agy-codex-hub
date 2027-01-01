@@ -56,8 +56,8 @@ import { formatPublicToolName, MCP_TOOLS } from "./tool-names.js";
 import {
   RESET_CREDIT_CENTER_CSS,
   ResetCreditCenterController,
-  renderContinuityBanner,
 } from "./reset-credit-center.js";
+import { CodexWarmupController, WARMUP_UI_CSS } from "./warmup-ui.js";
 import {
   APP_VERSION,
   applyThemeFromContext,
@@ -65,10 +65,11 @@ import {
   cacheHitRate,
   clampQuotaRaw,
   confirmDialog,
-  collectWarmupDraftFromDom,
   copyWithFeedback,
+  createStepTipController,
   DEFAULT_CODEX_FALLBACK_MODEL,
   DEFAULT_REASONING_EFFORTS,
+  disposeFloatingTooltips,
   effortToneClass,
   engineDisplayLabel,
   engineShortBadgeLabel,
@@ -83,18 +84,20 @@ import {
   formatQuotaWindowShort,
   formatQuotaWindowTitle,
   formatRelativeAge,
+  createTiboSyncCoordinator,
+  formatTiboAccountSummary,
+  formatTiboInferredDetail,
   formatTokens,
   FROSTED_BASE_CSS,
   GITHUB_REPO_URL,
   inspectHotReloadFirstChunk,
+  installFloatingTooltips,
   installInFlightToolQueue,
   isAnyStageCodexPool,
   isCustomProviderModel,
   isIndependentEngine,
   isQuotaFailureRecovered,
   isQuotaResetPassed,
-  nextSuggestedWarmupSlot,
-  normalizeWarmupDraft,
   shouldAutoRefreshQuota,
   normalizeAutonomyLevel,
   normalizeCollaborationIntensity,
@@ -118,6 +121,7 @@ import {
   renderGithubButton,
   renderLangButton,
   renderMiniRingSvg,
+  renderSeamlessRouteBadge,
   resolvePhaseBadgeLabel,
   resolvePhaseColor,
   resolvePhaseTitle,
@@ -183,7 +187,6 @@ const DEFAULT_PREFS: UserPrefsPayload = {
   codex_wrapup_reserve_percent: 3,
   tibo_monitor_enabled: true,
   account_rotation_enabled: true,
-  account_auto_resume_after_switch: true,
   account_proactive_earliest_reset: false,
   orchestration_note: "",
   reset_credit_policy: normalizeResetCreditPolicy({
@@ -199,6 +202,7 @@ const DEFAULT_PREFS: UserPrefsPayload = {
 const SIDEBAR_CSS = `
 ${FROSTED_BASE_CSS}
 ${AGY_ACCOUNTS_CSS}
+${WARMUP_UI_CSS}
 ${QUOTA_DECISIONS_CSS}
 ${ORCH_UI_CSS}
 ${PROGRESS_UI_CSS}
@@ -1539,7 +1543,7 @@ const sbResetCenter = new ResetCreditCenterController({
       : binding.effectiveAccountId || currentActiveCodexAccountId();
   },
   getTiboData: () => tiboData,
-  isTiboChecking: () => tiboChecking,
+  isTiboChecking: () => tiboSync.isChecking(),
   refreshTibo: (force) => fetchTiboStatus(force),
   refreshPool: () => fetchAccountPool(),
   refreshQuota: (force) => fetchQuota(force),
@@ -1561,161 +1565,21 @@ const sbResetCenter = new ResetCreditCenterController({
 const lifecycleTimers: number[] = [];
 const lifecycleAbort = new AbortController();
 
-// Floating copyable hover popover for truncated steps, model names, prompts, and token details.
-document.getElementById("sb-step-tip")?.remove();
-const stepTipEl = document.createElement("div");
-stepTipEl.id = "sb-step-tip";
-stepTipEl.innerHTML = `<button type="button" class="btn btn-subtle">${ICONS.copy}<span></span></button><div id="sb-step-tip-text"></div>`;
-document.body.append(stepTipEl);
-const stepTipTextEl = stepTipEl.querySelector<HTMLDivElement>("#sb-step-tip-text")!;
-const stepTipCopyBtn = stepTipEl.querySelector<HTMLButtonElement>("button")!;
-const STEP_TIP_SELECTOR = ".signal-model-name, .prog-step-target, .md-file-pill, .foot-grid, .foot-ctx, .sb-prompt-quote";
-let tipAnchor: HTMLElement | null = null;
-let tipOpenTimer = 0;
-let tipCloseTimer = 0;
-
-function getStepTipDetail(anchor: HTMLElement): string {
-  const label = anchor.textContent?.trim() || "";
-  const detail = anchor.dataset.stepTip?.trim() || label;
-  return detail !== label || anchor.scrollWidth > anchor.clientWidth || anchor.scrollHeight > anchor.clientHeight
-    ? detail
-    : "";
-}
-
-function hideStepTip(): void {
-  window.clearTimeout(tipOpenTimer);
-  window.clearTimeout(tipCloseTimer);
-  tipAnchor = null;
-  stepTipEl.removeAttribute("data-open");
-}
-
-function positionStepTip(anchor: HTMLElement): void {
-  const rect = anchor.getBoundingClientRect();
-  const width = stepTipEl.offsetWidth;
-  const height = stepTipEl.offsetHeight;
-  const left = Math.max(12, Math.min(rect.left, window.innerWidth - width - 12));
-  const below = rect.bottom + 6;
-  const top = below + height <= window.innerHeight - 12 ? below : rect.top - height - 6;
-  stepTipEl.style.left = `${left}px`;
-  stepTipEl.style.top = `${Math.max(12, Math.min(top, window.innerHeight - height - 12))}px`;
-}
-
-function refreshStepTip(): void {
-  if (!tipAnchor) return;
-  if (!tipAnchor.isConnected) {
-    const oldId = tipAnchor.id || "";
-    const oldKey = tipAnchor.dataset.stepKey || "";
-    if (!oldId && !oldKey) {
-      hideStepTip();
-      return;
-    }
-    const matches = Array.from(root.querySelectorAll<HTMLElement>(STEP_TIP_SELECTOR)).filter((anchor) =>
-      oldKey ? anchor.dataset.stepKey === oldKey : Boolean(oldId) && anchor.id === oldId,
-    );
-    tipAnchor = matches.length === 1 ? matches[0] : null;
-  }
-  if (!tipAnchor || !getStepTipDetail(tipAnchor)) {
-    hideStepTip();
-  } else if (stepTipEl.hasAttribute("data-open")) {
-    const detail = getStepTipDetail(tipAnchor);
-    if (stepTipTextEl.textContent !== detail) stepTipTextEl.textContent = detail;
-    positionStepTip(tipAnchor);
-  }
-}
-
-function queueStepTipClose(): void {
-  window.clearTimeout(tipOpenTimer);
-  window.clearTimeout(tipCloseTimer);
-  tipCloseTimer = window.setTimeout(hideStepTip, 130);
-}
-
-function openStepTipForAnchor(anchor: HTMLElement, delayMs: number): void {
-  if (!getStepTipDetail(anchor)) return;
-  window.clearTimeout(tipCloseTimer);
-  if (tipAnchor === anchor && stepTipEl.hasAttribute("data-open")) return;
-  hideStepTip();
-  tipAnchor = anchor;
-  tipOpenTimer = window.setTimeout(() => {
-    if (!tipAnchor) return;
-    const detail = getStepTipDetail(tipAnchor);
-    if (!detail) return;
-    stepTipTextEl.textContent = detail;
-    if (stepTipCopyBtn.lastElementChild) {
-      stepTipCopyBtn.lastElementChild.textContent = t("sbCopyShort");
-    }
-    positionStepTip(tipAnchor);
-    stepTipEl.setAttribute("data-open", "");
-  }, delayMs);
-}
-
-root.addEventListener(
-  "mouseover",
-  (event) => {
-    const anchor = event.target instanceof Element ? event.target.closest<HTMLElement>(STEP_TIP_SELECTOR) : null;
-    if (anchor) openStepTipForAnchor(anchor, 180);
+// Floating copyable popover for truncated steps, model names, prompts, and token details.
+const stepTipCtrl = createStepTipController({
+  root,
+  doc: document,
+  win: window,
+  signal: lifecycleAbort.signal,
+  copyIconHtml: ICONS.copy,
+  getCopyLabel: () => t("sbCopyShort"),
+  onCopy: async (text, copyBtn) => {
+    await copyWithFeedback(text, t("sbDetailsLabel"));
+    flashCopyButton(copyBtn);
   },
-  { signal: lifecycleAbort.signal },
-);
-
-root.addEventListener(
-  "focusin",
-  (event) => {
-    const anchor = event.target instanceof Element ? event.target.closest<HTMLElement>(STEP_TIP_SELECTOR) : null;
-    if (anchor) openStepTipForAnchor(anchor, 80);
-  },
-  { signal: lifecycleAbort.signal },
-);
-
-root.addEventListener(
-  "focusout",
-  (event) => {
-    if (!tipAnchor) return;
-    if (event.relatedTarget instanceof Node && (stepTipEl.contains(event.relatedTarget) || tipAnchor.contains(event.relatedTarget))) {
-      return;
-    }
-    queueStepTipClose();
-  },
-  { signal: lifecycleAbort.signal },
-);
-
-root.addEventListener(
-  "mouseout",
-  (event) => {
-    if (!tipAnchor || !(event.target instanceof Element)) return;
-    const anchor = event.target.closest(STEP_TIP_SELECTOR);
-    if (!anchor || (anchor !== tipAnchor && anchor.isConnected)) return;
-    if (event.relatedTarget instanceof Node && anchor.contains(event.relatedTarget)) return;
-    if (tipAnchor.matches(":hover")) return;
-    queueStepTipClose();
-  },
-  { signal: lifecycleAbort.signal },
-);
-
-stepTipEl.addEventListener("mouseenter", () => window.clearTimeout(tipCloseTimer), { signal: lifecycleAbort.signal });
-stepTipEl.addEventListener("mouseleave", queueStepTipClose, { signal: lifecycleAbort.signal });
-stepTipCopyBtn.addEventListener(
-  "click",
-  async () => {
-    await copyWithFeedback(stepTipTextEl.textContent || "", t("sbDetailsLabel"));
-    flashCopyButton(stepTipCopyBtn);
-  },
-  { signal: lifecycleAbort.signal },
-);
-document.addEventListener(
-  "keydown",
-  (event) => {
-    if (event.key === "Escape") hideStepTip();
-  },
-  { signal: lifecycleAbort.signal },
-);
-document.addEventListener(
-  "scroll",
-  (event) => {
-    if (!(event.target instanceof Node) || !stepTipEl.contains(event.target)) hideStepTip();
-  },
-  { capture: true, signal: lifecycleAbort.signal },
-);
-window.addEventListener("resize", () => hideStepTip(), { signal: lifecycleAbort.signal });
+});
+const hideStepTip = (): void => stepTipCtrl.hide();
+const refreshStepTip = (): void => stepTipCtrl.refresh();
 const quotaDecisionsCtrl = new QuotaDecisionsController({
   app,
   getSessionKey: () => (telemetryViewMode === "session" ? currentSessionKey : hostBoundSessionKey),
@@ -1748,8 +1612,8 @@ function cleanupSidebarLifecycle(): void {
     window.clearTimeout(telemetryPollTimer);
     telemetryPollTimer = null;
   }
-  hideStepTip();
-  stepTipEl?.remove();
+  stepTipCtrl.dispose();
+  disposeFloatingTooltips();
   lifecycleAbort.abort();
   orb?.destroy();
   orb = null;
@@ -1766,11 +1630,32 @@ let accountBusy = false;
 let loginPollTimer: number | null = null;
 let lastNotifiedLoginTs: number | null = null;
 let tiboData: TiboMonitorPayload | null = null;
-let tiboReqSeq = 0;
-let tiboDismissInFlight = 0;
-let tiboChecking = false;
-let tiboPendingRefresh = false;
-let tiboPendingForce = false;
+const tiboSync = createTiboSyncCoordinator({
+  callStatus: async (force) => {
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_STATUS, arguments: { force } });
+    return extractStructuredPayload<TiboMonitorPayload>(res);
+  },
+  callDismiss: async (postId) => {
+    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_DISMISS, arguments: { post_id: postId } });
+    return extractStructuredPayload<TiboMonitorPayload>(res);
+  },
+  onData: (data, source) => {
+    tiboData = data;
+    if (source === "status") {
+      renderTiboAlertBanner();
+    }
+  },
+  onStatusStateChange: (isChecking) => {
+    if (activeDrawer === "quota" && (isChecking || !isEditingDrawer())) renderDrawer();
+  },
+  onDismissSettled: () => {
+    renderTiboAlertBanner();
+    if (activeDrawer === "quota") renderDrawer();
+  },
+  onDismissError: () => {
+    showToast(t("refreshFailed"));
+  },
+});
 let sidebarUpdateStatus: UpdateStatusPayload | null = null;
 let sidebarUpdateCheckedOnce = false;
 let sidebarUpdateApplying = false;
@@ -1809,12 +1694,18 @@ let activeDrawer: "accounts" | "agy" | "quota" | "model" | null =
   hotState?.activeDrawer && hotState.activeDrawer !== ("agents" as never) ? hotState.activeDrawer : null;
 const drawerScrollTop: Record<string, number> = {};
 let quotaPoolResyncInFlight = false;
-const expandedContinuityIds = new Set<string>();
-let warmupDraft: DailyWarmupConfig | null = null;
-let warmupSaving = false;
-let warmupRunning = false;
 let codexAutoDetailsOpen = false;
-let codexWarmupDetailsOpen = false;
+const sbWarmupCtrl = new CodexWarmupController({
+  app,
+  prefix: "sb",
+  getContainer: () => root,
+  getPool: () => accountPoolData,
+  setPool: (pool) => { accountPoolData = pool; },
+  getFallbackConfig: () => prefsData.daily_warmup,
+  render: () => renderDrawer(),
+  refreshQuotaAfterRun: async () => { await fetchQuota(true); },
+  onAfterRun: () => renderHeaderPills(),
+});
 let orb = null as ParticleOrb | null;
 const modelsInFlightByKey = new Map<string, Promise<void>>();
 let accountPoolInFlightPromise: Promise<boolean> | null = null;
@@ -3098,13 +2989,9 @@ function renderTiboAlertBanner(): void {
     const age = formatRelativeAge(inferred.detected_at);
     const timeLine = t("tiboInferredTimeLine", {
       time: detStr,
-      account: inferred.account_label || inferred.account_id,
+      account: formatTiboAccountSummary(inferred),
     });
-    const detail = t("tiboInferredDetail", {
-      hours: inferred.hours_before_normal_reset,
-      prev: inferred.prev_weekly_remaining_percent,
-      curr: inferred.curr_weekly_remaining_percent,
-    });
+    const detail = formatTiboInferredDetail(inferred, "alert");
     cards.push(`<div class="sb-tibo-alert is-inferred" role="status">
       <div class="sb-tibo-head">
         <span class="sb-tibo-tag">${ICONS.bell}<span>${escapeHtml(t("tiboInferredAlertTag"))}</span></span>
@@ -3168,15 +3055,11 @@ function renderDrawer(): void {
       <div class="sb-drawer-scroll" data-drawer-scroll="accounts">
         ${renderAccountPoolPanel(accountPoolData, prefsData.account_rotation_enabled !== false, accountBusy, "sb", {
           activeQuota: quotaData,
-          autoResumeAfterSwitch: prefsData.account_auto_resume_after_switch !== false,
           proactiveEarliestReset:
             Boolean(prefsData.account_proactive_earliest_reset) && Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5) > 0,
           bufferPct: Number(prefsData.quota_guard_5h_min_remaining_percent ?? 5),
           autoDetailsOpen: codexAutoDetailsOpen,
-          warmupDetailsOpen: codexWarmupDetailsOpen,
-          warmupDraft: warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup),
-          warmupSaving,
-          warmupRunning,
+          ...sbWarmupCtrl.getViewState(),
           error: accountPoolError,
           loading: accountPoolLoading,
           sessionBinding: {
@@ -3307,7 +3190,6 @@ function mountShell(): void {
         <div id="sb-agy-alert-host"></div>
         <div id="sb-tibo-alert-host"></div>
         <div id="sb-quota-guard-host"></div>
-        <div id="sb-continuity-host"></div>
         <div id="sb-quota-decision-host"></div>
         <div class="sb-exec-panel" id="sb-exec-panel">
           <div class="sb-exec-head">
@@ -3336,14 +3218,14 @@ function mountShell(): void {
                   <span class="sb-meta mono tabular" id="sb-meta"></span>
                 </div>
                 <div class="signal-model-row" id="sb-hero-model" hidden>
-                  <span class="signal-model-name" id="sb-hero-model-name"></span>
+                  <span class="signal-model-name" id="sb-hero-model-name" tabindex="0"></span>
                   <span class="signal-effort-pill" id="sb-hero-effort" hidden></span>
                 </div>
               </div>
             </div>
           </div>
           <div class="sb-turn-strip" id="sb-turn-strip" hidden></div>
-          <div class="sb-prompt-quote" id="sb-prompt">${escapeHtml(t("orbIdleSub"))}</div>
+          <div class="sb-prompt-quote" id="sb-prompt" tabindex="0">${escapeHtml(t("orbIdleSub"))}</div>
           <div id="sb-err"></div>
           <div id="sb-progress"></div>
           <div id="sb-steps"></div>
@@ -3553,6 +3435,9 @@ function renderRecord(
         rec.wrapup_summary || "",
         rec.wrapup_owner || "",
         rec.resets_at || "",
+        rec.routing?.failover_count ?? 0,
+        rec.routing?.from_account_id || "",
+        rec.routing?.to_account_id || "",
         computeProgressSignature(rec),
         planExpanded,
         stepsExpanded,
@@ -3811,6 +3696,10 @@ function renderRecord(
     if (engChip) {
       tagParts.push(engChip);
     }
+    const routeChip = renderSeamlessRouteBadge(rec.routing, accountPoolData?.accounts);
+    if (routeChip) {
+      tagParts.push(routeChip);
+    }
     setElementHtmlIfChanged(tagsEl, tagParts.join(""));
   }
 
@@ -4048,7 +3937,7 @@ function renderRecord(
         .join(" · ");
       const scopeHint = formatTokensWithScope(u, rec.token_usage_scope);
       const hasScopeTag = scopeHint.includes("(");
-      gridHtml = `<div class="foot-grid" tabindex="0" data-step-tip="${escapeHtml(tipDetail)}">
+      gridHtml = `<div class="foot-grid" tabindex="0" data-step-key="foot-grid:${escapeHtml(rec.call_id)}" data-step-tip="${escapeHtml(tipDetail)}">
         <div class="foot-stat">
           <span class="foot-stat-k">${escapeHtml(t("sbFootTotalTokens"))}</span>
           <span class="foot-stat-v mono tabular">${escapeHtml(formatTokens(u.total_tokens))}${hasScopeTag ? `<span class="foot-stat-sub">${escapeHtml(scopeHint.slice(scopeHint.indexOf("(")))}</span>` : ""}</span>
@@ -4074,7 +3963,7 @@ function renderRecord(
       footEl,
       `${topLeftHtml || rightAction ? `<div class="foot-top"><div class="foot-left">${topLeftHtml}</div>${rightAction ? `<div class="foot-right">${rightAction}</div>` : ""}</div>` : ""}
       ${gridHtml}
-      ${ctxShort ? `<div class="foot-ctx mono" tabindex="0" data-step-tip="${escapeHtml(ctxFull)}">${escapeHtml(ctxShort)}</div>` : ""}`,
+      ${ctxShort ? `<div class="foot-ctx mono" tabindex="0" data-step-key="foot-ctx:${escapeHtml(rec.call_id)}" data-step-tip="${escapeHtml(ctxFull)}">${escapeHtml(ctxShort)}</div>` : ""}`,
     );
   }
   refreshStepTip();
@@ -4118,33 +4007,8 @@ function resolveDisplayedTurn(
   return { rec: defaultRec, isRunning: defaultRunning, bundle };
 }
 
-function renderSidebarContinuityBanner(): void {
-  const host = document.getElementById("sb-continuity-host");
-  if (!host) return;
-  const list = snapshot?.active_continuities || [];
-  const item =
-    telemetryViewMode === "session" && currentSessionKey
-      ? list.find((c) => !c.session_key || c.session_key === currentSessionKey) || null
-      : list[0] || null;
-  if (!item) {
-    setElementHtmlIfChanged(host, "");
-    return;
-  }
-  const labelMap: Record<string, string> = {};
-  for (const acc of accountPoolData?.accounts || []) {
-    labelMap[acc.id] = acc.label || acc.email || acc.id;
-  }
-  const html = renderContinuityBanner(item, {
-    expanded: expandedContinuityIds.has(item.logical_task_id),
-    toggleId: item.logical_task_id,
-    accountLabelMap: labelMap,
-  });
-  setElementHtmlIfChanged(host, html);
-}
-
 function renderState(force = false): void {
   renderViewControls();
-  renderSidebarContinuityBanner();
   if (telemetryViewMode === "session") {
     if (!currentSessionKey) {
       // Strictly never render calls from other conversations or unbound session_key=null records.
@@ -5162,33 +5026,7 @@ async function runSidebarPiAgentAction(
 }
 
 async function fetchTiboStatus(force = false): Promise<void> {
-  if (tiboChecking || tiboDismissInFlight > 0) {
-    tiboPendingRefresh = true;
-    tiboPendingForce = tiboPendingForce || force;
-    return;
-  }
-  const reqSeq = ++tiboReqSeq;
-  tiboChecking = true;
-  if (activeDrawer === "quota") renderDrawer();
-  try {
-    const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_STATUS, arguments: { force } });
-    const data = extractStructuredPayload<TiboMonitorPayload>(res);
-    if (data && reqSeq === tiboReqSeq) {
-      tiboData = data;
-      renderTiboAlertBanner();
-    }
-  } catch {
-    // Ignore transient monitor failures.
-  } finally {
-    tiboChecking = false;
-    if (activeDrawer === "quota" && !isEditingDrawer()) renderDrawer();
-    if (tiboPendingRefresh && tiboDismissInFlight === 0) {
-      const nextForce = tiboPendingForce;
-      tiboPendingRefresh = false;
-      tiboPendingForce = false;
-      void fetchTiboStatus(nextForce);
-    }
-  }
+  await tiboSync.fetchStatus(force);
 }
 
 async function fetchPrefs(resetDraft = false, opts?: { force?: boolean }): Promise<void> {
@@ -5432,8 +5270,6 @@ async function savePrefs(
         draftPrefs.tibo_monitor_enabled = normalized.tibo_monitor_enabled;
         prefsData.account_rotation_enabled = normalized.account_rotation_enabled;
         draftPrefs.account_rotation_enabled = normalized.account_rotation_enabled;
-        prefsData.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch;
-        draftPrefs.account_auto_resume_after_switch = normalized.account_auto_resume_after_switch;
         prefsData.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         draftPrefs.account_proactive_earliest_reset = normalized.account_proactive_earliest_reset;
         renderSidebarUpdateBanner();
@@ -5587,6 +5423,9 @@ root.addEventListener("input", (event) => {
 root.addEventListener("change", (event) => {
   const target = event.target as HTMLInputElement | HTMLSelectElement | null;
   if (!target) return;
+  if (sbWarmupCtrl.handleDomChange(target)) {
+    return;
+  }
   syncDraftFromDom();
   if (target instanceof HTMLSelectElement && target.dataset.stageEngine) {
     const stage = target.dataset.stageEngine as StageKey;
@@ -5720,13 +5559,6 @@ root.addEventListener("click", async (event) => {
   }
   if (button.dataset.qdAction) {
     await quotaDecisionsCtrl.handleClick(button);
-    return;
-  }
-  if (button.dataset.contToggle) {
-    const cid = button.dataset.contToggle;
-    if (expandedContinuityIds.has(cid)) expandedContinuityIds.delete(cid);
-    else expandedContinuityIds.add(cid);
-    renderSidebarContinuityBanner();
     return;
   }
   if (await sbResetCenter.handleClick(button)) {
@@ -5871,13 +5703,7 @@ root.addEventListener("click", async (event) => {
     renderDrawer();
     return;
   }
-  if (button.dataset.codexWarmupDetails === "sb") {
-    if (codexWarmupDetailsOpen) {
-      const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-      warmupDraft = collectWarmupDraftFromDom(root, "sb", base).draft;
-    }
-    codexWarmupDetailsOpen = !codexWarmupDetailsOpen;
-    renderDrawer();
+  if (await sbWarmupCtrl.handleClick(button)) {
     return;
   }
   if (button.dataset.codexAutoToggle === "sb") {
@@ -5905,23 +5731,6 @@ root.addEventListener("click", async (event) => {
       const next = !Boolean(prefsData.account_proactive_earliest_reset);
       await savePrefs(
         { account_proactive_earliest_reset: next },
-        { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") },
-      );
-    } finally {
-      accountBusy = false;
-      renderHeaderPills();
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexAutoResumeToggle === "sb") {
-    if (accountBusy) return;
-    accountBusy = true;
-    renderDrawer();
-    try {
-      const next = !(prefsData.account_auto_resume_after_switch !== false);
-      await savePrefs(
-        { account_auto_resume_after_switch: next },
         { accountOnly: true, toastOnSuccess: t("agyToastAutoSaved") },
       );
     } finally {
@@ -5964,138 +5773,6 @@ root.addEventListener("click", async (event) => {
       showToast(extractToolError(null, err) || t("refreshFailed"), true);
     } finally {
       accountBusy = false;
-      renderHeaderPills();
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupToggle === "sb") {
-    if (warmupSaving || warmupRunning) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft, invalidTime } = collectWarmupDraftFromDom(root, "sb", base);
-    const nextEnabled = !draft.enabled;
-    if (nextEnabled && invalidTime) {
-      showToast(t("codexWarmupInvalidTime"), true);
-      return;
-    }
-    if (nextEnabled && draft.account_scope === "selected" && draft.account_ids.length === 0) {
-      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
-    }
-    const nextCfg: DailyWarmupConfig = { ...draft, enabled: nextEnabled };
-    warmupDraft = nextCfg;
-    warmupSaving = true;
-    renderDrawer();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: { action: "configure", ...nextCfg },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
-        showToast(nextEnabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
-      }
-    } finally {
-      warmupSaving = false;
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupAddSlot === "sb") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
-    if (draft.times.length < 6) {
-      draft.times = [...draft.times, nextSuggestedWarmupSlot(draft.times)].sort();
-      warmupDraft = draft;
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupDelSlot === "sb") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
-    const idx = Number(button.dataset.slotIdx);
-    if (draft.times.length > 1 && Number.isInteger(idx) && idx >= 0 && idx < draft.times.length) {
-      draft.times = draft.times.filter((_, i) => i !== idx);
-      warmupDraft = draft;
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupScope === "sb") {
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
-    const nextScope = button.dataset.scope === "selected" ? "selected" : "all";
-    draft.account_scope = nextScope;
-    if (nextScope === "selected" && draft.account_ids.length === 0) {
-      draft.account_ids = (accountPoolData?.accounts || []).filter((a) => a.enabled).map((a) => a.id);
-    }
-    warmupDraft = draft;
-    renderDrawer();
-    return;
-  }
-  if (button.dataset.codexWarmupSave === "sb") {
-    if (warmupSaving || warmupRunning) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft, invalidTime } = collectWarmupDraftFromDom(root, "sb", base);
-    if (invalidTime) {
-      showToast(t("codexWarmupInvalidTime"), true);
-      return;
-    }
-    if (draft.account_scope === "selected" && draft.account_ids.length === 0) {
-      showToast(t("codexWarmupSelectAccountErr"), true);
-      return;
-    }
-    warmupDraft = draft;
-    warmupSaving = true;
-    renderDrawer();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: { action: "configure", ...draft },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; warmup?: { config?: DailyWarmupConfig } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        if (payload?.warmup?.config) warmupDraft = normalizeWarmupDraft(payload.warmup.config);
-        showToast(draft.enabled ? t("codexWarmupSavedToast") : t("codexWarmupDisabledToast"));
-      }
-    } finally {
-      warmupSaving = false;
-      renderDrawer();
-    }
-    return;
-  }
-  if (button.dataset.codexWarmupRun === "sb") {
-    if (warmupRunning || warmupSaving) return;
-    const base = warmupDraft || normalizeWarmupDraft(accountPoolData?.warmup?.config || prefsData.daily_warmup);
-    const { draft } = collectWarmupDraftFromDom(root, "sb", base);
-    const targetIds = draft.account_scope === "selected" && draft.account_ids.length > 0 ? draft.account_ids : undefined;
-    warmupRunning = true;
-    renderDrawer();
-    try {
-      const res = await app.callServerTool({
-        name: MCP_TOOLS.CODEX_APP_WARMUP,
-        arguments: targetIds ? { action: "run_now", account_ids: targetIds } : { action: "run_now" },
-      });
-      const err = extractToolError(res);
-      if (err) {
-        showToast(err, true);
-      } else {
-        const payload = extractStructuredPayload<{ pool?: AccountPoolPayload; batch?: { succeeded?: number; total?: number } }>(res);
-        if (payload?.pool) accountPoolData = payload.pool;
-        await fetchQuota(true);
-        showToast(t("codexWarmupRunDoneToast", { ok: payload?.batch?.succeeded ?? 0, total: payload?.batch?.total ?? 0 }));
-      }
-    } finally {
-      warmupRunning = false;
       renderHeaderPills();
       renderDrawer();
     }
@@ -6472,26 +6149,7 @@ root.addEventListener("click", async (event) => {
     return;
   }
   if (button.dataset.tiboDismiss) {
-    const postId = button.dataset.tiboDismiss;
-    const reqSeq = ++tiboReqSeq;
-    tiboDismissInFlight += 1;
-    try {
-      const res = await app.callServerTool({ name: MCP_TOOLS.CODEX_APP_TIBO_DISMISS, arguments: { post_id: postId } });
-      const data = extractStructuredPayload<TiboMonitorPayload>(res);
-      if (data && reqSeq === tiboReqSeq) tiboData = data;
-      renderTiboAlertBanner();
-      if (activeDrawer === "quota") renderDrawer();
-    } catch {
-      showToast(t("refreshFailed"));
-    } finally {
-      tiboDismissInFlight = Math.max(0, tiboDismissInFlight - 1);
-      if (tiboDismissInFlight === 0 && !tiboChecking && tiboPendingRefresh) {
-        const nextForce = tiboPendingForce;
-        tiboPendingRefresh = false;
-        tiboPendingForce = false;
-        void fetchTiboStatus(nextForce);
-      }
-    }
+    await tiboSync.dismiss(button.dataset.tiboDismiss);
     return;
   }
   if (button.dataset.viewMode) {
@@ -7471,6 +7129,7 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 mountShell();
+installFloatingTooltips();
 if (!hotState) {
   await app.connect();
 }

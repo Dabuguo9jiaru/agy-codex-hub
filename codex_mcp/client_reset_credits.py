@@ -147,6 +147,7 @@ def consume_reset_credit(
     expected_account_id: str | None = None,
     expected_account_fingerprint: str | None = None,
     session_key: str | None = None,
+    allow_active_turn: bool = False,
 ) -> dict[str, Any]:
     """Redeem a credit using the official Codex app-server RPC."""
     key = str(uuid.uuid4()) if idempotency_key is None else idempotency_key
@@ -163,7 +164,7 @@ def consume_reset_credit(
         # Policy redemption is nested inside use_reset_credit's transaction.
         trigger = "model" if rt.reset_credit_in_progress else "manual"
         with client._reset_credit_transaction(runtime=rt):
-            if account_id is not None:
+            if account_id is not None and not allow_active_turn:
                 with rt.state_lock:
                     if rt.in_flight_turns:
                         raise RuntimeError(f"Codex account {target_id!r} has running turns.")
@@ -237,6 +238,7 @@ def use_reset_credit(
     reason: str | None = None,
     session_key: str | None = None,
     now_fn: Callable[[], float],
+    allow_active_turn: bool = False,
 ) -> dict[str, Any]:
     """Check the user's policy (multi-scenario OR / multi-condition AND, or legacy flat) before redemption."""
     if type(dry_run) is not bool:
@@ -391,6 +393,7 @@ def use_reset_credit(
                 if account_id is not None:
                     consume_res = consume_reset_credit(
                         client, account_id=target_id, session_key=session_key, expected_account_id=target_id,
+                        allow_active_turn=allow_active_turn,
                         **fp_kwargs,
                     )
                 elif session_key is not None:
