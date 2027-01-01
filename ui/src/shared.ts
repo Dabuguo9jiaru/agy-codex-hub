@@ -12,7 +12,7 @@ export { collectWarmupDraftFromDom, nextSuggestedWarmupSlot, normalizeWarmupDraf
 import { installFloatingTooltips, POPOVER_UI_CSS } from "./popover-ui.js";
 export * from "./popover-ui.js";
 
-export const APP_VERSION = "2.11.1";
+export const APP_VERSION = "2.12.0";
 export const DEFAULT_REASONING_EFFORTS = [
   "low",
   "medium",

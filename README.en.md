@@ -2,20 +2,20 @@
 
 # AGY-Codex Hub
 
-**Unified Google Antigravity × Local OpenAI Codex / Pi Agent Orchestration Hub & Dual-Account Manager**
+**Unified Google Antigravity × Local Multi-Engine (OpenAI Codex / Pi Agent / Custom CLI) Orchestration Hub & Dual-Account Manager**
 
 [简体中文](./README.md) · **English**
 
 [![Release](https://img.shields.io/github/v/release/Dabuguo9jiaru/agy-codex-hub?style=flat-square&color=10b981)](https://github.com/Dabuguo9jiaru/agy-codex-hub/releases)
 [![CI](https://img.shields.io/github/actions/workflow/status/Dabuguo9jiaru/agy-codex-hub/ci.yml?style=flat-square&label=CI)](https://github.com/Dabuguo9jiaru/agy-codex-hub/actions/workflows/ci.yml)
 [![Python](https://img.shields.io/badge/Python-3.11%2B%20Zero%20Deps-3776ab?style=flat-square)](https://www.python.org/)
-[![Engines](https://img.shields.io/badge/Engines-Codex%20%2B%20Pi%20Agent-10b981?style=flat-square)](https://openai.com/codex/)
-[![MCP](https://img.shields.io/badge/MCP-50%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
+[![Engines](https://img.shields.io/badge/Engines-Codex%20%7C%20Pi%20%7C%20Claude%20%7C%20Gemini%20%7C%20OpenCode-10b981?style=flat-square)](https://openai.com/codex/)
+[![MCP](https://img.shields.io/badge/MCP-53%20Tools%20%2B%20SEP--1865%20Apps-6366f1?style=flat-square)](https://modelcontextprotocol.io/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981?style=flat-square)](./LICENSE)
 
 </div>
 
-> **Zero-dependency Python 3.11+ MCP server** connecting natively to OpenAI's official local `codex app-server --stdio` and **Pi Agent** dual execution engines (no reverse proxies, no cookie scraping), paired with a Frosted Graphite global dashboard (**AGY-Codex Hub**) and right auxiliary pane (**AGY-Codex Status**).
+> **Zero-dependency Python 3.11+ MCP server** connecting natively to OpenAI's official local `codex app-server --stdio`, **Pi Agent**, Claude Code, Gemini CLI, OpenCode, and custom CLI / API providers (no cloud proxies, no cookie scraping), paired with a Frosted Graphite global dashboard (**AGY-Codex Hub**) and right auxiliary pane (**AGY-Codex Status**) engineered for both **desktop hover and phone/tablet touch**.
 
 ![AGY-Codex Hub Architecture](./docs/images/architecture.jpg)
 
@@ -23,27 +23,32 @@
 
 ## Key Capabilities
 
-### 1. Per-Conversation Codex Account Binding & Isolated Parallel Execution (v2.7.0)
-- **Independent Per-Chat Account Selection**: Each conversation can either **`Follow Global` (smart auto-rotation)** or **strictly pin a specific Codex account** directly from the sidebar.
-- **True Dual-Engine Concurrency**: Backend manages lazy per-account `AccountRuntime` instances via a bounded `AccountRuntimeRegistry` across both **Pi Agent** and **Official Codex `app-server`**, allowing concurrent execution across conversations bound to different Codex accounts.
-- **Strict Isolation & Fail-Loud Semantics**: Pinned accounts never silently fall back, cross-rotate, or leak global API keys (`CODEX_PINNED_ACCOUNT_UNAVAILABLE`). Thread ownership (`codex-mcp-thread-owners.json`), async jobs, Wave DAG admission, quota guards, SQLite decisions, and reset-credit redemption are strictly scoped per account, while concurrent writes to the same repository are guarded via git-root-normalized write scopes.
+### 1. Local HTTP/SSE Account-Pool Router & Isolated Per-Chat Concurrency
+- **Built-In Local Account-Pool Router (`local_router.py`)**: Routes Pi Agent and official Codex CLI requests over local loopback (`127.0.0.1`), injecting live OAuth / API-key credentials, atomically refreshing expiring OAuth tokens, preserving prompt cache with sticky account affinity, switching preemptively before quota walls, and buffering pre-commit SSE streams to fail over **transparently mid-task** on 429 / usage-limit / 401 / 5xx / 529 errors (with cross-account payload sanitization).
+- **Per-Chat Account Binding & True Parallel Execution**: Each conversation can either **`Follow Global` (smart auto-rotation)** or **strictly pin a specific Codex account** from the sidebar. The backend lazily initializes isolated per-account `AccountRuntime` instances so conversations bound to different accounts run concurrently without blocking.
+- **Strict Isolation & Fail-Loud Semantics**: Pinned accounts never silently cross-rotate or leak global API keys (`CODEX_PINNED_ACCOUNT_UNAVAILABLE`). Thread ownership, async jobs, Wave DAG admission, quota guards, SQLite decisions, and reset credits are strictly scoped per account, while concurrent writes to the same repo are guarded by git-root-normalized write scopes.
 
-### 2. Orchestration v3 Capability Router & Three-Stage Domain Profiles
-- **Deterministic `<5ms` Routing**: `codex-route` resolves Domain Profiles, Collaboration Patterns, Quota Elasticity, and closed-loop Project Playbooks locally without spawning `codex.exe`.
-- **6 Built-In + Custom 3-Stage Profiles**: Aligned to Neon + Astra strengths (Stage 1 Design Lock + Read-Only Audit → Stage 2 Spec-Constrained Development → Stage 3 Dual-Track Verification). Use `/codex-profile` or click **`+ Profile`** in the sidebar to attach a minimal `/codex-profile` draft pill (without auto-sending) so you can add requirements or screenshots in the native chat composer before submitting.
+### 2. Multi-Engine Execution & Custom API Provider Discovery
+- **5 Built-In Engines + Custom CLI Agents**: Supports **Official Codex**, **Pi Agent**, **Claude Code**, **Gemini CLI**, **OpenCode**, and custom CLI agents. Curate discovered models, toggle sidebar visibility, run smoke tests, and import/export configs in the **Agents Hub** or via `/codex-agent`.
+- **Custom API Provider Discovery**: Automatically detects custom providers and models from `~/.codex/config.toml` and `~/.pi/agent/models.json` (compatible with cc-switch), grouping them cleanly in 3-stage selectors while bypassing account-pool quota guards.
+
+### 3. Orchestration v3 Capability Router & Three-Stage Domain Profiles
+- **Deterministic `<5ms` Routing**: `codex-route` resolves Domain Profiles, Collaboration Patterns, Verification Depth, Autonomy Levels, Quota Elasticity, and closed-loop Project Playbooks locally without spawning `codex.exe`.
+- **6 Built-In + Custom Profiles + Profile-Free Mode**: Aligned to Neon + Astra strengths (Stage 1 Design Lock + Read-Only Audit → Stage 2 Spec-Constrained Development → Stage 3 Dual-Track Verification). Use `/codex-profile` or click **`+ Profile`** to attach a draft pill, or pick **No Profile** for universal dual-model collaboration.
 - **High-Leverage Collaboration Primitives**: Blind dual-plan (`blind_plan`), Red/Blue cross-examination (`cross_exam`), contract-locked parallel Wave DAG (`codex-dispatch-wave`), Decision Diff Cards (`agy-codex-build-decision-card`), and isolated read-only `codex-review`.
 
-### 3. Independent AGY × Codex Account Pools, Smart Switching & Daily Warmup
-- **Native Dual-Pool Control**: Pure Python management for both **AGY (Google / Gemini)** and **Codex (OpenAI)** accounts, browser OAuth login, desktop/mobile switching, and earliest-weekly-reset smart auto-switching with complete credential and policy isolation.
-- **Scheduled Low-Token Warmup**: Configurable multi-slot daily warmup for both the active AGY primary account and Codex pool accounts to activate 5h reset windows proactively.
+### 4. Dual AGY × Codex Account Pools, Three-Mode Resume & Standby Relay Warmup
+- **Native Dual-Pool Management & Auto-Queue Controls**: Pure Python management for **AGY (Google / Gemini)** and **Codex (OpenAI)** accounts, browser OAuth login, earliest-weekly-reset / surplus-priority smart switching, and per-account **`✓ Auto Queue / Manual Only`** toggles with full credential/policy isolation. Pair with **`/agy-remote`** to check quotas and safely two-step switch AGY accounts from mobile/Web/CLI chats.
+- **Three-Mode AGY Post-Switch Resume**: Choose between **`notify_in_place`** (no new chat; prompts in-place reply with intact context), **`structured_handoff`** (≤5KB redacted inline handoff packet v2 + automatic session override cloning), and **`off`**.
+- **Scheduled Daily Warmup & Rank-1 Standby Relay Warmup**: Multi-slot low-token daily warmup for both AGY and Codex pools with active-vs-dormant 5h window detection and post-reset deferral. When the active Codex account drops to a configurable threshold (e.g., 30% / 50% / 70%), **Standby Relay Warmup** automatically pre-warms the Rank-1 eligible standby once per active 5h window so its timer is already running before failover.
 
-### 4. Quota Resilience & Clean Task Lifecycle
-- **Non-Blocking No-Quota Hints**: When all enabled Codex accounts have zero usable quota, clear status badges, banners, and runtime quota guards surface the condition and apply the configured exhaustion policy **without turning off the conversation Codex toggle or suppressing session config sync** (leaving AGY auto-switching untouched).
-- **First-Class Handoff & Recovery States**: Unified `Handed Back` (`handed_back`, with configurable `Antigravity` summary or reserved `Codex` 5h wrap-up) and `Awaiting Reset` (`waiting_reset`, auto-resuming after reset), exhausted-quota polling suppression, official reset-credit redemption, and Tibo reset alerts.
+### 5. Quota Resilience, Reset Credit Center & Tibo Reset Timeline Visualization
+- **Full Exhaustion Lifecycle**: Supports `Hand Back to AGY` (`handed_back`, with optional reserved Codex 5h wrap-up), `Wait for Reset` (`waiting_reset`, calculating pool-earliest recoverable reset and rotating automatically onto whichever standby resets first), and **`Pause & Reply to Resume` (`manual_resume`)**. No-quota states surface clear badges without flipping off conversation toggles or breaking session sync.
+- **Reset Credit Center & Tibo Reset Timeline**: Per-account reset credit inventory and auto-redemption rules, paired with multi-source `@thsottiaux` monitoring (Bluesky mirrors / FxEmbed), OpenAI Status incident advisory, **cross-account silent-reset wave clustering (earliest-detection lock)**, and a **proportional horizontal recent-reset timeline strip + history list**.
 
-### 5. Zero-Dependency Modular Core & 0-Token Sidebar UI
-- **Clean Modular Server & Strict CSP Bundles**: Modularized `codex_mcp/server/`, `account_runtime.py`, `account_routing.py`, and `fs_utils.py`; single-file HTML bundles pass Zod locale pruning, build-time CSS minification, and standalone `ui/csp-gate.mjs` checks.
-- **0-Token Active-Chat Following**: Paired with the `PreInvocation` hook to track chat switches and reloads at zero tokens; includes 140s soft handoff to background jobs, newest-first progress steps, auto Light/Dark theme, and instant `EN / 中文` switching.
+### 6. Cross-Platform Desktop + Mobile/Tablet UI & 0-Token Sidebar
+- **Unified Touch & Hover Popover System (`popover-ui.ts`)**: All `?` help buttons and reset timeline nodes are semantic `<button>` controls with expanded touch hit targets—supporting desktop hover + click-to-pin and **mobile/tablet single-tap toggle with outside-tap, scroll, and Escape dismissal**, alongside touch-friendly copyable step popovers (`#sb-step-tip`), 7-day chart tooltips, and `@media (hover: hover)` guards against sticky mobile hover states.
+- **Logo-Unified 0-Token Sidebar & Update Reminders**: Features a multi-turn switcher, chronological vertical activity timeline, Markdown Result card, cross-panel dismissible update reminders, 140s soft handoff, Light/Dark theme adaptation, and instant `EN / 中文` switching—bundled with Zod locale pruning, CSS minification, and strict `ui/csp-gate.mjs` verification.
 
 ---
 
@@ -53,11 +58,11 @@
 
 | Dimension | Options | Behavior |
 | :--- | :--- | :--- |
-| **Execution Engine** | **Pi Agent** / **Official Codex** | Both engines share the Codex account pool, per-chat account pinning, and 5h/7d quota guard (image generation always uses Official Codex) |
-| **Account Binding** | **Follow Global** / **Pinned Account** | Follow Global uses smart auto-rotation; Pinned Account runs in an isolated runtime with strict fail-loud semantics |
-| **Complexity Triage** | **Track S (Simple)** / **Track C (Complex)** | Single goal, ≤ 2 files, ≤ 80 changed lines, zero contract/arch changes, low risk → local Antigravity execution; any escalation trigger → blind dual-plan & isolated review |
-| **Domain Profiles** | **Auto-Match** / 6 Built-In / Custom | Automatically matches 3-stage model tiers and blocker rubrics by task signals & file patterns, with per-stage UI overrides |
-| **Codex Exhausted** | **Hand Back** / **Wait for Reset** / **Ask in Chat** | Hands unfinished work back to Antigravity solo mode (with optional 5h Codex wrap-up reserve) or persists a waiting decision for automatic post-reset resume |
+| **Execution Engine** | **Codex** / **Pi Agent** / **Claude Code** / **Gemini CLI** / **OpenCode** / **Custom CLI** | Codex and Pi share the account pool, local HTTP/SSE failover router, and 5h/7d quota guards; other engines & custom API providers use independent auth and model catalogs |
+| **Account Binding** | **Follow Global** / **Pinned Account** | Follow Global uses smart auto-rotation & transparent mid-task router failover; Pinned Account runs in an isolated runtime with strict fail-loud semantics |
+| **Complexity Triage** | **Track S (Simple)** / **Track C (Complex)** | Single goal, low risk, zero contract changes → local Antigravity execution; complex/high-risk tasks → blind dual-plan, Wave DAG & isolated review |
+| **Domain Profiles** | **Auto-Match** / 6 Built-In / Custom / **None** | Automatically matches 3-stage model tiers and blocker rubrics by task signals & file patterns, with per-stage UI overrides |
+| **Codex Exhausted** | **Hand Back** / **Wait for Reset** / **Ask in Chat** / **Manual Resume** | Hands unfinished work back to Antigravity, waits for the pool-earliest recoverable reset to rotate and resume, or pauses cleanly for manual reply |
 
 ---
 
@@ -65,18 +70,18 @@
 
 ### 1. Prerequisites
 - **Python 3.11+** (zero external dependencies — no `pip install` required)
-- Official **OpenAI Codex** installed and authenticated locally (`codex login`); optional **Pi Agent** engine can be set up in one click from the UI (requires Node.js)
+- Official **OpenAI Codex** installed and authenticated locally (`codex login`); optional **Pi Agent** or managed Codex CLI can be set up in one click from the UI (requires Node.js)
 
 ### 2. Installation (Choose One)
 
 #### Option A: Install as a Native Antigravity Plugin (Recommended)
-Clone (or symlink) this repository directly into `~/.gemini/config/plugins/agy-codex-hub/` (`plugin.json` is included at the repository root), then restart Antigravity:
+Clone (or symlink) this repository directly into `~/.gemini/config/plugins/agy-codex-hub/` (`plugin.json`, `hooks.json`, `rules/`, and `skills/` are bundled at the repo root), then restart Antigravity:
 
 ```powershell
 git clone https://github.com/Dabuguo9jiaru/agy-codex-hub.git ~/.gemini/config/plugins/agy-codex-hub
 ```
 
-> Use `git clone` (rather than Download ZIP or copying files without the hidden `.git` folder) so one-click fast-forward updates work in the dashboard.
+> Use `git clone` (rather than Download ZIP or copying files without the hidden `.git` folder) so one-click fast-forward updates work in the dashboard and sidebar (non-git installs still check GitHub Releases automatically).
 
 #### Option B: Register Manually in `mcp_config.json`
 ```powershell
@@ -100,12 +105,12 @@ Register `"agy-codex-hub"` in `~/.gemini/config/mcp_config.json` (see [examples/
 }
 ```
 
-### 3. Install Rules, Skills & Zero-Token Hooks (Recommended)
+### 3. Install Rules, Skills & Zero-Token Hooks (for Manual Option B)
 - **Rule**: Copy [examples/rules/codex-orchestrator.md](./examples/rules/codex-orchestrator.md) → `~/.gemini/config/rules/codex-orchestrator.md`
-- **Skills**: Copy `codex`, `codex-orchestration`, and `codex-profile` from `examples/skills/` → `~/.gemini/config/skills/`
+- **Skills**: Copy all 5 skills (`codex`, `codex-orchestration`, `codex-profile`, `codex-agent`, `agy-remote`) from `examples/skills/` → `~/.gemini/config/skills/`
 - **Hooks (Recommended)**: Merge [examples/hooks/hooks.json](./examples/hooks/hooks.json) into `~/.gemini/config/hooks.json`:
-  - `PreInvocation` (`track_conversation.py`): tracks the active conversation at 0 tokens so the sidebar follows reloads and tab switches automatically
-  - `PreToolUse` (`inject_session_key.py`): automatically injects missing `session_key` parameters
+  - `PreInvocation` (`track_conversation.py`): tracks the active conversation at 0 tokens and idempotently syncs effective session prefs on changes
+  - `PreToolUse` (`inject_session_key.py`): automatically injects missing `session_key` parameters and inherits parent context for read/execution subagents
 
 ### 4. Diagnostics & Self-Update CLI
 ```powershell
@@ -121,9 +126,9 @@ Restart Antigravity to activate the server and rules.
 ## Reference
 
 <details>
-<summary><strong>MCP Tools (50 Total: 18 Model-Facing + 32 App-Only)</strong></summary>
+<summary><strong>MCP Tools (53 Total: 21 Model-Facing + 32 App-Only)</strong></summary>
 
-#### Model-Facing Tools (18)
+#### Model-Facing Tools (21)
 | Tool | Description |
 | :--- | :--- |
 | `codex-route` | `<5ms` deterministic v3 router (Domain Profile, Collaboration Pattern, Quota Elasticity & Playbook hints; never starts `codex.exe`) |
@@ -141,9 +146,12 @@ Restart Antigravity to activate the server and rules.
 | `codex-use-reset-credit` | Policy-gated official reset-credit redemption (`dry_run` supported, account-scoped) |
 | `agy-codex-open-monitor` | Opens the global **AGY-Codex Hub** dashboard |
 | `agy-codex-open-status` | Opens the right-pane **AGY-Codex Status** sidebar |
-| `agy-codex-resolve-quota-decision` | Atomically records a chat quota choice and syncs it to the sidebar |
+| `agy-codex-resolve-quota-decision` | Atomically records a chat quota choice (incl. `manual_resume`) and syncs it to the sidebar |
 | `agy-codex-build-decision-card` | Folds dual-model consensus into a Decision Diff Card + `ask_question` payload (`<5ms`, 0 Codex quota) |
+| `agy-codex-agents` | Manages built-in & custom CLI agents, model discovery, curated model catalogs & sidebar visibility (used by `/codex-agent`) |
 | `agy-codex-profiles` | Manages 6 built-in + custom Domain Profiles (`list` / `get` / `save` / `delete` / `activate`) |
+| `agy-remote-status` | Read-only AGY Desktop account quota & switch recommendation check from mobile, Web Remote Control, or CLI chats (`/agy-remote`) |
+| `agy-remote-switch` | Two-step safe AGY Desktop account switch from mobile, Web, or CLI chats (`confirm=false` preview → `confirm=true` commit) |
 
 #### App-Only UI Tools (32 · 0 LLM Tokens)
 - **Telemetry, Health, Playbook & Updates**: `agy-codex-app-get-telemetry`, `agy-codex-app-clear-telemetry`, `agy-codex-app-health`, `agy-codex-app-playbook`, `agy-codex-app-launch-skill`, `agy-codex-app-check-update`, `agy-codex-app-apply-update`
@@ -176,24 +184,28 @@ Restart Antigravity to activate the server and rules.
 ```text
 agy-codex-hub/
 ├── run_server.py                 # MCP server entrypoint & CLI (--doctor / --check-update / --update)
-├── plugin.json                   # Native Antigravity plugin manifest
+├── plugin.json / hooks.json      # Native Antigravity plugin manifest & zero-token Hook definitions
+├── rules/ & skills/              # Bundled orchestration rules & 5 slash-command skills
 ├── codex_mcp/
-│   ├── client.py                 # Global orchestration coordinator (dual engines, write-scope locks)
+│   ├── client.py                 # Global orchestration coordinator (multi-engine, write-scope locks)
+│   ├── local_router.py           # Built-in local HTTP/SSE account-pool router (mid-task failover & OAuth refresh)
 │   ├── account_routing.py        # Per-session account binding resolution & strict pin policy
 │   ├── account_runtime.py        # Per-account isolated runtime & bounded lazy registry
-│   ├── account_pool.py           # Codex account pool, rotation & retired-ID persistence
-│   ├── pi_runner.py              # Native Pi Agent execution engine adapter
+│   ├── account_pool.py           # Codex account pool, rotation, auto-queue & earliest-reset logic
+│   ├── warmup*.py                # Shared warmup scheduler, probes, common primitives & Rank-1 standby relay
+│   ├── tibo_monitor.py           # Multi-source Tibo reset monitor, OpenAI incident advisory & wave clustering
+│   ├── engines/ & pi_runner.py   # Multi-engine registry, custom API provider discovery & Pi Agent adapter
 │   ├── profiles.py / router.py   # Orchestration v3 deterministic router & 3-stage Domain Profiles
 │   ├── server/                   # Modular MCP protocol layer (schemas / dispatch / formatting / resources)
-│   ├── agy/                      # Pure Python native AGY accounts, OAuth & smart switching
+│   ├── agy/                      # Pure Python native AGY accounts, OAuth, smart switch & handoff v2
 │   └── fs_utils.py               # Atomic file persistence & cross-platform locking helpers
 ├── ui/
-│   ├── src/                      # TypeScript UI source (sidebar / dashboard / card / context-sync)
+│   ├── src/                      # TypeScript UI source (sidebar / dashboard / card / popover-ui / warmup-ui / agents-ui / reset-credit-center)
 │   ├── dist/                     # Prebuilt strict-CSP single-file HTML bundles (no Node.js at runtime)
 │   ├── build.mjs                 # esbuild bundler + Zod locale pruning + CSS minifier + 5-way version sync
 │   └── csp-gate.mjs              # Standalone strict CSP & bundle integrity gate
-├── examples/                     # Reference mcp_config, Rules, Skills & zero-token Hooks
-└── tests/                        # 660+ regression & performance unit tests
+├── examples/                     # Reference mcp_config, Rules, Skills & zero-token Hooks for manual setup
+└── tests/                        # 910+ regression & cross-platform interaction unit tests
 ```
 
 </details>
@@ -203,10 +215,10 @@ agy-codex-hub/
 ## Development & Testing
 
 ```powershell
-# Run full Python unit test suite (zero dependencies, 660+ tests)
-python -m pytest -q
-# or with stdlib unittest
+# Run full Python unit test suite (zero dependencies, 910+ tests)
 python -m unittest discover -s tests -p "test_*.py"
+# or with pytest
+python -m pytest -q
 
 # After editing ui/src/: typecheck, 5-way version sync (incl. plugin.json), CSP gate & bundle rebuild
 npm --prefix ui ci

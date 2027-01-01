@@ -4,6 +4,47 @@ All notable changes to `agy-codex-hub` will be documented in this file.
 
 > Forked from [poliucode/antigravity-codex-mcp](https://github.com/poliucode/antigravity-codex-mcp) (MIT License).
 
+## [2.12.0] - 2027-01-02
+
+### 本地 HTTP/SSE 账号池路由器、接力预热、重置时间线可视化与全端触控浮层重构
+- **内置本地账号池 HTTP/SSE 路由器，任务中途透明无感切号 (`codex_mcp/local_router.py`, `codex_mcp/client.py`, `codex_mcp/pi_runner.py`, `codex_mcp/account_pool.py`, `tests/test_local_router.py`)**：
+  - 新增纯 Python 本地路由器（`http://127.0.0.1:<port>/r/<route_token>/...`），将 Pi Agent 与官方 Codex CLI 进程与单个 ChatGPT/OpenAI 账号解耦，取代原 `task_continuity.py` 跨号重放链路。
+  - 支持真实 OAuth / API Key 凭据注入、受限权限原子刷新过期 OAuth Token、会话黏性亲和保缓存、到达硬红线前主动切号、SSE 提交前缓冲（跳过心跳与非内容生命周期前导）以在 429 / 用量限制 / 401 / 5xx / 529 时透明无损切号，并在跨号重放时自动清洗账号绑定字段；锁定单号会话仍保持严格不跨号隔离。
+- **每日预热模块化重构与顺位 #1 备用账号接力预热 (`codex_mcp/warmup.py`, `codex_mcp/warmup_common.py`, `codex_mcp/warmup_probe.py`, `codex_mcp/warmup_relay.py`, `codex_mcp/agy/warmup.py`, `ui/src/warmup-ui.ts`, `tests/test_warmup.py`)**：
+  - 新增 **接力预热（Standby Relay Warmup）**：当当前活跃 Codex 账号 5h 剩余额度降至可配置阈值（如 30% / 50% / 70%）时，每个活跃 5h 窗口最多自动提前预热 1 次顺位 #1 备用账号，确保切号前备用窗口已提前激活计时。
+  - 统一 AGY 与 Codex 双侧定时预热原语（`warmup_common.py`），精准区分运行中 5h 窗口与休眠未计时窗口，支持顺延至重置后自动补跑、优先切入已预热账号及统一预热面板 UI（`ui/src/warmup-ui.ts`）。
+- **Tibo 重置监控全面修复与最近重置时间线可视化 (`codex_mcp/tibo_monitor.py`, `ui/src/shared.ts`, `ui/src/reset-credit-center.ts`, `ui/src/sidebar.ts`, `tests/test_prefs_and_reset_credit.py`)**：
+  - 扩展官方公告解析（识别 `"Enjoy a full usage reset..."`、`"Tomorrow = Reset"` 等表达并屏蔽将来时与非额度语境），引入 `PARSER_REVISION = 2` 离线无损缓存迁移与规范化 `official_reset_history`（上限 20 条 / 30 天，支持 X 优先去重与晚到取消覆写）。
+  - 新增跨账号静默重置波次聚类：记录 `prev_observed_at`，将多账号非周期回满归并为同一波次并始终锁定**最早发现时间**（修复闲置账号晚轮询导致重置时间漂移的根因），实现到序无关的官方覆盖抑制与波次级忽略。
+  - 输出统一 `recent_resets` 序列，在重置卡中心与洞察卡片中新增**比例横轴重置时间线**（区分官方公告 / 估算截止 / 静默重置 / 预计计划 / 当前时刻节点与间隔胶囊）及详细历史列表，并引入 `createTiboSyncCoordinator` 收敛状态刷新与忽略并发。
+- **桌面端 × 手机/平板跨端提示与浮层 Day-1 架构重构 (`ui/src/popover-ui.ts`, `ui/src/shared.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`, `ui/src/orchestration-ui.ts`, `ui/src/agents-ui.ts`, `ui/src/card.ts`, `ui/src/i18n.ts`, `tests/test_ui_context_sync.py`)**：
+  - 抽离单一真源模块 `ui/src/popover-ui.ts`，收拢共享 `renderHelpTip()` 原语、`POPOVER_UI_CSS`、`bindOverlayDismissal()` 公共互斥/外点/Esc 底座，以及 `createFloatingTooltipController`、`createStepTipController`、`createChartTooltipController` 三大控制器，消除跨文件 860+ 行分散实现与重复 `helpTip` 定义。
+  - 全面补齐手机/平板触控支持：所有 `?` 按钮与重置时间线节点升级为语义化 `<button>` 并带不可见触控热区扩展，支持单击弹出固定、再点/点空白/滚动/Esc 关闭、内部滚动、SVG 子元素防闪烁、脱离锚点自动回收及热重载安全注销；侧边栏可复制详情浮层与仪表盘 7 日柱状图全面支持触控切换与键盘操作；关键 `:hover` 样式收进 `@media (hover: hover)` 消除移动端粘滞高亮。
+- **AGY 显式配额报错误恢复修复 (`codex_mcp/agy/auto_switch.py`, `tests/test_agy_accounts_and_auto_switch.py`)**：
+  - 修复在显式配额错误且残余额度非零时误触发 `quota_block_recovered` 的边界问题。
+
+<details>
+<summary>English Release Notes</summary>
+
+### Built-In Local HTTP/SSE Account Router, Standby Relay Warmup, Reset Timeline Visualization & Cross-Platform Touch Popover Refactor
+- **Built-In Local Account-Pool HTTP/SSE Router (`codex_mcp/local_router.py`, `codex_mcp/client.py`, `codex_mcp/pi_runner.py`, `codex_mcp/account_pool.py`, `tests/test_local_router.py`)**:
+  - Added a pure-Python local HTTP/SSE router (`http://127.0.0.1:<port>/r/<route_token>/...`) that decouples Pi Agent and official Codex CLI processes from individual ChatGPT/OpenAI accounts, replacing legacy `task_continuity.py` replay plumbing.
+  - Injects real OAuth / API-key credentials, refreshes expiring OAuth tokens atomically with restrictive permissions, preserves prompt cache via sticky account affinity, switches preemptively before hard quota walls, buffers pre-commit SSE preambles to fail over transparently on 429 / usage-limit / 401 / 5xx / 529 errors, and sanitizes account-scoped payload fields on cross-account replay while preserving strict pinned-account isolation.
+- **Modular Daily Warmup & Rank-1 Standby Pre-Warmup Relay (`codex_mcp/warmup.py`, `codex_mcp/warmup_common.py`, `codex_mcp/warmup_probe.py`, `codex_mcp/warmup_relay.py`, `codex_mcp/agy/warmup.py`, `ui/src/warmup-ui.ts`, `tests/test_warmup.py`)**:
+  - Added **Standby Relay Warmup**: pre-warms the Rank-1 eligible standby Codex account at most once per active 5h window when the active account drops to a configurable threshold (e.g., 30% / 50% / 70%) so the standby 5h window is already ticking before failover.
+  - Unified AGY and Codex warmup scheduling primitives (`warmup_common.py`), active-vs-dormant 5h window detection, post-reset deferral, prefer-warmed-account switching, and the shared warmup panel UI (`ui/src/warmup-ui.ts`).
+- **Tibo Reset Monitor Fixes & Recent Reset Timeline Visualization (`codex_mcp/tibo_monitor.py`, `ui/src/shared.ts`, `ui/src/reset-credit-center.ts`, `ui/src/sidebar.ts`, `tests/test_prefs_and_reset_credit.py`)**:
+  - Expanded official post parsing (`"Enjoy a full usage reset..."`, `"Tomorrow = Reset"`, with future-tense and non-quota exclusions), added offline `PARSER_REVISION = 2` cache migration, and maintained canonical `official_reset_history` (max 20 / 30 days) with X-over-mirror deduplication and late-cancellation supersession.
+  - Added cross-account silent-reset wave clustering using `prev_observed_at` that locks wave `detected_at` to the **earliest** detection (fixing timestamp drift caused by delayed idle-account polling), arrival-order-independent official coverage suppression, and wave-level dismissal.
+  - Exposed unified `recent_resets` and rendered a proportional horizontal reset timeline strip (Official / Estimated / Silent / Planned / Now nodes with interval badges) plus detailed history list and `createTiboSyncCoordinator` for converging concurrent status/dismiss requests.
+- **Cross-Platform Desktop + Mobile/Tablet Popover & Tooltip Day-1 Refactor (`ui/src/popover-ui.ts`, `ui/src/shared.ts`, `ui/src/sidebar.ts`, `ui/src/dashboard.ts`, `ui/src/orchestration-ui.ts`, `ui/src/agents-ui.ts`, `ui/src/card.ts`, `ui/src/i18n.ts`, `tests/test_ui_context_sync.py`)**:
+  - Extracted a single-source leaf module `ui/src/popover-ui.ts` unifying `renderHelpTip()`, `POPOVER_UI_CSS`, `bindOverlayDismissal()` (outside-tap, first-Escape consumption, `fg-overlay-open` mutual exclusion), and testable `createFloatingTooltipController`, `createStepTipController`, and `createChartTooltipController`—removing 860+ lines of fragmented inline code and duplicate `helpTip` definitions.
+  - Upgraded all `?` help icons and timeline nodes to semantic `<button>` elements with expanded touch hit targets, single-tap pin/toggle on phone & tablet, desktop hover + click-to-pin, SVG-safe delegation, detached-anchor cleanup, hot-reload disposal, touch-friendly copyable step popovers and 7-day chart tooltips, and `@media (hover: hover)` guards against sticky mobile hover states.
+- **AGY Explicit Quota Block Recovery Fix (`codex_mcp/agy/auto_switch.py`, `tests/test_agy_accounts_and_auto_switch.py`)**:
+  - Prevented false `quota_block_recovered` transitions on explicit quota errors with non-zero residual percentages.
+
+</details>
+
 ## [2.11.1] - 2026-12-30
 
 ### 额度耗尽手动回复续跑选项、全账号池最早重置切号与双侧账号卡视觉统一
